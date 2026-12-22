@@ -103,8 +103,12 @@ priv fn row_origin(g: FilterGrid, y: u64) -> [u64; 3] {
     ]
 }
 
+/// Average quantizers of a macroblock's edges in one plane.
+@derive(Copy)
+priv struct EdgeQps { left: i32, up: i32, inner: i32 }
+
 /// Filters the edges macroblock `(x, y)` controls. `at` is where its macroblock row starts in `buf`.
-@overflow(wrap)
+@inline @overflow(wrap)
 priv fn filter_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64, y: u64, mut buf: [i16], at: [u64; 3]) {
     let mbs: [Mb] = c.syntax.mbs
     let addr = y * g.wide + x
@@ -119,52 +123,27 @@ priv fn filter_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64,
 
     let whole = mbs[addr].transform8
     let qp = mbs[addr].qp.to_i32()
-    let qp_left = (qp + mbs[left].qp.to_i32() + 1) >> 1
-    let qp_up = (qp + mbs[up].qp.to_i32() + 1) >> 1
-    let inner = edge_limits(qp, rule, g.luma_bits)
-    luma_edges(mut buf, at[0] + 16 * x, g.planes[0].stride, bs, whole,
-        edge_limits(qp_left, rule, g.luma_bits), edge_limits(qp_up, rule, g.luma_bits), inner, filter_max(g.luma_bits))
+    let qp_left = mbs[left].qp.to_i32()
+    let qp_up = mbs[up].qp.to_i32()
+    let luma = EdgeQps { left: (qp + qp_left + 1) >> 1, up: (qp + qp_up + 1) >> 1, inner: qp }
+    luma_edges(mut buf, at[0] + 16 * x, g.planes[0].stride, bs, whole, luma, rule, g.luma_bits)
     if g.chroma is .Mono { return }
 
     // Each side of an edge maps its own luma QP to chroma before averaging.
     let rule_left = rules[mbs[left].slice.to_u64()]
     let rule_up = rules[mbs[up].slice.to_u64()]
-    let l = [inner; 2]
-    let t = [inner; 2]
-    let i = [inner; 2]
+    let qps = [luma; 2]
     for p in 0..2u64 {
         let q = edge_chroma_qp(qp, rule.chroma_offset[p], g.chroma_bits)
-        let ql = edge_chroma_qp(mbs[left].qp.to_i32(), rule_left.chroma_offset[p], g.chroma_bits)
-        let qu = edge_chroma_qp(mbs[up].qp.to_i32(), rule_up.chroma_offset[p], g.chroma_bits)
-        i[p] = edge_limits(q, rule, g.chroma_bits)
-        l[p] = edge_limits((q + ql + 1) >> 1, rule, g.chroma_bits)
-        t[p] = edge_limits((q + qu + 1) >> 1, rule, g.chroma_bits)
+        let ql = edge_chroma_qp(qp_left, rule_left.chroma_offset[p], g.chroma_bits)
+        let qu = edge_chroma_qp(qp_up, rule_up.chroma_offset[p], g.chroma_bits)
+        qps[p] = EdgeQps { left: (q + ql + 1) >> 1, up: (q + qu + 1) >> 1, inner: q }
     }
-    let max = filter_max(g.chroma_bits)
     if g.chroma is .C444 {
-        for p in 0..2u64 {
-            luma_edges(mut buf, at[p + 1] + 16 * x, g.planes[p + 1].stride, bs, whole, l[p], t[p], i[p], max)
-        }
+        for p in 0..2u64 { luma_edges(mut buf, at[p + 1] + 16 * x, g.planes[p + 1].stride, bs, whole, qps[p], rule, g.chroma_bits) }
         return
     }
-    let cb = at[1] + 8 * x
-    let cr = at[2] + 8 * x
-    let stride = g.planes[1].stride
-    if g.chroma is .C420 {
-        chroma_vertical(mut buf, cb, cr, stride, bs.v[0], l, max)
-        chroma_vertical(mut buf, cb + 4, cr + 4, stride, bs.v[2], i, max)
-        chroma_horizontal(mut buf, cb, cr, stride, bs.h[0], t, max)
-        chroma_horizontal(mut buf, cb + 4 * stride, cr + 4 * stride, stride, bs.h[2], i, max)
-    } else {
-        // Chroma rows are luma rows, so a strength covers four of them and all four horizontal edges
-        // are filtered whatever the transform size.
-        for p in 0..2u64 {
-            chroma_vertical_tall(mut buf, at[p + 1] + 8 * x, stride, bs.v[0], l[p], max)
-            chroma_vertical_tall(mut buf, at[p + 1] + 8 * x + 4, stride, bs.v[2], i[p], max)
-        }
-        chroma_horizontal(mut buf, cb, cr, stride, bs.h[0], t, max)
-        for e in 1..4u64 { chroma_horizontal(mut buf, cb + 4 * e * stride, cr + 4 * e * stride, stride, bs.h[e], i, max) }
-    }
+    chroma_edges(mut buf, at[1] + 8 * x, at[2] + 8 * x, g.planes[1].stride, bs, qps, rule, g.chroma is .C422, g.chroma_bits)
 }
 
 /// Whether the edge towards neighbour `at` is filtered.
@@ -173,9 +152,6 @@ priv fn edge_usable(mbs: [Mb], at: u64, slice: u64, mode: u32, slices: u64) -> b
     let s = mbs[at].slice.to_u64()
     !(mbs[at].kind is .Missing) && s < slices && (mode != 2 || s == slice)
 }
-
-@inline(always) @overflow(wrap)
-priv fn filter_max(bits: u32) -> i16 { ((1i32 << bits.to_i32()) - 1).to_i16() }
 
 /// `QPC` for `QPY` (8.5.8).
 @inline(always) @overflow(wrap)
@@ -279,15 +255,104 @@ priv fn moved_outside(m: Motion, g: FilterGrid, addr: u64, left: u64, up: u64) -
     }
 }
 
+/// The vectors of one macroblock in one list, two rows of blocks to a vector.
+@derive(Copy)
+priv struct MvRows { a: simd<i16, 16>, b: simd<i16, 16> }
+
+@inline(always) @overflow(wrap)
+priv fn load_mvs(mvs: [Mv], mb: u64) -> MvRows {
+    let m = mvs[mb * 16..mb * 16 + 16]
+    MvRows {
+        a: std.simd.i16x16.from_array([m[0].x, m[0].y, m[1].x, m[1].y, m[2].x, m[2].y, m[3].x, m[3].y, m[4].x, m[4].y, m[5].x, m[5].y, m[6].x, m[6].y, m[7].x, m[7].y]),
+        b: std.simd.i16x16.from_array([m[8].x, m[8].y, m[9].x, m[9].y, m[10].x, m[10].y, m[11].x, m[11].y, m[12].x, m[12].y, m[13].x, m[13].y, m[14].x, m[14].y, m[15].x, m[15].y]),
+    }
+}
+
+/// Each block's left neighbour, for two rows of `own` with `left` beside them.
+@inline(always)
+priv fn mvs_left(own: simd<i16, 16>, left: simd<i16, 16>) -> simd<i16, 16> {
+    let o = own.to_array(); let l = left.to_array()
+    std.simd.i16x16.from_array([l[6], l[7], o[0], o[1], o[2], o[3], o[4], o[5], l[14], l[15], o[8], o[9], o[10], o[11], o[12], o[13]])
+}
+
+/// The last row of `above`, then the first of `own`.
+@inline(always)
+priv fn mvs_above(own: simd<i16, 16>, above: simd<i16, 16>) -> simd<i16, 16> {
+    let o = own.to_array(); let u = above.to_array()
+    std.simd.i16x16.from_array([u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15], o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]])
+}
+
+/// The same for whole macroblocks.
+@inline(always)
+priv fn MvRows.lefts(own: MvRows, left: MvRows) -> MvRows { MvRows { a: mvs_left(own.a, left.a), b: mvs_left(own.b, left.b) } }
+@inline(always)
+priv fn MvRows.aboves(own: MvRows, up: MvRows) -> MvRows { MvRows { a: mvs_above(own.a, up.b), b: mvs_above(own.b, own.a) } }
+
+/// A raster bitmap of the blocks where `a` and `b` or `c` and `d` are too far apart, given the
+/// largest difference to let pass.
+@inline(always) @overflow(wrap)
+priv fn far_blocks(a: MvRows, b: MvRows, c: MvRows, d: MvRows, most: simd<i16, 16>) -> u32 {
+    let m = ((gap16(a.a, b.a) > most) | (gap16(c.a, d.a) > most)).bitmask()
+        | (((gap16(a.b, b.b) > most) | (gap16(c.b, d.b) > most)).bitmask() << 16)
+    let m = (m | (m >> 1)) & 0x5555_5555
+    m = (m | (m >> 1)) & 0x3333_3333
+    m = (m | (m >> 2)) & 0x0f0f_0f0f
+    m = (m | (m >> 4)) & 0x00ff_00ff
+    (m | (m >> 8)) & 0xffff
+}
+
+/// `mask` where the reference pictures `a` differ from `b`.
+@inline(always)
+priv fn unlike(a: [i32; 2], b: [i32; 2], mask: u32) -> u32 { if a[0] != b[0] || a[1] != b[1] { mask } else { 0 } }
+
+@inline(always)
+priv fn swapped(a: [i32; 2]) -> [i32; 2] { [a[1], a[0]] }
+
 @inline(never) @overflow(wrap)
 priv fn moved_blocks(m: Motion, g: FilterGrid, addr: u64, left: u64, up: u64) -> MovedBlocks {
-    let own = (g.first_mb + addr) * 16
-    let out = MovedBlocks { v: 0, h: 0 }
-    for i in 0..16u64 {
-        let l = if (i & 3) != 0 { own + i - 1 } else { (g.first_mb + left) * 16 + i + 3 }
-        let u = if i >= 4 { own + i - 4 } else { (g.first_mb + up) * 16 + i + 12 }
-        if motion_differs(m, g, own + i, l) { out.v = out.v | (1u32 << i.to_u32()) }
-        if motion_differs(m, g, own + i, u) { out.h = out.h | (1u32 << i.to_u32()) }
+    let own = g.first_mb + addr
+    let left = g.first_mb + left
+    let up = g.first_mb + up
+    let p0: [i32] = m.pics[0]
+    let p1: [i32] = m.pics[1]
+    let o0 = p0[own * 4..own * 4 + 4]
+    let o1 = p1[own * 4..own * 4 + 4]
+    let q = [[o0[0], o1[0]], [o0[1], o1[1]], [o0[2], o1[2]], [o0[3], o1[3]]]
+    let l = [[p0[left * 4 + 1], p1[left * 4 + 1]], [p0[left * 4 + 3], p1[left * 4 + 3]]]
+    let u = [[p0[up * 4 + 2], p1[up * 4 + 2]], [p0[up * 4 + 3], p1[up * 4 + 3]]]
+    let most_y = vertical_limit(g) - 1
+    let most = std.simd.i16x16.from_array([3, most_y, 3, most_y, 3, most_y, 3, most_y, 3, most_y, 3, most_y, 3, most_y, 3, most_y])
+
+    let mine0 = load_mvs(m.mvs[0], own)
+    let left0 = mine0.lefts(load_mvs(m.mvs[0], left))
+    let up0 = mine0.aboves(load_mvs(m.mvs[0], up))
+    let out = MovedBlocks {
+        v: unlike(q[0], l[0], 0x0011) | unlike(q[1], q[0], 0x0044) | unlike(q[2], l[1], 0x1100) | unlike(q[3], q[2], 0x4400),
+        h: unlike(q[0], u[0], 0x0003) | unlike(q[1], u[1], 0x000c) | unlike(q[2], q[0], 0x0300) | unlike(q[3], q[1], 0x0c00),
     }
+    // Reference -1 in list 1 all round, as in P slices.
+    if (o1[0] & o1[1] & o1[2] & o1[3] & l[0][1] & l[1][1] & u[0][1] & u[1][1]) == -1 {
+        out.v = out.v | far_blocks(mine0, left0, mine0, left0, most)
+        out.h = out.h | far_blocks(mine0, up0, mine0, up0, most)
+        return out
+    }
+    let mine1 = load_mvs(m.mvs[1], own)
+    let left1 = mine1.lefts(load_mvs(m.mvs[1], left))
+    let up1 = mine1.aboves(load_mvs(m.mvs[1], up))
+    out.v = out.v | far_blocks(mine0, left0, mine1, left1, most)
+    out.h = out.h | far_blocks(mine0, up0, mine1, up1, most)
+    if (out.v | out.h) == 0 { return out }
+
+    // The two sides may name the same pictures through opposite lists.
+    let within_v = unlike(q[0], swapped(q[0]), 0x0022) | unlike(q[1], swapped(q[1]), 0x0088)
+        | unlike(q[2], swapped(q[2]), 0x2200) | unlike(q[3], swapped(q[3]), 0x8800)
+    let within_h = unlike(q[0], swapped(q[0]), 0x0030) | unlike(q[1], swapped(q[1]), 0x00c0)
+        | unlike(q[2], swapped(q[2]), 0x3000) | unlike(q[3], swapped(q[3]), 0xc000)
+    out.v = out.v & (within_v | far_blocks(mine0, left1, mine1, left0, most)
+        | unlike(q[0], swapped(l[0]), 0x0011) | unlike(q[1], swapped(q[0]), 0x0044)
+        | unlike(q[2], swapped(l[1]), 0x1100) | unlike(q[3], swapped(q[2]), 0x4400))
+    out.h = out.h & (within_h | far_blocks(mine0, up1, mine1, up0, most)
+        | unlike(q[0], swapped(u[0]), 0x0003) | unlike(q[1], swapped(u[1]), 0x000c)
+        | unlike(q[2], swapped(q[0]), 0x0300) | unlike(q[3], swapped(q[1]), 0x0c00))
     out
 }

@@ -219,7 +219,7 @@ priv fn deblock_spec_sample(c: DeblockContext, mut s: [i16], plane: u64, vertica
     let p1 = p
     let q1 = q
     if bs < 4 {
-        let tc0 = TC0[(bs - 1).to_u64()][index_a].to_i32() * scale
+        let tc0 = ((TC0[index_a] >> (8 * bs).to_u32()) & 255).to_i32() * scale
         let tc = if style { tc0 + 1 } else { tc0 + (if ap < beta { 1 } else { 0 }) + (if aq < beta { 1 } else { 0 }) }
         let delta = std.num.clamp((((q[0] - p[0]) << 2) + (p[1] - q[1]) + 4) >> 3, -tc, tc)
         p1[0] = std.num.clamp(p[0] + delta, 0, (1 << depth.to_i32()) - 1)
