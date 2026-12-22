@@ -1,0 +1,361 @@
+namespace transfuse.h264
+
+/// `LevelScale4x4` and `LevelScale8x8` (8.5.9), by list in `ScalingLists` order, `qP % 6` and raster position.
+pub struct Scales { priv s4: Vec<i32>, priv s8: Vec<i32> }
+
+/// `v` of equations 8-315 and 8-318.
+priv const NORM4: [[i32; 3]; 6] = [[10, 16, 13], [11, 18, 14], [13, 20, 16], [14, 23, 18], [16, 25, 20], [18, 29, 23]]
+priv const NORM8: [[i32; 6]; 6] = [
+    [20, 18, 32, 19, 25, 24], [22, 19, 35, 21, 28, 26], [26, 23, 42, 24, 33, 31],
+    [28, 25, 45, 26, 35, 33], [32, 28, 51, 30, 40, 38], [36, 32, 58, 34, 46, 43],
+]
+
+priv fn norm4_class(i: u64, j: u64) -> u64 {
+    match (i % 2, j % 2) { (0, 0) => 0, (1, 1) => 1, _ => 2 }
+}
+
+priv fn norm8_class(i: u64, j: u64) -> u64 {
+    match (i % 4, j % 4) {
+        (0, 0) => 0,
+        (2, 2) => 2,
+        (0, 2) | (2, 0) => 4,
+        (0, _) | (_, 0) => 3,
+        (2, _) | (_, 2) => 5,
+        _ => 1,
+    }
+}
+
+pub fn Scales.build(l: ScalingLists) -> Scales {
+    let s4: Vec<i32> = Vec.with_capacity(6 * 6 * 16)
+    let s8: Vec<i32> = Vec.with_capacity(6 * 6 * 64)
+    for list in 0..6u64 {
+        for m in 0..6u64 {
+            for p in 0..16u64 { s4.push(l.l4[list][p].to_i32() * NORM4[m][norm4_class(p / 4, p % 4)]) }
+            for p in 0..64u64 { s8.push(l.l8[list][p].to_i32() * NORM8[m][norm8_class(p / 8, p % 8)]) }
+        }
+    }
+    Scales { s4, s8 }
+}
+
+/// The 16 or 64 factors for one list and `qP`, and how to scale a level with them:
+/// `((level * factor << up) + round) >> down`.
+@derive(Copy)
+struct Dequant { factors: [i32], up: i32, round: i32, down: i32 }
+
+/// `base` is 4 for AC coefficients of 4x4 blocks, else 6.
+@inline(always) @overflow(wrap)
+priv fn Dequant.of(factors: [i32], qp: u64, base: i32) -> Dequant {
+    let q = (qp / 6).to_i32()
+    if q >= base { Dequant { factors, up: q - base, round: 0, down: 0 } }
+    else { Dequant { factors, up: 0, round: 1 << (base - 1 - q), down: base - q } }
+}
+
+/// `qp` is `QP'` and `list` 0..5 as in `ScalingLists.l4`.
+@inline @overflow(wrap)
+fn Scales.dequant4(s: Scales, list: u64, qp: u64) -> Dequant {
+    let at = (list * 6 + qp % 6) * 16
+    Dequant.of(s.s4[at..at + 16], qp, 4)
+}
+
+@inline @overflow(wrap)
+fn Scales.dequant8(s: Scales, list: u64, qp: u64) -> Dequant {
+    let at = (list * 6 + qp % 6) * 64
+    Dequant.of(s.s8[at..at + 64], qp, 6)
+}
+
+/// Scaling of Intra 16x16 DC, and with `qp` 3 higher of 4:2:2 chroma DC (8-321, 8-322, 8-328, 8-329).
+@inline @overflow(wrap)
+fn Scales.dequant_dc(s: Scales, list: u64, qp: u64) -> Dequant {
+    let at = (list * 6 + qp % 6) * 16
+    Dequant.of(s.s4[at..at + 16], qp, 6)
+}
+
+@inline(always) @overflow(wrap)
+fn Dequant.apply(q: Dequant, level: i32, position: u64) -> i32 {
+    (((level * q.factors[position]) << q.up) + q.round) >> q.down
+}
+
+/// Scales packed coefficients into a transposed 4x4 block.
+@inline(always) @overflow(wrap)
+fn Dequant.block4(q: Dequant, coeffs: [i32]) -> [i32; 16] {
+    let d = [0i32; 16]
+    for c in coeffs {
+        let p = position_of(c) & 15
+        d[((p & 3) << 2) | (p >> 2)] = q.apply(level_of(c), p)
+    }
+    d
+}
+
+/// Scales packed coefficients into a transposed 8x8 block.
+@inline(always) @overflow(wrap)
+fn Dequant.block8(q: Dequant, coeffs: [i32]) -> [i32; 64] {
+    let d = [0i32; 64]
+    for c in coeffs {
+        let p = position_of(c) & 63
+        d[((p & 7) << 3) | (p >> 3)] = q.apply(level_of(c), p)
+    }
+    d
+}
+
+/// One pass of the 4x4 inverse transform (8.5.12.2) over four columns.
+@inline(always) @overflow(wrap)
+priv fn pass4(v: [simd<i32, 4>; 4]) -> [simd<i32, 4>; 4] {
+    let one = std.simd.i32x4.splat(1)
+    let e0 = v[0] + v[2]
+    let e1 = v[0] - v[2]
+    let e2 = (v[1] >> one) - v[3]
+    let e3 = v[1] + (v[3] >> one)
+    [e0 + e3, e1 + e2, e1 - e2, e0 - e3]
+}
+
+@inline(always)
+priv fn transpose4(v: [simd<i32, 4>; 4]) -> [simd<i32, 4>; 4] {
+    let a = std.simd.i32x4.to_array(v[0])
+    let b = std.simd.i32x4.to_array(v[1])
+    let c = std.simd.i32x4.to_array(v[2])
+    let d = std.simd.i32x4.to_array(v[3])
+    [
+        std.simd.i32x4.from_array([a[0], b[0], c[0], d[0]]),
+        std.simd.i32x4.from_array([a[1], b[1], c[1], d[1]]),
+        std.simd.i32x4.from_array([a[2], b[2], c[2], d[2]]),
+        std.simd.i32x4.from_array([a[3], b[3], c[3], d[3]]),
+    ]
+}
+
+/// Inverse transforms the scaled block `d`, which is transposed, and adds it to the prediction at `at`.
+@inline @overflow(wrap)
+fn add4(mut s: [i16], at: u64, d: [i32; 16], max: i32) {
+    let v = pass4([
+        std.simd.i32x4.load_slice(d, 0), std.simd.i32x4.load_slice(d, 4),
+        std.simd.i32x4.load_slice(d, 8), std.simd.i32x4.load_slice(d, 12),
+    ])
+    let h = pass4(transpose4(v))
+    let half = std.simd.i32x4.splat(32)
+    let six = std.simd.i32x4.splat(6)
+    for y in 0..4u64 {
+        let o = at + y * STRIDE
+        let p = s[o..o + 4]
+        let pred = std.simd.i32x4.from_array([p[0].to_i32(), p[1].to_i32(), p[2].to_i32(), p[3].to_i32()])
+        let sum = std.simd.i32x4.to_array(std.simd.i32x4.clamp(pred + ((h[y] + half) >> six), 0, max))
+        for x in 0..4u64 { s[o + x] = sum[x].to_i16() }
+    }
+}
+
+/// One pass of the 8x8 inverse transform (8.5.13.2) over eight columns.
+@inline(always) @overflow(wrap)
+priv fn pass8(d: [simd<i32, 8>; 8]) -> [simd<i32, 8>; 8] {
+    let one = std.simd.i32x8.splat(1)
+    let two = std.simd.i32x8.splat(2)
+    let e0 = d[0] + d[4]
+    let e1 = d[5] - d[3] - d[7] - (d[7] >> one)
+    let e2 = d[0] - d[4]
+    let e3 = d[1] + d[7] - d[3] - (d[3] >> one)
+    let e4 = (d[2] >> one) - d[6]
+    let e5 = d[7] - d[1] + d[5] + (d[5] >> one)
+    let e6 = d[2] + (d[6] >> one)
+    let e7 = d[3] + d[5] + d[1] + (d[1] >> one)
+    let f0 = e0 + e6
+    let f1 = e1 + (e7 >> two)
+    let f2 = e2 + e4
+    let f3 = e3 + (e5 >> two)
+    let f4 = e2 - e4
+    let f5 = (e3 >> two) - e5
+    let f6 = e0 - e6
+    let f7 = e7 - (e1 >> two)
+    [f0 + f7, f2 + f5, f4 + f3, f6 + f1, f6 - f1, f4 - f3, f2 - f5, f0 - f7]
+}
+
+/// Interleaves pairs of 32-bit lanes within each half, as one step of a transpose.
+@inline(always)
+priv fn zip_low(x: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> {
+    let a = std.simd.i32x8.to_array(x)
+    let b = std.simd.i32x8.to_array(y)
+    std.simd.i32x8.from_array([a[0], b[0], a[1], b[1], a[4], b[4], a[5], b[5]])
+}
+
+@inline(always)
+priv fn zip_high(x: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> {
+    let a = std.simd.i32x8.to_array(x)
+    let b = std.simd.i32x8.to_array(y)
+    std.simd.i32x8.from_array([a[2], b[2], a[3], b[3], a[6], b[6], a[7], b[7]])
+}
+
+@inline(always)
+priv fn pair_low(x: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> {
+    let a = std.simd.i32x8.to_array(x)
+    let b = std.simd.i32x8.to_array(y)
+    std.simd.i32x8.from_array([a[0], a[1], b[0], b[1], a[4], a[5], b[4], b[5]])
+}
+
+@inline(always)
+priv fn pair_high(x: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> {
+    let a = std.simd.i32x8.to_array(x)
+    let b = std.simd.i32x8.to_array(y)
+    std.simd.i32x8.from_array([a[2], a[3], b[2], b[3], a[6], a[7], b[6], b[7]])
+}
+
+@inline(always)
+priv fn half_low(x: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> {
+    let a = std.simd.i32x8.to_array(x)
+    let b = std.simd.i32x8.to_array(y)
+    std.simd.i32x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+
+@inline(always)
+priv fn half_high(x: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> {
+    let a = std.simd.i32x8.to_array(x)
+    let b = std.simd.i32x8.to_array(y)
+    std.simd.i32x8.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]])
+}
+
+@inline(always)
+priv fn transpose8(v: [simd<i32, 8>; 8]) -> [simd<i32, 8>; 8] {
+    let a0 = zip_low(v[0], v[1])
+    let a1 = zip_high(v[0], v[1])
+    let a2 = zip_low(v[2], v[3])
+    let a3 = zip_high(v[2], v[3])
+    let a4 = zip_low(v[4], v[5])
+    let a5 = zip_high(v[4], v[5])
+    let a6 = zip_low(v[6], v[7])
+    let a7 = zip_high(v[6], v[7])
+    let b0 = pair_low(a0, a2)
+    let b1 = pair_high(a0, a2)
+    let b2 = pair_low(a1, a3)
+    let b3 = pair_high(a1, a3)
+    let b4 = pair_low(a4, a6)
+    let b5 = pair_high(a4, a6)
+    let b6 = pair_low(a5, a7)
+    let b7 = pair_high(a5, a7)
+    [
+        half_low(b0, b4), half_low(b1, b5), half_low(b2, b6), half_low(b3, b7),
+        half_high(b0, b4), half_high(b1, b5), half_high(b2, b6), half_high(b3, b7),
+    ]
+}
+
+/// The 8x8 counterpart of `add4`.
+@inline(never) @overflow(wrap)
+fn add8(mut s: [i16], at: u64, d: [i32; 64], max: i32) {
+    let v = pass8([
+        std.simd.i32x8.load_slice(d, 0), std.simd.i32x8.load_slice(d, 8),
+        std.simd.i32x8.load_slice(d, 16), std.simd.i32x8.load_slice(d, 24),
+        std.simd.i32x8.load_slice(d, 32), std.simd.i32x8.load_slice(d, 40),
+        std.simd.i32x8.load_slice(d, 48), std.simd.i32x8.load_slice(d, 56),
+    ])
+    let m = pass8(transpose8(v))
+    let half = std.simd.i32x8.splat(32)
+    let six = std.simd.i32x8.splat(6)
+    for y in 0..8u64 {
+        let o = at + y * STRIDE
+        let pred = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(s, o))
+        let r = std.simd.i32x8.to_array(std.simd.i32x8.clamp(pred + ((m[y] + half) >> six), 0, max))
+        std.simd.i16x8.store_slice(std.simd.i16x8.from_array([
+            r[0].to_i16(), r[1].to_i16(), r[2].to_i16(), r[3].to_i16(),
+            r[4].to_i16(), r[5].to_i16(), r[6].to_i16(), r[7].to_i16(),
+        ]), mut s, o)
+    }
+}
+
+/// `add4` or `add8` for a block with only its DC coefficient, where every residual is the same.
+@inline(always) @overflow(wrap)
+fn add_dc(mut s: [i16], at: u64, n: u64, dc: i32, max: i32) {
+    let r = (dc + 32) >> 6
+    for y in 0..n {
+        let o = at + y * STRIDE
+        for x in o..o + n { s[x] = std.num.clamp(s[x].to_i32() + r, 0, max).to_i16() }
+    }
+}
+
+/// Inverse transform and scaling of the Intra 16x16 DC block (8.5.10). In and out are raster order.
+@overflow(wrap)
+fn luma_dc(c: [i32; 16], q: Dequant) -> [i32; 16] {
+    let t = [0i32; 16]
+    for i in 0..4u64 {
+        let a = c[4 * i] + c[4 * i + 1]
+        let b = c[4 * i] - c[4 * i + 1]
+        let d = c[4 * i + 2] + c[4 * i + 3]
+        let e = c[4 * i + 2] - c[4 * i + 3]
+        t[4 * i] = a + d
+        t[4 * i + 1] = a - d
+        t[4 * i + 2] = b - e
+        t[4 * i + 3] = b + e
+    }
+    let f = [0i32; 16]
+    for j in 0..4u64 {
+        let a = t[j] + t[4 + j]
+        let b = t[j] - t[4 + j]
+        let d = t[8 + j] + t[12 + j]
+        let e = t[8 + j] - t[12 + j]
+        f[j] = q.apply(a + d, 0)
+        f[4 + j] = q.apply(a - d, 0)
+        f[8 + j] = q.apply(b - e, 0)
+        f[12 + j] = q.apply(b + e, 0)
+    }
+    f
+}
+
+/// Inverse transform and scaling of the 4:2:0 chroma DC block (8-324, 8-326).
+@overflow(wrap)
+fn chroma_dc420(c: [i32; 8], s: Scales, list: u64, qp: u64) -> [i32; 8] {
+    let ls = s.s4[(list * 6 + qp % 6) * 16]
+    let up = (qp / 6).to_i32()
+    let a = c[0] + c[1]
+    let b = c[0] - c[1]
+    let d = c[2] + c[3]
+    let e = c[2] - c[3]
+    let r = [a + d, b + e, a - d, b - e, 0, 0, 0, 0]
+    for i in 0..4u64 { r[i] = ((r[i] * ls) << up) >> 5 }
+    r
+}
+
+/// The 4:2:2 chroma DC block, in raster order two wide (8-325, 8-328, 8-329). `q` comes from
+/// `dequant_dc` with `QP'c + 3`.
+@overflow(wrap)
+fn chroma_dc422(c: [i32; 8], q: Dequant) -> [i32; 8] {
+    let t = [0i32; 8]
+    for j in 0..2u64 {
+        let a = c[j] + c[2 + j]
+        let b = c[j] - c[2 + j]
+        let d = c[4 + j] + c[6 + j]
+        let e = c[4 + j] - c[6 + j]
+        t[j] = a + d
+        t[2 + j] = a - d
+        t[4 + j] = b - e
+        t[6 + j] = b + e
+    }
+    let r = [0i32; 8]
+    for i in 0..4u64 {
+        r[2 * i] = q.apply(t[2 * i] + t[2 * i + 1], 0)
+        r[2 * i + 1] = q.apply(t[2 * i] - t[2 * i + 1], 0)
+    }
+    r
+}
+
+/// How lossless residuals accumulate (8.5.15).
+@derive(Copy, Eq)
+enum Bypass { Plain, Vertical, Horizontal }
+
+/// Adds a `w` by `h` block of untransformed residuals, stored 16 to a row in `r`, to the prediction.
+@overflow(wrap)
+fn add_bypass(mut s: [i16], at: u64, w: u64, h: u64, mut r: [i32; 256], how: Bypass, max: i32) {
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * 16 + x
+            if how is .Vertical && y > 0 { r[i] += r[i - 16] }
+            if how is .Horizontal && x > 0 { r[i] += r[i - 1] }
+            let o = at + y * STRIDE + x
+            s[o] = std.num.clamp(s[o].to_i32() + r[i], 0, max).to_i16()
+        }
+    }
+}
+
+/// `QPc` for `qPI` 30 to 51 (table 8-15).
+priv const CHROMA_QP: [u8; 22] = [29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39]
+
+/// `QP'c` (8.5.8) from `QPY` and the plane's `chroma_qp_index_offset`.
+@inline @overflow(wrap)
+pub fn chroma_qp(qp: i32, offset: i32, chroma_bits: u32) -> u64 {
+    let depth = 6 * (chroma_bits.to_i32() - 8)
+    let i = std.num.clamp(qp + offset, -depth, 51)
+    let q = if i < 30 { i } else { CHROMA_QP[(i - 30).to_u64()].to_i32() }
+    std.num.max(q + depth, 0).to_u64()
+}

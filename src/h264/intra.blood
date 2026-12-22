@@ -1,0 +1,233 @@
+namespace transfuse.h264
+
+/// Samples from one row of the macroblock scratch buffer to the next.
+pub const STRIDE: u64 = 32
+
+/// Which neighbouring samples intra prediction may use.
+@derive(Copy)
+struct Edges { left: bool, top: bool, top_left: bool, top_right: bool }
+
+/// The reference samples around an `n` by `n` block as one line: up the left side, the corner, then
+/// along the top. Entry 0 repeats the first sample and the last sample is repeated once, so sample
+/// `(-1, y)` is at `n - y`, the corner at `n + 1` and `(x, -1)` at `n + 2 + x`.
+@inline(always) @overflow(wrap)
+priv fn edge(s: [i16], at: u64, n: u64, top_right: bool) -> [i16; 34] {
+    let e = [0i16; 34]
+    let above = s[at - STRIDE - 1..at - STRIDE + 2 * n]
+    for i in 0..2 * n + 1 { e[n + 1 + i] = above[i] }
+    if !top_right { for i in 0..n { e[2 * n + 2 + i] = above[n] } }
+    e[3 * n + 2] = e[3 * n + 1]
+    for y in 0..n { e[n - y] = s[at + y * STRIDE - 1] }
+    e[0] = e[1]
+    e
+}
+
+@inline(always) @overflow(wrap)
+priv fn smooth(a: i16, b: i16, c: i16) -> i16 { ((a.to_i32() + 2 * b.to_i32() + c.to_i32() + 2) >> 2).to_i16() }
+
+/// Reference sample filtering for 8x8 blocks (8.3.2.2.1).
+@inline(always) @overflow(wrap)
+priv fn filter_edge(r: [i16; 34], near: Edges) -> [i16; 34] {
+    let e = [0i16; 34]
+    for i in 0..32u64 { e[i + 1] = smooth(r[i], r[i + 1], r[i + 2]) }
+    if near.top_left {
+        if !near.left { e[9] = smooth(r[9], r[9], r[10]) }
+        if !near.top { e[9] = smooth(r[8], r[9], r[9]) }
+    } else {
+        e[8] = smooth(r[7], r[8], r[8])
+        e[10] = smooth(r[10], r[10], r[11])
+    }
+    e[26] = e[25]
+    e[0] = e[1]
+    e
+}
+
+@inline(always) @overflow(wrap)
+priv fn put_row(mut s: [i16], at: u64, src: [i16], from: u64, n: u64) {
+    let r = src[from..from + n]
+    for x in 0..n { s[at + x] = r[x] }
+}
+
+/// Predicts an `n` by `n` block from its edge line (8.3.1.2, 8.3.2.2). Each directional mode's rows
+/// are windows of one line of samples, `half` averaging two neighbours of the edge or `soft` three:
+/// entry `i` of both starts at or is centred on edge entry `i + 1`.
+@inline(always) @overflow(wrap)
+priv fn predict_block(mut s: [i16], at: u64, n: u64, mode: u8, e: [i16; 34], near: Edges, bits: u32) {
+    match mode {
+        0 => { for y in 0..n { put_row(mut s, at + y * STRIDE, e, n + 2, n) }; return }
+        1 => {
+            for y in 0..n { for x in 0..n { s[at + y * STRIDE + x] = e[n - y] } }
+            return
+        }
+        2 => {
+            let left = 0i32
+            let top = 0i32
+            for i in 0..n { left += e[n - i].to_i32(); top += e[n + 2 + i].to_i32() }
+            let half = (n / 2).to_i32()
+            let shift = if n == 4 { 2 } else { 3 }
+            let v = if near.left && near.top { (left + top + 2 * half) >> (shift + 1) }
+                else if near.left { (left + half) >> shift }
+                else if near.top { (top + half) >> shift }
+                else { 1 << (bits - 1).to_i32() }
+            fill_block(mut s, at, n, n, v)
+            return
+        }
+        _ => {}
+    }
+    let half = [0i16; 32]
+    let soft = [0i16; 32]
+    for i in 0..4 * n {
+        half[i] = ((e[i + 1].to_i32() + e[i + 2].to_i32() + 1) >> 1).to_i16()
+        soft[i] = smooth(e[i], e[i + 1], e[i + 2])
+    }
+    let line = [0i16; 32]
+    match mode {
+        3 => for y in 0..n { put_row(mut s, at + y * STRIDE, soft, n + 2 + y, n) },
+        4 => for y in 0..n { put_row(mut s, at + y * STRIDE, soft, n - y, n) },
+        5 => {
+            let lead = n / 2 - 1
+            let odd = [0i16; 32]
+            for j in 1..lead + 1 { line[lead - j] = soft[n + 1 - 2 * j]; odd[lead - j] = soft[n - 2 * j] }
+            for x in 0..n { line[lead + x] = half[n + x]; odd[lead + x] = soft[n + x] }
+            for k in 0..n / 2 {
+                put_row(mut s, at + 2 * k * STRIDE, line, lead - k, n)
+                put_row(mut s, at + (2 * k + 1) * STRIDE, odd, lead - k, n)
+            }
+        }
+        6 => {
+            for j in 0..n {
+                line[2 * n - 2 - 2 * j] = half[n - 1 - j]
+                line[2 * n - 1 - 2 * j] = soft[n - j]
+            }
+            for t in 2..n { line[2 * n - 2 + t] = soft[n - 1 + t] }
+            for y in 0..n { put_row(mut s, at + y * STRIDE, line, 2 * n - 2 - 2 * y, n) }
+        }
+        7 => for k in 0..n / 2 {
+            put_row(mut s, at + 2 * k * STRIDE, half, n + 1 + k, n)
+            put_row(mut s, at + (2 * k + 1) * STRIDE, soft, n + 2 + k, n)
+        },
+        _ => {
+            for i in 0..n - 1 { line[2 * i] = half[n - 2 - i]; line[2 * i + 1] = soft[n - 2 - i] }
+            for t in 2 * n - 2..3 * n { line[t] = e[1] }
+            for y in 0..n { put_row(mut s, at + y * STRIDE, line, 2 * y, n) }
+        }
+    }
+}
+
+/// Intra 4x4 prediction (8.3.1.2) of the block at `at` in the scratch buffer.
+@inline(never) @overflow(wrap)
+fn predict4(mut s: [i16], at: u64, mode: u8, near: Edges, bits: u32) {
+    predict_block(mut s, at, 4, mode, edge(s, at, 4, near.top_right), near, bits)
+}
+
+/// Intra 8x8 prediction (8.3.2.2).
+@inline(never) @overflow(wrap)
+fn predict8(mut s: [i16], at: u64, mode: u8, near: Edges, bits: u32) {
+    predict_block(mut s, at, 8, mode, filter_edge(edge(s, at, 8, near.top_right), near), near, bits)
+}
+
+@inline(always) @overflow(wrap)
+fn fill_block(mut s: [i16], at: u64, w: u64, h: u64, v: i32) {
+    for y in 0..h { let o = at + y * STRIDE; for x in o..o + w { s[x] = v.to_i16() } }
+}
+
+@inline(always) @overflow(wrap)
+priv fn predict_vertical(mut s: [i16], at: u64, w: u64, h: u64) {
+    let top = [0i16; 16]
+    for x in 0..w { top[x] = s[at - STRIDE + x] }
+    for y in 0..h { put_row(mut s, at + y * STRIDE, top, 0, w) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn predict_horizontal(mut s: [i16], at: u64, w: u64, h: u64) {
+    for y in 0..h {
+        let o = at + y * STRIDE
+        let v = s[o - 1]
+        for x in o..o + w { s[x] = v }
+    }
+}
+
+/// The scaled gradient of the `n` samples from `first`, `step` apart (8-124 to 8-127, 8-146 to 8-149).
+@inline(always) @overflow(wrap)
+priv fn slope(s: [i16], first: u64, step: u64, n: u64) -> i32 {
+    let sum = 0i32
+    for i in 0..n / 2 {
+        sum += (i + 1).to_i32() * (s[first + (n / 2 + i) * step].to_i32() - s[first + (n / 2 - 2 - i) * step].to_i32())
+    }
+    ((if n == 16 { 5 } else { 34 }) * sum + 32) >> 6
+}
+
+/// Plane prediction of a luma or chroma macroblock (8.3.3.4, 8.3.4.4).
+@inline(always) @overflow(wrap)
+priv fn predict_plane(mut s: [i16], at: u64, w: u64, h: u64, max: i32) {
+    let b = slope(s, at - STRIDE, 1, w)
+    let c = slope(s, at - 1, STRIDE, h)
+    let a = 16 * (s[at - 1 + (h - 1) * STRIDE].to_i32() + s[at - STRIDE + w - 1].to_i32())
+    let line = a + 16 - b * (w / 2 - 1).to_i32() - c * (h / 2 - 1).to_i32()
+    for y in 0..h {
+        let o = at + y * STRIDE
+        for x in 0..w { s[o + x] = std.num.clamp((line + b * x.to_i32()) >> 5, 0, max).to_i16() }
+        line += c
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn sum_top(s: [i16], at: u64, n: u64) -> i32 {
+    let t = s[at - STRIDE..at - STRIDE + n]
+    let sum = 0i32
+    for x in 0..n { sum += t[x].to_i32() }
+    sum
+}
+
+@inline(always) @overflow(wrap)
+priv fn sum_left(s: [i16], at: u64, n: u64) -> i32 {
+    let sum = 0i32
+    for y in 0..n { sum += s[at - 1 + y * STRIDE].to_i32() }
+    sum
+}
+
+/// Intra 16x16 prediction (8.3.3).
+@inline(never) @overflow(wrap)
+fn predict16(mut s: [i16], at: u64, mode: u8, near: Edges, bits: u32) {
+    match mode {
+        0 => predict_vertical(mut s, at, 16, 16),
+        1 => predict_horizontal(mut s, at, 16, 16),
+        2 => {
+            let v = match (near.left, near.top) {
+                (true, true) => (sum_left(s, at, 16) + sum_top(s, at, 16) + 16) >> 5,
+                (true, false) => (sum_left(s, at, 16) + 8) >> 4,
+                (false, true) => (sum_top(s, at, 16) + 8) >> 4,
+                (false, false) => 1 << (bits - 1).to_i32(),
+            }
+            fill_block(mut s, at, 16, 16, v)
+        }
+        _ => predict_plane(mut s, at, 16, 16, (1 << bits.to_i32()) - 1),
+    }
+}
+
+/// Chroma prediction for 4:2:0 and 4:2:2 (8.3.4): 8 samples wide, `h` high.
+@inline(never) @overflow(wrap)
+fn predict_chroma(mut s: [i16], at: u64, h: u64, mode: u8, near: Edges, bits: u32) {
+    match mode {
+        0 => {
+            for i in 0..h / 2 {
+                let (bx, by) = (4 * (i % 2), 4 * (i / 2))
+                // Blocks on the top edge right of the corner prefer the top, those down the left side the left.
+                let use_top = near.top && !(bx == 0 && by > 0 && near.left)
+                let use_left = near.left && !(bx > 0 && by == 0 && near.top)
+                let left = sum_left(s, at + by * STRIDE, 4)
+                let top = sum_top(s, at + bx, 4)
+                let v = match (use_left, use_top) {
+                    (true, true) => (left + top + 4) >> 3,
+                    (true, false) => (left + 2) >> 2,
+                    (false, true) => (top + 2) >> 2,
+                    (false, false) => 1 << (bits - 1).to_i32(),
+                }
+                fill_block(mut s, at + by * STRIDE + bx, 4, 4, v)
+            }
+        }
+        1 => predict_horizontal(mut s, at, 8, h),
+        2 => predict_vertical(mut s, at, 8, h),
+        _ => predict_plane(mut s, at, 8, h, (1 << bits.to_i32()) - 1),
+    }
+}

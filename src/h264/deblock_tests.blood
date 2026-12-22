@@ -1,0 +1,332 @@
+namespace transfuse.h264
+
+/// A small deterministic generator, so failures repeat.
+priv struct DeblockNoise { state: u64 }
+
+@overflow(wrap)
+priv fn DeblockNoise.below(mut n: DeblockNoise, end: u64) -> u64 {
+    n.state = n.state * 6364136223846793005 + 1442695040888963407
+    (n.state >> 33) % end
+}
+@overflow(wrap)
+priv fn DeblockNoise.between(mut n: DeblockNoise, lo: i32, hi: i32) -> i32 { lo + n.below((hi - lo + 1).to_u64()).to_i32() }
+priv fn DeblockNoise.one_in(mut n: DeblockNoise, k: u64) -> bool { n.below(k) == 0 }
+
+priv fn deblock_header(pps: u32, mode: u32, a: i32, b: i32) -> SliceHeader {
+    SliceHeader {
+        nal_ref_idc: 1, idr: false, first_mb: 0, kind: .B, pps_id: pps, frame_num: 0, structure: .Frame, mbaff: false,
+        idr_pic_id: 0, poc_lsb: 0, delta_poc_bottom: 0, delta_poc: [0, 0], redundant_pic_cnt: 0, direct_spatial: false,
+        num_ref: [1, 1], ref_changes: [[], []], weights: .None, no_output_of_prior_pics: false, long_term_idr: false,
+        adaptive_marking: false, mmco: [], cabac_init_idc: 0, qp: 26, deblock_mode: mode, alpha_offset: a, beta_offset: b, data_pos: 0,
+    }
+}
+
+priv fn deblock_pps(id: u32, cb: i32, cr: i32) -> Pps {
+    Pps {
+        id, sps_id: 0, cabac: false, bottom_poc: false, slice_groups: 1, num_ref: [1, 1], weighted_pred: false, weighted_bipred: 0,
+        qp: 26, chroma_qp_offset: [cb, cr], deblocking_control: true, constrained_intra: false, redundant_pic_cnt: false,
+        transform_8x8: true, scaling: [],
+    }
+}
+
+/// A picture ready to be deblocked.
+priv struct DeblockScene {
+    layout: transfuse.media.Layout
+    target: RefPic
+    pps: Vec<Option<Pps>>
+    slices: Vec<Slice>
+    syntax: PictureSyntax
+    motion: Motion
+    samples: Vec<i16>
+}
+
+priv fn DeblockScene.context(s: DeblockScene) -> DeblockContext {
+    DeblockContext { layout: s.layout, target: s.target, pps: s.pps, slices: s.slices, syntax: s.syntax, motion: s.motion }
+}
+
+/// Random macroblocks, motion and samples: `wide` by `high` macroblocks in a frame. Neighbouring
+/// blocks are close in level and motion often sits right at the bS 1 threshold.
+priv fn deblock_scene(seed: u64, chroma: transfuse.media.Chroma, bits: u32, structure: Structure, wide: u64, high: u64) -> DeblockScene {
+    let n = DeblockNoise { state: seed }
+    let layout = transfuse.media.Layout.of(transfuse.media.Format {
+        width: wide * 16, height: high * 16, chroma, luma_bits: bits, chroma_bits: if bits == 10 { 9 } else { bits },
+    })
+    let field = !(structure is .Frame)
+    let count = wide * high / (if field { 2 } else { 1 })
+    let first = if structure is .Bottom { count } else { 0 }
+    let slices: Vec<Slice> = []
+    for i in 0..3u32 {
+        let header = deblock_header(i & 1, [0u32, 2, 1][((i + seed.to_u32()) % 3).to_u64()], 2 * n.between(-6, 6), 2 * n.between(-3, 6))
+        slices.push(Slice { header, refs: SliceRefs { lists: [[], []] } })
+    }
+    let motion = Motion {
+        fields: field, field: [field for _ in 0..wide * high], refs: [[], []],
+        mvs: [[Mv { x: 0, y: 0 } for _ in 0..wide * high * 16], [Mv { x: 0, y: 0 } for _ in 0..wide * high * 16]],
+        pics: [[-1 for _ in 0..wide * high * 4], [-1 for _ in 0..wide * high * 4]],
+    }
+    let lowest = -6 * (bits.to_i32() - 8)
+    let mbs: Vec<Mb> = []
+    for i in 0..count {
+        let slice = (i * 3 / count).to_u16()
+        let qp = n.between(if n.one_in(4) { lowest } else { 24 }, 51)
+        let mb = Mb { slice, qp: qp.to_i8(), field, transform8: n.one_in(2) }
+        if n.one_in(4) {
+            mb.kind = .I4x4
+            if n.one_in(3) { mb.kind = .Pcm; mb.qp = 0; mb.transform8 = false }
+            if n.one_in(9) { mb.kind = .Missing }
+            mbs.push(mb)
+            continue
+        }
+        mb.kind = .Inter
+        for q in 0..4u32 {
+            if mb.transform8 {
+                if n.one_in(5) { mb.coded = mb.coded | (0x33u16 << (2 * (q & 1) + 8 * (q >> 1)).to_u16()) }
+            } else {
+                mb.coded = mb.coded | (1u16 << n.below(16).to_u16())
+            }
+        }
+        if n.one_in(3) { mb.coded = 0 }
+        let whole = n.one_in(3)
+        if !whole { mb.part = .P8x8 }
+        let at = (first + i) * 4
+        for q in 0..4u64 {
+            let used = n.below(3)
+            for l in 0..2u64 {
+                if used != 2 && used != l { continue }
+                motion.pics[l][at + q] = 4 * n.between(1, 2)
+            }
+            for b in 0..4u64 {
+                let r = at * 4 + q / 2 * 8 + q % 2 * 2 + b / 2 * 4 + b % 2
+                for l in 0..2u64 {
+                    if motion.pics[l][at + q] < 0 { continue }
+                    motion.mvs[l][r] = if b > 0 && mb.transform8 { motion.mvs[l][at * 4 + q / 2 * 8 + q % 2 * 2] } else {
+                        Mv { x: n.between(-2, 2).to_i16(), y: n.between(-1, 1).to_i16() }
+                    }
+                }
+            }
+        }
+        if whole {
+            for l in 0..2u64 {
+                for q in 1..4u64 { motion.pics[l][at + q] = motion.pics[l][at] }
+                for r in 1..16u64 { motion.mvs[l][at * 4 + r] = motion.mvs[l][at * 4] }
+            }
+        }
+        mbs.push(mb)
+    }
+    let samples = [0i16 for _ in 0..layout.len]
+    for i in 0..3u64 {
+        let p = layout.planes[i]
+        let depth = if i == 0 { layout.format.luma_bits } else { layout.format.chroma_bits }
+        let max = (1i32 << depth.to_i32()) - 1
+        let unit = 1i32 << (depth - 8).to_i32()
+        for y in 0..p.height {
+            for x in 0..p.width {
+                let block = DeblockNoise { state: seed + x / 4 * 7919 + y / 4 * 104729 }
+                let spread = if block.one_in(4) { 60 } else { 9 }
+                let level = if block.one_in(5) { max } else { max / 2 }
+                let v = level + unit * block.between(-spread, spread) + n.between(-2 * unit, 2 * unit)
+                samples[p.at + y * p.stride + x] = std.num.clamp(v, 0, max).to_i16()
+            }
+        }
+    }
+    DeblockScene {
+        layout, slices, motion, samples, syntax: PictureSyntax { mbs_wide: wide, mbs_high: high, mbs, levels: [], mvds: [] },
+        target: RefPic { slot: 0, structure, id: 40, long_term: false, poc: 0, field_poc: [0, 0] },
+        pps: [.Some(deblock_pps(0, -12, 7)), .Some(deblock_pps(1, 3, 12))],
+    }
+}
+
+/// 8.7 sample by sample: no early outs, every value looked up again for each sample.
+priv fn spec_deblock(c: DeblockContext, mut s: [i16]) {
+    let f = c.layout.format
+    let field = !(c.target.structure is .Frame)
+    let high = f.height / (if field { 32 } else { 16 })
+    let wide = f.width / 16
+    for addr in 0..wide * high {
+        let mb = c.syntax.mbs[addr]
+        if mb.kind is .Missing { continue }
+        let mode = c.slices[mb.slice.to_u64()].header.deblock_mode
+        if mode == 1 { continue }
+        for plane in 0..3u64 {
+            if plane > 0 && f.chroma is .Mono { continue }
+            let style = plane > 0 && !(f.chroma is .C444)
+            let w = if style { 8u64 } else { 16 }
+            let h = if style && f.chroma is .C420 { 8u64 } else { 16 }
+            for vertical in [true, false] {
+                let across = if vertical { w } else { h }
+                let along = if vertical { h } else { w }
+                for e in 0..across / 4 {
+                    if e == 0 {
+                        if if vertical { addr % wide == 0 } else { addr < wide } { continue }
+                        let near_mb = c.syntax.mbs[if vertical { addr - 1 } else { addr - wide }]
+                        if near_mb.kind is .Missing || (mode == 2 && near_mb.slice != mb.slice) { continue }
+                    } else if mb.transform8 && !style && e % 2 == 1 { continue }
+                    for k in 0..along {
+                        let x = addr % wide * w + (if vertical { 4 * e } else { k })
+                        let y = addr / wide * h + (if vertical { k } else { 4 * e })
+                        deblock_spec_sample(c, mut s, plane, vertical, x, y, field, style)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Filters the samples across one edge at `q0 = (x, y)` (8.7.2).
+priv fn deblock_spec_sample(c: DeblockContext, mut s: [i16], plane: u64, vertical: bool, x: u64, y: u64, field: bool, style: bool) {
+    let f = c.layout.format
+    let sx = if style { 2u64 } else { 1 }
+    let sy = if style && f.chroma is .C420 { 2u64 } else { 1 }
+    let wide = f.width / 16
+    let lx = x * sx
+    let ly = y * sy
+    let px = if vertical { lx - 1 } else { lx }
+    let py = if vertical { ly } else { ly - 1 }
+    let q_addr = ly / 16 * wide + lx / 16
+    let p_addr = py / 16 * wide + px / 16
+    let mq = c.syntax.mbs[q_addr]
+    let mp = c.syntax.mbs[p_addr]
+    let first = if c.target.structure is .Bottom { wide * (f.height / 32) } else { 0 }
+    let bq = ly % 16 / 4 * 4 + lx % 16 / 4
+    let bp = py % 16 / 4 * 4 + px % 16 / 4
+    let bs = if mq.kind.is_intra() || mp.kind.is_intra() {
+        if q_addr != p_addr && (vertical || !field) { 4 } else { 3 }
+    } else if ((mq.coded >> bq.to_u16()) & 1) != 0 || ((mp.coded >> bp.to_u16()) & 1) != 0 { 2 } else {
+        deblock_spec_motion(c.motion, (first + q_addr) * 16 + bq, (first + p_addr) * 16 + bp, if field { 2 } else { 4 })
+    }
+    if bs == 0 { return }
+
+    let rule = c.slices[mq.slice.to_u64()].header
+    let qpq = deblock_spec_qp(c, mq, plane)
+    let qpp = deblock_spec_qp(c, mp, plane)
+    let average = (qpp + qpq + 1) >> 1
+    let index_a = std.num.clamp(average + rule.alpha_offset, 0, 51).to_u64()
+    let index_b = std.num.clamp(average + rule.beta_offset, 0, 51).to_u64()
+    let depth = if plane == 0 { f.luma_bits } else { f.chroma_bits }
+    let scale = 1i32 << (depth - 8).to_i32()
+    let alpha = ALPHA[index_a].to_i32() * scale
+    let beta = BETA[index_b].to_i32() * scale
+
+    let pl = c.layout.planes[plane]
+    let stride = if field { 2 * pl.stride } else { pl.stride }
+    let at = pl.at + (if c.target.structure is .Bottom { pl.stride } else { 0 }) + y * stride + x
+    let d = if vertical { 1u64 } else { stride }
+    let p = [s[at - d].to_i32(), s[at - 2 * d].to_i32(), if style { 0 } else { s[at - 3 * d].to_i32() }, if style { 0 } else { s[at - 4 * d].to_i32() }]
+    let q = [s[at].to_i32(), s[at + d].to_i32(), if style { 0 } else { s[at + 2 * d].to_i32() }, if style { 0 } else { s[at + 3 * d].to_i32() }]
+    if !((p[0] - q[0]).abs() < alpha && (p[1] - p[0]).abs() < beta && (q[1] - q[0]).abs() < beta) { return }
+    let ap = (p[2] - p[0]).abs()
+    let aq = (q[2] - q[0]).abs()
+    let p1 = p
+    let q1 = q
+    if bs < 4 {
+        let tc0 = TC0[(bs - 1).to_u64()][index_a].to_i32() * scale
+        let tc = if style { tc0 + 1 } else { tc0 + (if ap < beta { 1 } else { 0 }) + (if aq < beta { 1 } else { 0 }) }
+        let delta = std.num.clamp((((q[0] - p[0]) << 2) + (p[1] - q[1]) + 4) >> 3, -tc, tc)
+        p1[0] = std.num.clamp(p[0] + delta, 0, (1 << depth.to_i32()) - 1)
+        q1[0] = std.num.clamp(q[0] - delta, 0, (1 << depth.to_i32()) - 1)
+        if !style && ap < beta { p1[1] = p[1] + std.num.clamp((p[2] + ((p[0] + q[0] + 1) >> 1) - (p[1] << 1)) >> 1, -tc0, tc0) }
+        if !style && aq < beta { q1[1] = q[1] + std.num.clamp((q[2] + ((p[0] + q[0] + 1) >> 1) - (q[1] << 1)) >> 1, -tc0, tc0) }
+    } else {
+        let close = (p[0] - q[0]).abs() < (alpha >> 2) + 2
+        p1 = deblock_spec_strong(p, q, !style && ap < beta && close)
+        q1 = deblock_spec_strong(q, p, !style && aq < beta && close)
+    }
+    for i in 0..3u64 {
+        if style && i > 0 { continue }
+        s[at - (i + 1) * d] = p1[i].to_i16()
+        s[at + i * d] = q1[i].to_i16()
+    }
+}
+
+priv fn deblock_spec_strong(p: [i32; 4], q: [i32; 4], long: bool) -> [i32; 4] {
+    if !long { return [(2 * p[1] + p[0] + q[1] + 2) >> 2, p[1], p[2], p[3]] }
+    [
+        (p[2] + 2 * p[1] + 2 * p[0] + 2 * q[0] + q[1] + 4) >> 3, (p[2] + p[1] + p[0] + q[0] + 2) >> 2,
+        (2 * p[3] + 3 * p[2] + p[1] + p[0] + q[0] + 4) >> 3, p[3],
+    ]
+}
+
+priv fn deblock_spec_qp(c: DeblockContext, mb: Mb, plane: u64) -> i32 {
+    let qp = if mb.kind is .Pcm { 0 } else { mb.qp.to_i32() }
+    if plane == 0 { return qp }
+    let pps = c.slices[mb.slice.to_u64()].header.pps_id.to_u64()
+    let offset = if c.pps[pps] is .Some(p) { p.chroma_qp_offset[plane - 1] } else { 0 }
+    let q = std.num.clamp(qp + offset, -6 * (c.layout.format.chroma_bits.to_i32() - 8), 51)
+    let high = [29i32, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39]
+    if q < 30 { q } else { high[(q - 30).to_u64()] }
+}
+
+/// The bS 1 conditions of 8.7.2.1, by the number of vectors and of different reference pictures.
+priv fn deblock_spec_motion(m: Motion, a: u64, b: u64, vertical_limit: i32) -> i32 {
+    let ra = deblock_spec_vectors(m, a)
+    let rb = deblock_spec_vectors(m, b)
+    if ra.len() != rb.len() { return 1 }
+    if ra.len() == 1 {
+        return if ra[0].0 != rb[0].0 || deblock_spec_far(ra[0].1, rb[0].1, vertical_limit) { 1 } else { 0 }
+    }
+    if ra[0].0 == ra[1].0 {
+        if rb[0].0 != ra[0].0 || rb[1].0 != ra[0].0 { return 1 }
+        let straight = deblock_spec_far(ra[0].1, rb[0].1, vertical_limit) || deblock_spec_far(ra[1].1, rb[1].1, vertical_limit)
+        let crossed = deblock_spec_far(ra[0].1, rb[1].1, vertical_limit) || deblock_spec_far(ra[1].1, rb[0].1, vertical_limit)
+        return if straight && crossed { 1 } else { 0 }
+    }
+    for x in ra {
+        let found = false
+        for y in rb { if x.0 == y.0 { found = true; if deblock_spec_far(x.1, y.1, vertical_limit) { return 1 } } }
+        if !found { return 1 }
+    }
+    0
+}
+
+priv fn deblock_spec_far(x: Mv, y: Mv, vertical_limit: i32) -> bool {
+    (x.x.to_i32() - y.x.to_i32()).abs() >= 4 || (x.y.to_i32() - y.y.to_i32()).abs() >= vertical_limit
+}
+
+priv fn deblock_spec_vectors(m: Motion, block: u64) -> Vec<(i32, Mv)> {
+    let out: Vec<(i32, Mv)> = []
+    for l in 0..2u64 {
+        let pic = m.pics[l][block / 16 * 4 + block % 16 / 8 * 2 + block % 4 / 2]
+        if pic >= 0 { out.push((pic, m.mvs[l][block])) }
+    }
+    out
+}
+
+/// Runs both filters and returns the number of samples they changed.
+priv fn deblock_compare(s: DeblockScene, label: str) -> u64 needs { std.test.Asserts, std.tasks.Tasks } {
+    let want = s.samples.clone()
+    let got = s.samples.clone()
+    spec_deblock(s.context(), mut want)
+    deblock_picture(s.context(), mut got)
+    let changed = 0u64
+    let wrong = 0u64
+    for i in 0..want.len() {
+        if want[i] != s.samples[i] { changed += 1 }
+        if want[i] != got[i] { wrong += 1 }
+    }
+    std.test.assert_eq(label, wrong, 0)
+    changed
+}
+
+test "deblocking matches the equations of 8.7 for every format" {
+    provide { std.tasks.PoolTasks } {
+        for bits in [8u32, 10, 14] {
+            for chroma in [transfuse.media.Chroma.Mono, .C420, .C422, .C444] {
+                for seed in 0..3u64 {
+                    let changed = deblock_compare(deblock_scene(seed + 17, chroma, bits, .Frame, 5, 6), "$bits bits, seed $seed")
+                    assert changed > 1000
+                }
+            }
+        }
+    }
+}
+
+test "deblocking a field leaves the other one alone and uses field rules" {
+    provide { std.tasks.PoolTasks } {
+        for structure in [Structure.Top, .Bottom] {
+            for chroma in [transfuse.media.Chroma.C420, .C422] {
+                let changed = deblock_compare(deblock_scene(5, chroma, 8, structure, 5, 8), "field")
+                assert changed > 500
+            }
+        }
+    }
+}
