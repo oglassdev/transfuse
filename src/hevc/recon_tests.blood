@@ -1,0 +1,389 @@
+namespace transfuse.hevc
+
+/// One random picture: residuals and intra modes on top of random "inter predicted" samples.
+@derive(Copy)
+priv struct Setup {
+    seed: u64
+    chroma: transfuse.media.Chroma
+    luma_bits: u32
+    chroma_bits: u32
+    log2_ctb: u32
+    width: u64
+    height: u64
+    constrained: bool
+    range_tools: bool
+    /// Two tile columns.
+    tiles: bool
+}
+
+priv struct Case { sps: Sps, pps: Pps, slices: Vec<Slice>, syntax: PictureSyntax, picture: transfuse.media.Picture }
+
+priv fn random_factors(mut r: Rand) -> ScalingFactors {
+    let sizes: [Vec<u8>; 4] = [[], [], [], []]
+    for s in 0..4u64 {
+        let v = [(1 + r.next(255)).to_u8() for _ in 0..6 * (16u64 << (2 * s))]
+        sizes[s] = move v
+    }
+    ScalingFactors { sizes: move sizes }
+}
+
+priv fn Case.build(c: Setup) -> Case {
+    let r = Rand { state: c.seed }
+    let ctb = 1u64 << c.log2_ctb
+    let wide = (c.width + ctb - 1) / ctb
+    let high = (c.height + ctb - 1) / ctb
+    let crop = transfuse.media.Crop { left: 0, top: 0, width: c.width, height: c.height }
+    let sps = Sps {
+        id: 0, profile: 4, level: 0, chroma: c.chroma, separate_planes: false, width: c.width, height: c.height, crop,
+        luma_bits: c.luma_bits, chroma_bits: c.chroma_bits, poc_lsb_bits: 8, max_dec_buffering: 1, max_reorder: 0,
+        max_latency_plus1: 0, log2_min_cb: 3, log2_ctb: c.log2_ctb, log2_min_tb: 2,
+        log2_max_tb: std.num.min(5, c.log2_ctb), max_transform_depth_inter: 3, max_transform_depth_intra: 3,
+        scaling_enabled: r.chance(50), scaling: random_factors(mut r), amp: false, sao: false,
+        pcm: .Some(Pcm { luma_bits: 5, chroma_bits: 7, log2_min: 3, log2_max: 5, loop_filter_disabled: false }),
+        short_term_sets: [], long_term_refs: false, long_term_table: [], temporal_mvp: false,
+        strong_intra_smoothing: r.chance(70), transform_skip_rotation: c.range_tools, transform_skip_context: false,
+        implicit_rdpcm: c.range_tools, explicit_rdpcm: c.range_tools, extended_precision: false,
+        intra_smoothing_disabled: c.range_tools && r.chance(30), high_precision_offsets: false, persistent_rice: false,
+        bypass_alignment: false, ctbs_wide: wide, ctbs_high: high,
+    }
+    let own: Option<ScalingFactors> = .None
+    if r.chance(50) { own = .Some(random_factors(mut r)) }
+    let pps = Pps {
+        id: 0, sps_id: 0, dependent_slices: false, output_flag_present: false, extra_slice_header_bits: 0,
+        sign_hiding: false, cabac_init_present: false, num_ref: [1, 1], qp: 26, constrained_intra: c.constrained,
+        transform_skip: true, cu_qp_delta: false, qg_depth: 0, cb_qp_offset: 0, cr_qp_offset: 0,
+        slice_chroma_qp_offsets: false, weighted_pred: false, weighted_bipred: false, transquant_bypass: true,
+        tiles: c.tiles, wavefront: false, tile_columns: 1, tile_rows: 1, column_bounds: [], row_bounds: [],
+        loop_filter_across_tiles: false, loop_filter_across_slices: false, deblocking_override: false,
+        deblocking_disabled: false, beta_offset: 0, tc_offset: 0, scaling: move own, lists_modification: false,
+        log2_parallel_merge: 2, slice_header_extension: false, log2_max_transform_skip: 5,
+        cross_component: c.range_tools && c.chroma is .C444, chroma_qp_offsets: [], chroma_qp_offset_depth: 0,
+        log2_sao_scale_luma: 0, log2_sao_scale_chroma: 0, extension: .Readable,
+    }
+    let format = transfuse.media.Format {
+        width: c.width, height: c.height, chroma: c.chroma, luma_bits: c.luma_bits, chroma_bits: c.chroma_bits,
+    }
+    let picture = transfuse.media.Picture.new(format, crop)
+    // Smooth content now and then, so the strong filter triggers.
+    let flat = r.chance(50)
+    for i in 0..picture.samples.len() {
+        let bits = std.num.min(c.luma_bits, c.chroma_bits)
+        picture.samples[i] = (if flat { 90 + r.next(3) } else { r.next(1u64 << bits) }).to_i16()
+    }
+    let units_wide = c.width / 4
+    let units_high = c.height / 4
+    let syntax = PictureSyntax {
+        ctbs: [Ctb {} for _ in 0..wide * high], pus: [], tbs: [], levels: [],
+        units: [0u8 for _ in 0..units_wide * units_high], qps: [0i8 for _ in 0..units_wide * units_high],
+        units_wide, units_high,
+    }
+    // Tile scan order, with a new slice every few blocks.
+    let split = if c.tiles && wide > 1 { wide / 2 } else { wide }
+    let slice = 0u16
+    let ts = 0u32
+    for tile in 0..2u64 {
+        let from = if tile == 0 { 0 } else { split }
+        let to = if tile == 0 { split } else { wide }
+        for cy in 0..high { for cx in from..to {
+            if r.chance(12) { slice += 1 }
+            let pus_at = 0u32
+            let tbs_at = syntax.tbs.len().to_u32()
+            coding_tree(mut r, c, mut syntax, cx * ctb, cy * ctb, c.log2_ctb)
+            let tbs_len = syntax.tbs.len().to_u32() - tbs_at
+            syntax.ctbs[cy * wide + cx] = Ctb { slice, ts_addr: ts, tile: tile.to_u16(), pus_at, pus_len: 0, tbs_at, tbs_len }
+            ts += 1
+        } }
+    }
+    Case { sps: move sps, pps: move pps, slices: [], syntax: move syntax, picture: move picture }
+}
+
+/// One coding unit's choices.
+@derive(Copy)
+priv struct Unit { intra: bool, bypass: bool, pcm: bool, mode: u8 }
+
+priv fn coding_tree(mut r: Rand, c: Setup, mut s: PictureSyntax, x: u64, y: u64, log2: u32) {
+    if x >= c.width || y >= c.height { return }
+    let size = 1u64 << log2
+    if x + size > c.width || y + size > c.height || (log2 > 3 && r.chance(45)) {
+        let h = size / 2
+        for k in 0..4u64 { coding_tree(mut r, c, mut s, x + (k % 2) * h, y + (k / 2) * h, log2 - 1) }
+        return
+    }
+    let intra = r.chance(70)
+    let u = Unit { intra, bypass: c.range_tools && r.chance(25), pcm: intra && log2 <= 5 && r.chance(8), mode: r.next(35).to_u8() }
+    let flags = (if intra { UNIT_INTRA } else { 0 }) | (if u.bypass { UNIT_NO_FILTER } else { 0 })
+    for uy in y / 4..(y + size) / 4 { for ux in x / 4..(x + size) / 4 { s.units[uy * s.units_wide + ux] = flags } }
+    transform_tree(mut r, c, mut s, u, x, y, log2)
+}
+
+priv fn transform_tree(mut r: Rand, c: Setup, mut s: PictureSyntax, u: Unit, x: u64, y: u64, log2: u32) {
+    if !u.pcm && (log2 > std.num.min(5, c.log2_ctb) || (log2 > 2 && r.chance(35))) {
+        let h = 1u64 << (log2 - 1)
+        for k in 0..4u64 { transform_tree(mut r, c, mut s, u, x + (k % 2) * h, y + (k / 2) * h, log2 - 1) }
+        // Four 4x4 luma blocks share the chroma of their 8x8 area.
+        if log2 == 3 && !(c.chroma is .C444) { chroma_blocks(mut r, c, mut s, u, x, y, 2) }
+        return
+    }
+    transform_block(mut r, c, mut s, u, 0, x, y, log2)
+    if c.chroma is .C444 { chroma_blocks(mut r, c, mut s, u, x, y, log2) }
+    else if log2 > 2 { chroma_blocks(mut r, c, mut s, u, x, y, log2 - 1) }
+}
+
+priv fn chroma_blocks(mut r: Rand, c: Setup, mut s: PictureSyntax, u: Unit, x: u64, y: u64, log2: u32) {
+    if c.chroma is .Mono { return }
+    let px = x >> c.chroma.shift_x()
+    let py = y >> c.chroma.shift_y()
+    for plane in 1..3u8 {
+        transform_block(mut r, c, mut s, u, plane, px, py, log2)
+        if c.chroma is .C422 { transform_block(mut r, c, mut s, u, plane, px, py + (1u64 << log2), log2) }
+    }
+}
+
+priv fn transform_block(mut r: Rand, c: Setup, mut s: PictureSyntax, u: Unit, plane: u8, x: u64, y: u64, log2: u32) {
+    let n = 1u64 << log2
+    let at = s.levels.len().to_u32()
+    let mode = if plane == 0 || r.chance(50) { u.mode } else { r.next(35).to_u8() }
+    let residual = if u.pcm { Residual.Pcm } else if r.chance(35) { Residual.None } else if u.bypass { Residual.Bypass }
+        else if c.range_tools && r.chance(20) { Residual.Skip } else { Residual.Transform }
+    // Accumulated residuals must fit 16 bits in a valid stream, so these blocks get small ones.
+    let dpcm = residual is .Bypass | .Skip && r.chance(50)
+    if u.pcm {
+        for _ in 0..n * n { s.levels.push(r.next(if plane == 0 { 32 } else { 128 }).to_i32()) }
+    } else if !(residual is .None) {
+        let reach = 1 + r.next(n)
+        let count = 1 + r.next(reach * reach)
+        let levels = random_levels(mut r, log2, count, reach, if dpcm { 4 } else if r.chance(10) { 32767 } else { 40 })
+        for v in levels { s.levels.push(v) }
+    }
+    s.tbs.push(Tb {
+        x: x.to_u16(), y: y.to_u16(), plane, log2: log2.to_u8(), intra: if u.intra { mode } else { INTER }, residual,
+        rdpcm: if !dpcm { .None } else if r.chance(50) { .Horizontal } else { .Vertical },
+        qp: r.next(if dpcm { 20 } else { 45 }).to_i8(), cross: if plane > 0 && c.range_tools && c.chroma is .C444 && r.chance(50) { (r.next(17).to_i32() - 8).to_i8() } else { 0 },
+        levels_at: at, levels_len: s.levels.len().to_u32() - at,
+    })
+}
+
+/// Reconstruction straight from the specification, one sample at a time in tile scan order.
+priv fn direct_picture(k: Case) -> Vec<i16> {
+    let out = k.picture.samples.clone()
+    let layout = k.picture.layout
+    let sps = k.sps
+    let ctb = 1u64 << sps.log2_ctb
+    let order = [0u64 for _ in 0..k.syntax.ctbs.len()]
+    for a in 0..order.len() { order[k.syntax.ctbs[a].ts_addr] = a }
+    for a in move order {
+        let block = k.syntax.ctbs[a]
+        let luma: Vec<i64> = []
+        let luma_at = (0u16, 0u16, 0u8)
+        for i in block.tbs_at..block.tbs_at + block.tbs_len {
+            let tb = k.syntax.tbs[i]
+            let p = tb.plane.to_u64()
+            let plane = layout.planes[p]
+            let n = 1u64 << tb.log2
+            let bits = if p == 0 { sps.luma_bits } else { sps.chroma_bits }
+            let high = (1i64 << bits.to_i64()) - 1
+            let at = plane.at + tb.y.to_u64() * plane.stride + tb.x.to_u64()
+            let raw = k.syntax.levels[tb.levels_at..tb.levels_at + tb.levels_len]
+            if tb.residual is .Pcm {
+                let up = bits - (if p == 0 { 5 } else { 7 })
+                for y in 0..n { for x in 0..n { out[at + y * plane.stride + x] = (raw[y * n + x] << up.to_i32()).to_i16() } }
+                continue
+            }
+            if tb.intra != INTER {
+                let pred = direct_intra(k, tb, out, ctb)
+                for y in 0..n { for x in 0..n { out[at + y * plane.stride + x] = pred[y * n + x].to_i16() } }
+            }
+            let intra = tb.intra != INTER
+            let res = [0i64 for _ in 0..n * n]
+            if !(tb.residual is .None) {
+                let factors: Vec<u8> = []
+                if sps.scaling_enabled && !(tb.residual is .Skip && n > 4) {
+                    let matrix = p + (if intra { 0 } else { 3 })
+                    let own = if k.pps.scaling is .Some(f) { f.sizes[tb.log2 - 2].clone() } else { sps.scaling.sizes[tb.log2 - 2].clone() }
+                    for i in 0..n * n { factors.push(own[matrix * n * n + i]) }
+                }
+                res = direct_residual(raw, tb.log2.to_u32(), tb.residual, tb.rdpcm, intra && p == 0 && n == 4,
+                    intra && n == 4 && sps.transform_skip_rotation, Scaling { qp: tb.qp.to_i32(), bits, factors })
+            }
+            if p == 0 {
+                luma = res.clone()
+                luma_at = (tb.x, tb.y, tb.log2)
+            } else if tb.cross != 0 && luma_at == (tb.x, tb.y, tb.log2) {
+                for i in 0..n * n {
+                    let c = std.num.clamp(luma[i], -32768, 32767)
+                    let own = std.num.clamp(res[i], -32768, 32767)
+                    res[i] = own + ((tb.cross.to_i64() * ((c << sps.chroma_bits.to_i64()) >> sps.luma_bits.to_i64())) >> 3)
+                }
+            }
+            for y in 0..n { for x in 0..n {
+                let v = out[at + y * plane.stride + x].to_i64() + res[y * n + x]
+                out[at + y * plane.stride + x] = std.num.clamp(v, 0, high).to_i16()
+            } }
+        }
+    }
+    out
+}
+
+priv fn z_address(ctb: u32, x: u64, y: u64) -> u64 {
+    let v = ctb.to_u64()
+    for bit in 0..4u64 { v = v * 4 + ((y >> (5 - bit)) & 1) * 2 + ((x >> (5 - bit)) & 1) }
+    v
+}
+
+/// 6.4.1 for luma positions, with the z-scan addresses computed bit by bit.
+priv fn direct_available(k: Case, x: i64, y: i64, nx: i64, ny: i64, ctb: u64) -> bool {
+    if nx < 0 || ny < 0 || nx >= k.sps.width.to_i64() || ny >= k.sps.height.to_i64() { return false }
+    let c = k.syntax.ctbs[y.to_u64() / ctb * k.sps.ctbs_wide + x.to_u64() / ctb]
+    let d = k.syntax.ctbs[ny.to_u64() / ctb * k.sps.ctbs_wide + nx.to_u64() / ctb]
+    d.slice == c.slice && d.tile == c.tile
+        && z_address(d.ts_addr, nx.to_u64() % ctb, ny.to_u64() % ctb) <= z_address(c.ts_addr, x.to_u64() % ctb, y.to_u64() % ctb)
+}
+
+/// 8.4.4.2 for one block. `p(x, y)` of the specification is `line[x - y + 64]`, as one coordinate is always -1.
+priv fn direct_intra(k: Case, tb: Tb, samples: [i16], ctb: u64) -> Vec<i64> {
+    let n = 1i64 << tb.log2.to_i64()
+    let c = tb.plane.to_u64()
+    let plane = k.picture.layout.planes[c]
+    let sx = if c == 0 { 0 } else { k.sps.chroma.shift_x() }.to_i64()
+    let sy = if c == 0 { 0 } else { k.sps.chroma.shift_y() }.to_i64()
+    let bits = (if c == 0 { k.sps.luma_bits } else { k.sps.chroma_bits }).to_i64()
+    let line: Vec<Option<i64>> = []
+    for i in -2 * n..=2 * n {
+        let dx = if i <= 0 { -1 } else { i - 1 }
+        let dy = if i >= 0 { -1 } else { -i - 1 }
+        let x = tb.x.to_i64()
+        let y = tb.y.to_i64()
+        let ok = direct_available(k, x << sx, y << sy, (x + dx) << sx, (y + dy) << sy, ctb)
+        if ok && k.pps.constrained_intra {
+            ok = (k.syntax.units[(((y + dy) << sy) / 4).to_u64() * k.syntax.units_wide + (((x + dx) << sx) / 4).to_u64()] & UNIT_INTRA) != 0
+        }
+        line.push(if ok { .Some(samples[plane.at + (y + dy).to_u64() * plane.stride + (x + dx).to_u64()].to_i64()) } else { .None })
+    }
+    let last = 1i64 << (bits - 1)
+    for v in line { if v is .Some(s) { last = s; break } }
+    let p = [0i64 for _ in 0..129u64]
+    let base = 64 - 2 * n
+    for i in 0..line.len() {
+        if line[i] is .Some(s) { last = s }
+        p[base.to_u64() + i] = last
+    }
+    let mode = tb.intra.to_i64()
+    if !k.sps.intra_smoothing_disabled && (c == 0 || k.sps.chroma is .C444) && mode != 1 && n > 4 {
+        let limit = if n == 8 { 7 } else if n == 16 { 1 } else { 0 }
+        if std.num.min(size_of(mode - 26), size_of(mode - 10)) > limit {
+            let f = p.clone()
+            let low = p[base.to_u64()]
+            let high = p[(64 + 2 * n).to_u64()]
+            let top = 1i64 << (bits - 5)
+            if k.sps.strong_intra_smoothing && c == 0 && n == 32 && size_of(p[64] + high - 2 * p[96]) < top
+                && size_of(p[64] + low - 2 * p[32]) < top {
+                for i in 0..63i64 {
+                    f[(63 - i).to_u64()] = ((63 - i) * p[64] + (i + 1) * low + 32) >> 6
+                    f[(65 + i).to_u64()] = ((63 - i) * p[64] + (i + 1) * high + 32) >> 6
+                }
+            } else {
+                for i in (base + 1).to_u64()..(64 + 2 * n).to_u64() { f[i] = (p[i - 1] + 2 * p[i] + p[i + 1] + 2) >> 2 }
+            }
+            p = move f
+        }
+    }
+    let out = [0i64 for _ in 0..(n * n).to_u64()]
+    let high = (1i64 << bits) - 1
+    let bypass = (k.syntax.units[(tb.y.to_u64() << sy.to_u64()) / 4 * k.syntax.units_wide + (tb.x.to_u64() << sx.to_u64()) / 4] & UNIT_NO_FILTER) != 0
+    let angles: [i64; 33] = [32, 26, 21, 17, 13, 9, 5, 2, 0, -2, -5, -9, -13, -17, -21, -26, -32, -26, -21, -17, -13, -9, -5, -2, 0, 2, 5, 9, 13, 17, 21, 26, 32]
+    let inverses: [i64; 15] = [-4096, -1638, -910, -630, -482, -390, -315, -256, -315, -390, -482, -630, -910, -1638, -4096]
+    for y in 0..n { for x in 0..n {
+        let v = 0i64
+        if mode == 0 {
+            v = ((n - 1 - x) * at(p, -1, y) + (x + 1) * at(p, n, -1) + (n - 1 - y) * at(p, x, -1) + (y + 1) * at(p, -1, n) + n) >> (tb.log2.to_i64() + 1)
+        } else if mode == 1 {
+            let sum = n
+            for i in 0..n { sum += at(p, i, -1) + at(p, -1, i) }
+            let d = sum >> (tb.log2.to_i64() + 1)
+            v = d
+            if c == 0 && n < 32 {
+                if x == 0 && y == 0 { v = (at(p, -1, 0) + 2 * d + at(p, 0, -1) + 2) >> 2 }
+                else if y == 0 { v = (at(p, x, -1) + 3 * d + 2) >> 2 }
+                else if x == 0 { v = (at(p, -1, y) + 3 * d + 2) >> 2 }
+            }
+        } else {
+            // Modes below 18 swap the coordinates. `reference` is the spec's `ref`.
+            let angle = angles[(mode - 2).to_u64()]
+            let flip = mode < 18
+            let along = if flip { y } else { x }
+            let across = if flip { x } else { y }
+            let inverse = if angle < 0 { inverses[(mode - 11).to_u64()] } else { 0 }
+            let index = ((across + 1) * angle) >> 5
+            let f = ((across + 1) * angle) & 31
+            v = if f != 0 { ((32 - f) * reference(p, flip, inverse, along + index + 1) + f * reference(p, flip, inverse, along + index + 2) + 16) >> 5 } else { reference(p, flip, inverse, along + index + 1) }
+            if c == 0 && n < 32 && !(k.sps.implicit_rdpcm && bypass) {
+                if mode == 26 && x == 0 { v = std.num.clamp(at(p, 0, -1) + ((at(p, -1, y) - at(p, -1, -1)) >> 1), 0, high) }
+                if mode == 10 && y == 0 { v = std.num.clamp(at(p, -1, 0) + ((at(p, x, -1) - at(p, -1, -1)) >> 1), 0, high) }
+            }
+        }
+        out[(y * n + x).to_u64()] = v
+    } }
+    out
+}
+
+priv fn at(p: [i64], x: i64, y: i64) -> i64 { p[(x - y + 64).to_u64()] }
+
+priv fn reference(p: [i64], flip: bool, inverse: i64, i: i64) -> i64 {
+    let j = if i < 0 { -((i * inverse + 128) >> 8) } else { i }
+    p[(if flip { 64 - j } else { 64 + j }).to_u64()]
+}
+
+priv fn size_of(v: i64) -> i64 { if v < 0 { -v } else { v } }
+
+/// Reconstructs with `recon_row`, one row after the other or on the pool.
+priv fn rebuild(k: Case, parallel: bool) -> Vec<i16> needs { std.tasks.Tasks } {
+    let out = k.picture.samples.clone()
+    let lines = RowLines.new()
+    lines.reset(k.picture.layout, k.sps)
+    let motion = Motion { units: [], units_wide: 0 }
+    let ctx = ReconContext {
+        sps: k.sps, pps: k.pps, slices: k.slices, syntax: k.syntax, motion: motion, frames: [],
+        layout: k.picture.layout, lines: lines,
+    }
+    let len = k.picture.layout.row << k.sps.log2_ctb
+    let lead = transfuse.media.LEAD_ROWS * k.picture.layout.row
+    if parallel {
+        std.tasks.par_for_chunks_mut(mut out[lead..], len) { row, mut chunk => recon_row(ctx, row, mut chunk) }
+    } else {
+        for row in 0..k.sps.ctbs_high {
+            let from = lead + row * len
+            let to = std.num.min(from + len, out.len())
+            recon_row(ctx, row, mut out[from..to])
+        }
+    }
+    out
+}
+
+/// The first wrong sample as plane, x and y, or nothing.
+priv fn first_difference(k: Case, a: [i16], b: [i16]) -> Option<(u64, u64, u64)> {
+    for p in 0..3u64 {
+        let plane = k.picture.layout.planes[p]
+        for y in 0..plane.height { for x in 0..plane.width {
+            if a[plane.at + y * plane.stride + x] != b[plane.at + y * plane.stride + x] { return .Some((p, x, y)) }
+        } }
+    }
+    .None
+}
+
+test "random pictures match a direct reading of the specification" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let chromas: [transfuse.media.Chroma; 4] = [.C420, .C422, .C444, .Mono]
+        for i in 0..8u64 {
+            let r = Rand { state: seed * 100 + i }
+            let c = Setup {
+                seed: seed * 1000 + i, chroma: chromas[i % 4], luma_bits: 8 + r.next(7).to_u32(), chroma_bits: 8 + r.next(7).to_u32(),
+                log2_ctb: 4 + r.next(3).to_u32(), width: 8 * (1 + r.next(24)), height: 8 * (1 + r.next(20)),
+                constrained: r.chance(40), range_tools: r.chance(50), tiles: r.chance(30),
+            }
+            let k = Case.build(c)
+            let got = rebuild(k, false)
+            assert first_difference(k, got, direct_picture(k)) == .None
+            assert first_difference(k, got, rebuild(k, true)) == .None
+        }
+    }
+}

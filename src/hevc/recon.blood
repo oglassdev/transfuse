@@ -1,0 +1,424 @@
+namespace transfuse.hevc
+
+/// The unfiltered bottom samples each CTB row leaves for intra prediction in the row below, which
+/// may run on another thread. Four samples share a word.
+pub struct RowLines {
+    priv words: Vec<std.sync.Atomic<u64>>
+    /// Finished CTBs by row. Loading a count with `Acquire` makes the words of those CTBs visible.
+    priv done: Vec<std.sync.Atomic<u64>>
+    /// Words per row, and where each plane starts in it.
+    priv row_words: u64
+    priv planes: [u64; 3]
+}
+
+pub fn RowLines.new() -> RowLines {
+    RowLines { words: [], done: [], row_words: 0, planes: [0; 3] }
+}
+
+/// Prepares for a new picture. No row of the last one may still be running.
+pub fn RowLines.reset(mut l: RowLines, layout: transfuse.media.Layout, sps: Sps) {
+    let at = 0u64
+    for i in 0..3u64 {
+        l.planes[i] = at
+        at += (layout.planes[i].width + 3) / 4
+    }
+    if l.row_words * l.done.len() != at * sps.ctbs_high {
+        l.words = std.Vec.zeroed_atomic_u64(at * sps.ctbs_high)
+    }
+    l.row_words = at
+    l.done = std.Vec.zeroed_atomic_u64(sps.ctbs_high)
+}
+
+/// Everything `recon_row` reads. All rows of a picture share one.
+pub struct ReconContext {
+    pub sps: view Sps
+    pub pps: view Pps
+    pub slices: [Slice]
+    pub syntax: view PictureSyntax
+    pub motion: view Motion
+    pub frames: [Frame]
+    pub layout: transfuse.media.Layout
+    pub lines: view RowLines
+}
+
+/// Samples to the left of the current CTB kept with those above it.
+priv const SPARE: u64 = 4
+/// `z_order` of the 4x4 blocks in a CTB, by one coordinate.
+priv const SPREAD: [u8; 16] = [0, 1, 4, 5, 16, 17, 20, 21, 64, 65, 68, 69, 80, 81, 84, 85]
+
+/// The state of one row while it runs.
+priv struct RowState {
+    /// Buffer index of the chunk's first sample.
+    chunk_at: u64
+    row: u64
+    /// Current CTB.
+    col: u64
+    ctb: Ctb
+    /// Whether the CTBs to the left, above, above right and above left are available (6.4.1).
+    left: bool
+    up: bool
+    up_right: bool
+    up_left: bool
+    tops: [[i16; 132]; 3]
+    tops_loaded: bool
+    t: TransformScratch
+    /// The last luma residual, for cross-component prediction. `luma_n` is 0 when the block at
+    /// `luma_x`, `luma_y` had none.
+    luma: [i16; 1024]
+    luma_x: u16
+    luma_y: u16
+    luma_n: u64
+}
+
+/// Reconstructs CTB row `row` up to, but not including, the in-loop filters. `chunk` is the row's part of
+/// the picture buffer: it starts at buffer row `LEAD_ROWS + (row << log2_ctb)`.
+///
+/// Rows may run in parallel and wait for the row above where they need its samples. So a thread
+/// must not start a row before every earlier row has been started, by itself or another thread.
+@overflow(wrap)
+pub fn recon_row(ctx: ReconContext, row: u64, mut chunk: [i16]) {
+    let wide = ctx.sps.ctbs_wide
+    if row >= ctx.sps.ctbs_high { return }
+    let st = RowState {
+        chunk_at: (transfuse.media.LEAD_ROWS + (row << ctx.sps.log2_ctb.to_u64())) * ctx.layout.row,
+        row, col: 0, ctb: ctx.syntax.ctbs[row * wide],
+        left: false, up: false, up_right: false, up_left: false,
+        tops: [[0; 132]; 3], tops_loaded: false,
+        t: TransformScratch.new(), luma: [0; 1024], luma_x: 0, luma_y: 0, luma_n: 0,
+    }
+    for col in 0..wide {
+        let addr = row * wide + col
+        let ctb = ctx.syntax.ctbs[addr]
+        st.col = col
+        st.ctb = ctb
+        st.tops_loaded = false
+        st.luma_n = 0
+        st.left = col > 0 && precedes(ctx.syntax.ctbs[addr - 1], ctb)
+        st.up = row > 0 && precedes(ctx.syntax.ctbs[addr - wide], ctb)
+        st.up_right = row > 0 && col + 1 < wide && precedes(ctx.syntax.ctbs[addr - wide + 1], ctb)
+        st.up_left = row > 0 && col > 0 && precedes(ctx.syntax.ctbs[addr - wide - 1], ctb)
+        if ctb.slice != NO_SLICE {
+            for i in ctb.pus_at.to_u64()..(ctb.pus_at + ctb.pus_len).to_u64() {
+                predict_pu_pending(ctx, ctx.syntax.pus[i], mut chunk, st.chunk_at)
+            }
+            for i in ctb.tbs_at.to_u64()..(ctb.tbs_at + ctb.tbs_len).to_u64() {
+                recon_tb(ctx, mut st, ctx.syntax.tbs[i], mut chunk)
+            }
+        }
+        store_line(ctx, st, chunk)
+    }
+}
+
+/// Stands in for `predict_pu` of `inter.blood`.
+priv fn predict_pu_pending(ctx: ReconContext, pu: Pu, mut chunk: [i16], chunk_at: u64) {
+    let _ = (ctx.slices.len(), pu.x, chunk.len(), chunk_at)
+}
+
+/// Whether CTB `n` is available to the later CTB `c`: decoded before it, in the same slice and tile.
+@inline(always)
+priv fn precedes(n: Ctb, c: Ctb) -> bool { n.slice == c.slice && n.tile == c.tile && n.ts_addr < c.ts_addr }
+
+/// Leaves the bottom samples of the current CTB to the next row.
+@overflow(wrap)
+priv fn store_line(ctx: ReconContext, st: RowState, chunk: [i16]) {
+    let next = (st.row + 1) << ctx.sps.log2_ctb.to_u64()
+    if next < ctx.sps.height {
+        for i in 0..3u64 {
+            let plane = ctx.layout.planes[i]
+            if plane.width == 0 { continue }
+            let (sx, sy) = shifts(ctx, i)
+            let size = (1u64 << ctx.sps.log2_ctb.to_u64()) >> sx
+            let from = st.col * size
+            let to = std.num.min(from + size, plane.width)
+            let at = plane.at + ((next >> sy) - 1) * plane.stride - st.chunk_at
+            pack_line(chunk[at + from..at + (to + 3) / 4 * 4], ctx.lines.words, st.row * ctx.lines.row_words + ctx.lines.planes[i] + from / 4)
+        }
+    }
+    finish_ctb(ctx.lines.done, st.row, st.col + 1)
+}
+
+priv fn finish_ctb(done: [std.sync.Atomic<u64>], row: u64, count: u64) { done[row].store(count, .Release) }
+
+@overflow(wrap)
+priv fn pack_line(src: [i16], words: [std.sync.Atomic<u64>], at: u64) {
+    for i in 0..src.len() / 4 {
+        let s = src[4 * i..4 * i + 4]
+        let v = bits16(s[0]) | (bits16(s[1]) << 16) | (bits16(s[2]) << 32) | (bits16(s[3]) << 48)
+        words[at + i].store(v, .Relaxed)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn bits16(v: i16) -> u64 { (v.to_i32() & 0xffff).to_u64() }
+
+@overflow(wrap)
+priv fn unpack_line(words: [std.sync.Atomic<u64>], at: u64, count: u64, mut dst: [i16]) {
+    for i in 0..count {
+        let v = words[at + i].load(.Relaxed)
+        // Samples have at most 14 bits, so none is negative.
+        for k in 0..4u64 { dst[4 * i + k] = ((v >> (16 * k)) & 0x7fff).to_i16() }
+    }
+}
+
+/// Waits until row `row` has finished `count` CTBs.
+@overflow(wrap)
+priv fn wait_for(done: [std.sync.Atomic<u64>], row: u64, count: u64) {
+    for _ in 0..4000u64 {
+        if done[row].load(.Acquire) >= count { return }
+    }
+    let nap = std.sync.WaitFlag.new()
+    while done[row].load(.Acquire) < count { let _ = nap.wait_timeout(20_000) }
+    std.sync.WaitFlag.close(move nap)
+}
+
+/// Copies the samples above the current CTB and its neighbours from the row above, once per CTB.
+@overflow(wrap)
+priv fn load_tops(ctx: ReconContext, mut st: RowState) {
+    if st.tops_loaded { return }
+    st.tops_loaded = true
+    if !(st.up || st.up_right || st.up_left) { return }
+    wait_for(ctx.lines.done, st.row - 1, std.num.min(st.col + 2, ctx.sps.ctbs_wide))
+    for i in 0..3u64 {
+        let plane = ctx.layout.planes[i]
+        if plane.width == 0 { continue }
+        let (sx, _) = shifts(ctx, i)
+        let size = (1u64 << ctx.sps.log2_ctb.to_u64()) >> sx
+        let from = st.col * size
+        let to = std.num.min(from + 2 * size, plane.width)
+        let skip = if from == 0 { 0 } else { 1u64 }
+        let at = (st.row - 1) * ctx.lines.row_words + ctx.lines.planes[i] + from / 4 - skip
+        unpack_line(ctx.lines.words, at, (to - from + 3) / 4 + skip, mut st.tops[i][SPARE - 4 * skip..132])
+    }
+}
+
+@inline(always)
+priv fn shifts(ctx: ReconContext, plane: u64) -> (u64, u64) {
+    if plane == 0 { (0, 0) } else { (ctx.sps.chroma.shift_x(), ctx.sps.chroma.shift_y()) }
+}
+
+@overflow(wrap)
+priv fn recon_tb(ctx: ReconContext, mut st: RowState, tb: Tb, mut chunk: [i16]) {
+    let i = std.num.min(tb.plane.to_u64(), 2)
+    let plane = ctx.layout.planes[i]
+    let log2 = tb.log2.to_u32()
+    let n = 1u64 << log2
+    let at = plane.at + tb.y.to_u64() * plane.stride + tb.x.to_u64() - st.chunk_at
+    let bits = if i == 0 { ctx.sps.luma_bits } else { ctx.sps.chroma_bits }
+    let levels = ctx.syntax.levels[tb.levels_at.to_u64()..(tb.levels_at + tb.levels_len).to_u64()]
+    if tb.residual is .Pcm {
+        store_pcm(ctx, levels, i, n, bits, mut chunk, at, plane.stride)
+        return
+    }
+    let intra = tb.intra != INTER
+    if intra { predict_tb(ctx, mut st, tb, i, bits, mut chunk, at, plane.stride) }
+
+    let rotate = intra && log2 == 2 && ctx.sps.transform_skip_rotation
+    let coded = !(tb.residual is .None) && levels.len() > 0
+    if coded {
+        match tb.residual {
+            .Bypass => st.t.bypass(levels, log2, rotate)
+            .Skip => st.t.skip(levels, log2, rotate, scaling(ctx, tb, i, bits, log2 > 2, intra))
+            _ => st.t.transform(levels, log2, intra && i == 0 && log2 == 2, scaling(ctx, tb, i, bits, false, intra))
+        }
+        if !(tb.rdpcm is .None) { st.t.accumulate(log2, tb.rdpcm) }
+    }
+    let crossed = false
+    if ctx.pps.cross_component {
+        if i == 0 {
+            st.luma_x = tb.x
+            st.luma_y = tb.y
+            st.luma_n = if coded { n } else { 0 }
+            if coded { let _ = std.slice.copy_from(mut st.luma[0..n * n], st.t.residual[0..n * n]) }
+        } else if tb.cross != 0 && st.luma_n == n && st.luma_x == tb.x && st.luma_y == tb.y {
+            if !coded { std.slice.fill(mut st.t.residual[0..n * n], 0) }
+            add_cross(st.luma, tb.cross.to_i32(), ctx.sps.luma_bits.to_i32(), bits.to_i32(), n * n, mut st.t.residual)
+            crossed = true
+        }
+    }
+    if coded || crossed { add_residual(st.t.residual, n, (1i32 << bits.to_i32()) - 1, mut chunk, at, plane.stride) }
+}
+
+/// Raw samples take the place of the prediction (8.4.4.1).
+@overflow(wrap)
+priv fn store_pcm(ctx: ReconContext, raw: [i32], plane: u64, n: u64, bits: u32, mut chunk: [i16], at: u64, stride: u64) {
+    let .Some(pcm) = ctx.sps.pcm else { return }
+    let up = bits - (if plane == 0 { pcm.luma_bits } else { pcm.chroma_bits })
+    for y in 0..n {
+        let row = raw[y * n..(y + 1) * n]
+        for x in 0..n { chunk[at + y * stride + x] = (row[x] << up.to_i32()).to_i16() }
+    }
+}
+
+/// Cross-component prediction (8.6.6).
+@overflow(wrap)
+priv fn add_cross(luma: [i16; 1024], scale: i32, luma_bits: i32, chroma_bits: i32, len: u64, mut residual: [i16; 1024]) {
+    for i in 0..std.num.min(len, 1024) {
+        let v = residual[i].to_i32() + ((scale * ((luma[i].to_i32() << chroma_bits) >> luma_bits)) >> 3)
+        residual[i] = std.num.clamp(v, -32768, 32767).to_i16()
+    }
+}
+
+/// Picture construction (8.6.7).
+@overflow(wrap)
+priv fn add_residual(residual: [i16; 1024], n: u64, high: i32, mut chunk: [i16], at: u64, stride: u64) {
+    for y in 0..n {
+        let r = residual[y * n..(y + 1) * n]
+        let to = at + y * stride
+        for x in 0..n { chunk[to + x] = std.num.clamp(chunk[to + x].to_i32() + r[x].to_i32(), 0, high).to_i16() }
+    }
+}
+
+/// The scaling factors in use, for `matrixId` of table 7-4.
+@inline @overflow(wrap)
+priv fn scaling(ctx: ReconContext, tb: Tb, plane: u64, bits: u32, flat: bool, intra: bool) -> Scaling from { ctx } {
+    let qp = tb.qp.to_i32()
+    if flat || !ctx.sps.scaling_enabled { return Scaling { qp, bits, factors: [] } }
+    let log2 = tb.log2.to_u64()
+    let len = 1u64 << (2 * log2)
+    let at = (plane + (if intra { 0 } else { 3 })) * len
+    let size = log2 - 2
+    if ctx.pps.scaling is .Some(own) { return Scaling { qp, bits, factors: own.sizes[size][at..at + len] } }
+    Scaling { qp, bits, factors: ctx.sps.scaling.sizes[size][at..at + len] }
+}
+
+/// Gathers the neighbouring samples of an intra block (8.4.4.2.1, 8.4.4.2.2) and predicts it.
+@overflow(wrap)
+priv fn predict_tb(ctx: ReconContext, mut st: RowState, tb: Tb, plane: u64, bits: u32, mut chunk: [i16], at: u64, stride: u64) {
+    let n = 1u64 << tb.log2.to_u64()
+    let (sx, sy) = shifts(ctx, plane)
+    let log2_ctb = ctx.sps.log2_ctb.to_u64()
+    let ctb = 1u64 << log2_ctb
+    // Luma positions: the block, and its place in the CTB.
+    let x = tb.x.to_u64() << sx
+    let y = tb.y.to_u64() << sy
+    let cx = x & (ctb - 1)
+    let cy = y & (ctb - 1)
+    let w = n << sx
+    let h = n << sy
+    let here = z_order(cx, cy)
+
+    let left = cx > 0 || st.left
+    let up = if cy > 0 { true } else { st.up }
+    let corner = if cy > 0 { left } else if cx > 0 { st.up } else { st.up_left }
+    // The areas below left and above right are each a part of one aligned square of the block's
+    // size, so they come before this block in z-scan order entirely or not at all.
+    let below = if cy + h >= ctb || y + h >= ctx.sps.height { 0 }
+        else if cx == 0 { if st.left { n } else { 0 } }
+        else if z_order(cx - 1, cy + h) < here { n }
+        else { 0 }
+    let below = std.num.min(below, (ctx.sps.height - std.num.min(y + h, ctx.sps.height)) >> sy)
+    let right = if x + w >= ctx.sps.width { 0 }
+        else if cy == 0 { if (if cx + w < ctb { st.up } else { st.up_right }) { n } else { 0 } }
+        else if cx + w < ctb && z_order(cx + w, cy - 1) < here { n }
+        else { 0 }
+    let right = std.num.min(right, (ctx.sps.width - std.num.min(x + w, ctx.sps.width)) >> sx)
+
+    let line = [0i16; 160]
+    if left {
+        for k in 0..n + below { line[CORNER - 1 - k] = chunk[at + k * stride - 1] }
+    }
+    if cy == 0 {
+        if up || corner || right > 0 {
+            load_tops(ctx, mut st)
+            let from = SPARE + (cx >> sx) - 1
+            let count = 1 + n + right
+            for k in 0..count { line[CORNER + k] = st.tops[plane][from + k] }
+        }
+    } else {
+        let from = at - stride
+        if corner { line[CORNER] = chunk[from - 1] }
+        for k in 0..n + right { line[CORNER + 1 + k] = chunk[from + k] }
+    }
+
+    if ctx.pps.constrained_intra {
+        let near = Near { x, y, sx, sy, n, left, corner, up, below, right }
+        substitute_constrained(ctx, near, bits, mut line)
+    } else if !(left && corner && up && below == n && right == n) {
+        substitute(n, left, corner, up, below, right, bits, mut line)
+    }
+
+    let luma = plane == 0
+    let bypass = ctx.sps.implicit_rdpcm
+        && (ctx.syntax.units[(y >> 2) * ctx.syntax.units_wide + (x >> 2)] & UNIT_NO_FILTER) != 0
+    let block = IntraBlock {
+        log2: tb.log2.to_u32(), mode: tb.intra, bits,
+        smooth: !ctx.sps.intra_smoothing_disabled && (luma || ctx.sps.chroma is .C444),
+        strong: luma && ctx.sps.strong_intra_smoothing,
+        dc_edges: luma && n < 32,
+        angular_edges: luma && n < 32 && !bypass,
+    }
+    predict_intra(block, line, mut chunk, at, stride)
+}
+
+@inline(always) @overflow(wrap)
+priv fn z_order(cx: u64, cy: u64) -> u32 {
+    SPREAD[(cx >> 2) & 15].to_u32() | (SPREAD[(cy >> 2) & 15].to_u32() << 1)
+}
+
+/// Fills in unavailable neighbours (8.4.4.2.2). `below` and `right` count the available samples of
+/// the outer halves.
+@overflow(wrap)
+priv fn substitute(n: u64, left: bool, corner: bool, up: bool, below: u64, right: u64, bits: u32, mut line: [i16; 160]) {
+    let from = CORNER - 2 * n
+    let end = CORNER + 2 * n + 1
+    let first = if left { CORNER - n - below } else if corner { CORNER } else if up { CORNER + 1 }
+        else if right > 0 { CORNER + 1 + n } else { end }
+    if first == end {
+        std.slice.fill(mut line[from..end], (1u32 << (bits - 1)).to_i16())
+        return
+    }
+    let v = line[first]
+    std.slice.fill(mut line[from..first], v)
+    if !corner && first < CORNER { line[CORNER] = line[CORNER - 1] }
+    if !up && first <= CORNER {
+        let v = line[CORNER]
+        std.slice.fill(mut line[CORNER + 1..CORNER + 1 + n], v)
+    }
+    let known = CORNER + n + right
+    let v = line[known]
+    std.slice.fill(mut line[known + 1..end], v)
+}
+
+/// An intra block's surroundings: its luma position, plane shifts and which neighbours are available.
+@derive(Copy)
+priv struct Near {
+    x: u64, y: u64, sx: u64, sy: u64, n: u64
+    left: bool, corner: bool, up: bool, below: u64, right: u64
+}
+
+/// The same with `constrained_intra_pred_flag`, where neighbours that aren't intra coded are
+/// unavailable too.
+@overflow(wrap)
+priv fn substitute_constrained(ctx: ReconContext, b: Near, bits: u32, mut line: [i16; 160]) {
+    let from = CORNER - 2 * b.n
+    let end = CORNER + 2 * b.n + 1
+    let known = [false; 160]
+    let step = 4u64 >> b.sy
+    let k = 0u64
+    while k < b.n + b.below {
+        if b.left && is_intra(ctx, b.x - 1, b.y + (k << b.sy)) {
+            for i in k..k + step { known[CORNER - 1 - i] = true }
+        }
+        k += step
+    }
+    known[CORNER] = b.corner && is_intra(ctx, b.x - 1, b.y - 1)
+    let step = 4u64 >> b.sx
+    let k = 0u64
+    while k < b.n + b.right {
+        if (if k < b.n { b.up } else { true }) && is_intra(ctx, b.x + (k << b.sx), b.y - 1) {
+            for i in k..k + step { known[CORNER + 1 + i] = true }
+        }
+        k += step
+    }
+    let first = from
+    while first < end && !known[first] { first += 1 }
+    let v = if first < end { line[first] } else { (1u32 << (bits - 1)).to_i16() }
+    for i in from..end {
+        if known[i] { v = line[i] } else { line[i] = v }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn is_intra(ctx: ReconContext, x: u64, y: u64) -> bool {
+    (ctx.syntax.units[(y >> 2) * ctx.syntax.units_wide + (x >> 2)] & UNIT_INTRA) != 0
+}

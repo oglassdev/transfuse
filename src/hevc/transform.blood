@@ -1,0 +1,376 @@
+namespace transfuse.hevc
+
+// The inverse transforms work on `i16` coefficients with `madd`, which multiplies pairs of
+// neighbouring lanes and adds them. So the matrix of 8.6.4.2 is stored as interleaved row pairs:
+// lanes `2k` and `2k + 1` hold column `k` of the pair's first and second row. Smaller transforms use
+// every second, fourth or eighth row. Columns past the middle mirror the first half, with the sign
+// flipped in odd rows.
+
+/// Rows 0, 8 and 16, 24, columns 0..4: the even half of the 8-point transform, and all of the 4-point one.
+priv const EVEN8: [i16; 16] = [
+    64, 83, 64, 36, 64, -36, 64, -83,
+    64, 36, -64, -83, -64, 83, 64, -36,
+]
+
+/// Rows 4, 12 and 20, 28, columns 0..4.
+priv const ODD8: [i16; 16] = [
+    89, 75, 75, -18, 50, -89, 18, -50,
+    50, 18, -89, -50, 18, 75, 75, -89,
+]
+
+/// Rows 0, 4, ... 28, columns 0..8: the even half of the 16-point transform, and all of the 8-point one.
+priv const EVEN16: [i16; 64] = [
+    64, 89, 64, 75, 64, 50, 64, 18, 64, -18, 64, -50, 64, -75, 64, -89,
+    83, 75, 36, -18, -36, -89, -83, -50, -83, 50, -36, 89, 36, 18, 83, -75,
+    64, 50, -64, -89, -64, 18, 64, 75, 64, -75, -64, -18, -64, 89, 64, -50,
+    36, 18, -83, -50, 83, 75, -36, -89, -36, 89, 83, -75, -83, 50, 36, -18,
+]
+
+/// Rows 2, 6, ... 30, columns 0..8.
+priv const ODD16: [i16; 64] = [
+    90, 87, 87, 57, 80, 9, 70, -43, 57, -80, 43, -90, 25, -70, 9, -25,
+    80, 70, 9, -43, -70, -87, -87, 9, -25, 90, 57, 25, 90, -80, 43, -57,
+    57, 43, -80, -90, -25, 57, 90, 25, -9, -87, -87, 70, 43, 9, 70, -80,
+    25, 9, -70, -25, 90, 43, -80, -57, 43, 70, 9, -80, -57, 87, 87, -90,
+]
+
+/// Rows 0, 2, ... 30, columns 0..16.
+priv const EVEN32: [i16; 256] = [
+    64, 90, 64, 87, 64, 80, 64, 70, 64, 57, 64, 43, 64, 25, 64, 9,
+    64, -9, 64, -25, 64, -43, 64, -57, 64, -70, 64, -80, 64, -87, 64, -90,
+    89, 87, 75, 57, 50, 9, 18, -43, -18, -80, -50, -90, -75, -70, -89, -25,
+    -89, 25, -75, 70, -50, 90, -18, 80, 18, 43, 50, -9, 75, -57, 89, -87,
+    83, 80, 36, 9, -36, -70, -83, -87, -83, -25, -36, 57, 36, 90, 83, 43,
+    83, -43, 36, -90, -36, -57, -83, 25, -83, 87, -36, 70, 36, -9, 83, -80,
+    75, 70, -18, -43, -89, -87, -50, 9, 50, 90, 89, 25, 18, -80, -75, -57,
+    -75, 57, 18, 80, 89, -25, 50, -90, -50, -9, -89, 87, -18, 43, 75, -70,
+    64, 57, -64, -80, -64, -25, 64, 90, 64, -9, -64, -87, -64, 43, 64, 70,
+    64, -70, -64, -43, -64, 87, 64, 9, 64, -90, -64, 25, -64, 80, 64, -57,
+    50, 43, -89, -90, 18, 57, 75, 25, -75, -87, -18, 70, 89, 9, -50, -80,
+    -50, 80, 89, -9, -18, -70, -75, 87, 75, -25, 18, -57, -89, 90, 50, -43,
+    36, 25, -83, -70, 83, 90, -36, -80, -36, 43, 83, 9, -83, -57, 36, 87,
+    36, -87, -83, 57, 83, -9, -36, -43, -36, 80, 83, -90, -83, 70, 36, -25,
+    18, 9, -50, -25, 75, 43, -89, -57, 89, 70, -75, -80, 50, 87, -18, -90,
+    -18, 90, 50, -87, -75, 80, 89, -70, -89, 57, 75, -43, -50, 25, 18, -9,
+]
+
+/// Rows 1, 3, ... 31, columns 0..16.
+priv const ODD32: [i16; 256] = [
+    90, 90, 90, 82, 88, 67, 85, 46, 82, 22, 78, -4, 73, -31, 67, -54,
+    61, -73, 54, -85, 46, -90, 38, -88, 31, -78, 22, -61, 13, -38, 4, -13,
+    88, 85, 67, 46, 31, -13, -13, -67, -54, -90, -82, -73, -90, -22, -78, 38,
+    -46, 82, -4, 88, 38, 54, 73, -4, 90, -61, 85, -90, 61, -78, 22, -31,
+    82, 78, 22, -4, -54, -82, -90, -73, -61, 13, 13, 85, 78, 67, 85, -22,
+    31, -88, -46, -61, -90, 31, -67, 90, 4, 54, 73, -38, 88, -90, 38, -46,
+    73, 67, -31, -54, -90, -78, -22, 38, 78, 85, 67, -22, -38, -90, -90, 4,
+    -13, 90, 82, 13, 61, -88, -46, -31, -88, 82, -4, 46, 85, -73, 54, -61,
+    61, 54, -73, -85, -46, -4, 82, 88, 31, -46, -88, -61, -13, 82, 90, 13,
+    -4, -90, -90, 38, 22, 67, 85, -78, -38, -22, -78, 90, 54, -31, 67, -73,
+    46, 38, -90, -88, 38, 73, 54, -4, -90, -67, 31, 90, 61, -46, -88, -31,
+    22, 85, 67, -78, -85, 13, 13, 61, 73, -90, -82, 54, 4, 22, 78, -82,
+    31, 22, -78, -61, 90, 85, -61, -90, 4, 73, 54, -38, -88, -4, 82, 46,
+    -38, -78, -22, 90, 73, -82, -90, 54, 67, -13, -13, -31, -46, 67, 85, -88,
+    13, 4, -38, -13, 61, 22, -78, -31, 88, 38, -90, -46, 85, 54, -73, -61,
+    54, 67, -31, -73, 4, 78, 22, -82, -46, 85, 67, -88, -82, 90, 90, -90,
+]
+
+/// The 4x4 DST of intra luma blocks (8-316), paired like the others.
+priv const DST: [i16; 16] = [
+    29, 74, 55, 74, 74, 0, 84, -74,
+    84, 55, -29, -84, -74, 74, 55, -29,
+]
+
+/// Buffers for one transform block. `coefs` is all zero between blocks.
+pub struct TransformScratch {
+    priv coefs: [i16; 1024]
+    priv mid: [i16; 1024]
+    /// The residual, `1 << log2` samples per row, saturated to 16 bits. That doesn't change any
+    /// picture: samples have at most 14 bits.
+    pub residual: [i16; 1024]
+}
+pub fn TransformScratch.new() -> TransformScratch {
+    TransformScratch { coefs: [0; 1024], mid: [0; 1024], residual: [0; 1024] }
+}
+
+/// The scaling process (8.6.3) for one block: `factors` is its scaling matrix, or empty for flat 16.
+@derive(Copy)
+pub struct Scaling { pub qp: i32, pub bits: u32, pub factors: [u8] }
+
+priv const LEVEL_SCALE: [i64; 6] = [40, 45, 51, 57, 64, 72]
+
+@inline(always) @overflow(wrap)
+priv fn saturate(v: i32) -> i16 { std.num.clamp(v, -32768, 32767).to_i16() }
+
+@inline(always) @overflow(wrap)
+priv fn Scaling.shift(s: Scaling, log2: u32) -> i64 { (s.bits + log2).to_i64() - 5 }
+
+@inline(always) @overflow(wrap)
+priv fn Scaling.multiplier(s: Scaling) -> i64 {
+    let qp = std.num.clamp(s.qp, 0, 99)
+    LEVEL_SCALE[(qp % 6).to_u64()] << (qp / 6).to_i64()
+}
+
+@inline(always) @overflow(wrap)
+priv fn scale(level: i32, factor: i64, shift: i64) -> i32 {
+    std.num.clamp((level.to_i64() * factor + (1i64 << (shift - 1))) >> shift, -32768, 32767).to_i32()
+}
+
+@inline(always) @overflow(wrap)
+priv fn factor_at(factors: [u8], at: u64) -> i64 { if at < factors.len() { factors[at].to_i64() } else { 16 } }
+
+/// Residual of a block of packed coefficients with the DCT, or the DST when `dst` is set (8.6.2, 8.6.4).
+@overflow(wrap)
+pub fn TransformScratch.transform(mut t: TransformScratch, levels: [i32], log2: u32, dst: bool, s: Scaling) {
+    let n = 1u64 << log2
+    let shift = s.shift(log2)
+    let mul = s.multiplier()
+    let out_shift = 20 - s.bits.to_i32()
+    if levels.len() == 1 && position_of(levels[0]) == 0 && !dst {
+        let c = scale(level_of(levels[0]), mul * factor_at(s.factors, 0), shift)
+        let g = saturate((64 * c + 64) >> 7).to_i32()
+        let r = saturate((64 * g + (1 << (out_shift - 1))) >> out_shift)
+        std.slice.fill(mut t.residual[0..n * n], r)
+        return
+    }
+    // From 16x16 up, even columns are stored in the left half and odd ones in the right half, so
+    // the row pass finds its pairs side by side.
+    let split = log2 >= 4
+    let max_x = 0u64
+    let max_y = 0u64
+    for c in levels {
+        let at = position_of(c)
+        let x = at & (n - 1)
+        let y = (at >> log2) & (n - 1)
+        max_x = std.num.max(max_x, x)
+        max_y = std.num.max(max_y, y)
+        let px = if split { (x >> 1) + (x & 1) * (n >> 1) } else { x }
+        t.coefs[y * n + px] = scale(level_of(c), mul * factor_at(s.factors, at), shift).to_i16()
+    }
+    if log2 == 2 {
+        block4(t.coefs, if dst { DST } else { EVEN8 }, out_shift, mut t.residual)
+    } else if log2 == 3 {
+        columns(t.coefs, 8, 0, max_y, mut t.mid)
+        rows8(t.mid, max_x, out_shift, mut t.residual)
+    } else {
+        let half = n >> 1
+        let evens = max_x / 2 + 1
+        let odds = (max_x + 1) / 2
+        for col in 0..half / 8 {
+            if col * 8 < evens { column_group(t.coefs, log2, col * 8, max_y, mut t.mid) }
+            if col * 8 < odds { column_group(t.coefs, log2, half + col * 8, max_y, mut t.mid) }
+        }
+        if log2 == 4 { rows16(t.mid, (evens + 1) / 2, (odds + 1) / 2, out_shift, mut t.residual) }
+        else { rows32(t.mid, (evens + 1) / 2, (odds + 1) / 2, out_shift, mut t.residual) }
+    }
+    std.slice.fill(mut t.coefs[0..(max_y + 1) * n], 0)
+}
+
+/// Residual of a `transform_skip_flag` block. `rotate` is `rotateCoeffs`.
+@overflow(wrap)
+pub fn TransformScratch.skip(mut t: TransformScratch, levels: [i32], log2: u32, rotate: bool, s: Scaling) {
+    let last = (1u64 << (2 * log2)) - 1
+    std.slice.fill(mut t.residual[0..last + 1], 0)
+    let shift = s.shift(log2)
+    let mul = s.multiplier()
+    let up = (5 + log2).to_i32()
+    let down = 20 - s.bits.to_i32()
+    for c in levels {
+        let at = position_of(c) & last
+        let d = scale(level_of(c), mul * factor_at(s.factors, at), shift)
+        t.residual[if rotate { last - at } else { at }] = saturate(((d << up) + (1 << (down - 1))) >> down)
+    }
+}
+
+/// Residual of a `cu_transquant_bypass_flag` block.
+@overflow(wrap)
+pub fn TransformScratch.bypass(mut t: TransformScratch, levels: [i32], log2: u32, rotate: bool) {
+    let last = (1u64 << (2 * log2)) - 1
+    std.slice.fill(mut t.residual[0..last + 1], 0)
+    for c in levels {
+        let at = position_of(c) & last
+        t.residual[if rotate { last - at } else { at }] = saturate(level_of(c))
+    }
+}
+
+/// Accumulates the residual along rows or columns (8.6.5).
+@overflow(wrap)
+pub fn TransformScratch.accumulate(mut t: TransformScratch, log2: u32, dir: Rdpcm) {
+    let n = 1u64 << log2
+    match dir {
+        .None => {}
+        .Horizontal => for y in 0..n {
+            for x in y * n + 1..(y + 1) * n {
+                t.residual[x] = saturate(t.residual[x].to_i32() + t.residual[x - 1].to_i32())
+            }
+        }
+        .Vertical => for i in n..n * n {
+            t.residual[i] = saturate(t.residual[i].to_i32() + t.residual[i - n].to_i32())
+        }
+    }
+}
+
+@inline(always)
+priv fn interleave(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 16> {
+    let p = a.to_array(); let q = b.to_array()
+    std.simd.i16x16.from_array([
+        p[0], q[0], p[1], q[1], p[2], q[2], p[3], q[3], p[4], q[4], p[5], q[5], p[6], q[6], p[7], q[7],
+    ])
+}
+
+@inline(always)
+priv fn splat_pair(a: i16, b: i16) -> simd<i16, 16> {
+    std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b])
+}
+
+@inline(always) @overflow(wrap)
+priv fn round8(v: simd<i32, 8>, shift: i32) -> simd<i32, 8> {
+    let r = (v + std.simd.i32x8.splat(1 << (shift - 1))) >> std.simd.i32x8.splat(shift)
+    std.simd.i32x8.min(std.simd.i32x8.max(r, std.simd.i32x8.splat(-32768)), std.simd.i32x8.splat(32767))
+}
+
+@inline(always)
+priv fn narrow8(v: simd<i32, 8>) -> simd<i16, 8> {
+    let a = v.to_array()
+    std.simd.i16x8.from_array([
+        a[0].to_i16(), a[1].to_i16(), a[2].to_i16(), a[3].to_i16(),
+        a[4].to_i16(), a[5].to_i16(), a[6].to_i16(), a[7].to_i16(),
+    ])
+}
+
+/// Both passes of a 4x4 transform. `m` pairs the matrix rows 0, 1 and 2, 3.
+@inline(never) @overflow(wrap)
+priv fn block4(c: [i16; 1024], m: [i16; 16], shift: i32, mut out: [i16; 1024]) {
+    let mid = [0i16; 16]
+    for i in 0..4u64 {
+        for x in 0..4u64 {
+            let v = c[x].to_i32() * m[2 * i].to_i32() + c[4 + x].to_i32() * m[2 * i + 1].to_i32()
+                + c[8 + x].to_i32() * m[8 + 2 * i].to_i32() + c[12 + x].to_i32() * m[9 + 2 * i].to_i32()
+            mid[4 * i + x] = saturate((v + 64) >> 7)
+        }
+    }
+    let round = 1 << (shift - 1)
+    for y in 0..4u64 {
+        for i in 0..4u64 {
+            let v = mid[4 * y].to_i32() * m[2 * i].to_i32() + mid[4 * y + 1].to_i32() * m[2 * i + 1].to_i32()
+                + mid[4 * y + 2].to_i32() * m[8 + 2 * i].to_i32() + mid[4 * y + 3].to_i32() * m[9 + 2 * i].to_i32()
+            out[4 * y + i] = saturate((v + round) >> shift)
+        }
+    }
+}
+
+/// `sum(row pair p of c * pair p of m)` for output `k` of an `outs`-wide table.
+@inline(always) @overflow(wrap)
+priv fn dot(c: [simd<i16, 16>; 8], m: [i16], outs: u64, k: u64, pairs: u64) -> simd<i32, 8> {
+    let v = std.simd.i32x8.splat(0)
+    for p in 0..pairs {
+        let at = 2 * (p * outs + k)
+        v = v + std.simd.i16x16.madd(c[p], splat_pair(m[at], m[at + 1]))
+    }
+    v
+}
+
+@inline(never)
+priv fn column_group(c: [i16; 1024], log2: u32, col: u64, max_y: u64, mut mid: [i16; 1024]) {
+    if log2 == 4 { columns(c, 16, col, max_y, mut mid) } else { columns(c, 32, col, max_y, mut mid) }
+}
+
+/// The vertical pass over eight columns from `col`, skipping row pairs below `max_y`.
+@inline(always) @overflow(wrap)
+priv fn columns(c: [i16; 1024], n: u64, col: u64, max_y: u64, mut mid: [i16; 1024]) {
+    let e = [std.simd.i32x8.splat(0); 32]
+    let step = n / 8
+    // Rows `first + p * 2 * gap` and `gap` further, for the pairs that have coefficients.
+    let q = even_odd(c, n, col, 0, 2 * step, 2, max_y)
+    let r = even_odd(c, n, col, step, 2 * step, 2, max_y)
+    let qn = active(0, 2 * step, 2, max_y)
+    let rn = active(step, 2 * step, 2, max_y)
+    for k in 0..4u64 {
+        let a = dot(q, EVEN8, 4, k, qn)
+        let b = dot(r, ODD8, 4, k, rn)
+        e[k] = a + b
+        e[7 - k] = a - b
+    }
+    if n >= 16 {
+        let half = n / 16
+        let s = even_odd(c, n, col, half, 2 * half, 4, max_y)
+        let sn = active(half, 2 * half, 4, max_y)
+        for k in 0..8u64 {
+            let b = dot(s, ODD16, 8, k, sn)
+            let a = e[k]
+            e[k] = a + b
+            e[15 - k] = a - b
+        }
+    }
+    if n == 32 {
+        let s = even_odd(c, n, col, 1, 2, 8, max_y)
+        let sn = active(1, 2, 8, max_y)
+        for k in 0..16u64 {
+            let b = dot(s, ODD32, 16, k, sn)
+            let a = e[k]
+            e[k] = a + b
+            e[31 - k] = a - b
+        }
+    }
+    for i in 0..n { narrow8(round8(e[i], 7)).store_slice(mut mid, i * n + col) }
+}
+
+/// How many of `pairs` row pairs starting at `first` reach a row with coefficients.
+@inline(always) @overflow(wrap)
+priv fn active(first: u64, gap: u64, pairs: u64, max_y: u64) -> u64 {
+    if max_y < first { 0 } else { std.num.min(pairs, (max_y - first) / (2 * gap) + 1) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn even_odd(c: [i16; 1024], n: u64, col: u64, first: u64, gap: u64, pairs: u64, max_y: u64) -> [simd<i16, 16>; 8] {
+    let v = [std.simd.i16x16.splat(0); 8]
+    for p in 0..active(first, gap, pairs, max_y) {
+        let y = first + 2 * p * gap
+        v[p] = interleave(std.simd.i16x8.load_slice(c, y * n + col), std.simd.i16x8.load_slice(c, (y + gap) * n + col))
+    }
+    v
+}
+
+/// `sum(pair p of the row at c * matrix pairs p)` for eight outputs.
+@inline(always) @overflow(wrap)
+priv fn row_dot(c: [i16; 1024], at: u64, m: [i16], from: u64, step: u64, pairs: u64) -> simd<i32, 8> {
+    let v = std.simd.i32x8.splat(0)
+    for p in 0..pairs {
+        v = v + std.simd.i16x16.madd(splat_pair(c[at + 2 * p], c[at + 2 * p + 1]), std.simd.i16x16.load_slice(m, from + p * step))
+    }
+    v
+}
+
+@inline(always)
+priv fn reverse8(v: simd<i32, 8>) -> simd<i32, 8> {
+    let a = v.to_array()
+    std.simd.i32x8.from_array([a[7], a[6], a[5], a[4], a[3], a[2], a[1], a[0]])
+}
+
+@inline(never) @overflow(wrap)
+priv fn rows8(mid: [i16; 1024], max_x: u64, shift: i32, mut out: [i16; 1024]) {
+    for y in 0..8u64 {
+        narrow8(round8(row_dot(mid, y * 8, EVEN16, 0, 16, max_x / 2 + 1), shift)).store_slice(mut out, y * 8)
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn rows16(mid: [i16; 1024], evens: u64, odds: u64, shift: i32, mut out: [i16; 1024]) {
+    for y in 0..16u64 {
+        let a = row_dot(mid, y * 16, EVEN16, 0, 16, evens)
+        let b = row_dot(mid, y * 16 + 8, ODD16, 0, 16, odds)
+        narrow8(round8(a + b, shift)).store_slice(mut out, y * 16)
+        narrow8(reverse8(round8(a - b, shift))).store_slice(mut out, y * 16 + 8)
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn rows32(mid: [i16; 1024], evens: u64, odds: u64, shift: i32, mut out: [i16; 1024]) {
+    for y in 0..32u64 {
+        for h in 0..2u64 {
+            let a = row_dot(mid, y * 32, EVEN32, h * 16, 32, evens)
+            let b = row_dot(mid, y * 32 + 16, ODD32, h * 16, 32, odds)
+            narrow8(round8(a + b, shift)).store_slice(mut out, y * 32 + h * 8)
+            narrow8(reverse8(round8(a - b, shift))).store_slice(mut out, y * 32 + 24 - h * 8)
+        }
+    }
+}

@@ -1,0 +1,192 @@
+namespace transfuse.hevc
+
+/// The neighbouring samples of an intra block (8.4.4.2) as one line, from below the left column up
+/// to the corner and on to the end of the top row: `p[-1][y]` is at `CORNER - 1 - y` and
+/// `p[x][-1]` at `CORNER + 1 + x`. The space on both sides lets vector loads run over.
+pub const CORNER: u64 = 80
+
+/// What intra prediction needs to know about a block besides its neighbours.
+@derive(Copy)
+pub struct IntraBlock {
+    pub log2: u32
+    pub mode: u8
+    pub bits: u32
+    /// [i16; 160] may be smoothed: luma, or any plane in 4:4:4, unless `intra_smoothing_disabled_flag`.
+    pub smooth: bool
+    /// The strong filter of 32x32 luma blocks is on.
+    pub strong: bool
+    /// Block edges next to the neighbours may be filtered in DC prediction: luma below 32x32.
+    pub dc_edges: bool
+    /// The same for the horizontal and vertical modes: also needs `disableIntraBoundaryFilter` to be 0.
+    pub angular_edges: bool
+}
+
+/// `intraPredAngle` by mode, table 8-5.
+priv const ANGLES: [i32; 35] = [
+    0, 0, 32, 26, 21, 17, 13, 9, 5, 2, 0, -2, -5, -9, -13, -17, -21, -26,
+    -32, -26, -21, -17, -13, -9, -5, -2, 0, 2, 5, 9, 13, 17, 21, 26, 32,
+]
+/// `invAngle` for modes 11 to 25, table 8-6.
+priv const INVERSE_ANGLES: [i32; 15] = [
+    -4096, -1638, -910, -630, -482, -390, -315, -256, -315, -390, -482, -630, -910, -1638, -4096,
+]
+
+/// Predicts a block into `dst[at + y * stride + x]`. `line` holds its neighbours, already substituted.
+@overflow(wrap)
+pub fn predict_intra(b: IntraBlock, line: [i16; 160], mut dst: [i16], at: u64, stride: u64) {
+    if b.smooth && needs_smoothing(b.log2, b.mode) {
+        let smoothed = [0i16; 160]
+        smooth_neighbours(line, b, mut smoothed)
+        predict_from(b, smoothed, mut dst, at, stride)
+    } else {
+        predict_from(b, line, mut dst, at, stride)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn predict_from(b: IntraBlock, p: [i16; 160], mut dst: [i16], at: u64, stride: u64) {
+    if b.mode == 0 { planar(p, b.log2, mut dst, at, stride) }
+    else if b.mode == 1 { dc(p, b, mut dst, at, stride) }
+    else { angular(p, b, mut dst, at, stride) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn magnitude(v: i32) -> i32 { std.num.max(v, -v) }
+
+/// `filterFlag` of 8.4.4.2.3.
+@inline @overflow(wrap)
+priv fn needs_smoothing(log2: u32, mode: u8) -> bool {
+    if mode == 1 || log2 < 3 { return false }
+    let m = mode.to_i32()
+    let distance = std.num.min(magnitude(m - 26), magnitude(m - 10))
+    distance > (if log2 == 3 { 7 } else if log2 == 4 { 1 } else { 0 })
+}
+
+/// The filtering process of neighbouring samples (8.4.4.2.3).
+@overflow(wrap)
+priv fn smooth_neighbours(p: [i16; 160], b: IntraBlock, mut out: [i16; 160]) {
+    let n = 1u64 << b.log2
+    let from = CORNER - 2 * n
+    let to = CORNER + 2 * n
+    let first = p[from].to_i32()
+    let corner = p[CORNER].to_i32()
+    let last = p[to].to_i32()
+    let limit = 1 << (b.bits - 5).to_i32()
+    if b.strong && b.log2 == 5 && magnitude(corner + last - 2 * p[CORNER + n].to_i32()) < limit
+        && magnitude(corner + first - 2 * p[CORNER - n].to_i32()) < limit {
+        for i in 0..64u64 {
+            let k = i.to_i32()
+            out[from + i] = (((64 - k) * first + k * corner + 32) >> 6).to_i16()
+            out[CORNER + i] = (((64 - k) * corner + k * last + 32) >> 6).to_i16()
+        }
+        out[to] = p[to]
+        return
+    }
+    let m = 4 * n - 1
+    let a = p[from..from + m]
+    let c = p[from + 1..from + 1 + m]
+    let d = p[from + 2..from + 2 + m]
+    for i in 0..m {
+        out[from + 1 + i] = ((a[i].to_i32() + 2 * c[i].to_i32() + d[i].to_i32() + 2) >> 2).to_i16()
+    }
+    out[from] = p[from]
+    out[to] = p[to]
+}
+
+@overflow(wrap)
+priv fn planar(p: [i16; 160], log2: u32, mut dst: [i16], at: u64, stride: u64) {
+    let n = 1u64 << log2
+    let size = n.to_i32()
+    let top = p[CORNER + 1..CORNER + 1 + n]
+    let right = p[CORNER + 1 + n].to_i32()
+    let below = p[CORNER - 1 - n].to_i32()
+    for y in 0..n {
+        let left = p[CORNER - 1 - y].to_i32()
+        let base = (y.to_i32() + 1) * below + size
+        let down = size - 1 - y.to_i32()
+        let from = at + y * stride
+        for x in 0..n {
+            let k = x.to_i32()
+            dst[from + x] = (((size - 1 - k) * left + (k + 1) * right + down * top[x].to_i32() + base) >> (log2 + 1).to_i32()).to_i16()
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn dc(p: [i16; 160], b: IntraBlock, mut dst: [i16], at: u64, stride: u64) {
+    let n = 1u64 << b.log2
+    let sum = n.to_i32()
+    for i in 0..n { sum += p[CORNER - 1 - i].to_i32() + p[CORNER + 1 + i].to_i32() }
+    let v = sum >> (b.log2 + 1).to_i32()
+    for y in 0..n { std.slice.fill(mut dst[at + y * stride..at + y * stride + n], v.to_i16()) }
+    if b.dc_edges {
+        for i in 1..n {
+            dst[at + i] = ((p[CORNER + 1 + i].to_i32() + 3 * v + 2) >> 2).to_i16()
+            dst[at + i * stride] = ((p[CORNER - 1 - i].to_i32() + 3 * v + 2) >> 2).to_i16()
+        }
+        dst[at] = ((p[CORNER - 1].to_i32() + 2 * v + p[CORNER + 1].to_i32() + 2) >> 2).to_i16()
+    }
+}
+
+/// Angular modes (8.4.4.2.6). Modes below 18 are predicted as their mirror image and transposed.
+@overflow(wrap)
+priv fn angular(p: [i16; 160], b: IntraBlock, mut dst: [i16], at: u64, stride: u64) {
+    let n = 1u64 << b.log2
+    let mode = std.num.min(b.mode.to_u64(), 34)
+    let angle = ANGLES[mode]
+    let vertical = mode >= 18
+    // `ref[x]` is at `32 + x`.
+    let main = [0i16; 112]
+    let used = if angle < 0 { n + 1 } else { 2 * n + 1 }
+    if vertical { for i in 0..used { main[32 + i] = p[CORNER + i] } }
+    else { for i in 0..used { main[32 + i] = p[CORNER - i] } }
+    let extend = -((n.to_i32() * angle) >> 5)
+    if angle < 0 && extend > 1 {
+        let inverse = INVERSE_ANGLES[mode - 11]
+        for i in 1..=extend {
+            let k = ((128 - i * inverse) >> 8).to_u64()
+            main[32 - i.to_u64()] = if vertical { p[CORNER - k] } else { p[CORNER + k] }
+        }
+    }
+    if vertical { angle_rows(main, angle, n, mut dst, at, stride) }
+    else {
+        let mirrored = [0i16; 1024]
+        angle_rows(main, angle, n, mut mirrored, 0, n)
+        transpose(mirrored, n, mut dst, at, stride)
+    }
+    if angle == 0 && b.angular_edges {
+        let high = (1 << b.bits.to_i32()) - 1
+        let corner = p[CORNER].to_i32()
+        for i in 0..n {
+            if vertical {
+                let v = p[CORNER + 1].to_i32() + ((p[CORNER - 1 - i].to_i32() - corner) >> 1)
+                dst[at + i * stride] = std.num.clamp(v, 0, high).to_i16()
+            } else {
+                let v = p[CORNER - 1].to_i32() + ((p[CORNER + 1 + i].to_i32() - corner) >> 1)
+                dst[at + i] = std.num.clamp(v, 0, high).to_i16()
+            }
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn angle_rows(main: [i16; 112], angle: i32, n: u64, mut dst: [i16], at: u64, stride: u64) {
+    for y in 0..n {
+        let move_by = (y.to_i32() + 1) * angle
+        let from = (33 + (move_by >> 5)).to_u64()
+        let f = move_by & 31
+        let a = main[from..from + n]
+        let to = at + y * stride
+        if f == 0 {
+            for x in 0..n { dst[to + x] = a[x] }
+        } else {
+            let c = main[from + 1..from + 1 + n]
+            for x in 0..n { dst[to + x] = (((32 - f) * a[x].to_i32() + f * c[x].to_i32() + 16) >> 5).to_i16() }
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn transpose(src: [i16; 1024], n: u64, mut dst: [i16], at: u64, stride: u64) {
+    for y in 0..n { for x in 0..n { dst[at + y * stride + x] = src[x * n + y] } }
+}

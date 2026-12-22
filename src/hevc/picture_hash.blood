@@ -1,0 +1,86 @@
+namespace transfuse.hevc
+
+/// A decoded picture hash SEI message (D.2.20): what every plane must hash to.
+@derive(Copy, Eq)
+pub struct PictureHash { pub method: HashMethod, pub planes: [[u8; 16]; 3] }
+
+/// `hash_type`. Shorter hashes fill the first bytes, most significant first.
+@derive(Copy, Eq)
+pub enum HashMethod { Md5, Crc, Checksum }
+
+/// The picture hash in the SEI messages of `payload` (7.3.5), if it has one.
+pub fn parse_picture_hash(payload: [u8]) -> Option<PictureHash> {
+    let at = 0u64
+    while at + 2 < payload.len() {
+        let kind = 0u64
+        while at < payload.len() && payload[at] == 255 { kind += 255; at += 1 }
+        if at >= payload.len() { return .None }
+        kind += payload[at].to_u64()
+        at += 1
+        let size = 0u64
+        while at < payload.len() && payload[at] == 255 { size += 255; at += 1 }
+        if at >= payload.len() { return .None }
+        size += payload[at].to_u64()
+        at += 1
+        if size > payload.len() - at { return .None }
+        if kind == 132 && size > 0 {
+            let method: HashMethod = match payload[at] { 0 => .Md5, 1 => .Crc, 2 => .Checksum, _ => return .None }
+            let bytes: u64 = match method { .Md5 => 16, .Crc => 2, .Checksum => 4 }
+            let hash = PictureHash { method, planes: [[0; 16]; 3] }
+            // A monochrome picture has one hash; the others stay 0 and are never compared.
+            for i in 0..std.num.min((size - 1) / bytes, 3) {
+                for j in 0..bytes { hash.planes[i][j] = payload[at + 1 + i * bytes + j] }
+            }
+            return .Some(hash)
+        }
+        at += size
+    }
+    .None
+}
+
+/// The first plane of `p` that doesn't match (D.3.20).
+@overflow(wrap)
+pub fn PictureHash.mismatch(h: PictureHash, p: transfuse.media.Picture) -> Option<u64> {
+    let f = p.layout.format
+    for i in 0..3u64 {
+        let plane = p.layout.planes[i]
+        if plane.width == 0 { continue }
+        let wide = (if i == 0 { f.luma_bits } else { f.chroma_bits }) > 8
+        let hash: [u8; 16] = [0; 16]
+        if h.method is .Checksum {
+            let sum = 0u32
+            for y in 0..plane.height {
+                let row = p.samples[plane.at + y * plane.stride..plane.at + y * plane.stride + plane.width]
+                for x in 0..plane.width {
+                    let mask = ((x & 255) ^ (y & 255) ^ (x >> 8) ^ (y >> 8)).to_u32()
+                    let v = row[x].to_u32()
+                    sum += (v & 255) ^ mask
+                    if wide { sum += (v >> 8) ^ mask }
+                }
+            }
+            for j in 0..4u64 { hash[j] = ((sum >> (24 - 8 * j.to_u32())) & 255).to_u8() }
+        } else {
+            let bytes = std.bytes.Bytes.with_capacity(plane.width * plane.height * 2 + 2)
+            for y in 0..plane.height {
+                for v in p.samples[plane.at + y * plane.stride..plane.at + y * plane.stride + plane.width] {
+                    bytes.push_byte((v & 255).to_u8())
+                    if wide { bytes.push_byte((v >> 8).to_u8()) }
+                }
+            }
+            if h.method is .Md5 { hash = std.crypto.md5(bytes) } else {
+                bytes.push_u16_le(0)
+                let crc = 0xffffu32
+                for b in bytes.view_of() {
+                    for bit in 0..8u32 {
+                        let top = (crc >> 15) & 1
+                        crc = (((crc << 1) + ((b.to_u32() >> (7 - bit)) & 1)) & 0xffff) ^ (top * 0x1021)
+                    }
+                }
+                hash[0] = (crc >> 8).to_u8()
+                hash[1] = (crc & 255).to_u8()
+            }
+        }
+        if hash != h.planes[i] { return .Some(i) }
+    }
+    .None
+}

@@ -70,6 +70,10 @@ pub struct Sps {
     pub ctbs_high: u64
 }
 
+pub fn Sps.format(s: Sps) -> transfuse.media.Format {
+    transfuse.media.Format { width: s.width, height: s.height, chroma: s.chroma, luma_bits: s.luma_bits, chroma_bits: s.chroma_bits }
+}
+
 @derive(Copy, Eq)
 pub struct Pcm {
     pub luma_bits: u32
