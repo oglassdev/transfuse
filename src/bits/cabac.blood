@@ -120,6 +120,44 @@ pub fn Core.bypass(mut c: Core) -> u32 {
     if one { 1 } else { 0 }
 }
 
+/// How many bins `Core.peek_bypass` returns.
+pub const PEEK: u32 = 21
+
+/// `ceil(2^39 / codIRange)` for ranges from 256, exact for quotients of up to 30-bit numbers.
+priv const RECIPROCAL: [u32; 256] = reciprocals()
+
+priv fn reciprocals() -> [u32; 256] {
+    let t = [0u32; 256]
+    for i in 0..256u64 { t[i] = (((1u64 << 39) + 255 + i) / (256 + i)).to_u32() }
+    t
+}
+
+/// The next `PEEK` bypass bins, the first one most significant, from bits a `refill` has left.
+/// Bypass bins keep `codIRange`, so together they are the quotient of `value` by it.
+@inline(always) @overflow(wrap)
+pub fn Core.peek_bypass(c: Core) -> u32 {
+    (((c.value >> 34) * RECIPROCAL[(c.range >> 55) & 255].to_u64()) >> 39).to_u32()
+}
+
+/// Consumes the first `n` of the bins that `peek_bypass` just returned.
+@inline(always) @overflow(wrap)
+pub fn Core.skip_bypass(mut c: Core, bins: u32, n: u32) {
+    c.value = (c.value - (bins >> (PEEK - n)).to_u64() * (c.range >> n.to_u64())) << n.to_u64()
+    c.extra -= n.to_u64()
+}
+
+/// `n` bypass bins as one number, for `n` up to `PEEK`, from bits a `refill` has left.
+@inline(always) @overflow(wrap)
+pub fn Core.take_bypass(mut c: Core, n: u32) -> u32 {
+    let bins = c.peek_bypass()
+    c.skip_bypass(bins, n)
+    bins >> (PEEK - n)
+}
+
+/// Sets the range to 256 before aligned bypass bins (H.265 9.3.4.3.6).
+@inline(always)
+pub fn Core.align_bypass(mut c: Core) { c.range = 256 * UNIT }
+
 /// `DecodeDecision` with context `state`.
 @inline(always)
 pub fn Cabac.bin(mut c: Cabac, mut state: u8) -> u32 {
@@ -180,10 +218,6 @@ pub fn Cabac.bit_pos(c: Cabac) -> u64 { c.core.next * 8 - c.core.extra }
 /// Whether decoding has consumed bits past the end of the data.
 @inline @overflow(wrap)
 pub fn Cabac.overrun(c: Cabac) -> bool { c.bit_pos() > c.data.len() * 8 + 8 }
-
-/// Sets the range to 256 before aligned bypass bins (H.265 9.3.4.3.6).
-@inline
-pub fn Cabac.align_bypass(mut c: Cabac) { c.core.range = 256 * UNIT }
 
 /// The initial state from table values `m`, `n` and the clipped slice QP (H.264 9.3.1.1).
 /// H.265 derives `m` and `n` from its `initValue` first.

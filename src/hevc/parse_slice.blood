@@ -121,7 +121,6 @@ struct SliceConfig {
 /// Parsing state inside a slice segment.
 struct Walk {
     e: Entropy
-    k: SliceConfig
     /// Luma QP: of the current coding unit, predicted for its quantization group, and of the
     /// previous coding unit in decoding order.
     qp: i32
@@ -135,7 +134,6 @@ struct Walk {
     /// Whether the left and top sides of the current coding tree block are deblocked.
     edge_left: bool
     edge_top: bool
-    cu: CodingUnit
 }
 
 @derive(Copy)
@@ -200,19 +198,15 @@ pub fn parse_slice(
     let k = SliceConfig.of(sps, pps, h)
     let init = Contexts.new(init_type(h.kind, h.cabac_init), h.qp)
     let w = Walk {
-        e: Entropy { c: transfuse.bits.Cabac.start(payload, h.data_at), ctx: init, bad: false }, k,
+        e: Entropy { c: transfuse.bits.Cabac.start(payload, h.data_at), ctx: init, bad: false },
         qp: h.qp, qp_pred: h.qp, qp_last: h.qp, delta_coded: false, offset_coded: false, cu_offsets: [0, 0],
         tb_qps: [0; 3], edge_left: false, edge_top: false,
-        cu: CodingUnit {
-            x: 0, y: 0, log2: 3, intra: false, bypass: false, part: .P2Nx2N, max_depth: 0,
-            luma_modes: [1; 4], chroma_modes: [1; 4], derived: [false; 4],
-        },
     }
     if h.dependent {
         w.e.ctx = st.segment_contexts
         w.qp_last = st.last_qp
     }
-    w.set_qp(w.qp_last)
+    w.set_qp(k, w.qp_last)
     st.slice = NO_SLICE
     st.substreams.clear()
 
@@ -264,8 +258,8 @@ pub fn parse_slice(
 
         let pus_at = p.pus.len()
         let tbs_at = p.tbs.len()
-        let sao = parse_sao(mut w, p, rs, wide, left_tile && left_ours, top_tile && top_ours)
-        parse_coding_quadtree(mut w, mut p, mut st, pps, cx << log2_ctb, cy << log2_ctb, k.log2_ctb, 0)?
+        let sao = parse_sao(mut w, k, p, rs, wide, left_tile && left_ours, top_tile && top_ours)
+        parse_coding_quadtree(mut w, k, mut p, mut st, pps, cx << log2_ctb, cy << log2_ctb, k.log2_ctb, 0)?
         if w.e.c.overrun() { fail .Truncated { what: "slice segment data" } }
         p.ctbs[rs] = Ctb {
             slice, ts_addr: ts.to_u32(), tile, pus_at: pus_at.to_u32(), pus_len: (p.pus.len() - pus_at).to_u32(),
@@ -294,8 +288,7 @@ pub fn parse_slice(
 
 /// `sao()` (7.3.8.3).
 @overflow(wrap)
-priv fn parse_sao(mut w: Walk, p: PictureSyntax, rs: u64, wide: u64, left: bool, top: bool) -> [Sao; 3] {
-    let k = w.k
+priv fn parse_sao(mut w: Walk, k: SliceConfig, p: PictureSyntax, rs: u64, wide: u64, left: bool, top: bool) -> [Sao; 3] {
     let out: [Sao; 3] = [.Off; 3]
     if !k.sao[0] && !k.sao[1] { return out }
     if left && w.e.bin(CTX_SAO_MERGE) { return p.ctbs[rs - 1].sao }
@@ -325,46 +318,46 @@ priv fn parse_sao(mut w: Walk, p: PictureSyntax, rs: u64, wide: u64, left: bool,
 /// `coding_quadtree()` (7.3.8.4).
 @overflow(wrap)
 priv fn parse_coding_quadtree(
-    mut w: Walk, mut p: PictureSyntax, mut st: ParseState, pps: Pps, x: u64, y: u64, log2: u32, depth: u32,
+    mut w: Walk, k: SliceConfig, mut p: PictureSyntax, mut st: ParseState, pps: Pps, x: u64, y: u64, log2: u32, depth: u32,
 ) fails { transfuse.media.Error } {
     let size = 1u64 << log2.to_u64()
-    let split = if log2 <= w.k.log2_min_cb { false }
-        else if x + size <= w.k.width && y + size <= w.k.height {
-            let row = ((y & ((1 << w.k.log2_ctb.to_u64()) - 1)) >> 3) & 7
+    let split = if log2 <= k.log2_min_cb { false }
+        else if x + size <= k.width && y + size <= k.height {
+            let row = ((y & ((1 << k.log2_ctb.to_u64()) - 1)) >> 3) & 7
             let inc = bit(st.left_depth[row].to_u32() > depth) + bit(st.top_depth[x >> 3].to_u32() > depth)
             w.e.bin(CTX_SPLIT_CU + inc)
         } else { true }
-    if w.k.qp_delta && log2 >= w.k.log2_qp_group { start_qp_group(mut w, p, x, y) }
-    if w.k.qp_offsets && log2 >= w.k.log2_offset_group { w.offset_coded = false }
-    if !split { return parse_coding_unit(mut w, mut p, mut st, pps, x, y, log2, depth)? }
+    if k.qp_delta && log2 >= k.log2_qp_group { start_qp_group(mut w, k, p, x, y) }
+    if k.qp_offsets && log2 >= k.log2_offset_group { w.offset_coded = false }
+    if !split { return parse_coding_unit(mut w, k, mut p, mut st, pps, x, y, log2, depth)? }
     let half = size >> 1
-    let right = x + half < w.k.width
-    let below = y + half < w.k.height
-    parse_coding_quadtree(mut w, mut p, mut st, pps, x, y, log2 - 1, depth + 1)?
-    if right { parse_coding_quadtree(mut w, mut p, mut st, pps, x + half, y, log2 - 1, depth + 1)? }
-    if below { parse_coding_quadtree(mut w, mut p, mut st, pps, x, y + half, log2 - 1, depth + 1)? }
-    if right && below { parse_coding_quadtree(mut w, mut p, mut st, pps, x + half, y + half, log2 - 1, depth + 1)? }
+    let right = x + half < k.width
+    let below = y + half < k.height
+    parse_coding_quadtree(mut w, k, mut p, mut st, pps, x, y, log2 - 1, depth + 1)?
+    if right { parse_coding_quadtree(mut w, k, mut p, mut st, pps, x + half, y, log2 - 1, depth + 1)? }
+    if below { parse_coding_quadtree(mut w, k, mut p, mut st, pps, x, y + half, log2 - 1, depth + 1)? }
+    if right && below { parse_coding_quadtree(mut w, k, mut p, mut st, pps, x + half, y + half, log2 - 1, depth + 1)? }
 }
 
 /// Predicts the luma QP of the quantization group at `(x, y)` (8.6.1). Neighbours count only inside
 /// the same coding tree block, where they are always available.
 @overflow(wrap)
-priv fn start_qp_group(mut w: Walk, p: PictureSyntax, x: u64, y: u64) {
-    let mask = (1u64 << w.k.log2_ctb.to_u64()) - 1
-    let at = (y >> 2) * w.k.units_wide + (x >> 2)
+priv fn start_qp_group(mut w: Walk, k: SliceConfig, p: PictureSyntax, x: u64, y: u64) {
+    let mask = (1u64 << k.log2_ctb.to_u64()) - 1
+    let at = (y >> 2) * k.units_wide + (x >> 2)
     let a = if (x & mask) != 0 { p.qps[at - 1].to_i32() } else { w.qp_last }
-    let b = if (y & mask) != 0 { p.qps[at - w.k.units_wide].to_i32() } else { w.qp_last }
+    let b = if (y & mask) != 0 { p.qps[at - k.units_wide].to_i32() } else { w.qp_last }
     w.qp_pred = (a + b + 1) >> 1
     w.delta_coded = false
-    w.set_qp(w.qp_pred)
+    w.set_qp(k, w.qp_pred)
 }
 
 /// Sets the luma QP and the scaling QPs that follow from it (8-283 to 8-290).
 @overflow(wrap)
-priv fn Walk.set_qp(mut w: Walk, qp: i32) {
+priv fn Walk.set_qp(mut w: Walk, k: SliceConfig, qp: i32) {
     w.qp = qp
     w.tb_qps = [
-        (qp + w.k.qp_bd[0]).to_i8(), w.k.chroma_qp(qp + w.k.cb_offset + w.cu_offsets[0]), w.k.chroma_qp(qp + w.k.cr_offset + w.cu_offsets[1]),
+        (qp + k.qp_bd[0]).to_i8(), k.chroma_qp(qp + k.cb_offset + w.cu_offsets[0]), k.chroma_qp(qp + k.cr_offset + w.cu_offsets[1]),
     ]
 }
 
@@ -392,9 +385,8 @@ priv fn mark(mut p: PictureSyntax, wide: u64, x: u64, y: u64, w: u64, h: u64, fl
 /// `coding_unit()` (7.3.8.5).
 @overflow(wrap)
 priv fn parse_coding_unit(
-    mut w: Walk, mut p: PictureSyntax, mut st: ParseState, pps: Pps, x: u64, y: u64, log2: u32, depth: u32,
+    mut w: Walk, k: SliceConfig, mut p: PictureSyntax, mut st: ParseState, pps: Pps, x: u64, y: u64, log2: u32, depth: u32,
 ) fails { transfuse.media.Error } {
-    let k = w.k
     let size = 1u64 << log2.to_u64()
     let mask = (1u64 << k.log2_ctb.to_u64()) - 1
     let x8 = x >> 3
@@ -406,7 +398,7 @@ priv fn parse_coding_unit(
     let intra = !skip && (k.intra_only || w.e.bin(CTX_PRED_MODE))
     let part: PartMode = if skip || (intra && log2 != k.log2_min_cb) { .P2Nx2N }
         else { w.e.part_mode(intra, log2, log2 == k.log2_min_cb, k.amp) }
-    w.cu = CodingUnit {
+    let cu = CodingUnit {
         x, y, log2, intra, bypass, part, luma_modes: [1; 4], chroma_modes: [1; 4], derived: [false; 4],
         max_depth: if intra { k.depth_intra + (if part is .PNxN { 1 } else { 0 }) } else { k.depth_inter },
     }
@@ -434,14 +426,14 @@ priv fn parse_coding_unit(
         }
     }
     if is_pcm {
-        pcm_samples(mut w, mut p, mut st)?
+        pcm_samples(mut w, k, cu, mut p, mut st)?
     } else if intra {
-        intra_modes(mut w, mut st)
-        parse_transform_tree(mut w, mut p, mut st, pps, x, y, x, y, log2, 0, 0, 15)?
+        intra_modes(mut w, k, mut cu, mut st)
+        parse_transform_tree(mut w, k, cu, mut p, mut st, pps, x, y, x, y, log2, 0, 0, 15)?
     } else {
-        parse_prediction_units(mut w, mut p, skip, depth)
+        parse_prediction_units(mut w, k, cu, mut p, skip, depth)
         let merged = part is .P2Nx2N && p.pus[p.pus.len() - 1].merge
-        if !skip && (merged || w.e.bin(CTX_ROOT_CBF)) { parse_transform_tree(mut w, mut p, mut st, pps, x, y, x, y, log2, 0, 0, 15)? }
+        if !skip && (merged || w.e.bin(CTX_ROOT_CBF)) { parse_transform_tree(mut w, k, cu, mut p, mut st, pps, x, y, x, y, log2, 0, 0, 15)? }
     }
     if w.e.bad { fail .Malformed { what: "motion vector difference, coefficient or QP delta out of range" } }
 
@@ -456,9 +448,7 @@ priv fn parse_coding_unit(
 
 /// `pcm_sample()` (7.3.8.7).
 @overflow(wrap)
-priv fn pcm_samples(mut w: Walk, mut p: PictureSyntax, mut st: ParseState) fails { transfuse.media.Error } {
-    let k = w.k
-    let cu = w.cu
+priv fn pcm_samples(mut w: Walk, k: SliceConfig, cu: CodingUnit, mut p: PictureSyntax, mut st: ParseState) fails { transfuse.media.Error } {
     let .Some(pcm) = k.pcm else { return }
     let r = transfuse.bits.Reader.new(w.e.c.data)
     r.pos = (w.e.c.bit_pos() + 7) / 8 * 8
@@ -500,9 +490,7 @@ priv const MODE_422: [u8; 35] = [
 
 /// Parses and derives a coding unit's intra prediction modes (8.4.2, 8.4.3).
 @overflow(wrap)
-priv fn intra_modes(mut w: Walk, mut st: ParseState) {
-    let k = w.k
-    let cu = w.cu
+priv fn intra_modes(mut w: Walk, k: SliceConfig, mut cu: CodingUnit, mut st: ParseState) {
     let split = cu.part is .PNxN
     let blocks = if split { 4u64 } else { 1 }
     let mask = (1u64 << k.log2_ctb.to_u64()) - 1
@@ -542,69 +530,67 @@ priv fn intra_modes(mut w: Walk, mut st: ParseState) {
             st.top_mode[(x + j) & 15] = mode.to_u8()
             st.left_mode[(y + j) & 15] = mode.to_u8()
         }
-        w.cu.luma_modes[i] = mode.to_u8()
-        if !split { w.cu.luma_modes = [mode.to_u8(); 4] }
+        cu.luma_modes[i] = mode.to_u8()
+        if !split { cu.luma_modes = [mode.to_u8(); 4] }
     }
     if !k.has_chroma { return }
     let coded = if k.chroma is .C444 { blocks } else { 1 }
     for i in 0..coded {
-        let luma = w.cu.luma_modes[i]
+        let luma = cu.luma_modes[i]
         let c = w.e.chroma_mode()
         let mode = if c == 4 { luma } else {
             let m: u8 = if c == 0 { 0 } else if c == 1 { 26 } else if c == 2 { 10 } else { 1 }
             if m == luma { 34 } else { m }
         }
         if k.chroma is .C422 { mode = MODE_422[mode.to_u64()] }
-        if coded == 1 { w.cu.chroma_modes = [mode; 4]; w.cu.derived = [c == 4; 4] }
-        else { w.cu.chroma_modes[i] = mode; w.cu.derived[i] = c == 4 }
+        if coded == 1 { cu.chroma_modes = [mode; 4]; cu.derived = [c == 4; 4] }
+        else { cu.chroma_modes[i] = mode; cu.derived[i] = c == 4 }
     }
 }
 
 /// Every `prediction_unit()` of an inter coding unit, and the edges between them.
 @overflow(wrap)
-priv fn parse_prediction_units(mut w: Walk, mut p: PictureSyntax, skip: bool, depth: u32) {
-    let cu = w.cu
+priv fn parse_prediction_units(mut w: Walk, k: SliceConfig, cu: CodingUnit, mut p: PictureSyntax, skip: bool, depth: u32) {
     let n = 1u64 << cu.log2.to_u64()
     let half = n / 2
     let quarter = n / 4
     match cu.part {
-        .P2Nx2N => parse_prediction_unit(mut w, mut p, 0, 0, n, n, 0, skip, depth),
-        .P2NxN => stacked(mut w, mut p, n, half, depth),
-        .P2NxnU => stacked(mut w, mut p, n, quarter, depth),
-        .P2NxnD => stacked(mut w, mut p, n, n - quarter, depth),
-        .PNx2N => side_by_side(mut w, mut p, n, half, depth),
-        .PnLx2N => side_by_side(mut w, mut p, n, quarter, depth),
-        .PnRx2N => side_by_side(mut w, mut p, n, n - quarter, depth),
+        .P2Nx2N => parse_prediction_unit(mut w, k, cu, mut p, 0, 0, n, n, 0, skip, depth),
+        .P2NxN => stacked(mut w, k, cu, mut p, n, half, depth),
+        .P2NxnU => stacked(mut w, k, cu, mut p, n, quarter, depth),
+        .P2NxnD => stacked(mut w, k, cu, mut p, n, n - quarter, depth),
+        .PNx2N => side_by_side(mut w, k, cu, mut p, n, half, depth),
+        .PnLx2N => side_by_side(mut w, k, cu, mut p, n, quarter, depth),
+        .PnRx2N => side_by_side(mut w, k, cu, mut p, n, n - quarter, depth),
         .PNxN => {
-            for i in 0..4u64 { parse_prediction_unit(mut w, mut p, (i & 1) * half, (i >> 1) * half, half, half, i.to_u8(), false, depth) }
-            if w.k.deblock && (half & 7) == 0 {
-                mark(mut p, w.k.units_wide, cu.x + half, cu.y, 4, n, UNIT_PB_LEFT)
-                mark(mut p, w.k.units_wide, cu.x, cu.y + half, n, 4, UNIT_PB_TOP)
+            for i in 0..4u64 { parse_prediction_unit(mut w, k, cu, mut p, (i & 1) * half, (i >> 1) * half, half, half, i.to_u8(), false, depth) }
+            if k.deblock && (half & 7) == 0 {
+                mark(mut p, k.units_wide, cu.x + half, cu.y, 4, n, UNIT_PB_LEFT)
+                mark(mut p, k.units_wide, cu.x, cu.y + half, n, 4, UNIT_PB_TOP)
             }
         },
     }
 }
 
 @overflow(wrap)
-priv fn stacked(mut w: Walk, mut p: PictureSyntax, n: u64, first: u64, depth: u32) {
-    parse_prediction_unit(mut w, mut p, 0, 0, n, first, 0, false, depth)
-    parse_prediction_unit(mut w, mut p, 0, first, n, n - first, 1, false, depth)
-    if w.k.deblock && (first & 7) == 0 { mark(mut p, w.k.units_wide, w.cu.x, w.cu.y + first, n, 4, UNIT_PB_TOP) }
+priv fn stacked(mut w: Walk, k: SliceConfig, cu: CodingUnit, mut p: PictureSyntax, n: u64, first: u64, depth: u32) {
+    parse_prediction_unit(mut w, k, cu, mut p, 0, 0, n, first, 0, false, depth)
+    parse_prediction_unit(mut w, k, cu, mut p, 0, first, n, n - first, 1, false, depth)
+    if k.deblock && (first & 7) == 0 { mark(mut p, k.units_wide, cu.x, cu.y + first, n, 4, UNIT_PB_TOP) }
 }
 
 @overflow(wrap)
-priv fn side_by_side(mut w: Walk, mut p: PictureSyntax, n: u64, first: u64, depth: u32) {
-    parse_prediction_unit(mut w, mut p, 0, 0, first, n, 0, false, depth)
-    parse_prediction_unit(mut w, mut p, first, 0, n - first, n, 1, false, depth)
-    if w.k.deblock && (first & 7) == 0 { mark(mut p, w.k.units_wide, w.cu.x + first, w.cu.y, 4, n, UNIT_PB_LEFT) }
+priv fn side_by_side(mut w: Walk, k: SliceConfig, cu: CodingUnit, mut p: PictureSyntax, n: u64, first: u64, depth: u32) {
+    parse_prediction_unit(mut w, k, cu, mut p, 0, 0, first, n, 0, false, depth)
+    parse_prediction_unit(mut w, k, cu, mut p, first, 0, n - first, n, 1, false, depth)
+    if k.deblock && (first & 7) == 0 { mark(mut p, k.units_wide, cu.x + first, cu.y, 4, n, UNIT_PB_LEFT) }
 }
 
 /// `prediction_unit()` (7.3.8.6), at `(dx, dy)` in the coding unit.
 @overflow(wrap)
 priv fn parse_prediction_unit(
-    mut w: Walk, mut p: PictureSyntax, dx: u64, dy: u64, width: u64, height: u64, part: u8, skip: bool, depth: u32,
+    mut w: Walk, k: SliceConfig, cu: CodingUnit, mut p: PictureSyntax, dx: u64, dy: u64, width: u64, height: u64, part: u8, skip: bool, depth: u32,
 ) {
-    let cu = w.cu
     let zero = Mv { x: 0, y: 0 }
     let pu = Pu {
         x: (cu.x + dx).to_u16(), y: (cu.y + dy).to_u16(), w: width.to_u8(), h: height.to_u8(),
@@ -612,14 +598,14 @@ priv fn parse_prediction_unit(
         merge: true, merge_idx: 0, refs: [-1, -1], mvds: [zero, zero], mvp: [0, 0],
     }
     if skip || w.e.bin(CTX_MERGE_FLAG) {
-        pu.merge_idx = w.e.merge_idx(w.k.max_merge).to_u8()
+        pu.merge_idx = w.e.merge_idx(k.max_merge).to_u8()
     } else {
         pu.merge = false
-        let lists = if w.k.bidirectional { w.e.inter_pred(width + height == 12, depth.to_u64()) } else { 1 }
+        let lists = if k.bidirectional { w.e.inter_pred(width + height == 12, depth.to_u64()) } else { 1 }
         for l in 0..2u64 {
             if ((lists >> l.to_u32()) & 1) == 0 { continue }
-            pu.refs[l] = w.e.ref_idx(w.k.num_ref[l]).to_i8()
-            if !(l == 1 && w.k.mvd_l1_zero && lists == 3) { pu.mvds[l] = w.e.mvd() }
+            pu.refs[l] = w.e.ref_idx(k.num_ref[l]).to_i8()
+            if !(l == 1 && k.mvd_l1_zero && lists == 3) { pu.mvds[l] = w.e.mvd() }
             pu.mvp[l] = bit(w.e.bin(CTX_MVP)).to_u8()
         }
     }
@@ -630,11 +616,9 @@ priv fn parse_prediction_unit(
 /// bits 0 and 1 for the upper and lower Cb block, 2 and 3 for Cr.
 @overflow(wrap)
 priv fn parse_transform_tree(
-    mut w: Walk, mut p: PictureSyntax, mut st: ParseState, pps: Pps,
+    mut w: Walk, k: SliceConfig, cu: CodingUnit, mut p: PictureSyntax, mut st: ParseState, pps: Pps,
     x: u64, y: u64, xb: u64, yb: u64, log2: u32, depth: u32, index: u32, parent: u32,
 ) fails { transfuse.media.Error } {
-    let k = w.k
-    let cu = w.cu
     let intra_split = cu.intra && cu.part is .PNxN && depth == 0
     let split = if log2 <= k.log2_max_tb && log2 > k.log2_min_tb && depth < cu.max_depth && !intra_split {
         w.e.bin(CTX_SPLIT_TU + (5 - log2).to_u64())
@@ -655,36 +639,34 @@ priv fn parse_transform_tree(
         let half = (1u64 << log2.to_u64()) >> 1
         for i in 0..4u32 {
             parse_transform_tree(
-                mut w, mut p, mut st, pps, x + (if (i & 1) != 0 { half } else { 0 }), y + (if i >= 2 { half } else { 0 }), x, y,
+                mut w, k, cu, mut p, mut st, pps, x + (if (i & 1) != 0 { half } else { 0 }), y + (if i >= 2 { half } else { 0 }), x, y,
                 log2 - 1, depth + 1, i, coded,
             )?
         }
         return
     }
     let luma = if cu.intra || depth != 0 || coded != 0 { w.e.bin(CTX_CBF_LUMA + bit(depth == 0)) } else { true }
-    parse_transform_unit(mut w, mut p, mut st, pps, x, y, xb, yb, log2, index, luma, coded)?
+    parse_transform_unit(mut w, k, cu, mut p, mut st, pps, x, y, xb, yb, log2, index, luma, coded)?
 }
 
 /// `transform_unit()` (7.3.8.10).
 @overflow(wrap)
 priv fn parse_transform_unit(
-    mut w: Walk, mut p: PictureSyntax, mut st: ParseState, pps: Pps,
+    mut w: Walk, k: SliceConfig, cu: CodingUnit, mut p: PictureSyntax, mut st: ParseState, pps: Pps,
     x: u64, y: u64, xb: u64, yb: u64, log2: u32, index: u32, luma: bool, chroma: u32,
 ) fails { transfuse.media.Error } {
-    let k = w.k
-    let cu = w.cu
     if luma || chroma != 0 {
         if k.qp_delta && !w.delta_coded {
             w.delta_coded = true
             let delta = w.e.qp_delta()
             let half = k.qp_bd[0] / 2
             if delta < -(26 + half) || delta > 25 + half { fail .Malformed { what: "cu_qp_delta_abs" } }
-            w.set_qp((w.qp_pred + delta + 52 + 2 * k.qp_bd[0]) % (52 + k.qp_bd[0]) - k.qp_bd[0])
+            w.set_qp(k, (w.qp_pred + delta + 52 + 2 * k.qp_bd[0]) % (52 + k.qp_bd[0]) - k.qp_bd[0])
         }
         if k.qp_offsets && chroma != 0 && !cu.bypass && !w.offset_coded {
             w.offset_coded = true
             w.cu_offsets = if w.e.bin(CTX_QP_OFFSET) { pps.chroma_qp_offsets[w.e.qp_offset_idx(pps.chroma_qp_offsets.len())] } else { [0, 0] }
-            w.set_qp(w.qp)
+            w.set_qp(k, w.qp)
         }
     }
     let size = 1u64 << log2.to_u64()
@@ -696,7 +678,7 @@ priv fn parse_transform_unit(
 
     let half = 1u64 << (cu.log2 - 1).to_u64()
     let quadrant = (bit(x - cu.x >= half) + 2 * bit(y - cu.y >= half)) & 3
-    if luma || cu.intra { parse_transform_block(mut w, mut p, mut st, x, y, 0, log2, luma, cu.luma_modes[quadrant], 0) }
+    if luma || cu.intra { parse_transform_block(mut w, k, cu, mut p, mut st, x, y, 0, log2, luma, cu.luma_modes[quadrant], 0) }
     if !k.has_chroma { return }
     let cx = x
     let cy = y
@@ -718,7 +700,7 @@ priv fn parse_transform_unit(
         for i in 0..blocks {
             let coded = ((chroma >> (2 * plane + i).to_u32()) & 1) != 0
             if coded || cu.intra || cross != 0 {
-                parse_transform_block(mut w, mut p, mut st, cx, cy + (i << clog2.to_u64()), plane + 1, clog2, coded, mode, cross)
+                parse_transform_block(mut w, k, cu, mut p, mut st, cx, cy + (i << clog2.to_u64()), plane + 1, clog2, coded, mode, cross)
             }
         }
     }
@@ -727,10 +709,8 @@ priv fn parse_transform_unit(
 /// `residual_coding()` when `coded`, and the block's `Tb` record. Position in the plane's samples.
 @overflow(wrap)
 priv fn parse_transform_block(
-    mut w: Walk, mut p: PictureSyntax, mut st: ParseState, x: u64, y: u64, plane: u64, log2: u32, coded: bool, mode: u8, cross: i8,
+    mut w: Walk, k: SliceConfig, cu: CodingUnit, mut p: PictureSyntax, mut st: ParseState, x: u64, y: u64, plane: u64, log2: u32, coded: bool, mode: u8, cross: i8,
 ) {
-    let k = w.k
-    let cu = w.cu
     let tb = Tb {
         x: x.to_u16(), y: y.to_u16(), plane: plane.to_u8(), log2: log2.to_u8(), intra: if cu.intra { mode } else { INTER },
         residual: .None, qp: w.tb_qps[plane], cross,

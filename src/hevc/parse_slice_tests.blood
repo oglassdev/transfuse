@@ -1,0 +1,158 @@
+namespace transfuse.hevc
+
+/// Writes slice data one syntax element at a time, for pictures of 16x16 coding tree blocks.
+priv struct SliceWriter {
+    e: transfuse.bits.CabacEncoder
+    ctx: Contexts
+}
+
+priv fn SliceWriter.start() -> SliceWriter {
+    SliceWriter { e: transfuse.bits.CabacEncoder.start([]), ctx: Contexts.new(0, 26) }
+}
+
+priv fn SliceWriter.bin(mut s: SliceWriter, at: u64, bin: u32) { s.e.bin(mut s.ctx.states[at], bin) }
+
+/// One intra coding unit with luma mode `mode`, coded as if the candidates were planar, DC and
+/// vertical. A `delta` adds a luma block with one level of 5 and `cu_qp_delta_abs`.
+priv fn SliceWriter.intra(mut s: SliceWriter, mode: u32, delta: Option<i32>) {
+    s.bin(CTX_SPLIT_CU, 0)
+    s.bin(CTX_PREV_INTRA, 0)
+    let rem = mode
+    if mode > 26 { rem -= 1 }
+    if mode > 1 { rem -= 1 }
+    if mode > 0 { rem -= 1 }
+    s.e.bypass(rem, 5)
+    s.bin(CTX_CHROMA_MODE, 0)
+    s.bin(CTX_CBF_CHROMA, 0)
+    s.bin(CTX_CBF_CHROMA, 0)
+    let .Some(d) = delta else { s.bin(CTX_CBF_LUMA + 1, 0); return }
+    s.bin(CTX_CBF_LUMA + 1, 1)
+    let abs = d.abs().to_u32()
+    for i in 0..std.num.min(abs, 5) { s.bin(CTX_QP_DELTA + (if i == 0 { 0 } else { 1 }), 1) }
+    if abs < 5 { s.bin(CTX_QP_DELTA + (if abs == 0 { 0 } else { 1 }), 0) }
+    else {
+        let rest = abs - 5
+        let k = 0u32
+        while rest >= 1 << k { s.e.bypass(1, 1); rest -= 1 << k; k += 1 }
+        s.e.bypass(0, 1)
+        s.e.bypass(rest, k)
+    }
+    if abs > 0 { s.e.bypass(if d < 0 { 1 } else { 0 }, 1) }
+    let levels = [0i32; 256]
+    levels[17] = 5
+    let block = Block { log2: 4, chroma: false, scan: 0, sign_hiding: false, flat_context: false, rice_stat: .None, align: false }
+    encode_residual(mut s.e, mut s.ctx, mut levels, block)
+}
+
+/// A 32x32 picture of four coding tree blocks with wavefronts, being parsed.
+priv struct Parse { sps: Sps, pps: Pps, g: Geometry, p: PictureSyntax, st: ParseState }
+
+priv fn Parse.start(pcm: Option<Pcm>, wavefront: bool) -> Parse {
+    let sps = Sps { width: 32, height: 32, log2_ctb: 4, log2_max_tb: 4, pcm, ..scene_sps() }
+    let pps = Pps { wavefront, cu_qp_delta: true, dependent_slices: true, ..scene_pps() }
+    let g = Geometry.of(sps, pps)
+    let p = PictureSyntax.new()
+    let st = ParseState.new()
+    p.reset(sps, g)
+    st.reset(sps)
+    Parse { sps: move sps, pps: move pps, g: move g, p: move p, st: move st }
+}
+
+/// `"none"` or what was wrong with the segment.
+priv fn Parse.segment(mut t: Parse, payload: [u8], at: u32, dependent: bool) -> str {
+    let h = SliceHeader { segment_addr: at, dependent, qp: 26, ..scene_header(.I, [0, 0]) }
+    try { parse_slice(mut t.p, mut t.st, payload, t.sps, t.pps, t.g, h, 0)?; "none" } catch {
+        transfuse.media.Error.Malformed { what } => what.clone(),
+        transfuse.media.Error.Truncated { .. } => "truncated",
+        transfuse.media.Error.Unsupported { .. } => "unsupported",
+    }
+}
+
+/// Three coding tree blocks in two substreams, then the last one in a dependent segment.
+priv fn wavefront_segments() -> [Vec<u8>; 2] {
+    let s = SliceWriter.start()
+    s.intra(10, .Some(2))
+    s.e.terminate(false)
+    s.intra(34, .Some(-7))
+    let above = s.ctx
+    s.e.terminate(false)
+    s.e.terminate(true)
+    s.ctx = above
+    s.intra(2, .None)
+    s.e.terminate(true)
+    let rest = SliceWriter { e: transfuse.bits.CabacEncoder.start([]), ctx: s.ctx }
+    rest.intra(30, .Some(0))
+    rest.e.terminate(true)
+    [move s.e.bytes, move rest.e.bytes]
+}
+
+test "wavefronts and dependent segments carry contexts and QPs on" {
+    let data = wavefront_segments()
+    let t = Parse.start(.None, true)
+    assert t.segment(data[0], 0, false) == "none"
+    assert t.st.substreams.len() == 1
+    assert (t.st.end + 7) / 8 == data[0].len()
+    assert t.p.ctbs[3].slice == NO_SLICE
+    assert t.segment(data[1], 3, true) == "none"
+    assert (t.st.end + 7) / 8 == data[1].len()
+
+    // Each row starts from the slice's QP of 26.
+    let modes: [u8; 4] = [10, 34, 2, 30]
+    let qps: [i8; 4] = [28, 21, 26, 26]
+    let lens: [u32; 4] = [1, 1, 0, 1]
+    for i in 0..4u64 {
+        let tb = t.p.tbs[t.p.ctbs[i].tbs_at.to_u64()]
+        assert tb.intra == modes[i] && tb.qp == qps[i] && tb.levels_len == lens[i]
+        if lens[i] > 0 { assert t.p.levels[tb.levels_at.to_u64()] == pack_level(5, 17) }
+        assert t.p.qps[(i / 2) * 32 + (i % 2) * 4] == qps[i]
+    }
+    // The picture's border isn't a deblocking edge, the block borders inside are.
+    let edges = UNIT_TB_LEFT | UNIT_TB_TOP
+    assert t.p.units[0] & edges == 0
+    assert t.p.units[4] & edges == UNIT_TB_LEFT
+    assert t.p.units[32] & edges == UNIT_TB_TOP
+    assert t.p.units[33 + 4] & edges == UNIT_TB_TOP
+}
+
+test "PCM samples stay raw and arithmetic coding goes on after them" {
+    let t = Parse.start(.Some(Pcm { luma_bits: 8, chroma_bits: 8, log2_min: 4, log2_max: 4, loop_filter_disabled: true }), false)
+    let s = SliceWriter.start()
+    s.bin(CTX_SPLIT_CU, 0)
+    s.e.terminate(true)
+    for i in 0..384u64 { s.e.bytes.push((i * 7 % 256).to_u8()) }
+    s.e.terminate(false)
+    for i in 1..4u64 {
+        s.bin(CTX_SPLIT_CU, 0)
+        s.e.terminate(true)
+        for _ in 0..384u64 { s.e.bytes.push(i.to_u8()) }
+        s.e.terminate(i == 3)
+    }
+    assert t.segment(s.e.bytes, 0, false) == "none"
+    assert t.p.tbs.len() == 12
+    for i in 0..384u64 { assert t.p.levels[i] == (i * 7 % 256).to_i32() }
+    assert t.p.levels[384 * 4 - 1] == 3
+    assert t.p.units[0] & UNIT_NO_FILTER != 0
+    // Samples that the data doesn't have are an error.
+    let short = Parse.start(t.sps.pcm, false)
+    assert short.segment(s.e.bytes[0..300], 0, false) == "truncated"
+}
+
+test "damaged slices fail with an error" {
+    let data = wavefront_segments()
+    let t = Parse.start(.None, true)
+    assert t.segment(data[1], 3, true) == "dependent slice segment doesn't continue its slice"
+    assert t.segment(data[0], 4, false) == "slice_segment_address"
+    assert t.segment(data[0], 0, false) == "none"
+    assert t.segment(data[0], 0, false) == "coding tree block coded twice"
+    // Zeros follow the end of the data.
+    for len in 0..data[0].len() - 2 {
+        let cut = Parse.start(.None, true)
+        assert cut.segment(data[0][0..len], 0, false) != "none"
+    }
+
+    let far = SliceWriter.start()
+    far.intra(10, .Some(27))
+    far.e.terminate(true)
+    let fresh = Parse.start(.None, true)
+    assert fresh.segment(far.e.bytes, 0, false) == "cu_qp_delta_abs"
+}
