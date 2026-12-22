@@ -203,7 +203,7 @@ pub fn parse_pps(payload: [u8], sps: [Option<Sps>]) -> Pps fails { transfuse.med
     let cabac = r.flag()?
     let bottom_poc = r.flag()?
     let slice_groups = 1 + r.ue_max(7, "num_slice_groups_minus1")?
-    if slice_groups > 1 { skip_slice_groups(mut r, slice_groups)? }
+    let group_map = if slice_groups > 1 { parse_group_map(mut r, slice_groups)? } else { SliceGroupMap.Single }
     let l0 = 1 + r.ue_max(31, "num_ref_idx_l0_default_active_minus1")?
     let l1 = 1 + r.ue_max(31, "num_ref_idx_l1_default_active_minus1")?
     let weighted_pred = r.flag()?
@@ -211,7 +211,7 @@ pub fn parse_pps(payload: [u8], sps: [Option<Sps>]) -> Pps fails { transfuse.med
     if weighted_bipred > 2 { fail .Malformed { what: "weighted_bipred_idc" } }
     // Down to -(26 + QpBdOffsetY); the slice header checks the sum against the real bit depth.
     let qp = 26 + se_range(mut r, -62, 25, "pic_init_qp_minus26")?
-    se_range(mut r, -26, 25, "pic_init_qs_minus26")?
+    let qs = 26 + se_range(mut r, -26, 25, "pic_init_qs_minus26")?
     let cb = se_range(mut r, -12, 12, "chroma_qp_index_offset")?
     let deblocking_control = r.flag()?
     let constrained_intra = r.flag()?
@@ -228,24 +228,8 @@ pub fn parse_pps(payload: [u8], sps: [Option<Sps>]) -> Pps fails { transfuse.med
         cr = se_range(mut r, -12, 12, "second_chroma_qp_index_offset")?
     }
     Pps {
-        id, sps_id, cabac, bottom_poc, slice_groups, num_ref: [l0, l1], weighted_pred, weighted_bipred, qp,
+        id, sps_id, cabac, bottom_poc, slice_groups, group_map, num_ref: [l0, l1], weighted_pred, weighted_bipred, qp, qs,
         chroma_qp_offset: [cb, cr], deblocking_control, constrained_intra, redundant_pic_cnt, transform_8x8, scaling,
-    }
-}
-
-priv fn skip_slice_groups(mut r: transfuse.bits.Reader, groups: u32) fails { transfuse.media.Error } {
-    let kind = r.ue_max(6, "slice_group_map_type")?
-    if kind == 0 {
-        for _ in 0..groups { r.ue()? }
-    } else if kind == 2 {
-        for _ in 1..groups { r.ue()?; r.ue()? }
-    } else if kind >= 3 && kind <= 5 {
-        r.flag()?
-        let _ = r.ue()?
-    } else if kind == 6 {
-        let units = r.ue_max(MAX_FRAME_MBS - 1, "pic_size_in_map_units_minus1")? + 1
-        let bits = 32 - (groups - 1).leading_zeros()
-        for _ in 0..units { let _ = r.u(bits)? }
     }
 }
 
@@ -298,17 +282,20 @@ pub fn parse_slice_header(payload: [u8], nal_type: u32, nal_ref_idc: u32, sps: [
     let first = r.ue()?
     let slice_type = r.ue_max(9, "slice_type")? % 5
     let kind: SliceKind = match slice_type {
-        0 => .P,
+        0 | 3 => .P,
         1 => .B,
-        2 => .I,
-        _ => { fail .Unsupported { what: "SP and SI slices" } },
+        _ => .I,
     }
     let pps_id = r.ue_max(255, "pic_parameter_set_id")?
     if pps_id.to_u64() >= pps.len() { fail .Malformed { what: "missing picture parameter set" } }
     let .Some(p) = pps[pps_id.to_u64()] else { fail .Malformed { what: "missing picture parameter set" } }
     let .Some(s) = find_sps(sps, p.sps_id) else { fail .Malformed { what: "missing sequence parameter set" } }
     if s.separate_planes { fail .Unsupported { what: "separate colour planes" } }
-    if p.slice_groups > 1 { fail .Unsupported { what: "slice groups" } }
+    let is_switching = slice_type > 2
+    // SP and SI slices only exist in the Extended profile, which has none of these.
+    if is_switching && (p.cabac || p.transform_8x8 || s.lossless || !(s.chroma is .C420) || s.luma_bits != 8 || s.chroma_bits != 8) {
+        fail .Unsupported { what: "SP and SI slices outside the Extended profile" }
+    }
 
     let frame_num = r.u(s.frame_num_bits)?
     let structure: Structure = .Frame
@@ -369,6 +356,13 @@ pub fn parse_slice_header(payload: [u8], nal_type: u32, nal_ref_idc: u32, sps: [
     let cabac_init_idc = if p.cabac && !(kind is .I) { r.ue_max(2, "cabac_init_idc")? } else { 0 }
     let qp = p.qp + se_range(mut r, -200, 200, "slice_qp_delta")?
     if qp < -6 * (s.luma_bits.to_i32() - 8) || qp > 51 { fail .Malformed { what: "slice_qp_delta" } }
+    let switching: Option<Switching> = .None
+    if is_switching {
+        let quantized = slice_type == 4 || r.flag()?
+        let qs = p.qs + se_range(mut r, -51, 51, "slice_qs_delta")?
+        if qs < 0 || qs > 51 { fail .Malformed { what: "slice_qs_delta" } }
+        switching = .Some(Switching { qs, quantized })
+    }
     let deblock_mode = 0u32
     let alpha_offset = 0i32
     let beta_offset = 0i32
@@ -379,10 +373,11 @@ pub fn parse_slice_header(payload: [u8], nal_type: u32, nal_ref_idc: u32, sps: [
             beta_offset = 2 * se_range(mut r, -6, 6, "slice_beta_offset_div2")?
         }
     }
+    let group_change_cycle = parse_change_cycle(mut r, s, p)?
     SliceHeader {
-        nal_ref_idc, idr, first_mb: first_mb.to_u32(), kind, pps_id, frame_num, structure, mbaff, idr_pic_id, poc_lsb,
+        nal_ref_idc, idr, first_mb: first_mb.to_u32(), kind, switching, pps_id, frame_num, structure, mbaff, idr_pic_id, poc_lsb,
         delta_poc_bottom, delta_poc, redundant_pic_cnt, direct_spatial, num_ref, ref_changes, weights, no_output_of_prior_pics,
-        long_term_idr, adaptive_marking, mmco, cabac_init_idc, qp, deblock_mode, alpha_offset, beta_offset, data_pos: r.pos,
+        long_term_idr, adaptive_marking, mmco, cabac_init_idc, qp, deblock_mode, alpha_offset, beta_offset, group_change_cycle, data_pos: r.pos,
     }
 }
 

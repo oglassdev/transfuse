@@ -253,11 +253,11 @@ test "constrained intra prediction looks at each row's macroblock in a mixed pai
         for _ in 0..2u64 { p.mbs.push(Mb { kind: .I4x4, field }) }
         let n = PairNeighbours.of(p.mbs, 2, 2, field, .Some(0))
         p.mbs[1].kind = .Inter
-        let sides = pair_sides(p.mbs, n, true)
+        let sides = pair_sides(p.mbs, n, Mb { kind: .I4x4 }, true)
         // A field macroblock's upper half lies beside the upper frame macroblock; a frame macroblock's
         // rows alternate between both fields.
         assert sides.left == (if field { 3u32 } else { 0 })
-        assert pair_sides(p.mbs, n, false).left == 15
+        assert pair_sides(p.mbs, n, Mb { kind: .I4x4 }, false).left == 15
         p.mbs[1].kind = .Missing
         provide { std.tasks.PoolTasks } {
             let s = reconstruct(p, f, .Frame, slices, 0, false, true)

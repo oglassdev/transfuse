@@ -40,14 +40,17 @@ pub struct ParseState {
     /// Right borders of the pair to the left and of the current one.
     priv left_pair: [BorderSyntax; 2]
     priv pair: [BorderSyntax; 2]
+    /// `next_in_group` of the picture, or empty with a single slice group.
+    priv next: Vec<u32>
 }
 
 pub fn ParseState.new() -> ParseState {
     let none = BorderSyntax {}
-    ParseState { top: [], left: none, above_pairs: [], left_pair: [none; 2], pair: [none; 2] }
+    ParseState { top: [], left: none, above_pairs: [], left_pair: [none; 2], pair: [none; 2], next: [] }
 }
 
 pub fn ParseState.reset(mut st: ParseState, sps: Sps) {
+    st.next = []
     st.top = [BorderSyntax {} for _ in 0..sps.mbs_wide]
     st.above_pairs = [BorderSyntax {} for _ in 0..(if sps.mbaff { 2 * sps.mbs_wide } else { 0 })]
 }
@@ -63,6 +66,8 @@ priv struct SliceWalk {
     end: u64
     cabac: bool
     kind: SliceKind
+    /// It is an SP or SI slice.
+    switching: bool
     mbaff: bool
     /// The current macroblock is a field macroblock or in a field picture.
     field: bool
@@ -127,12 +132,13 @@ priv fn stop_bit(data: [u8]) -> u64 fails { transfuse.media.Error } {
 /// Parses `slice_data()` (7.3.4) into `p`. `slice` is the index later phases know the slice by.
 /// After a failure `p` holds the macroblocks before the damage.
 pub fn parse_slice(mut p: PictureSyntax, mut st: ParseState, payload: [u8], sps: Sps, pps: Pps, h: SliceHeader, slice: u16) fails { transfuse.media.Error } {
-    if pps.slice_groups > 1 { fail .Unsupported { what: "slice groups" } }
+    // The map is the same for all slices of a picture.
+    if pps.slice_groups > 1 && st.next.is_empty() { st.next = next_in_group(sps, pps, h) }
     let end = stop_bit(payload)?
     let w = SliceWalk {
         r: transfuse.bits.Reader { data: payload, pos: h.data_pos },
         s: SliceCabac.start(payload, (h.data_pos + 7) / 8, h.kind, h.cabac_init_idc, h.qp),
-        end, cabac: pps.cabac, kind: h.kind, mbaff: h.mbaff, field: !(h.structure is .Frame), slice,
+        end, cabac: pps.cabac, kind: h.kind, switching: h.switching is .Some(_), mbaff: h.mbaff, field: !(h.structure is .Frame), slice,
         chroma: sps.chroma,
         chroma_rows: match sps.chroma { .C420 => 2, .C422 => 4, .Mono | .C444 => 0 },
         luma_bits: sps.luma_bits, chroma_bits: sps.chroma_bits, lossless: sps.lossless,
@@ -373,16 +379,16 @@ priv fn SliceWalk.scaled(w: SliceWalk, mvd: [u32; 8], field: bool) -> [u32; 8] {
 /// prediction under `constrained_intra_pred_flag`. Between field and frame pairs a half can touch both
 /// macroblocks of the pair.
 @overflow(wrap)
-priv fn SliceWalk.find_intra_left(mut w: SliceWalk, p: PictureSyntax) {
+priv fn SliceWalk.find_intra_left(mut w: SliceWalk, p: PictureSyntax, mb: Mb) {
     let usable = [w.left; 2]
     if w.left && w.constrained_intra {
         if w.mbaff {
             let n = PairNeighbours.of(p.mbs, w.wide, w.addr, w.field, .Some(w.slice))
             for y in 0..16u64 {
-                if p.mbs[n.at(-1, y.to_i32(), 16, 16).mb].kind is .Inter { usable[y >> 3] = false }
+                if !p.mbs[n.at(-1, y.to_i32(), 16, 16).mb].serves_constrained(mb) { usable[y >> 3] = false }
             }
         } else {
-            usable = [!(p.mbs[w.left_at].kind is .Inter); 2]
+            usable = [p.mbs[w.left_at].serves_constrained(mb); 2]
         }
     }
     w.intra_left = usable
@@ -390,7 +396,7 @@ priv fn SliceWalk.find_intra_left(mut w: SliceWalk, p: PictureSyntax) {
 
 /// Whether the above-left macroblock is available for intra prediction.
 @overflow(wrap)
-priv fn SliceWalk.find_intra_corner(mut w: SliceWalk, p: PictureSyntax) {
+priv fn SliceWalk.find_intra_corner(mut w: SliceWalk, p: PictureSyntax, mb: Mb) {
     w.intra_corner = w.corner
     if w.corner && w.constrained_intra {
         let at = if w.mbaff {
@@ -398,7 +404,7 @@ priv fn SliceWalk.find_intra_corner(mut w: SliceWalk, p: PictureSyntax) {
         } else {
             w.top_at - 1
         }
-        w.intra_corner = !(p.mbs[at].kind is .Inter)
+        w.intra_corner = p.mbs[at].serves_constrained(mb)
     }
 }
 
@@ -420,6 +426,16 @@ priv fn SliceWalk.finish(mut w: SliceWalk, mut p: PictureSyntax, mut st: ParseSt
     }
     w.x += 1
     if w.x == w.wide { w.x = 0 }
+    if !st.next.is_empty() { w.jump(st.next) }
+}
+
+/// Moves on to the next macroblock or pair of the slice group, from the one after the current.
+@cold @overflow(wrap)
+priv fn SliceWalk.jump(mut w: SliceWalk, next: [u32]) {
+    let step: u64 = if w.mbaff { 2 } else { 1 }
+    let to = next[w.addr / step - 1].to_u64()
+    w.addr = to * step
+    w.x = to % w.wide
 }
 
 /// P_Skip or B_Skip.
@@ -429,6 +445,7 @@ priv fn SliceWalk.skipped(mut w: SliceWalk, mut p: PictureSyntax, mut st: ParseS
         kind: .Inter, slice: w.slice, field: w.field, qp: w.qp.to_i8(), bypass: w.lossless && w.qp + w.qp_offset == 0,
         levels_at: p.levels.len().to_u32(), mvds_at: p.mvds.len().to_u32(), skip: true,
     }
+    if w.switching { mb.switching = .Coded }
     let direct = w.kind is .B
     if direct { set_direct(mut mb) } else { mb.refs[0] = [0; 4] }
     w.qp_changed = false
@@ -448,18 +465,23 @@ priv fn SliceWalk.macroblock(mut w: SliceWalk, mut p: PictureSyntax, mut st: Par
     let mb = Mb {
         slice: w.slice, field: w.field, levels_at: p.levels.len().to_u32(), mvds_at: p.mvds.len().to_u32(),
     }
+    if w.switching { mb.switching = .Plain }
     let right = BorderSyntax {}
     let bottom = BorderSyntax {}
     let intra_types = match w.kind { .I => 0u32, .P => 5, .B => 23 }
     let kind = w.mb_type(p, st)
+    if w.switching {
+        // Table 7-12: type 0 of SI slices comes before the I types.
+        if w.kind is .I && kind > 0 { kind -= 1 } else if kind < std.num.max(intra_types, 1) { mb.switching = .Coded }
+    }
     if kind >= intra_types {
         kind -= intra_types
         if kind > 25 { fail .Malformed { what: "mb_type" } }
         if kind == 25 { return w.pcm(mut p, mut st, mb)? }
         let usable = !w.constrained_intra
-        w.find_intra_left(p)
-        w.intra_top = w.top && (usable || !(p.mbs[w.top_at].kind is .Inter))
-        w.find_intra_corner(p)
+        w.find_intra_left(p, mb)
+        w.intra_top = w.top && (usable || p.mbs[w.top_at].serves_constrained(mb))
+        w.find_intra_corner(p, mb)
         if kind == 0 {
             mb.transform8 = w.transform_8x8 && w.transform_flag(p)
             mb.kind = if mb.transform8 { .I8x8 } else { .I4x4 }
@@ -616,12 +638,12 @@ priv fn SliceWalk.load_modes(mut w: SliceWalk, p: PictureSyntax) {
     }
     if w.mbaff {
         if w.left { w.load_left_pair_modes(p) }
-    } else if w.intra_left[0] {
+    } else if w.left && !(w.constrained_intra && p.mbs[w.left_at].kind is .Inter) {
         let mb = p.mbs[w.left_at]
         let own = mb.kind is .I4x4 | .I8x8
         for k in 0..4u64 { w.modes[8 + 8 * k] = if own { mb.modes[3 + 4 * k].to_i8() } else { 2 } }
     }
-    if w.intra_top {
+    if w.top && !(w.constrained_intra && p.mbs[w.top_at].kind is .Inter) {
         let mb = p.mbs[w.top_at]
         let own = mb.kind is .I4x4 | .I8x8
         for k in 0..4u64 { w.modes[1 + k] = if own { mb.modes[12 + k].to_i8() } else { 2 } }

@@ -1,0 +1,84 @@
+namespace transfuse.h264
+
+/// The groups of a map, one digit for each unit, rows separated by spaces.
+priv fn drawn(map: SliceGroupMap, groups: u32, cycle: u32, wide: u64, high: u64) -> str {
+    let units = unit_groups(map, groups, cycle, wide, high)
+    let text = ""
+    for i in 0..units.len() {
+        if i > 0 && i % wide == 0 { text.push(" ") }
+        text.push("${units[i]}")
+    }
+    text
+}
+
+test "each map type draws its slice groups" {
+    assert drawn(.Interleaved { runs: [2, 1, 3] }, 3, 0, 4, 3) == "0012 2200 1222"
+    assert drawn(.Dispersed, 2, 0, 4, 3) == "0101 1010 0101"
+    assert drawn(.Dispersed, 4, 0, 4, 3) == "0123 2301 0123"
+    // Lower groups lie on top of higher ones.
+    assert drawn(.Foreground { corners: [[5, 10], [0, 5]] }, 3, 0, 4, 3) == "1122 1002 2002"
+    assert drawn(.Explicit { groups: [0, 1, 2, 1, 0, 2] }, 3, 0, 3, 2) == "012 102"
+}
+
+priv fn growing(growth: GroupGrowth, reversed: bool) -> SliceGroupMap { .Changing { growth, reversed, rate: 2 } }
+
+test "slice group 0 grows with each change cycle" {
+    // From the centre, left, up and around, or down and around the other way.
+    assert drawn(growing(.BoxOut, false), 2, 2, 4, 3) == "1001 1001 1111"
+    assert drawn(growing(.BoxOut, true), 2, 2, 4, 3) == "1111 1001 1001"
+    assert drawn(growing(.RasterScan, false), 2, 3, 4, 3) == "0000 0011 1111"
+    assert drawn(growing(.RasterScan, true), 2, 3, 4, 3) == "1111 1100 0000"
+    assert drawn(growing(.Wipe, false), 2, 2, 4, 3) == "0011 0111 0111"
+    assert drawn(growing(.Wipe, true), 2, 2, 4, 3) == "1110 1110 1100"
+    for growth in [GroupGrowth.BoxOut, .RasterScan, .Wipe] {
+        for reversed in [false, true] {
+            // More cycles than the picture has units, and pictures of a single row or column.
+            for (wide, high) in [(4u64, 3u64), (1, 5), (5, 1), (1, 1)] {
+                for g in unit_groups(growing(growth, reversed), 2, 99, wide, high) { assert g == 0 }
+                let count = 0u64
+                for g in unit_groups(growing(growth, reversed), 2, 1, wide, high) { if g == 0 { count += 1 } }
+                assert count == std.num.min(2, wide * high)
+            }
+        }
+    }
+}
+
+test "slices step through the macroblocks of their group" {
+    let u = parse_units(CAVLC_STREAM)?
+    u.sps.mbs_wide = 2
+    u.sps.mbs_high = 4
+    u.pps.slice_groups = 2
+    let h = u.headers[0].clone()
+    u.pps.group_map = .Dispersed
+    assert next_in_group(u.sps, u.pps, h) == [3, 2, 5, 4, 7, 6, 8, 8]
+    // Units are pairs of macroblocks once a sequence allows fields.
+    u.sps.frame_mbs_only = false
+    assert next_in_group(u.sps, u.pps, h) == [2, 3, 5, 4, 6, 7, 8, 8]
+    h.structure = .Top
+    assert next_in_group(u.sps, u.pps, h) == [3, 2, 4, 4]
+    h.structure = .Frame
+    h.mbaff = true
+    assert next_in_group(u.sps, u.pps, h) == [3, 2, 4, 4]
+}
+
+priv fn map_error(text: str, groups: u32) -> str {
+    let data = pack_bits(text)
+    let r = transfuse.bits.Reader.new(data)
+    try { parse_group_map(mut r, groups)?; "none" } catch {
+        transfuse.media.Error.Malformed { what } => what.clone(),
+        transfuse.media.Error.Truncated { .. } => "truncated",
+        transfuse.media.Error.Unsupported { .. } => "unsupported",
+    }
+}
+
+test "picture parameter sets describe slice groups" {
+    let data = pack_bits("00111 00101 00 01 10 01 10")
+    let r = transfuse.bits.Reader.new(data)
+    assert parse_group_map(mut r, 3)? == .Explicit { groups: [0, 1, 2, 1, 2] }
+    let scan = pack_bits("00101 1 010")
+    r = transfuse.bits.Reader.new(scan)
+    assert parse_group_map(mut r, 2)? == .Changing { growth: .RasterScan, reversed: true, rate: 2 }
+    assert map_error("00101 1 010", 3) == "num_slice_groups_minus1"
+    assert map_error("00111 1 11", 3) == "slice_group_id"
+    assert map_error("0001000", 2) == "slice_group_map_type"
+}

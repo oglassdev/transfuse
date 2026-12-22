@@ -324,7 +324,7 @@ priv const ALL4: u32 = 0x0404_0404
 priv fn strengths(c: DeblockContext, g: FilterGrid, addr: u64, left: u64, up: u64) -> Strengths {
     let mbs: [Mb] = c.syntax.mbs
     let top_intra = if g.field { ALL3 } else { ALL4 }
-    if mbs[addr].kind.is_intra() {
+    if mbs[addr].filters_as_intra() {
         return Strengths {
             v: [if left == addr { 0 } else { ALL4 }, ALL3, ALL3, ALL3],
             h: [if up == addr { 0 } else { top_intra }, ALL3, ALL3, ALL3],
@@ -347,8 +347,8 @@ priv fn strengths(c: DeblockContext, g: FilterGrid, addr: u64, left: u64, up: u6
             out.h[i] = pack_strengths((coded_h >> (4 * e)) & 15, (moved.h >> (4 * e)) & 15)
         }
     }
-    if left == addr { out.v[0] = 0 } else if mbs[left].kind.is_intra() { out.v[0] = ALL4 }
-    if up == addr { out.h[0] = 0 } else if mbs[up].kind.is_intra() { out.h[0] = top_intra }
+    if left == addr { out.v[0] = 0 } else if mbs[left].filters_as_intra() { out.v[0] = ALL4 }
+    if up == addr { out.h[0] = 0 } else if mbs[up].filters_as_intra() { out.h[0] = top_intra }
     out
 }
 

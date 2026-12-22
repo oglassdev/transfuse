@@ -16,6 +16,17 @@ pub struct PictureSyntax {
 pub enum MbKind { Missing, I4x4, I8x8, I16x16, Pcm, Inter }
 pub fn MbKind.is_intra(k: MbKind) -> bool { k is .I4x4 | .I8x8 | .I16x16 | .Pcm }
 
+/// How a macroblock takes part in SP and SI decoding.
+@derive(Copy, Eq)
+pub enum SwitchingMb {
+    /// It is in a P, B or I slice.
+    No,
+    /// An intra macroblock of an SP or SI slice, decoded like any other.
+    Plain,
+    /// A P macroblock of an SP slice, or an SI macroblock, whose `kind` is `.I4x4`: 8.6 applies.
+    Coded,
+}
+
 @derive(Copy, Eq)
 pub enum Part { P16x16, P16x8, P8x16, P8x8 }
 
@@ -45,6 +56,7 @@ pub struct Mb {
     /// bits of a quadrant are set together. Intra 16x16 counts DC, PCM sets all. Deblocking uses this.
     pub coded: u16 = 0
     pub cbp: u8 = 0
+    pub switching: SwitchingMb = .No
     /// `intra_chroma_pred_mode`.
     pub chroma_mode: u8 = 0
     /// `Intra16x16PredMode`.
@@ -67,6 +79,16 @@ pub struct Mb {
     /// First of this macroblock's `mvds`: all list 0 partitions in decoding order, then list 1.
     /// Only partitions that use the list and aren't direct or skipped have an entry.
     pub mvds_at: u32 = 0
+}
+
+/// Whether deblocking treats the macroblock as intra (8.7.2.1).
+@inline(always)
+pub fn Mb.filters_as_intra(mb: Mb) -> bool { mb.kind.is_intra() || !(mb.switching is .No) }
+
+/// Whether `constrained_intra_pred_flag` lets the macroblock serve intra prediction of `current`.
+@inline(always)
+pub fn Mb.serves_constrained(mb: Mb, current: Mb) -> bool {
+    mb.kind.is_intra() && (!(mb.switching is .Coded) || current.switching is .Coded)
 }
 
 /// Residual data. `levels` holds a run of blocks per macroblock, each a header then its nonzero

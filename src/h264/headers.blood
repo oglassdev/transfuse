@@ -65,12 +65,15 @@ pub struct Pps {
     pub bottom_poc: bool
     /// `num_slice_groups_minus1 + 1`.
     pub slice_groups: u32
+    pub group_map: SliceGroupMap = .Single
     /// Default active reference counts.
     pub num_ref: [u32; 2]
     pub weighted_pred: bool
     pub weighted_bipred: u32
     /// `26 + pic_init_qp_minus26`.
     pub qp: i32
+    /// `26 + pic_init_qs_minus26`.
+    pub qs: i32 = 26
     /// `[chroma_qp_index_offset, second_chroma_qp_index_offset]`.
     pub chroma_qp_offset: [i32; 2]
     pub deblocking_control: bool
@@ -83,6 +86,15 @@ pub struct Pps {
 
 @derive(Copy, Eq)
 pub enum SliceKind { P, B, I }
+
+/// What sets an SP or SI slice apart from the P or I slice it is otherwise like.
+@derive(Copy, Eq)
+pub struct Switching {
+    /// `QSY`.
+    pub qs: i32
+    /// SI, or SP with `sp_for_switch_flag`: levels are added to the prediction after its quantization.
+    pub quantized: bool
+}
 
 /// `Frame` also covers MBAFF frames.
 @derive(Copy, Eq)
@@ -134,6 +146,8 @@ pub struct SliceHeader {
     /// Already doubled for MBAFF, so it is always a macroblock address.
     pub first_mb: u32
     pub kind: SliceKind
+    /// Present for SP slices, whose `kind` is `.P`, and SI slices, whose `kind` is `.I`.
+    pub switching: Option<Switching> = .None
     pub pps_id: u32
     pub frame_num: u32
     pub structure: Structure
@@ -164,6 +178,8 @@ pub struct SliceHeader {
     /// `FilterOffsetA` and `FilterOffsetB`.
     pub alpha_offset: i32
     pub beta_offset: i32
+    /// `slice_group_change_cycle`.
+    pub group_change_cycle: u32 = 0
     /// Bit position of `slice_data()` in the unescaped NAL payload, which starts after the NAL header byte.
     pub data_pos: u64
 }

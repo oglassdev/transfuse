@@ -1,0 +1,98 @@
+namespace transfuse.h264
+
+priv fn noisy(mut noise: Noise) -> Vec<i16> { [noise.below(256).to_i16() for _ in 0..STRIDE * 52] }
+
+test "without levels both kinds of SP decoding agree" {
+    let noise = Noise { state: 0x5b }
+    let pps = test_pps(false)
+    for qs in 0..52i32 {
+        let a = noisy(mut noise)
+        let b = a.clone()
+        let mb = Mb { kind: .Inter, switching: .Coded, qp: noise.below(52).to_i8() }
+        recon_switching(mut a, mb, [], Switching { qs, quantized: false }, pps, NO_SIDES)
+        recon_switching(mut b, mb, [], Switching { qs, quantized: true }, pps, NO_SIDES)
+        assert a == b
+    }
+}
+
+test "switching from a black prediction is ordinary decoding" {
+    let noise = Noise { state: 0x51 }
+    let pps = test_pps(false)
+    let flat = Scales.build(flat_lists(16))
+    let shape = Shape.of(transfuse.media.Format { width: 16, height: 16, chroma: .C420, luma_bits: 8, chroma_bits: 8 })
+    for qs in 0..52i32 {
+        let levels: Vec<i32> = []
+        for n in 0..16u64 { push_random(mut levels, mut noise, n, 16, 30) }
+        for p in 1..3u64 {
+            push_random(mut levels, mut noise, p * 32 + 16, 4, 30)
+            for n in 0..4u64 {
+                levels.push(block_header((p * 32 + n).to_u32(), 15))
+                for i in 1..16u32 { levels.push(pack_level(noise.level(30), i)) }
+            }
+        }
+        let mb = Mb { kind: .Inter, switching: .Coded, qp: qs.to_i8(), levels_len: levels.len().to_u32() }
+        let a = [0i16 for _ in 0..STRIDE * 52]
+        let b = a.clone()
+        recon_switching(mut a, mb, levels, Switching { qs, quantized: true }, pps, NO_SIDES)
+        recon_mb(mut b, mb, levels, flat, pps, shape, NO_SIDES)
+        assert a == b
+    }
+}
+
+test "SI macroblocks quantize their intra prediction" {
+    let f = transfuse.media.Format { width: 32, height: 16, chroma: .C420, luma_bits: 8, chroma_bits: 8 }
+    let l = transfuse.media.Layout.of(f)
+    let slices: Vec<Slice> = [test_slice(false)]
+    slices[0].header.switching = .Some(Switching { qs: 40, quantized: false })
+    let p = PictureSyntax { mbs_wide: 2, mbs_high: 1, mbs: [], levels: [], mvds: [] }
+    push_pcm(mut p, false, 100, 0)
+    p.mbs.push(Mb { kind: .I4x4, switching: .Coded, modes: [2; 16], qp: 20 })
+    let s = provide { std.tasks.PoolTasks } { reconstruct(p, f, .Frame, slices, 0, false) }
+    // The DC of a block of 100s is 1600. Luma: (1600 * 8192 + 2^20) >> 21 = 6, times 16 << 6, which is 96
+    // after the transform. The chroma quantizers are 37 and 34, and the DC of the DCs is 6400.
+    assert s[l.planes[0].at + 15] == 100 && s[l.planes[0].at + 16] == 96
+    assert s[l.planes[1].at + 8] == 99
+    assert s[l.planes[2].at + 8] == 100
+}
+
+test "SI slices mix SI and intra macroblocks" {
+    let u = parse_units(CAVLC_STREAM)?
+    let h = hand_made(u, .I)
+    h.switching = .Some(Switching { qs: 30, quantized: false })
+    // Predicted modes, DC chroma prediction and no levels.
+    let si = "1 11111111 11111111 1 00100 "
+    let across = "00100 1 1 1 "
+    let p = parse_one(u, 0, pack_bits("$si$across$si$si"), h)?
+    assert missing(p) == 0
+    assert p.mbs[0].kind is .I4x4 && p.mbs[0].switching is .Coded && p.mbs[0].modes == [2; 16]
+    assert p.mbs[1].kind is .I16x16 && p.mbs[1].luma16_mode == 1 && !(p.mbs[1].switching is .Coded)
+    assert p.mbs[1].filters_as_intra()
+    // With constrained intra prediction, only SI macroblocks predict from SI macroblocks.
+    u.pps.constrained_intra = true
+    assert error_of(u, pack_bits("$si$across"), h) == "Intra16x16PredMode"
+    // I slices have no SI macroblocks, so their types start one lower.
+    h.switching = .None
+    let q = parse_one(u, 0, pack_bits("$across$across$across$across"), h)?
+    assert q.mbs[0].kind is .I16x16 && q.mbs[0].luma16_mode == 2 && q.mbs[0].switching is .No
+}
+
+test "slices follow their slice group" {
+    let u = parse_units(CAVLC_STREAM)?
+    u.pps.slice_groups = 2
+    u.pps.group_map = .Dispersed
+    let h = hand_made(u, .I)
+    let dc = "00100 1 1 1 "
+    let p = PictureSyntax.new()
+    let st = ParseState.new()
+    p.reset(u.sps, h.structure)
+    st.reset(u.sps)
+    // The second group comes first.
+    h.first_mb = 1
+    parse_slice(mut p, mut st, pack_bits("$dc$dc"), u.sps, u.pps, h, 0)?
+    assert [mb.kind is .Missing for mb in p.mbs] == [true, false, false, true]
+    h.first_mb = 0
+    parse_slice(mut p, mut st, pack_bits("$dc$dc"), u.sps, u.pps, h, 1)?
+    assert missing(p) == 0 && [mb.slice for mb in p.mbs] == [1, 0, 0, 1]
+    // Two macroblocks are all a group holds.
+    assert error_of(u, pack_bits("$dc$dc$dc"), h) != "none"
+}

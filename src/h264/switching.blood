@@ -1,0 +1,146 @@
+namespace transfuse.h264
+
+/// `w` of equation 8-419, whose classes are those of `norm4_class`.
+priv const LEVEL_SCALE2: [[i64; 3]; 6] = [
+    [13107, 5243, 8066], [11916, 4660, 7490], [10082, 4194, 6554], [9362, 3647, 5825], [8192, 3355, 5243], [7282, 2893, 4559],
+]
+/// `A` of equation 8-417.
+priv const PREDICTION_GAIN: [i32; 3] = [16, 25, 20]
+
+/// A macroblock's levels by plane, `chroma4x4BlkIdx` or luma block in decoding order, and raster
+/// position, and each chroma plane's DC levels.
+priv struct SwitchingLevels { ac: [[[i32; 16]; 16]; 3], dc: [[i32; 4]; 3] }
+
+@overflow(wrap)
+priv fn unpack_levels(levels: [i32]) -> SwitchingLevels {
+    let out = SwitchingLevels { ac: [[[0; 16]; 16]; 3], dc: [[0; 4]; 3] }
+    let i = 0u64
+    while i < levels.len() {
+        let block = (levels[i] & 127).to_u64()
+        let count = ((levels[i] >> 8) & 0xffff).to_u64()
+        let p = block >> 5
+        if p < 3 {
+            for c in levels[i + 1..std.num.min(i + 1 + count, levels.len())] {
+                if (block & 31) == 16 { out.dc[p][position_of(c) & 3] = level_of(c) }
+                else { out.ac[p][block & 15][position_of(c) & 15] = level_of(c) }
+            }
+        }
+        i += count + 1
+    }
+    out
+}
+
+/// Reconstructs a P macroblock of an SP slice from the inter prediction in `s`, or predicts and
+/// reconstructs an SI macroblock (8.6). The prediction is transformed and quantized with `QS`, so
+/// that different predictions can lead to the same picture. Only 8-bit 4:2:0 gets here.
+@cold @overflow(wrap)
+fn recon_switching(mut s: [i16], mb: Mb, all: [i32], sw: Switching, pps: Pps, near: Sides) {
+    let from = std.num.min(mb.levels_at.to_u64(), all.len())
+    let levels = unpack_levels(all[from..std.num.min(from + mb.levels_len.to_u64(), all.len())])
+    let inter = mb.kind is .Inter
+    let q = Requant.of(mb.qp.to_i32(), sw.qs, sw.quantized)
+    for n in 0..16u64 {
+        let raster = Z_TO_RASTER[n].to_u64()
+        let (bx, by) = (raster & 3, raster >> 2)
+        let at = PLANE_AT[0] + by * 4 * STRIDE + bx * 4
+        if !inter { predict4(mut s, at, mb.modes[raster], near.block(bx, by, 0, ((NO_TOP_RIGHT >> n.to_u32()) & 1) == 0), 8) }
+        let c = forward4(s, at)
+        for i in 0..16u64 { c[i] = q.level(c[i], levels.ac[0][n][i], i) }
+        rebuild4(mut s, at, q.scaled(c))
+    }
+    for p in 1..3u64 {
+        if !inter { predict_chroma(mut s, PLANE_AT[p], 8, mb.chroma_mode, near, 8) }
+        let offset = pps.chroma_qp_offset[p - 1]
+        let q = Requant.of(chroma_qp(mb.qp.to_i32(), offset, 8).to_i32(), chroma_qp(sw.qs, offset, 8).to_i32(), sw.quantized)
+        let blocks = [[0i32; 16]; 4]
+        for n in 0..4u64 { blocks[n] = forward4(s, PLANE_AT[p] + (n >> 1) * 4 * STRIDE + (n & 1) * 4) }
+        let dc = hadamard2([blocks[0][0], blocks[1][0], blocks[2][0], blocks[3][0]])
+        for n in 0..4u64 { dc[n] = q.dc_level(dc[n], levels.dc[p][n]) }
+        dc = hadamard2(dc)
+        for n in 0..4u64 {
+            let c = blocks[n]
+            for i in 1..16u64 { c[i] = q.level(c[i], levels.ac[p][n][i], i) }
+            let d = q.scaled(c)
+            // 8-431, which the switching process needs as well.
+            d[0] = ((dc[n] * NORM4[q.qs % 6][0] * 16) << (q.qs / 6).to_i32()) >> 5
+            rebuild4(mut s, PLANE_AT[p] + (n >> 1) * 4 * STRIDE + (n & 1) * 4, d)
+        }
+    }
+}
+
+/// How a plane's prediction coefficients and levels become levels for `qs`.
+@derive(Copy)
+priv struct Requant { qp: u64, qs: u64, quantized: bool }
+
+priv fn Requant.of(qp: i32, qs: i32, quantized: bool) -> Requant {
+    Requant { qp: std.num.clamp(qp, 0, 51).to_u64(), qs: std.num.clamp(qs, 0, 51).to_u64(), quantized }
+}
+
+/// Quantizes with `QS`, rounding half away from zero. `shift` is 15, or 16 for chroma DC.
+@inline @overflow(wrap)
+priv fn Requant.quantize(q: Requant, c: i32, class: u64, shift: u64) -> i32 {
+    let bits = (shift + q.qs / 6).to_i64()
+    let size = (std.num.max(c, -c).to_i64() * LEVEL_SCALE2[q.qs % 6][class] + (1i64 << (bits - 1))) >> bits
+    if c < 0 { -size.to_i32() } else { size.to_i32() }
+}
+
+/// 8-416 and 8-420, or 8-432 and 8-433, for raster position `i`.
+@inline @overflow(wrap)
+priv fn Requant.level(q: Requant, prediction: i32, level: i32, i: u64) -> i32 {
+    let class = norm4_class(i / 4, i % 4)
+    if q.quantized { return level + q.quantize(prediction, class, 15) }
+    let residual = ((level * NORM4[q.qp % 6][class] * PREDICTION_GAIN[class] * 16) << (q.qp / 6).to_i32()) >> 10
+    q.quantize(prediction + residual, class, 15)
+}
+
+/// The same for a chroma DC coefficient (8-428, 8-429, 8-439, 8-440).
+@inline @overflow(wrap)
+priv fn Requant.dc_level(q: Requant, prediction: i32, level: i32) -> i32 {
+    if q.quantized { return level + q.quantize(prediction, 0, 16) }
+    let residual = ((level * NORM4[q.qp % 6][0] * 16 * 16) << (q.qp / 6).to_i32()) >> 9
+    q.quantize(prediction + residual, 0, 16)
+}
+
+/// Scaling of 8.5.12.1 with `QS` and flat scaling lists.
+@inline @overflow(wrap)
+priv fn Requant.scaled(q: Requant, c: [i32; 16]) -> [i32; 16] {
+    let d = c
+    for i in 0..16u64 { d[i] = (c[i] * NORM4[q.qs % 6][norm4_class(i / 4, i % 4)]) << (q.qs / 6).to_i32() }
+    d
+}
+
+/// The transform of a 4x4 block of the prediction (8-415).
+@overflow(wrap)
+priv fn forward4(s: [i16], at: u64) -> [i32; 16] {
+    let c = [0i32; 16]
+    for y in 0..4u64 {
+        for x in 0..4u64 { c[4 * y + x] = s[at + y * STRIDE + x].to_i32() }
+        forward_line(mut c, 4 * y, 1)
+    }
+    for x in 0..4u64 { forward_line(mut c, x, 4) }
+    c
+}
+
+@inline @overflow(wrap)
+priv fn forward_line(mut c: [i32; 16], at: u64, step: u64) {
+    let (p0, p1, p2, p3) = (c[at], c[at + step], c[at + 2 * step], c[at + 3 * step])
+    c[at] = p0 + p1 + p2 + p3
+    c[at + step] = 2 * p0 + p1 - p2 - 2 * p3
+    c[at + 2 * step] = p0 - p1 - p2 + p3
+    c[at + 3 * step] = p0 - 2 * p1 + 2 * p2 - p3
+}
+
+@inline @overflow(wrap)
+priv fn hadamard2(c: [i32; 4]) -> [i32; 4] {
+    [c[0] + c[1] + c[2] + c[3], c[0] - c[1] + c[2] - c[3], c[0] + c[1] - c[2] - c[3], c[0] - c[1] - c[2] + c[3]]
+}
+
+/// Replaces a 4x4 block with the inverse transform of `d`, without adding a prediction.
+@overflow(wrap)
+priv fn rebuild4(mut s: [i16], at: u64, d: [i32; 16]) {
+    fill_block(mut s, at, 4, 4, 0)
+    add4(mut s, at, [
+        std.simd.i32x8.from_array([d[0], d[4], d[8], d[12], d[1], d[5], d[9], d[13]]),
+        std.simd.i32x8.from_array([d[2], d[6], d[10], d[14], d[3], d[7], d[11], d[15]]),
+    ], 255)
+}

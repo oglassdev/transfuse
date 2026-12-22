@@ -137,13 +137,13 @@ priv fn recon_macroblocks(ctx: ReconContext, row: u64, mut chunk: [i16]) {
                     predict_inter(ctx.frames, ctx.slices[slice], p, ctx.motion, ctx.target, mb, motion_from + x, x, row, mut s, PLANE_AT)
                 } else if !(mb.kind is .Pcm) {
                     let only_intra = p.constrained_intra
-                    let left = x > 0 && usable(mbs[x - 1], mb.slice, only_intra)
-                    let corner = row > 0 && x > 0 && usable(above[x - 1], mb.slice, only_intra)
+                    let left = x > 0 && usable(mbs[x - 1], mb, only_intra)
+                    let corner = row > 0 && x > 0 && usable(above[x - 1], mb, only_intra)
                     near.left = if left { ALL_ROWS } else { 0 }
                     near.corners = (near.left & 14) | (if corner { 1 } else { 0 })
                     if row > 0 {
-                        near.top = usable(above[x], mb.slice, only_intra)
-                        near.top_right = x + 1 < wide && usable(above[x + 1], mb.slice, only_intra)
+                        near.top = usable(above[x], mb, only_intra)
+                        near.top_right = x + 1 < wide && usable(above[x + 1], mb, only_intra)
                     }
                     shift_left(mut s, shape)
                     if near.top || corner || near.top_right {
@@ -151,7 +151,11 @@ priv fn recon_macroblocks(ctx: ReconContext, row: u64, mut chunk: [i16]) {
                         load_above(mut s, shape, lines, ((row - 1) * wide + x) * words, words, x > 0, x + 1 < wide)
                     }
                 }
-                recon_mb(mut s, mb, ctx.syntax.levels, sc, p, shape, near)
+                if mb.switching is .Coded && ctx.slices[slice].header.switching is .Some(sw) {
+                    recon_switching(mut s, mb, ctx.syntax.levels, sw, p, near)
+                } else {
+                    recon_mb(mut s, mb, ctx.syntax.levels, sc, p, shape, near)
+                }
             }
         }
         for p in 0..shape.planes {
@@ -197,7 +201,7 @@ priv fn recon_pairs(ctx: ReconContext, row: u64, mut chunk: [i16]) {
                     if mb.kind is .Inter {
                         predict_inter(ctx.frames, ctx.slices[slice], p, ctx.motion, ctx.target, mb, addr, x, row * 2 + bottom, mut s, PLANE_AT)
                     } else if !(mb.kind is .Pcm) {
-                        near = pair_sides(mbs, PairNeighbours.of(mbs, wide, addr, field, .Some(mb.slice)), p.constrained_intra)
+                        near = pair_sides(mbs, PairNeighbours.of(mbs, wide, addr, field, .Some(mb.slice)), mb, p.constrained_intra)
                         if x > 0 { place.load_left(mut s, shape, chunk) }
                         if bottom == 1 && !field {
                             place.load_middle(mut s, shape, chunk)
@@ -207,7 +211,11 @@ priv fn recon_pairs(ctx: ReconContext, row: u64, mut chunk: [i16]) {
                             load_above(mut s, shape, lines, ((pair - wide) * 2 + line) * words, 2 * words, x > 0, x + 1 < wide)
                         }
                     }
-                    recon_mb(mut s, mb, ctx.syntax.levels, sc, p, shape, near)
+                    if mb.switching is .Coded && ctx.slices[slice].header.switching is .Some(sw) {
+                        recon_switching(mut s, mb, ctx.syntax.levels, sw, p, near)
+                    } else {
+                        recon_mb(mut s, mb, ctx.syntax.levels, sc, p, shape, near)
+                    }
                     done = true
                 }
             }
@@ -258,22 +266,22 @@ priv fn PairLines.load_middle(l: PairLines, mut s: [i16], shape: Shape, chunk: [
 
 /// What a macroblock of an MBAFF frame may use for intra prediction (6.4.12.2).
 @overflow(wrap)
-priv fn pair_sides(mbs: [Mb], n: PairNeighbours, only_intra: bool) -> Sides {
+priv fn pair_sides(mbs: [Mb], n: PairNeighbours, mb: Mb, only_intra: bool) -> Sides {
     let near = NO_SIDES
-    near.top = usable_at(mbs, n.at(0, -1, 16, 16), only_intra)
-    near.top_right = usable_at(mbs, n.at(16, -1, 16, 16), only_intra)
+    near.top = usable_at(mbs, n.at(0, -1, 16, 16), mb, only_intra)
+    near.top_right = usable_at(mbs, n.at(16, -1, 16, 16), mb, only_intra)
     for i in 0..4i32 {
         // Neighbouring rows of a frame macroblock can belong to the two fields of the pair to the left.
-        let left = usable_at(mbs, n.at(-1, 4 * i, 16, 16), only_intra) && usable_at(mbs, n.at(-1, 4 * i + 1, 16, 16), only_intra)
+        let left = usable_at(mbs, n.at(-1, 4 * i, 16, 16), mb, only_intra) && usable_at(mbs, n.at(-1, 4 * i + 1, 16, 16), mb, only_intra)
         if left { near.left |= 1u32 << i.to_u32() }
-        if usable_at(mbs, n.at(-1, 4 * i - 1, 16, 16), only_intra) { near.corners |= 1u32 << i.to_u32() }
+        if usable_at(mbs, n.at(-1, 4 * i - 1, 16, 16), mb, only_intra) { near.corners |= 1u32 << i.to_u32() }
     }
     near
 }
 
 @inline
-priv fn usable_at(mbs: [Mb], r: MbRow, only_intra: bool) -> bool {
-    r.mb != NO_MB && (!only_intra || mbs[r.mb].kind.is_intra())
+priv fn usable_at(mbs: [Mb], r: MbRow, mb: Mb, only_intra: bool) -> bool {
+    r.mb != NO_MB && (!only_intra || mbs[r.mb].serves_constrained(mb))
 }
 
 const NO_SIDES: Sides = Sides { left: 0, corners: 0, top: false, top_right: false }
@@ -296,8 +304,8 @@ fn Shape.of(f: transfuse.media.Format) -> Shape {
 /// Whether intra prediction may use a neighbouring macroblock. Neighbours that come first in
 /// decoding order are available when they are in the same slice.
 @inline(always)
-priv fn usable(n: Mb, slice: u16, only_intra: bool) -> bool {
-    n.slice == slice && !(n.kind is .Missing) && (!only_intra || n.kind.is_intra())
+priv fn usable(n: Mb, mb: Mb, only_intra: bool) -> bool {
+    n.slice == mb.slice && !(n.kind is .Missing) && (!only_intra || n.serves_constrained(mb))
 }
 
 /// Fills every plane and its neighbours with mid-grey.
