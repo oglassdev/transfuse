@@ -24,6 +24,7 @@ priv fn output_order(mut d: Dpb, headers: [SliceHeader], flush: bool) -> Vec<i32
     let act = 0u64
     let actions: Vec<Action> = []
     for h in headers {
+        d.start_batch()
         let target = d.begin(sps, h, mut actions)
         while act < actions.len() {
             match actions[act] { .Output { slot } => shown.push(slots[slot.to_u64()]), .Grey { slot, poc } => slots[slot.to_u64()] = poc }
@@ -68,6 +69,20 @@ test "no_output_of_prior_pics_flag drops waiting pictures" {
     last.no_output_of_prior_pics = true
     let headers = [picture_header(19, 0, []), picture_header(1, 4, [-4]), move last]
     assert output_order(mut d, headers, true) == [0, 0]
+}
+
+test "a batch never reuses a slot" {
+    let d = Dpb.new()
+    let out: Vec<Action> = []
+    let slots: Vec<u16> = []
+    d.start_batch()
+    // Each picture replaces the one before, which nothing refers to any more.
+    for i in 0..6u32 {
+        if i == 4 { d.start_batch() }
+        slots.push(d.begin(small_sps(), picture_header(19, 0, []), mut out).slot)
+        d.finish(mut out)
+    }
+    assert slots == [0, 1, 2, 3, 0, 1]
 }
 
 test "a missing reference becomes a grey picture in the right list position" {

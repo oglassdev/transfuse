@@ -5,7 +5,14 @@ priv enum Marking { Unused, ShortTerm, LongTerm }
 
 /// The planner's view of one picture slot.
 @derive(Copy)
-struct Entry { poc: i32, marking: Marking, waiting: bool, latency: u32 }
+struct Entry {
+    poc: i32
+    marking: Marking
+    waiting: bool
+    latency: u32
+    /// Free since before the current batch.
+    rested: bool
+}
 
 priv fn Entry.is_free(e: Entry) -> bool { e.marking is .Unused && !e.waiting }
 
@@ -51,6 +58,12 @@ pub fn Dpb.new() -> Dpb {
     }
 }
 
+/// Starts a run of pictures that never reuse a slot which one of them gives up, so they can be decoded in
+/// any order that respects their references, and handed over afterwards.
+pub fn Dpb.start_batch(mut d: Dpb) {
+    for e in mut d.entries { e.rested = e.is_free() }
+}
+
 /// Call for an end of sequence or end of bitstream NAL unit.
 pub fn Dpb.end_sequence(mut d: Dpb) { d.fresh = true }
 
@@ -85,7 +98,7 @@ priv fn Dpb.used_slots(d: Dpb) -> u32 {
 
 priv fn Dpb.take_slot(mut d: Dpb, e: Entry) -> u16 {
     for i in 0..d.entries.len() {
-        if d.entries[i].is_free() { d.entries[i] = e; return i.to_u16() }
+        if d.entries[i].rested { d.entries[i] = e; return i.to_u16() }
     }
     d.entries.push(e)
     (d.entries.len() - 1).to_u16()
@@ -179,14 +192,14 @@ pub fn Dpb.begin(mut d: Dpb, sps: Sps, h: SliceHeader, mut out: Vec<Action>) -> 
         // One picture can stand in for a count that the set names twice.
         let slot = if d.find(r.poc, -1, true) is .Some(i) { i.to_u16() } else {
             let marking: Marking = if r.long_term { .LongTerm } else { .ShortTerm }
-            let s = d.take_slot(Entry { poc: r.poc, marking, waiting: false, latency: 0 })
+            let s = d.take_slot(Entry { poc: r.poc, marking, waiting: false, latency: 0, rested: false })
             out.push(.Grey { slot: s, poc: r.poc })
             s
         }
         d.sets[m[0]][m[1]] = RefPic { slot, ..r }
     }
     // Marked as a reference from now on so that its slot stays taken.
-    let slot = d.take_slot(Entry { poc, marking: .ShortTerm, waiting: false, latency: 0 })
+    let slot = d.take_slot(Entry { poc, marking: .ShortTerm, waiting: false, latency: 0, rested: false })
     d.current = .Some(slot)
     d.output_current = h.pic_output
     Target { slot, poc, skip: false }

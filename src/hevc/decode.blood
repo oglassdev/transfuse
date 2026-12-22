@@ -16,169 +16,79 @@ pub fn decode_verified<E>(data: [u8], emit: |transfuse.media.Picture| -> () from
     run<E>(data, true, emit)?
 }
 
-/// The most pictures whose entropy decoding overlaps.
-priv const MOST_AHEAD: u64 = 16
+/// One side of a step: the first lane parses a batch while the second reconstructs the batch before it.
+/// Each uses only its own field.
+priv struct Lane { batch: Batch, pool: Pool }
 
-priv fn run<E>(data: [u8], verify: bool, emit: |transfuse.media.Picture| -> () from {} fails E) -> HashCount needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
-    let planner = Planner.new(data)
-    let jobs: Vec<ParseJob> = [ParseJob.new() for _ in 0..std.num.clamp(std.tasks.Tasks.width(), 1, MOST_AHEAD)]
-    let pool = Pool.new()
-    let count = HashCount { pictures: 0, hashed: 0 }
-    let failure: Option<transfuse.media.Error> = .None
-    let ended = false
-    while !ended {
-        // Plan a run of pictures in decoding order, up to the first error.
-        let planned = 0u64
-        while planned < jobs.len() && !ended {
-            try {
-                if planner.next_picture()? is .Some(plan) {
-                    jobs[planned].plan = .Some(move plan)
-                    planned += 1
-                } else {
-                    ended = true
-                }
-            } catch { e => {
-                // The picture it belongs to still orders the output of those before it.
-                if planner.abandon() is .Some(plan) {
-                    jobs[planned].plan = .Some(move plan)
-                    jobs[planned].failure = .Some(move e)
-                    planned += 1
-                } else {
-                    failure = .Some(move e)
-                }
-                ended = true
-            } }
-        }
-        // Entropy decoding needs nothing from other pictures.
-        std.tasks.par_for_chunks_mut(mut jobs[0..planned], 1) { _, mut job => job[0].run(planner.parameters) }
-        // After a failure, plans only say in which order to hand over what is already decoded.
-        let broken = false
-        for i in 0..planned {
-            let .Some(plan) = jobs[i].plan else { break }
-            if !broken && jobs[i].failure is .Some(e) {
-                failure = .Some(e.clone())
-                broken = true
-                ended = true
-            }
-            for a in plan.before { if pool.act(a, planner.parameters[plan.parameters]) is .Some(slot) { emit(pool.frames[slot].picture)? } }
-            if broken { let _ = pool.release(plan.target.slot.to_u64()) } else {
-                pool.reconstruct(plan, planner.parameters[plan.parameters], jobs[i].syntax)
-                count.pictures += 1
-                if verify && plan.hash is .Some(h) {
-                    count.hashed += 1
-                    if h.mismatch(pool.frames[plan.target.slot.to_u64()].picture) is .Some(plane) {
-                        failure = .Some(.Malformed { what: "plane $plane of picture ${plan.target.poc}, number ${count.pictures} in decoding order, differs from its hash" })
-                        broken = true
-                        ended = true
-                        let _ = pool.release(plan.target.slot.to_u64())
-                    }
-                }
-            }
-            for a in plan.after { if pool.act(a, planner.parameters[plan.parameters]) is .Some(slot) { emit(pool.frames[slot].picture)? } }
-        }
-        planner.trim()
-    }
-    let rest: Vec<Action> = []
-    planner.finish(mut rest)
-    for a in rest { if a is .Output { slot } { if pool.release(slot.to_u64()) { emit(pool.frames[slot.to_u64()].picture)? } } }
-    if failure is .Some(e) { fail e.clone() }
-    count
-}
-
-/// Entropy decoding of one picture, with memory that later pictures reuse.
-priv struct ParseJob {
-    plan: Option<PicturePlan>
-    syntax: PictureSyntax
-    state: ParseState
+/// What has been handed over, and what still can be.
+priv struct Output {
+    /// By slot: the picture decoded and wasn't handed over yet.
+    waiting: Vec<bool>
+    count: HashCount
     failure: Option<transfuse.media.Error>
 }
 
-priv fn ParseJob.new() -> ParseJob {
-    ParseJob { plan: .None, syntax: PictureSyntax.new(), state: ParseState.new(), failure: .None }
-}
-
-priv fn ParseJob.run(mut j: ParseJob, parameters: [Parameters]) {
-    let .Some(plan) = j.plan else { return }
-    if j.failure is .Some(_) { return }
-    try { parse_picture(plan, parameters[plan.parameters], mut j.syntax, mut j.state)? } catch { e => j.failure = .Some(move e) }
-}
-
-priv fn parse_picture(plan: PicturePlan, par: Parameters, mut syntax: PictureSyntax, mut state: ParseState) fails { transfuse.media.Error } {
-    syntax.reset(par.sps, par.geometry)
-    state.reset(par.sps)
-    for s in plan.segments { parse_slice(mut syntax, mut state, s.payload, par.sps, par.pps, par.geometry, s.header, s.slice)? }
-    for c in syntax.ctbs { if c.slice == NO_SLICE { fail .Malformed { what: "a picture lacks some of its slices" } } }
-}
-
-/// The decoded pictures, and scratch memory for reconstruction.
-priv struct Pool {
-    frames: Vec<Frame>
-    /// By slot: the picture decoded and wasn't handed over yet.
-    waiting: Vec<bool>
-    lines: RowLines
-}
-
-priv fn no_picture() -> transfuse.media.Picture {
-    let format = transfuse.media.Format { width: 0, height: 0, chroma: .Mono, luma_bits: 8, chroma_bits: 8 }
-    transfuse.media.Picture.new(format, transfuse.media.Crop { left: 0, top: 0, width: 0, height: 0 })
-}
-
-priv fn Pool.new() -> Pool { Pool { frames: [], waiting: [], lines: RowLines.new() } }
-
-priv fn fit(mut p: transfuse.media.Picture, sps: Sps) {
-    if p.layout.format != sps.format() { p = transfuse.media.Picture.new(sps.format(), sps.crop) }
-    p.crop = sps.crop
-}
-
-/// Takes the frame of `slot` out of the pool, sized for a picture of `sps`.
-priv fn Pool.take(mut p: Pool, slot: u64, sps: Sps) -> Frame {
-    while p.frames.len() <= slot { p.waiting.push(false); p.frames.push(Frame { poc: 0, picture: no_picture(), motion: Motion.new() }) }
-    let f = std.mem.replace(mut p.frames[slot], Frame { poc: 0, picture: no_picture(), motion: Motion.new() })
-    fit(mut f.picture, sps)
-    f.motion.reset(sps)
-    f
-}
-
-/// Whether the picture in `slot` still has to be handed over. It no longer has to afterwards.
-priv fn Pool.release(mut p: Pool, slot: u64) -> bool { slot < p.waiting.len() && std.mem.replace(mut p.waiting[slot], false) }
-
-/// Runs a pool action. Returns the slot to output, if there is one.
-priv fn Pool.act(mut p: Pool, a: Action, par: Parameters) -> Option<u64> {
-    match a {
-        .Output { slot } => if p.release(slot.to_u64()) { .Some(slot.to_u64()) } else { .None },
-        .Grey { slot, poc } => {
-            let f = p.take(slot.to_u64(), par.sps)
-            f.poc = poc
-            f.picture.fill_grey()
-            p.frames[slot.to_u64()] = move f
-            .None
-        },
-    }
-}
-
-/// Motion, reconstruction and in-loop filters of one parsed picture.
-priv fn Pool.reconstruct(mut p: Pool, plan: PicturePlan, par: Parameters, syntax: PictureSyntax) needs { std.tasks.Tasks } {
-    let slot = plan.target.slot.to_u64()
-    let f = p.take(slot, par.sps)
-    f.poc = plan.target.poc
-    if !syntax.pus.is_empty() {
-        derive_motion(syntax, plan.slices, par.sps, par.pps, par.geometry, plan.target.poc, p.frames, mut f.motion)
-    }
-    let layout = f.picture.layout
-    p.lines.reset(layout, par.sps)
-    let filters = FilterContext { sps: par.sps, pps: par.pps, slices: plan.slices, syntax, motion: f.motion, layout }
-    let deblocks = needs_deblocking(filters)
-    {
-        let ctx = ReconContext { sps: par.sps, pps: par.pps, slices: plan.slices, syntax, motion: f.motion, frames: p.frames, layout, lines: p.lines }
-        let first = transfuse.media.LEAD_ROWS * layout.row
-        std.tasks.par_for_chunks_mut(mut f.picture.samples[first..], layout.row << par.sps.log2_ctb) { row, mut chunk =>
-            recon_row(ctx, row, mut chunk)
-            // Other rows predict from `lines`, not from these samples, so this needn't wait for them.
-            if deblocks { deblock_vertical_edges(filters, row, mut chunk) }
+priv fn run<E>(data: [u8], verify: bool, emit: |transfuse.media.Picture| -> () from {} fails E) -> HashCount needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+    let threads = std.tasks.Tasks.width()
+    let planner = Planner.new(data)
+    let lanes: Vec<Lane> = [Lane { batch: Batch.new(), pool: Pool.new() } for _ in 0..2u64]
+    let parsed = Batch.new()
+    let store: Vec<Motion> = []
+    let out = Output { waiting: [], count: HashCount { pictures: 0, hashed: 0 }, failure: .None }
+    let unplanned: Option<transfuse.media.Error> = .None
+    let ended = false
+    while !ended || parsed.len > 0 {
+        lanes[0].batch.clear()
+        if parsed.len == 0 && planner.is_crowded() { planner.trim() }
+        if !ended && !planner.is_crowded() {
+            ended = try { lanes[0].batch.plan(mut planner, threads)? } catch { e => { unplanned = .Some(move e); true } }
+        }
+        std.tasks.par_for_chunks_mut(mut lanes, 1) { i, mut lane =>
+            if i == 0 { lane[0].batch.parse(planner.parameters, parsed, store) }
+            else { lane[0].pool.reconstruct(parsed, planner.parameters, verify) }
+        }
+        out.hand_over<E>(parsed, lanes[1].pool, emit)?
+        parsed.store_motion(mut store)
+        std.mem.swap(mut parsed, mut lanes[0].batch)
+        // The batch just parsed still says in which order to hand over what is already decoded.
+        if out.failure is .Some(_) {
+            ended = true
+            out.hand_over<E>(parsed, lanes[1].pool, emit)?
+            parsed.clear()
         }
     }
-    if deblocks { deblock_horizontal_edges(filters, mut f.picture.samples) }
-    if needs_sao(filters) { sao_picture(filters, mut f.picture.samples) }
-    p.frames[slot] = move f
-    p.waiting[slot] = true
+    let rest: Vec<Action> = []
+    planner.finish(mut rest)
+    for a in rest { out.act<E>(a, lanes[1].pool, emit)? }
+    if out.failure is .Some(e) { fail e.clone() }
+    if unplanned is .Some(e) { fail e.clone() }
+    out.count
+}
+
+/// Hands over what comes out around the pictures of a reconstructed batch, in decoding order. After a
+/// failure, plans only order the output of pictures from before it.
+priv fn Output.hand_over<E>(mut o: Output, b: Batch, pool: Pool, emit: |transfuse.media.Picture| -> () from {} fails E) fails E {
+    for i in 0..b.len {
+        let job = b.jobs[i]
+        for a in job.plan.before { o.act<E>(a, pool, emit)? }
+        if o.failure is .None { o.failure = o.settle(job, if i < pool.mismatches.len() { pool.mismatches[i] } else { .None }) }
+        let slot = job.plan.target.slot.to_u64()
+        while o.waiting.len() <= slot { o.waiting.push(false) }
+        o.waiting[slot] = o.failure is .None
+        for a in job.plan.after { o.act<E>(a, pool, emit)? }
+    }
+}
+
+/// Counts a picture, unless it failed.
+priv fn Output.settle(mut o: Output, job: Job, mismatch: Option<u64>) -> Option<transfuse.media.Error> {
+    if job.failure is .Some(e) { return .Some(e.clone()) }
+    o.count.pictures += 1
+    if job.plan.hash is .Some(_) { o.count.hashed += 1 }
+    let .Some(plane) = mismatch else { return .None }
+    .Some(.Malformed { what: "plane $plane of picture ${job.plan.target.poc}, number ${o.count.pictures} in decoding order, differs from its hash" })
+}
+
+priv fn Output.act<E>(mut o: Output, a: Action, pool: Pool, emit: |transfuse.media.Picture| -> () from {} fails E) fails E {
+    let .Output { slot } = a else { return }
+    if slot.to_u64() < o.waiting.len() && std.mem.replace(mut o.waiting[slot.to_u64()], false) { emit(pool.frames[slot.to_u64()])? }
 }

@@ -288,7 +288,8 @@ fn skips_still(a: Near, b: Near) -> bool {
 
 /// One list's motion for the current macroblock and the blocks around it, eight cells to a row:
 /// block `(x, y)` is cell `(y + 1) * 8 + x + 1`. Blocks not decoded yet are `ABSENT`.
-priv struct Grid {
+@derive(Copy)
+struct Grid {
     cells: [Near; 48]
     /// In MBAFF frames neighbour D of a block at the left edge isn't always neighbour A of the block
     /// above. Column 6 of the block's row holds it then.
@@ -296,7 +297,7 @@ priv struct Grid {
 }
 
 @inline @overflow(wrap)
-priv fn Grid.around(m: Motion, n: Around, l: u64) -> Grid {
+fn Grid.around(m: Motion, n: Around, l: u64) -> Grid {
     let g = Grid { cells: [NOTHING; 48], mbaff: false }
     for i in 0..4u64 {
         g.cells[1 + i] = block_of(m, l, n.b, i, 3)
@@ -330,6 +331,28 @@ priv fn Grid.median(g: Grid, x: u64, y: u64, w: u64, ref: i32) -> Mv {
     median(g.cells[at - 1], g.cells[at - 8], g.corner(at, w), ref)
 }
 
+/// The prediction for any partition, in blocks.
+@inline
+fn Grid.predicted(g: Grid, x: u64, y: u64, w: u64, h: u64, ref: i32) -> Mv {
+    if w == 4 && h == 2 { return g.wide_half(y >> 1, ref) }
+    if w == 2 && h == 4 { return g.tall_half(x >> 1, ref) }
+    g.median(x, y, w, ref)
+}
+
+/// The prediction for the upper or lower half of a macroblock (8.4.1.3).
+@inline(always) @overflow(wrap)
+priv fn Grid.wide_half(g: Grid, i: u64, ref: i32) -> Mv {
+    let near = if i == 0 { g.cells[cell(0, 0) - 8] } else { g.cells[cell(0, 2) - 1] }
+    if near.ref == ref { near.mv } else { g.median(0, i * 2, 4, ref) }
+}
+
+/// The prediction for the left or right half.
+@inline(always) @overflow(wrap)
+priv fn Grid.tall_half(g: Grid, i: u64, ref: i32) -> Mv {
+    let near = if i == 0 { g.cells[cell(0, 0) - 1] } else { g.corner(cell(2, 0), 2) }
+    if near.ref == ref { near.mv } else { g.median(i * 2, 0, 2, ref) }
+}
+
 @inline(always) @overflow(wrap)
 priv fn Grid.corner(g: Grid, at: u64, w: u64) -> Near {
     let c = g.cells[at - 8 + w]
@@ -338,7 +361,7 @@ priv fn Grid.corner(g: Grid, at: u64, w: u64) -> Near {
 }
 
 @inline(always) @overflow(wrap)
-priv fn Grid.fill(mut g: Grid, x: u64, y: u64, w: u64, h: u64, mv: Mv, ref: i32) {
+fn Grid.fill(mut g: Grid, x: u64, y: u64, w: u64, h: u64, mv: Mv, ref: i32) {
     for j in y..y + h {
         for i in x..x + w { g.cells[cell(i, j)] = Near { mv, ref } }
     }
@@ -365,9 +388,7 @@ priv fn partitions(mut g: Grid, mb: Mb, mvds: [Mv], first: u64, l: u64, direct: 
             for i in 0..2u64 {
                 let ref = mb.refs[l][i * 2].to_i32()
                 if ref < 0 { g.fill(0, i * 2, 4, 2, ZERO, UNUSED); continue }
-                let near = if i == 0 { g.cells[cell(0, 0) - 8] } else { g.cells[cell(0, 2) - 1] }
-                let mv = if near.ref == ref { near.mv } else { g.median(0, i * 2, 4, ref) }
-                g.fill(0, i * 2, 4, 2, add(mv, mvd(mvds, next)), ref)
+                g.fill(0, i * 2, 4, 2, add(g.wide_half(i, ref), mvd(mvds, next)), ref)
                 next += 1
             }
         },
@@ -375,9 +396,7 @@ priv fn partitions(mut g: Grid, mb: Mb, mvds: [Mv], first: u64, l: u64, direct: 
             for i in 0..2u64 {
                 let ref = mb.refs[l][i].to_i32()
                 if ref < 0 { g.fill(i * 2, 0, 2, 4, ZERO, UNUSED); continue }
-                let near = if i == 0 { g.cells[cell(0, 0) - 1] } else { g.corner(cell(2, 0), 2) }
-                let mv = if near.ref == ref { near.mv } else { g.median(i * 2, 0, 2, ref) }
-                g.fill(i * 2, 0, 2, 4, add(mv, mvd(mvds, next)), ref)
+                g.fill(i * 2, 0, 2, 4, add(g.tall_half(i, ref), mvd(mvds, next)), ref)
                 next += 1
             }
         },

@@ -100,9 +100,10 @@ priv fn Encoder.code_picture(mut e: Encoder, source: transfuse.media.Picture, ta
     let .Some(pps) = e.pps[0] else { return }
     let h = e.slices[0].header
     let contexts = transfuse.h264.initial_contexts(h.kind, h.cabac_init_idc, h.qp)
-    let costs = ResidualCosts.build(contexts, h.kind)
+    let plane_of = [[0u64; 16]; 2]
+    for l in 0..2u64 { for r in 0..std.num.min(e.slices[0].refs.lists[l].len(), 16) { plane_of[l][r] = e.slices[0].refs.lists[l][r].slot.to_u64() } }
     let c = PictureContext {
-        sps: e.sps, pps, slice: e.slices[0], target: target.pic, frames: e.pool, planes: e.planes, source, scales: e.scales, quants: e.quants, costs, lambdas: lambdas(),
+        sps: e.sps, pps, slice: e.slices[0], target: target.pic, frames: e.pool, planes: e.planes, plane_of, hints: [[], []], source, scales: e.scales, quants: e.quants, lambdas: lambdas(), effort: Effort.of(e.options.effort),
         params: CodeParams.of(e.sps, pps, h), shape: transfuse.h264.Shape.of(layout.format),
         motion: transfuse.h264.slice_motion(e.slices[0], .All, e.sps, target.pic, e.pool, work.motion),
         contexts, qp: h.qp, qp_offsets: [],
@@ -110,10 +111,12 @@ priv fn Encoder.code_picture(mut e: Encoder, source: transfuse.media.Picture, ta
     let wide = e.sps.mbs_wide
     let edges = [std.sync.Mutex.new(NO_EDGE) for _ in 0..wide * e.sps.mbs_high]
     let progress = std.Vec.zeroed_atomic_u64(e.sps.mbs_high * transfuse.h264.PROGRESS_STEP)
-    let front = Wavefront { edges, progress, wide }
+    let starts = [std.sync.Mutex.new(contexts) for _ in 0..e.sps.mbs_high]
+    let front = Wavefront { edges, contexts: starts, progress, wide }
     std.tasks.par_for_chunks_mut(mut e.rows.slice_mut(0, e.sps.mbs_high), 1) { y, mut one =>
         for job in mut one { analyse_row(c, front, y, mut job) }
     }
+    for m in move starts { let _ = std.sync.Mutex.into_inner(move m) }
     for m in move edges { let _ = std.sync.Mutex.into_inner(move m) }
 
     let qp = h.qp

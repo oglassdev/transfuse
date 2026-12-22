@@ -7,13 +7,16 @@ struct PictureContext {
     slice: view transfuse.h264.Slice
     target: transfuse.h264.RefPic
     frames: [transfuse.h264.Frame]
-    /// By slot, like `frames`.
     planes: [RefPlanes]
+    /// Where in `planes` each list's references are, by `ref_idx`. Their weights are applied already.
+    plane_of: [[u64; 16]; 2]
+    /// By list, a guess at each macroblock's vector to `ref_idx` 0, or empty.
+    hints: [[transfuse.h264.Mv]; 2]
     source: view transfuse.media.Picture
     scales: view transfuse.h264.Scales
     quants: view Quants
-    costs: view ResidualCosts
     lambdas: [Lambda; 52]
+    effort: Effort
     params: CodeParams
     shape: transfuse.h264.Shape
     motion: transfuse.h264.SliceMotion
@@ -55,22 +58,41 @@ struct RowJob {
 
 fn RowJob.new() -> RowJob { RowJob { mbs: [], levels: [], mvds: [], motion: transfuse.h264.Motion.new(), samples: [] } }
 
-/// One way to code the current macroblock.
+/// How hard to look for the best way to code a macroblock.
 @derive(Copy)
-struct Trial {
-    mb: transfuse.h264.Mb
-    mvds: [transfuse.h264.Mv; 32]
-    mvd_count: u64
-    /// Vectors and `ref_idx`, whatever they were derived from.
-    motion: transfuse.h264.Direct
-    levels: Levels
-    /// Prediction, then reconstruction, with the neighbouring samples around it.
-    s: [i16; 1632]
-    right: MbBorder
-    bottom: MbBorder
-    run: QpRun
-    /// Squared error plus bits by `Lambda.ssd`, times 65536.
-    cost: u64
+struct Effort {
+    search: SearchEffort
+    part_search: SearchEffort
+    /// Search levels instead of rounding coefficients.
+    trellis: bool
+    /// Modes tried in full for each Intra 4x4 and 8x8 block, up to 4; 0 turns them off.
+    intra_tries: u64
+    both_transforms: bool
+    /// Divide inter macroblocks, and down to less than 8x8.
+    parts: bool
+    small_parts: bool
+    /// Search every reference for every part.
+    all_refs: bool
+    /// Divisions whose prediction costs up to this many 16ths more than the best are tried in full.
+    margin: u64
+}
+
+fn Effort.of(level: u32) -> Effort {
+    Effort {
+        search: SearchEffort.of(std.num.clamp(level, 1, 4)), part_search: SearchEffort.of(std.num.clamp(level, 1, 3)), trellis: level > 0,
+        intra_tries: std.num.min(level.to_u64(), 4), both_transforms: level > 0, parts: level > 0, small_parts: level > 1, all_refs: level > 3,
+        margin: [0u64, 1, 2, 4, 8, 16][std.num.min(level, 5).to_u64()],
+    }
+}
+
+/// What analysing a row works with besides the macroblock itself.
+struct Workbench {
+    scratch: QuantScratch
+    /// The contexts as if the row were coded so far.
+    running: AdaptiveCost
+    /// Prices with the contexts before the current macroblock.
+    frozen: FrozenCost
+    costs: ResidualCosts
 }
 
 /// The macroblock being analysed.
@@ -88,7 +110,6 @@ struct Current {
     left: MbBorder
     top: MbBorder
     run: QpRun
-    cost: FrozenCost
 }
 
 /// Chooses modes for macroblock row `y`, codes and reconstructs it.
@@ -110,9 +131,13 @@ fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
     let cur = Current {
         x: 0, y, qp: c.qp, lambda: c.lambdas[0], source: [0; 1632], around: [128; 1632], sides: transfuse.h264.NO_SIDES,
         near: transfuse.h264.Around { a: transfuse.h264.NONE, b: transfuse.h264.NONE, c: transfuse.h264.NONE, d: transfuse.h264.NONE },
-        left: MbBorder {}, top: MbBorder {}, run: QpRun { qp: c.qp }, cost: FrozenCost { ctx: c.contexts, bits: 0 },
+        left: MbBorder {}, top: MbBorder {}, run: QpRun { qp: c.qp },
     }
-    let scratch = QuantScratch.new()
+    let start = if y > 0 { front.contexts_of(y - 1) } else { c.contexts }
+    let kind = c.slice.header.kind
+    let w = Workbench {
+        scratch: QuantScratch.new(), running: AdaptiveCost { ctx: start }, frozen: FrozenCost { ctx: start }, costs: ResidualCosts.build(start, kind),
+    }
     let above_left = NO_EDGE
     let above = if y > 0 { front.take(0, y - 1) } else { NO_EDGE }
     for x in 0..wide {
@@ -122,7 +147,12 @@ fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
         put_above(mut job.motion, wide, above)
         put_above(mut job.motion, wide + 1, above_right)
         put_above(mut job.motion, wide + 2, above_left)
-        let best = choose(c, mut cur, mut job.motion, mut scratch)
+        let best = choose(c, cur, mut job.motion, mut w)
+        let run = cur.run
+        let _ = put_macroblock(mut w.running, c.params, cur.left, cur.top, best.mb, best.levels.view_of(), best.mvds, mut run)
+        w.frozen.ctx = w.running.ctx
+        w.costs = ResidualCosts.build(w.running.ctx, kind)
+        if x == std.num.min(1, wide - 1) { front.leave_contexts(y, w.running.ctx) }
         cur.commit(best, mut job, rows)
         front.put(x, y, edge_of(best, job.motion, x))
         above_left = above
@@ -207,53 +237,19 @@ priv fn edge_of(best: Trial, m: transfuse.h264.Motion, at: u64) -> MbEdge {
     e
 }
 
-priv const NO_MOTION: transfuse.h264.Direct = transfuse.h264.Direct { refs: [[-1; 4]; 2], mvs: [[STILL; 16]; 2] }
-
-/// A trial of nothing yet.
-fn Current.trial(cur: Current, kind: transfuse.h264.MbKind) -> Trial {
-    Trial {
-        mb: transfuse.h264.Mb { kind, qp: cur.qp.to_i8() }, mvds: [STILL; 32], mvd_count: 0, motion: NO_MOTION, levels: NO_LEVELS, s: cur.around,
-        right: MbBorder {}, bottom: MbBorder {}, run: cur.run, cost: 0xffff_ffff_ffff_ffff,
-    }
-}
-
-/// Squared error of a square plane of the macroblock.
-@inline
-priv fn Current.error_of(cur: Current, s: [i16], plane: u64, size: u64) -> u64 {
-    let at = transfuse.h264.PLANE_AT[plane]
-    block_ssd(cur.source, at, s, Spot { a: at, b: at }, transfuse.h264.STRIDE, size, size).to_u64()
-}
-
-/// Its size in the transform domain, half the sum of 4x4 Hadamard coefficients.
-@inline
-fn Current.satd_of(cur: Current, s: [i16], plane: u64, size: u64) -> u32 {
-    let at = transfuse.h264.PLANE_AT[plane]
-    block_satd(cur.source, at, s, Spot { a: at, b: at }, transfuse.h264.STRIDE, size, size)
-}
-
-/// Reconstructs a trial from its prediction and levels, and works out its cost.
-@overflow(wrap)
-fn Current.finish(mut cur: Current, c: PictureContext, mut t: Trial) {
-    t.mb.levels_len = t.levels.len.to_u32()
-    transfuse.h264.recon_mb(mut t.s, t.mb, t.levels.view_of(), c.scales, c.pps, c.shape, cur.sides)
-    let error = 0u64
-    for p in 0..3u64 { error += cur.error_of(t.s, p, c.shape.width[p]) }
-    cur.cost.bits = 0
-    t.run = cur.run
-    let (right, bottom) = put_macroblock(mut cur.cost, c.params, cur.left, cur.top, t.mb, t.levels.view_of(), t.mvds, mut t.run)
-    t.right = right
-    t.bottom = bottom
-    t.cost = (error << 16) + cur.lambda.ssd * cur.cost.bits
-}
-
 /// The best way to code the macroblock. Leaves its motion in place `cur.x` of `m`.
-priv fn choose(c: PictureContext, mut cur: Current, mut m: transfuse.h264.Motion, mut w: QuantScratch) -> Trial {
-    let best = cur.try_intra16(c, mut w)
-    if c.slice.header.kind is .P {
-        let whole = cur.try_whole(c, mut m, mut w)
-        if whole.cost < best.cost { best = whole }
-        let skip = cur.try_skip(c, mut m)
-        if skip.cost <= best.cost { best = skip }
+priv fn choose(c: PictureContext, cur: Current, mut m: transfuse.h264.Motion, mut w: Workbench) -> Trial {
+    let best = cur.trial(.I16x16)
+    if c.slice.header.kind is .P { best = cur.try_inter(c, mut w, mut m) }
+    let whole = cur.trial(.I16x16)
+    cur.predict_whole(mut whole)
+    cur.finish_whole(c, mut w, mut whole)
+    if whole.cost < best.cost { best = whole }
+    if c.effort.intra_tries > 0 {
+        let small = cur.try_blocks(c, mut w, false, best.cost)
+        if small.cost < best.cost { best = small }
+        let large = cur.try_blocks(c, mut w, true, best.cost)
+        if large.cost < best.cost { best = large }
     }
     transfuse.h264.store_direct(mut m, cur.x, best.motion, c.motion)
     best

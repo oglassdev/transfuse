@@ -6,7 +6,7 @@ priv struct Scene {
     pps: Pps
     p: PictureSyntax
     slices: Vec<Slice>
-    frames: Vec<Frame>
+    stored: Vec<Motion>
     m: Motion
 }
 
@@ -59,7 +59,7 @@ priv fn scene(kind: SliceKind, move l0: Vec<RefPic>, move l1: Vec<RefPic>) -> Sc
     let m = Motion.new()
     m.reset(sps)
     Scene {
-        sps: move sps, pps: scene_pps(), m: move m, frames: [],
+        sps: move sps, pps: scene_pps(), m: move m, stored: [],
         slices: [Slice { header: scene_header(kind, [l0.len().to_u32(), l1.len().to_u32()]), refs: SliceRefs { lists: [move l0, move l1] } }],
         p: PictureSyntax {
             ctbs: [Ctb { slice: 0, ts_addr: i.to_u32() } for i in 0..4u64],
@@ -68,14 +68,8 @@ priv fn scene(kind: SliceKind, move l0: Vec<RefPic>, move l1: Vec<RefPic>) -> Sc
     }
 }
 
-/// A stored picture whose blocks are all `unit`.
-priv fn stored(poc: i32, units: u64, unit: MotionUnit) -> Frame {
-    let f = transfuse.media.Format { width: 16, height: 16, chroma: .Mono, luma_bits: 8, chroma_bits: 8 }
-    Frame {
-        poc, picture: transfuse.media.Picture.new(f, transfuse.media.Crop { left: 0, top: 0, width: 16, height: 16 }),
-        motion: Motion { units: Vec.filled(units * units, unit), units_wide: units },
-    }
-}
+/// The motion of a stored picture whose blocks are all `unit`.
+priv fn stored(units: u64, unit: MotionUnit) -> Motion { Motion { units: Vec.filled(units * units, unit), units_wide: units } }
 
 /// Appends a block to the coding tree block that holds it. Blocks come in decoding order.
 priv fn Scene.add(mut s: Scene, pu: Pu) {
@@ -98,7 +92,8 @@ priv fn merged(x: u16, y: u16, log2: u8, merge_idx: u8) -> Pu { Pu { merge: true
 priv fn Scene.at(mut s: Scene, x: u64, y: u64) -> MotionUnit {
     s.m.reset(s.sps)
     let g = Geometry.of(s.sps, s.pps)
-    derive_motion(s.p, s.slices.view_of(), s.sps, s.pps, g, 8, s.frames.view_of(), mut s.m)
+    let sources: Vec<StoredMotion> = [StoredMotion { field: s.stored[i] } for i in 0..s.stored.len()]
+    derive_motion(s.p, s.slices.view_of(), s.sps, s.pps, g, 8, sources, mut s.m)
     s.m.units[(y / 4) * 16 + x / 4]
 }
 
@@ -268,26 +263,26 @@ test "neighbours in another slice or tile are unavailable" {
 priv fn with_collocated(kind: SliceKind, move l0: Vec<RefPic>, move l1: Vec<RefPic>, unit: MotionUnit) -> Scene {
     let s = scene(kind, move l0, move l1)
     s.slices[0].header.temporal_mvp = true
-    s.frames = [stored(4, 16, unit)]
+    s.stored = [stored(16, unit)]
     s
 }
 
 test "temporal prediction reads the bottom right block, then the centre" {
     let s = with_collocated(.P, [short(0, 4), short(1, 0)], [], uni(0, 0, mv(80, 40)))
-    s.frames[0].motion.units[4 * 16 + 4] = uni(0, 0, mv(12, -12))
+    s.stored[0].units[4 * 16 + 4] = uni(0, 0, mv(12, -12))
     // Only corners of 16x16 blocks count.
-    s.frames[0].motion.units[4 * 16 + 5] = uni(0, 0, mv(99, 99))
+    s.stored[0].units[4 * 16 + 5] = uni(0, 0, mv(99, 99))
     s.add(square(0, 0, 4, 0, mv(0, 0)))
     assert s.at(0, 0).mvs[0] == mv(12, -12)
     // Twice the distance.
     s.p.pus[0].refs[0] = 1
     assert s.at(0, 0).mvs[0] == mv(24, -24)
-    s.frames[0].motion.units[4 * 16 + 4] = NO_MOTION
+    s.stored[0].units[4 * 16 + 4] = NO_MOTION
     assert s.at(0, 0).mvs[0] == mv(160, 80)
 
     // The bottom right block of the last row in a coding tree block is out of reach.
     let low = with_collocated(.P, [short(0, 4)], [], uni(0, 0, mv(80, 40)))
-    low.frames[0].motion.units[8 * 16 + 4] = uni(0, 0, mv(1, 1))
+    low.stored[0].units[8 * 16 + 4] = uni(0, 0, mv(1, 1))
     low.add(square(0, 16, 4, 0, mv(0, 0)))
     assert low.at(0, 16).mvs[0] == mv(80, 40)
 
@@ -311,10 +306,10 @@ test "the collocated list depends on whether the slice looks backward" {
 
 test "impossible references give a vector instead of a trap" {
     let small = with_collocated(.P, [short(0, 4)], [], uni(0, 0, mv(80, 40)))
-    small.frames = [stored(4, 4, uni(0, 0, mv(80, 40)))]
+    small.stored = [stored(4, uni(0, 0, mv(80, 40)))]
     small.add(square(0, 0, 4, 0, mv(0, 0)))
     assert small.at(0, 0).mvs[0] == mv(0, 0)
-    small.frames = []
+    small.stored = []
     assert small.at(0, 0).mvs[0] == mv(0, 0)
 
     // A reference with the current picture's own order count, and distances beyond 32 bits.

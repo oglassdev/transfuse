@@ -52,8 +52,8 @@ priv struct MotionScope {
 }
 
 /// Vector prediction for a whole picture (8.5.3.2), after `Motion.reset`.
-/// `poc` is the current picture's; `slices` are those `Ctb.slice` refers to.
-pub fn derive_motion(p: PictureSyntax, slices: [Slice], sps: Sps, pps: Pps, g: Geometry, poc: i32, frames: [Frame], mut m: Motion) {
+/// `poc` is the current picture's; `slices` are those `Ctb.slice` refers to; `stored` is by slot.
+pub fn derive_motion(p: PictureSyntax, slices: [Slice], sps: Sps, pps: Pps, g: Geometry, poc: i32, stored: [StoredMotion], mut m: Motion) {
     let wide = m.units_wide
     let current = NO_SLICE
     let sm = no_slice_motion()
@@ -63,10 +63,10 @@ pub fn derive_motion(p: PictureSyntax, slices: [Slice], sps: Sps, pps: Pps, g: G
         if ctb.pus_len == 0 || ctb.slice.to_u64() >= slices.len() { continue }
         if ctb.slice != current {
             current = ctb.slice
-            sm = slice_motion(slices[current.to_u64()], pps, poc, frames, m)
+            sm = slice_motion(slices[current.to_u64()], pps, poc, stored, m)
         }
         let scope = ctb_scope(p.ctbs.view_of(), rs, sps, m)
-        let col: [MotionUnit] = if sm.col_slot == NO_COL { [] } else { frames[sm.col_slot].motion.units.view_of() }
+        let col: [MotionUnit] = if sm.col_slot == NO_COL { [] } else { stored[sm.col_slot].field.units.view_of() }
         let first = ctb.pus_at.to_u64()
         for pu in p.pus.view_of()[first..first + ctb.pus_len.to_u64()] {
             let b = PredBlock { x: (pu.x >> 2).to_i32(), y: (pu.y >> 2).to_i32(), w: (pu.w >> 2).to_i32(), h: (pu.h >> 2).to_i32() }
@@ -88,7 +88,7 @@ priv fn no_slice_motion() -> SliceMotion {
     }
 }
 
-priv fn slice_motion(s: Slice, pps: Pps, poc: i32, frames: [Frame], m: Motion) -> SliceMotion {
+priv fn slice_motion(s: Slice, pps: Pps, poc: i32, stored: [StoredMotion], m: Motion) -> SliceMotion {
     let h = s.header
     let out = no_slice_motion()
     out.bipred = h.kind is .B
@@ -109,7 +109,7 @@ priv fn slice_motion(s: Slice, pps: Pps, poc: i32, frames: [Frame], m: Motion) -
         let r = s.refs.lists[from][at]
         let slot = r.slot.to_u64()
         // A grey substitute or a picture of another size has no usable motion.
-        if slot < frames.len() && frames[slot].motion.units_wide == m.units_wide && frames[slot].motion.units.len() == m.units.len() {
+        if slot < stored.len() && stored[slot].field.units_wide == m.units_wide && stored[slot].field.units.len() == m.units.len() {
             out.col_slot = slot
             out.col_poc = r.poc
         }

@@ -19,9 +19,20 @@ const NO_EDGE: MbEdge = MbEdge { border: MbBorder {}, samples: [128; 32], mvs: [
 @derive(Copy)
 struct Wavefront {
     edges: [std.sync.Mutex<MbEdge>]
+    /// By row: CABAC contexts after its second macroblock, where the row below starts from.
+    contexts: [std.sync.Mutex<[u8; 1024]>]
     progress: [std.sync.Atomic<u64>]
     wide: u64
 }
+
+/// The contexts that row `y` left for the next, once the row's first two macroblocks are done.
+fn Wavefront.contexts_of(w: Wavefront, y: u64) -> [u8; 1024] {
+    transfuse.h264.wait_for(w.progress, y, std.num.min(2, w.wide))
+    w.contexts[y].with { mut ctx => ctx }
+}
+
+/// Call this before the edge of the row's second macroblock is put.
+fn Wavefront.leave_contexts(w: Wavefront, y: u64, now: [u8; 1024]) { w.contexts[y].with { mut ctx => ctx = now } }
 
 /// The edge of macroblock `x` of row `y`, once it is there.
 @inline

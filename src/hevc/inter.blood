@@ -26,7 +26,7 @@ priv struct Weights { w0: i32, w1: i32, log2: i32, offset: i32 }
 
 /// What the steps of one unit share.
 priv struct UnitJob {
-    frames: [Frame]
+    frames: [transfuse.media.Picture]
     layout: view transfuse.media.Layout
     pu: Pu
     header: view SliceHeader
@@ -41,7 +41,7 @@ priv struct UnitJob {
 /// rows must be reconstructed later, as decoding order has it.
 @overflow(wrap)
 pub fn predict_pu(
-    frames: [Frame], slice: Slice, sps: Sps, pps: Pps, motion: Motion, layout: transfuse.media.Layout, pu: Pu,
+    frames: [transfuse.media.Picture], slice: Slice, sps: Sps, pps: Pps, motion: Motion, layout: transfuse.media.Layout, pu: Pu,
     mut chunk: [i16], chunk_at: u64,
 ) {
     let unit = motion.units[(pu.y >> 2).to_u64() * motion.units_wide + (pu.x >> 2).to_u64()]
@@ -209,8 +209,8 @@ priv struct Reference {
 
 /// (8-214) to (8-221), with chroma vectors in eighths of a chroma sample (8-210, 8-211).
 @inline(always) @overflow(wrap)
-priv fn Reference.of(f: Frame, layout: transfuse.media.Layout, b: PlaneBlock, mv: Mv) -> Reference {
-    let plane = f.picture.layout.planes[b.p]
+priv fn Reference.of(f: transfuse.media.Picture, layout: transfuse.media.Layout, b: PlaneBlock, mv: Mv) -> Reference {
+    let plane = f.layout.planes[b.p]
     // In eighths of a sample, for luma as well.
     let mx = mv.x.to_i32() * (if b.chroma && !(layout.format.chroma is .C444) { 1 } else { 2 })
     let my = mv.y.to_i32() * (if b.chroma && layout.format.chroma is .C420 { 1 } else { 2 })
@@ -223,14 +223,14 @@ priv fn Reference.of(f: Frame, layout: transfuse.media.Layout, b: PlaneBlock, mv
     let inside = transfuse.mc.is_inside(plane, x - left, y - above, b.w + (if left == 0 { 0 } else { extra }), b.h + (if above == 0 { 0 } else { extra }))
     let scale = if b.chroma { 0u64 } else { 1 }
     Reference {
-        samples: f.picture.samples, plane, x, y, fx: (mx & 7).to_u64() >> scale, fy: (my & 7).to_u64() >> scale,
+        samples: f.samples, plane, x, y, fx: (mx & 7).to_u64() >> scale, fy: (my & 7).to_u64() >> scale,
         inside, at: if inside { plane.at + y.to_u64() * plane.stride + x.to_u64() } else { 0 },
     }
 }
 
 /// The same place in Cr, given the one in Cb.
 @inline(always) @overflow(wrap)
-priv fn Reference.next(r: Reference, f: Frame) -> Reference {
-    let cr = f.picture.layout.planes[2]
+priv fn Reference.next(r: Reference, f: transfuse.media.Picture) -> Reference {
+    let cr = f.layout.planes[2]
     Reference { plane: cr, at: r.at + cr.at - r.plane.at, ..r }
 }

@@ -56,7 +56,11 @@ test "both decoders' view of an encoded stream is the encoder's own" {
         // Not whole macroblocks, so cropping counts too.
         let format = VideoFormat { width: 150, height: 86, rate: [25, 1] }
         for qp in [4i32, 26, 44] {
-            let stream = encode_and_check(EncodeOptions { format, qp, max_key: 6 }, 8)
+            let stream = encode_and_check(EncodeOptions { format, qp, max_key: 6, refs: 3 }, 8)
+            assert stream.len() > 100
+        }
+        for effort in [0u32, 1, 5] {
+            let stream = encode_and_check(EncodeOptions { format, effort, refs: 1 + effort }, 5)
             assert stream.len() > 100
         }
     }

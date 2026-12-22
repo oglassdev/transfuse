@@ -9,6 +9,8 @@ pub struct EncodeOptions {
     pub refs: u32 = 1
     /// Pictures between IDR pictures, at most.
     pub max_key: u64 = 250
+    /// From 0, the fastest, to 5, the smallest files.
+    pub effort: u32 = 3
 }
 
 /// The parameter sets of a stream.

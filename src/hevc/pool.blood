@@ -1,0 +1,92 @@
+namespace transfuse.hevc
+
+/// The decoded pictures by slot, and memory for reconstruction.
+pub struct Pool {
+    pub frames: Vec<transfuse.media.Picture>
+    /// By job of the last batch: the first plane that differs from the picture's hash.
+    pub mismatches: Vec<Option<u64>>
+    priv work: Vec<PictureWork>
+}
+
+/// A picture being reconstructed, outside the pool so that others can read that meanwhile.
+priv struct PictureWork {
+    job: u64
+    picture: transfuse.media.Picture
+    lines: RowLines
+    mismatch: Option<u64>
+}
+
+pub fn Pool.new() -> Pool { Pool { frames: [], mismatches: [], work: [] } }
+
+priv fn no_picture() -> transfuse.media.Picture {
+    let format = transfuse.media.Format { width: 0, height: 0, chroma: .Mono, luma_bits: 8, chroma_bits: 8 }
+    transfuse.media.Picture.new(format, transfuse.media.Crop { left: 0, top: 0, width: 0, height: 0 })
+}
+
+/// Takes the picture of `slot` out of the pool, sized for `sps`.
+priv fn Pool.take(mut p: Pool, slot: u64, sps: Sps) -> transfuse.media.Picture {
+    while p.frames.len() <= slot { p.frames.push(no_picture()) }
+    let f = std.mem.replace(mut p.frames[slot], no_picture())
+    if f.layout.format != sps.format() { f = transfuse.media.Picture.new(sps.format(), sps.crop) }
+    f.crop = sps.crop
+    f
+}
+
+/// Decodes the parsed pictures of `b` before its first failure into their slots.
+pub fn Pool.reconstruct(mut p: Pool, b: Batch, parameters: [Parameters], verify: bool) needs { std.tasks.Tasks } {
+    let sound = b.sound()
+    p.mismatches.clear()
+    for i in 0..sound {
+        p.mismatches.push(.None)
+        let plan = b.jobs[i].plan
+        for a in plan.before { if a is .Grey { slot, .. } {
+            let f = p.take(slot.to_u64(), parameters[plan.parameters].sps)
+            f.fill_grey()
+            p.frames[slot.to_u64()] = move f
+        } }
+    }
+    let work = std.mem.take(mut p.work)
+    for level in 0..b.levels {
+        let count = 0u64
+        for i in 0..sound {
+            if b.jobs[i].level != level { continue }
+            let plan = b.jobs[i].plan
+            if count == work.len() { work.push(PictureWork { job: 0, picture: no_picture(), lines: RowLines.new(), mismatch: .None }) }
+            work[count].job = i
+            work[count].picture = p.take(plan.target.slot.to_u64(), parameters[plan.parameters].sps)
+            count += 1
+        }
+        {
+            let frames = p.frames.view_of()
+            std.tasks.par_for_chunks_mut(mut work[0..count], 1) { _, mut w =>
+                let job = b.jobs[w[0].job]
+                w[0].run(job, parameters[job.plan.parameters], frames)
+                w[0].mismatch = if verify && job.plan.hash is .Some(h) { h.mismatch(w[0].picture) } else { .None }
+            }
+        }
+        for i in 0..count {
+            p.mismatches[work[i].job] = work[i].mismatch
+            std.mem.swap(mut p.frames[b.jobs[work[i].job].plan.target.slot.to_u64()], mut work[i].picture)
+        }
+    }
+    p.work = move work
+}
+
+/// Prediction, residuals and in-loop filters of one picture.
+priv fn PictureWork.run(mut w: PictureWork, job: Job, par: Parameters, frames: [transfuse.media.Picture]) needs { std.tasks.Tasks } {
+    let layout = w.picture.layout
+    w.lines.reset(layout, par.sps)
+    let filters = FilterContext { sps: par.sps, pps: par.pps, slices: job.plan.slices, syntax: job.syntax, motion: job.motion, layout }
+    let deblocks = needs_deblocking(filters)
+    {
+        let ctx = ReconContext { sps: par.sps, pps: par.pps, slices: job.plan.slices, syntax: job.syntax, motion: job.motion, frames, layout, lines: w.lines }
+        let first = transfuse.media.LEAD_ROWS * layout.row
+        std.tasks.par_for_chunks_mut(mut w.picture.samples[first..], layout.row << par.sps.log2_ctb) { row, mut chunk =>
+            recon_row(ctx, row, mut chunk)
+            // Other rows predict from `lines`, not from these samples, so this needn't wait for them.
+            if deblocks { deblock_vertical_edges(filters, row, mut chunk) }
+        }
+    }
+    if deblocks { deblock_horizontal_edges(filters, mut w.picture.samples) }
+    if needs_sao(filters) { sao_picture(filters, mut w.picture.samples) }
+}

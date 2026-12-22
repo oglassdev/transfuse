@@ -1,7 +1,7 @@
 namespace transfuse
 
 /// The options of the `encode` command as given.
-priv struct EncodeRequest { size: Option<str>, rate: Option<str>, qp: u64, recon: Option<str> }
+priv struct EncodeRequest { size: Option<str>, rate: Option<str>, qp: u64, recon: Option<str>, refs: u64, effort: u64 }
 
 priv fn encode_file(file: str, output: str, r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
     let input = std.sys.Fs.open(file, .Read)?
@@ -16,7 +16,7 @@ priv fn encode_file(file: str, output: str, r: EncodeRequest) needs { std.sys.Fs
     }
     let keep = !r.recon.is_none()
 
-    let encoder = transfuse.h264.encode.Encoder.new(transfuse.h264.encode.EncodeOptions { format: reader.format, qp: std.num.min(r.qp, 51).to_i32() })
+    let encoder = transfuse.h264.encode.Encoder.new(transfuse.h264.encode.EncodeOptions { format: reader.format, qp: std.num.min(r.qp, 51).to_i32(), refs: std.num.clamp(r.refs, 1, 16).to_u32(), effort: std.num.min(r.effort, 5).to_u32() })
     let out: Vec<u8> = []
     loop {
         let .Some(picture) = reader.next(input)? else { break }

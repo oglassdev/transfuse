@@ -36,7 +36,8 @@ pub struct ReconContext {
     pub slices: [Slice]
     pub syntax: view PictureSyntax
     pub motion: view Motion
-    pub frames: [Frame]
+    /// Decoded pictures by slot.
+    pub frames: [transfuse.media.Picture]
     pub layout: transfuse.media.Layout
     pub lines: view RowLines
 }

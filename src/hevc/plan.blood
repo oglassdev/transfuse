@@ -75,10 +75,14 @@ pub fn Planner.new(data: [u8]) -> Planner from { data } {
     }
 }
 
-/// Forgets parameter sets that only already decoded pictures use. Call between batches.
-pub fn Planner.trim(mut p: Planner) {
-    if p.open.is_empty() && p.parameters.len() > 8 { p.parameters.clear() }
-}
+/// Whether so many parameter sets have piled up that planned pictures should finish and `trim` run.
+pub fn Planner.is_crowded(p: Planner) -> bool { p.parameters.len() > 8 }
+
+/// Forgets all parameter sets in use. Call when every planned picture is decoded.
+pub fn Planner.trim(mut p: Planner) { if p.open.is_empty() { p.parameters.clear() } }
+
+/// Starts a batch of pictures for `Dpb.start_batch`.
+pub fn Planner.start_batch(mut p: Planner) { p.dpb.start_batch() }
 
 /// The next picture in decoding order, or `None` at the end of the stream.
 pub fn Planner.next_picture(mut p: Planner) -> Option<PicturePlan> fails { transfuse.media.Error } {

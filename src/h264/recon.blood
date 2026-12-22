@@ -438,7 +438,7 @@ priv fn store_pcm(mut s: [i16], levels: [i32], shape: Shape) {
 }
 
 /// 4x4 blocks inside a macroblock, in decoding order, whose upper right neighbour is not decoded yet.
-priv const NO_TOP_RIGHT: u32 = 0b1010_1000_1000_1000
+const NO_TOP_RIGHT: u32 = 0b1010_1000_1000_1000
 
 /// A luma plane, or a 4:4:4 chroma plane coded like one.
 @overflow(wrap)

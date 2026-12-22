@@ -33,6 +33,10 @@ pub enum Cli {
         qp: u64,
         @cli.Command(value_name: "OUT", help: "Also write the pictures a decoder will show, as raw video")
         recon: Option<str>,
+        @cli.Command(default: "3", value_name: "FRAMES", help: "Reference frames, 1 to 16")
+        refs: u64,
+        @cli.Command(short: "e", default: "3", value_name: "LEVEL", help: "0 (fastest) to 5 (smallest files)")
+        effort: u64,
         @cli.Command(short: "t", value_name: "THREADS", help: "Threads to encode with (default: one per CPU)")
         threads: Option<u64>,
     },
@@ -51,9 +55,9 @@ pub fn run(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys
                 if threads is .Some(n) && rerun_with_threads(n)? is .Some(status) { return status }
                 decode_file(file, output, format, verify)?
             },
-            .Encode { file, output, size, rate, qp, recon, threads } => {
+            .Encode { file, output, size, rate, qp, recon, refs, effort, threads } => {
                 if threads is .Some(n) && rerun_with_threads(n)? is .Some(status) { return status }
-                encode_file(file, output, EncodeRequest { size: size.clone(), rate: rate.clone(), qp, recon: recon.clone() })?
+                encode_file(file, output, EncodeRequest { size: size.clone(), rate: rate.clone(), qp, recon: recon.clone(), refs, effort })?
             },
             .Probe { file } => probe_file(file)?,
         }

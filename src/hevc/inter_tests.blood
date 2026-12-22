@@ -10,15 +10,15 @@ const MC_CHROMA: [[i32; 8]; 8] = [
 
 /// A sample with its coordinates clamped into the plane (8-222, 8-239).
 @overflow(wrap)
-priv fn mc_ref(f: Frame, p: u64, x: i32, y: i32) -> i32 {
-    let plane = f.picture.layout.planes[p]
+priv fn mc_ref(f: transfuse.media.Picture, p: u64, x: i32, y: i32) -> i32 {
+    let plane = f.layout.planes[p]
     let cx = std.num.clamp(x, 0, plane.width.to_i32() - 1).to_u64()
     let cy = std.num.clamp(y, 0, plane.height.to_i32() - 1).to_u64()
-    f.picture.samples[plane.at + cy * plane.stride + cx].to_i32()
+    f.samples[plane.at + cy * plane.stride + cx].to_i32()
 }
 
 /// `predSampleLX` at whole position `(x, y)` and a fraction in quarters (luma) or eighths (chroma).
-priv fn mc_predict(f: Frame, p: u64, bits: i32, x: i32, y: i32, fx: u64, fy: u64) -> i32 {
+priv fn mc_predict(f: transfuse.media.Picture, p: u64, bits: i32, x: i32, y: i32, fx: u64, fy: u64) -> i32 {
     let taps = if p == 0 { 8u64 } else { 4 }
     let back = if p == 0 { 3i32 } else { 1 }
     let kx = if p == 0 { MC_LUMA[fx] } else { MC_CHROMA[fx] }
@@ -44,7 +44,7 @@ priv fn mc_predict(f: Frame, p: u64, bits: i32, x: i32, y: i32, fx: u64, fy: u64
 }
 
 /// Noise, or for odd seeds a pattern that drives both filters to their limits.
-priv fn mc_noise(f: transfuse.media.Format, seed: u64) -> Frame {
+priv fn mc_noise(f: transfuse.media.Format, seed: u64) -> transfuse.media.Picture {
     let r = std.rand.seeded(seed)
     let pic = transfuse.media.Picture.new(f, transfuse.media.Crop { left: 0, top: 0, width: f.width, height: f.height })
     let luma = [false, true, false, true, true, false, true, false]
@@ -62,14 +62,14 @@ priv fn mc_noise(f: transfuse.media.Format, seed: u64) -> Frame {
             }
         }
     }
-    Frame { poc: 0, picture: move pic, motion: Motion.new() }
+    pic
 }
 
 priv struct McScene {
     sps: Sps
     pps: Pps
     slice: Slice
-    frames: Vec<Frame>
+    frames: Vec<transfuse.media.Picture>
     motion: Motion
     layout: transfuse.media.Layout
 }
