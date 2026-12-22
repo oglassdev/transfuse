@@ -127,7 +127,6 @@ struct Walk {
     qp: i32
     qp_pred: i32
     qp_last: i32
-    qp_delta: i32
     delta_coded: bool
     offset_coded: bool
     cu_offsets: [i32; 2]
@@ -202,7 +201,7 @@ pub fn parse_slice(
     let init = Contexts.new(init_type(h.kind, h.cabac_init), h.qp)
     let w = Walk {
         e: Entropy { c: transfuse.bits.Cabac.start(payload, h.data_at), ctx: init, bad: false }, k,
-        qp: h.qp, qp_pred: h.qp, qp_last: h.qp, qp_delta: 0, delta_coded: false, offset_coded: false, cu_offsets: [0, 0],
+        qp: h.qp, qp_pred: h.qp, qp_last: h.qp, delta_coded: false, offset_coded: false, cu_offsets: [0, 0],
         tb_qps: [0; 3], edge_left: false, edge_top: false,
         cu: CodingUnit {
             x: 0, y: 0, log2: 3, intra: false, bypass: false, part: .P2Nx2N, max_depth: 0,
@@ -356,7 +355,6 @@ priv fn start_qp_group(mut w: Walk, p: PictureSyntax, x: u64, y: u64) {
     let a = if (x & mask) != 0 { p.qps[at - 1].to_i32() } else { w.qp_last }
     let b = if (y & mask) != 0 { p.qps[at - w.k.units_wide].to_i32() } else { w.qp_last }
     w.qp_pred = (a + b + 1) >> 1
-    w.qp_delta = 0
     w.delta_coded = false
     w.set_qp(w.qp_pred)
 }
@@ -681,7 +679,6 @@ priv fn parse_transform_unit(
             let delta = w.e.qp_delta()
             let half = k.qp_bd[0] / 2
             if delta < -(26 + half) || delta > 25 + half { fail .Malformed { what: "cu_qp_delta_abs" } }
-            w.qp_delta = delta
             w.set_qp((w.qp_pred + delta + 52 + 2 * k.qp_bd[0]) % (52 + k.qp_bd[0]) - k.qp_bd[0])
         }
         if k.qp_offsets && chroma != 0 && !cu.bypass && !w.offset_coded {

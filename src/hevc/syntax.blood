@@ -50,7 +50,7 @@ pub enum Sao {
 /// off: picture edges, disabled slices, and slice or tile boundaries that aren't filtered across.
 pub const UNIT_TB_LEFT: u8 = 1
 pub const UNIT_TB_TOP: u8 = 2
-/// The same for prediction block edges.
+/// The same for prediction block edges. Coding block edges set both.
 pub const UNIT_PB_LEFT: u8 = 4
 pub const UNIT_PB_TOP: u8 = 8
 /// The luma transform block here has nonzero coefficients.

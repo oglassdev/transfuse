@@ -166,13 +166,18 @@ priv fn Pool.reconstruct(mut p: Pool, plan: PicturePlan, par: Parameters, syntax
     }
     let layout = f.picture.layout
     p.lines.reset(layout, par.sps)
+    let filters = FilterContext { sps: par.sps, pps: par.pps, slices: plan.slices, syntax, motion: f.motion, layout }
+    let deblocks = needs_deblocking(filters)
     {
         let ctx = ReconContext { sps: par.sps, pps: par.pps, slices: plan.slices, syntax, motion: f.motion, frames: p.frames, layout, lines: p.lines }
         let first = transfuse.media.LEAD_ROWS * layout.row
-        std.tasks.par_for_chunks_mut(mut f.picture.samples[first..], layout.row << par.sps.log2_ctb) { row, mut chunk => recon_row(ctx, row, mut chunk) }
+        std.tasks.par_for_chunks_mut(mut f.picture.samples[first..], layout.row << par.sps.log2_ctb) { row, mut chunk =>
+            recon_row(ctx, row, mut chunk)
+            // Other rows predict from `lines`, not from these samples, so this needn't wait for them.
+            if deblocks { deblock_vertical_edges(filters, row, mut chunk) }
+        }
     }
-    let filters = FilterContext { sps: par.sps, pps: par.pps, slices: plan.slices, syntax, motion: f.motion, layout }
-    deblock_picture(filters, mut f.picture.samples)
+    if deblocks { deblock_horizontal_edges(filters, mut f.picture.samples) }
     if needs_sao(filters) { sao_picture(filters, mut f.picture.samples) }
     p.frames[slot] = move f
     p.waiting[slot] = true

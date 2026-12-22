@@ -88,6 +88,10 @@ priv fn random_filter_scene(mut d: FilterDice, f: transfuse.media.Format, log2_c
                 pocs: [d.between(1, 2), d.between(1, 2)],
                 refs: [if lists == 1 { -1 } else { d.between(0, 3).to_i8() }, if lists == 0 { -1 } else { d.between(0, 3).to_i8() }], long: 0,
             }
+            if x > 0 && d.one_in(2) { motion[at] = motion[at - 1] } else if y > 0 && d.one_in(2) { motion[at] = motion[at - wide] }
+            // Motion only changes at prediction block edges.
+            if x > 0 && motion[at] != motion[at - 1] { units[at] = units[at] | UNIT_PB_LEFT }
+            if y > 0 && motion[at] != motion[at - wide] { units[at] = units[at] | UNIT_PB_TOP }
         }
     }
     let ctbs: Vec<Ctb> = []
@@ -341,6 +345,14 @@ priv fn filter_formats(luma_bits: u32, chroma_bits: u32) -> [transfuse.media.For
         transfuse.media.Format { width: 88, height: 56, chroma: .C444, luma_bits, chroma_bits },
         transfuse.media.Format { width: 40, height: 136, chroma: .Mono, luma_bits, chroma_bits },
     ]
+}
+
+/// Filters every edge, with the passes the decoder runs.
+priv fn deblock_picture(ctx: FilterContext, mut samples: [i16]) needs { std.tasks.Tasks } {
+    if !needs_deblocking(ctx) { return }
+    let first = transfuse.media.LEAD_ROWS * ctx.layout.row
+    std.tasks.par_for_chunks_mut(mut samples[first..], ctx.layout.row << ctx.sps.log2_ctb) { row, mut chunk => deblock_vertical_edges(ctx, row, mut chunk) }
+    deblock_horizontal_edges(ctx, mut samples)
 }
 
 test "deblocking and sample adaptive offset match the equations at every bit depth and chroma format" {

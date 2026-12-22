@@ -17,29 +17,23 @@ priv const CHROMA_QP: [u8; 14] = [29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36
 /// The highest bit depth whose luma sums fit 16-bit lanes.
 priv const LANE_BITS: u32 = 12
 
-/// Filters every edge of a reconstructed picture.
-pub fn deblock_picture(ctx: FilterContext, mut samples: [i16]) needs { std.tasks.Tasks } {
-    if !needs_deblocking(ctx) { return }
-    let len = ctx.layout.row << ctx.sps.log2_ctb
-    let first = transfuse.media.LEAD_ROWS * ctx.layout.row
-    std.tasks.par_for_chunks_mut(mut samples[first..], len) { row, mut chunk => deblock_vertical_edges(ctx, row, mut chunk) }
-    std.tasks.par_for_chunks_mut(mut samples, len) { row, mut chunk => deblock_horizontal_edges(ctx, row, mut chunk) }
-}
-
 pub fn needs_deblocking(ctx: FilterContext) -> bool {
     for s in ctx.slices { if !s.header.deblocking_disabled { return true } }
     false
 }
 
-/// Filters the vertical edges of one CTB row. `chunk` starts at the row's first buffer row.
+/// Filters the vertical edges of one CTB row, which needs no other row. `chunk` starts at the
+/// row's first buffer row.
 pub fn deblock_vertical_edges(ctx: FilterContext, row: u64, mut chunk: [i16]) {
     filter_edges(ctx, row, (row << ctx.sps.log2_ctb) + transfuse.media.LEAD_ROWS, true, mut chunk)
 }
 
-/// Filters the horizontal edges of one CTB row, once the vertical edges of this row and the next are done.
-/// `chunk` starts `LEAD_ROWS` buffer rows above the row's first, and stops as many before its end.
-pub fn deblock_horizontal_edges(ctx: FilterContext, row: u64, mut chunk: [i16]) {
-    filter_edges(ctx, row, row << ctx.sps.log2_ctb, false, mut chunk)
+/// Filters the horizontal edges of a picture whose vertical edges are done.
+pub fn deblock_horizontal_edges(ctx: FilterContext, mut samples: [i16]) needs { std.tasks.Tasks } {
+    // Chunks start `LEAD_ROWS` above their CTB row, so an edge between two rows is in one chunk.
+    std.tasks.par_for_chunks_mut(mut samples, ctx.layout.row << ctx.sps.log2_ctb) { row, mut chunk =>
+        filter_edges(ctx, row, row << ctx.sps.log2_ctb, false, mut chunk)
+    }
 }
 
 /// `β` and `tC` of one slice by `qPL + 64`, so segments only look them up.
@@ -86,74 +80,87 @@ priv fn filter_edges(ctx: FilterContext, row: u64, first_row: u64, vertical: boo
     let qps = ctx.syntax.qps.view_of()
     let motion = ctx.motion.units.view_of()
     let wide = ctx.syntax.units_wide
-    let ctb = 1u64 << sps.log2_ctb
     let from = first_row * l.row
     let has_chroma = !(l.format.chroma is .Mono)
-    let y0 = row * ctb
-    let y1 = std.num.min(y0 + ctb, sps.height)
+    let y0 = row << sps.log2_ctb
+    let y1 = std.num.min(y0 + (1u64 << sps.log2_ctb), sps.height)
     // Along the edge, and across it.
     let along = if vertical { wide } else { 1 }
     let back = if vertical { 1 } else { wide }
     let flags = if vertical { UNIT_TB_LEFT | UNIT_PB_LEFT } else { UNIT_TB_TOP | UNIT_PB_TOP }
     let tb = if vertical { UNIT_TB_LEFT } else { UNIT_TB_TOP }
-    let step_x = if vertical { 8 } else { 16 }
-    let step_y = if vertical { 16 } else { 8 }
     // Chroma edges lie on a grid of 8 chroma samples.
     let grid = if vertical { 8u64 << l.format.chroma.shift_x() } else { 8u64 << l.format.chroma.shift_y() }
     let limits = EdgeLimits { beta: [0; 128], tc: [[0; 128]; 2], chroma_tc: [[0; 128]; 2] }
+    // The slice and the CTB column that `limits` are for.
     let limits_slice = ctx.slices.len()
+    let limits_ctb = sps.ctbs_wide
 
-    for c in 0..sps.ctbs_wide {
-        let slice = ctx.syntax.ctbs[row * sps.ctbs_wide + c].slice.to_u64()
-        if slice >= ctx.slices.len() { continue }
-        if slice != limits_slice {
-            limits.fill(l.format, ctx.pps, ctx.slices[slice].header)
-            limits_slice = slice
-        }
-        let x0 = c * ctb
-        let x1 = std.num.min(x0 + ctb, sps.width)
-        let y = y0
-        while y < y1 {
-            let x = x0
-            while x < x1 {
-                let at = (y >> 2) * wide + (x >> 2)
-                let n = std.num.min(4, (if vertical { y1 - y } else { x1 - x }) >> 2)
-                let any = 0u8
-                for i in 0..n { any = any | units[at + i * along] }
-                if (any & flags) != 0 && at >= back && (if vertical { x } else { y }) != 0 {
-                    let e = LumaEdge { beta: [0; 4], tc: [0; 4], chroma_tc: [[0; 4]; 2], p: [-1; 4], q: [-1; 4] }
-                    let most = 0u32
-                    for i in 0..n {
-                        let q = at + i * along
-                        if (units[q] & flags) != 0 {
-                            most = std.num.max(most, add_segment(units, qps, motion, limits, q - back, q, tb, i, mut e))
-                        }
+    let y = if vertical || y0 > 0 { y0 } else { 8 }
+    while y < y1 {
+        let n_down = if vertical { std.num.min(4, (y1 - y) >> 2) } else { 1 }
+        let v = (y >> 2) * wide
+        let u0 = 0u64
+        while u0 < wide {
+            // Bit `i` is set where unit `u0 + i` of any of the rows has an edge on the 8x8 grid.
+            let found = edge_units(units, v + u0, wide, n_down, std.num.min(16, wide - u0), flags)
+            if vertical { found = found & (if u0 == 0 { 0x5554 } else { 0x5555 }) }
+            while found != 0 {
+                let u = u0 + (found.trailing_zeros().to_u64() & (if vertical { 15 } else { 12 }))
+                found = found & (if vertical { found - 1 } else { ~(15u32 << (u - u0).to_u32()) })
+                let n = if vertical { n_down } else { std.num.min(4, wide - u) }
+                let x = u << 2
+                let e = LumaEdge { beta: [0; 4], tc: [0; 4], chroma_tc: [[0; 4]; 2], p: [-1; 4], q: [-1; 4] }
+                let most = 0u32
+                for i in 0..n {
+                    let q = v + u + i * along
+                    if (units[q] & flags) == 0 { continue }
+                    let c = (x + (if vertical { 0 } else { 4 * i })) >> sps.log2_ctb
+                    if c != limits_ctb {
+                        let slice = ctx.syntax.ctbs[row * sps.ctbs_wide + c].slice.to_u64()
+                        if slice >= ctx.slices.len() { continue }
+                        if slice != limits_slice { limits.fill(l.format, ctx.pps, ctx.slices[slice].header) }
+                        limits_slice = slice
+                        limits_ctb = c
                     }
-                    if most > 0 {
-                        let to = l.planes[0].at - from + y * l.row + x
-                        if l.format.luma_bits > LANE_BITS {
-                            filter_deep_luma(l, e, vertical, n, mut chunk, to)
-                        } else if vertical {
-                            filter_vertical_luma(l, e, n, mut chunk, to)
-                        } else {
-                            filter_horizontal_luma(l, e, mut chunk, to)
-                        }
-                        if most == 2 && has_chroma && (if vertical { x } else { y }) % grid == 0 {
-                            filter_chroma(l, e, vertical, n, mut chunk, from, x, y)
-                        }
-                    }
+                    most = std.num.max(most, add_segment(units, qps, motion, limits, q - back, q, tb, flags ^ tb, i, mut e))
                 }
-                x += step_x
+                if most == 0 { continue }
+                let to = l.planes[0].at - from + y * l.row + x
+                if l.format.luma_bits > LANE_BITS {
+                    filter_deep_luma(l, e, vertical, n, mut chunk, to)
+                } else if vertical {
+                    filter_vertical_luma(l, e, n, mut chunk, to)
+                } else {
+                    filter_horizontal_luma(l, e, mut chunk, to)
+                }
+                if most == 2 && has_chroma && (if vertical { x } else { y }) % grid == 0 {
+                    filter_chroma(l, e, vertical, n, mut chunk, from, x, y)
+                }
             }
-            y += step_y
+            u0 += 16
         }
+        y += if vertical { 16 } else { 8 }
     }
+}
+
+/// Which of `n` units (at most 16) from `at` have one of `flags`, in any of `rows` rows.
+@inline(always) @overflow(wrap)
+priv fn edge_units(units: [u8], at: u64, wide: u64, rows: u64, n: u64, flags: u8) -> u32 {
+    if n == 16 {
+        let any = std.simd.u8x16.splat(0)
+        for r in 0..rows { any = any | std.simd.u8x16.load_slice(units, at + r * wide) }
+        return ((any & std.simd.u8x16.splat(flags)) != std.simd.u8x16.splat(0)).bitmask()
+    }
+    let found = 0u32
+    for r in 0..rows { for i in 0..n { if (units[at + r * wide + i] & flags) != 0 { found = found | (1u32 << i.to_u32()) } } }
+    found
 }
 
 /// Sets up segment `i` between units `p` and `q`, and returns its `bS`.
 @inline(never) @overflow(wrap)
-priv fn add_segment(units: [u8], qps: [i8], motion: [MotionUnit], limits: EdgeLimits, p: u64, q: u64, tb: u8, i: u64, mut e: LumaEdge) -> u32 {
-    let bs = edge_strength(units, motion, p, q, tb)
+priv fn add_segment(units: [u8], qps: [i8], motion: [MotionUnit], limits: EdgeLimits, p: u64, q: u64, tb: u8, pb: u8, i: u64, mut e: LumaEdge) -> u32 {
+    let bs = edge_strength(units, motion, p, q, tb, pb)
     if bs == 0 || i >= 4 { return 0 }
     let qp = (((qps[q].to_i32() + qps[p].to_i32() + 1) >> 1) + 64).to_u64() & 127
     e.beta[i] = limits.beta[qp]
@@ -171,11 +178,12 @@ priv fn add_segment(units: [u8], qps: [i8], motion: [MotionUnit], limits: EdgeLi
 
 /// `bS` for the units on both sides of an edge (8.7.2.4).
 @inline(always)
-priv fn edge_strength(units: [u8], motion: [MotionUnit], p: u64, q: u64, tb: u8) -> u32 {
+priv fn edge_strength(units: [u8], motion: [MotionUnit], p: u64, q: u64, tb: u8, pb: u8) -> u32 {
     let both = units[p] | units[q]
     if (both & UNIT_INTRA) != 0 { return 2 }
     if (units[q] & tb) != 0 && (both & UNIT_CODED) != 0 { return 1 }
-    if same_prediction(motion, p, q) { 0 } else { 1 }
+    // Without a prediction block edge both sides are one prediction block.
+    if (units[q] & pb) == 0 || same_prediction(motion, p, q) { 0 } else { 1 }
 }
 
 /// Whether two units predict from the same pictures with vectors less than a sample apart.

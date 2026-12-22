@@ -80,17 +80,13 @@ pub fn sao_row(ctx: FilterContext, lines: SaoLines, row: u64, mut chunk: [i16]) 
         let w = (1u64 << sps.log2_ctb) >> (if i == 0 { 0 } else { l.format.chroma.shift_x() })
         let h = plane_ctb_height(ctx, i)
         work.clear()
-        let keep = restore
         for c in 0..sps.ctbs_wide {
             let x = c * w
             let wide = std.num.min(w, plane.width - x)
             match ctx.syntax.ctbs[row * sps.ctbs_wide + c].sao[i] {
                 .Off => {},
                 .Band { first, offsets } => work.push(SaoBlock { x, w: wide, offsets, kind: .Band { first } }),
-                .Edge { class, offsets } => {
-                    keep = true
-                    work.push(SaoBlock { x, w: wide, offsets, kind: edge_kind(class, usable_neighbours(ctx, c, row)) })
-                },
+                .Edge { class, offsets } => work.push(SaoBlock { x, w: wide, offsets, kind: edge_kind(class, usable_neighbours(ctx, c, row)) }),
             }
         }
         if work.is_empty() { continue }
@@ -99,20 +95,16 @@ pub fn sao_row(ctx: FilterContext, lines: SaoLines, row: u64, mut chunk: [i16]) 
         let max = (1i16 << bits) - 1
         let high = std.num.min(h, plane.height - row * h)
         let first = plane.at + row * h * plane.stride - transfuse.media.LEAD_ROWS * l.row - (row << sps.log2_ctb) * l.row
-        if keep {
-            if row > 0 { copy_line(lines.samples, line_at(lines.wide, i, row, 0), plane.width, mut kept, 2 * lines.wide + LINE_MARGIN) }
-            copy_line(chunk, first, plane.width, mut kept, LINE_MARGIN)
-        }
+        if row > 0 { keep_line(work, restore, lines.samples, line_at(lines.wide, i, row, 0), mut kept, 2 * lines.wide + LINE_MARGIN) }
+        keep_line(work, restore, chunk, first, mut kept, LINE_MARGIN)
         for y in 0..high {
             let to = first + y * plane.stride
             // Where the kept rows start: above, at and below this one.
             let at = [(y + 2) % 3 * lines.wide + LINE_MARGIN, y % 3 * lines.wide + LINE_MARGIN, (y + 1) % 3 * lines.wide + LINE_MARGIN]
-            if keep {
-                if y + 1 < high {
-                    copy_line(chunk, to + plane.stride, plane.width, mut kept, at[2])
-                } else if row + 1 < sps.ctbs_high {
-                    copy_line(lines.samples, line_at(lines.wide, i, row + 1, 1), plane.width, mut kept, at[2])
-                }
+            if y + 1 < high {
+                keep_line(work, restore, chunk, to + plane.stride, mut kept, at[2])
+            } else if row + 1 < sps.ctbs_high {
+                keep_line(work, restore, lines.samples, line_at(lines.wide, i, row + 1, 1), mut kept, at[2])
             }
             let side = if y == 0 { 0u64 } else if y + 1 == high { 2 } else { 1 }
             for b in work {
@@ -123,6 +115,22 @@ pub fn sao_row(ctx: FilterContext, lines: SaoLines, row: u64, mut chunk: [i16]) 
                     },
                 }
                 if restore { restore_unfiltered(ctx, i, b.x, row * h + y, kept, at[1] + b.x, mut chunk, to + b.x, b.w) }
+            }
+        }
+    }
+}
+
+/// Copies what the blocks with edge offsets read of a line, or with `all` what every block covers.
+@inline(never) @overflow(wrap)
+priv fn keep_line(work: [SaoBlock], all: bool, src: [i16], at: u64, mut kept: [i16], to: u64) {
+    let done = 0u64
+    for b in work {
+        if all || b.kind is .Edge { .. } {
+            // One more sample on each side.
+            if b.x > done + 1 { done = b.x - 1 }
+            while done <= b.x + b.w {
+                std.simd.i16x16.store_slice(std.simd.i16x16.load_slice(src, at + done), mut kept, to + done)
+                done += 16
             }
         }
     }
