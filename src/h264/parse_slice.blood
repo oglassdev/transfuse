@@ -1,0 +1,923 @@
+namespace transfuse.h264
+
+pub fn PictureSyntax.new() -> PictureSyntax { PictureSyntax { mbs_wide: 0, mbs_high: 0, mbs: [], levels: [], mvds: [] } }
+
+/// Empties `p` for a new picture. A field picture has half the frame's macroblock rows.
+pub fn PictureSyntax.reset(mut p: PictureSyntax, sps: Sps, structure: Structure) {
+    p.mbs_wide = sps.mbs_wide
+    p.mbs_high = if structure is .Frame { sps.mbs_high } else { sps.mbs_high / 2 }
+    p.mbs.clear()
+    let count = p.mbs_wide * p.mbs_high
+    p.mbs.reserve(count)
+    for _ in 0..count { p.mbs.push(Mb {}) }
+    p.levels.clear()
+    p.mvds.clear()
+}
+
+/// What a macroblock leaves for the ones to its right or below: its last column or row of 4x4 blocks.
+@derive(Copy)
+struct BorderSyntax {
+    /// `[plane * 4 + block]`: TotalCoeff in CAVLC slices, `coded_block_flag` in CABAC slices.
+    counts: [u8; 12] = [0; 12]
+    /// `coded_block_flag` of the DC blocks of Y, Cb and Cr, from bit 0.
+    dc: u32 = 0
+    /// B_Skip or B_Direct_16x16.
+    direct: bool = false
+    /// `[list * 4 + block]`: absolute `mvd`, capped at 255, as `x | y << 16`.
+    mvd: [u32; 8] = [0; 8]
+}
+
+/// Neighbour data kept between the macroblocks of a picture.
+pub struct ParseState {
+    priv top: Vec<BorderSyntax>
+    priv left: BorderSyntax
+}
+
+pub fn ParseState.new() -> ParseState { ParseState { top: [], left: BorderSyntax {} } }
+
+pub fn ParseState.reset(mut st: ParseState, sps: Sps) {
+    st.top.truncate(sps.mbs_wide)
+    while st.top.len() < sps.mbs_wide { st.top.push(BorderSyntax {}) }
+}
+
+/// The state of one slice. Values of neighbouring 4x4 blocks sit on grids eight wide where block
+/// `(x, y)` is cell `9 + 8 * y + x`, so its left and top neighbours are cells -1 and -8, and row and
+/// column 0 hold the neighbouring macroblocks. `locate` and the `load_*` functions fill those; they
+/// are the only code that knows which macroblock a neighbour is in.
+priv struct SliceWalk {
+    r: transfuse.bits.Reader
+    s: SliceCabac
+    /// Position of the stop bit.
+    end: u64
+    cabac: bool
+    kind: SliceKind
+    field: bool
+    slice: u16
+    chroma: transfuse.media.Chroma
+    /// Rows of 4x4 blocks in a 4:2:0 or 4:2:2 chroma plane, else 0.
+    chroma_rows: u64
+    luma_bits: u32
+    chroma_bits: u32
+    lossless: bool
+    transform_8x8: bool
+    direct_8x8_inference: bool
+    constrained_intra: bool
+    num_ref: [u32; 2]
+    /// QpBdOffsetY.
+    qp_offset: i32
+    wide: u64
+
+    addr: u64
+    x: u64
+    qp: i32
+    /// The previous macroblock had a nonzero `mb_qp_delta`.
+    qp_changed: bool
+
+    /// Whether the neighbouring macroblocks are available, and their addresses if so.
+    left: bool
+    top: bool
+    corner: bool
+    left_at: u64
+    top_at: u64
+    /// Whether their samples are available for intra prediction.
+    intra_left: bool
+    intra_top: bool
+    intra_corner: bool
+
+    /// By plane, 64 cells each.
+    counts: [u8; 192]
+    modes: [i8; 40]
+    /// By list, 64 cells each.
+    mvd: [u32; 128]
+    /// `ref_idx > 0` by list, 16 cells each: quadrant `(x, y)` is cell `5 + 4 * y + x`.
+    refs: [u8; 32]
+}
+
+/// The grid cell of 4x4 block `n` in decoding order.
+priv const CELL: [u8; 16] = [9, 10, 17, 18, 11, 12, 19, 20, 25, 26, 33, 34, 27, 28, 35, 36]
+/// Raster bits of the 4x4 blocks in each quadrant.
+priv const QUADRANT_BLOCKS: [u16; 4] = [0x0033, 0x00cc, 0x3300, 0xcc00]
+
+/// Position of the RBSP stop bit.
+@overflow(wrap)
+priv fn stop_bit(data: [u8]) -> u64 fails { transfuse.media.Error } {
+    let end = data.len()
+    while end > 0 && data[end - 1] == 0 { end -= 1 }
+    if end == 0 { fail .Truncated { what: "slice data" } }
+    end * 8 - 1 - data[end - 1].trailing_zeros().to_u64()
+}
+
+/// Parses `slice_data()` (7.3.4) into `p`. `slice` is the index later phases know the slice by.
+/// After a failure `p` holds the macroblocks before the damage.
+pub fn parse_slice(mut p: PictureSyntax, mut st: ParseState, payload: [u8], sps: Sps, pps: Pps, h: SliceHeader, slice: u16) fails { transfuse.media.Error } {
+    if h.mbaff { fail .Unsupported { what: "macroblock-adaptive frame/field coding" } }
+    if pps.slice_groups > 1 { fail .Unsupported { what: "slice groups" } }
+    let end = stop_bit(payload)?
+    let w = SliceWalk {
+        r: transfuse.bits.Reader { data: payload, pos: h.data_pos },
+        s: SliceCabac.start(payload, (h.data_pos + 7) / 8, h.kind, h.cabac_init_idc, h.qp),
+        end, cabac: pps.cabac, kind: h.kind, field: !(h.structure is .Frame), slice,
+        chroma: sps.chroma,
+        chroma_rows: match sps.chroma { .C420 => 2, .C422 => 4, .Mono | .C444 => 0 },
+        luma_bits: sps.luma_bits, chroma_bits: sps.chroma_bits, lossless: sps.lossless,
+        transform_8x8: pps.transform_8x8, direct_8x8_inference: sps.direct_8x8_inference,
+        constrained_intra: pps.constrained_intra, num_ref: h.num_ref,
+        qp_offset: 6 * (sps.luma_bits.to_i32() - 8), wide: p.mbs_wide,
+        addr: h.first_mb.to_u64(), x: h.first_mb.to_u64() % p.mbs_wide, qp: h.qp, qp_changed: false,
+        left: false, top: false, corner: false, left_at: 0, top_at: 0,
+        intra_left: false, intra_top: false, intra_corner: false,
+        counts: [0; 192], modes: [0; 40], mvd: [0; 128], refs: [0; 32],
+    }
+    if w.cabac { cabac_slice(mut p, mut st, mut w)? } else { cavlc_slice(mut p, mut st, mut w)? }
+}
+
+priv fn cavlc_slice(mut p: PictureSyntax, mut st: ParseState, mut w: SliceWalk) fails { transfuse.media.Error } {
+    while true {
+        if !(w.kind is .I) {
+            let run = w.ue()
+            if run.to_u64() > p.mbs.len() - w.addr { fail .Malformed { what: "mb_skip_run" } }
+            for _ in 0..run {
+                w.claim(p)?
+                w.skipped(mut p, mut st)
+            }
+            if run > 0 && w.r.pos >= w.end { break }
+        }
+        w.claim(p)?
+        w.macroblock(mut p, mut st)?
+        if w.r.pos >= w.end { break }
+    }
+    if w.r.pos > w.end { fail .Truncated { what: "slice data" } }
+}
+
+priv fn cabac_slice(mut p: PictureSyntax, mut st: ParseState, mut w: SliceWalk) fails { transfuse.media.Error } {
+    let done = false
+    while !done {
+        w.claim(p)?
+        let skip = false
+        if !(w.kind is .I) {
+            let inc = one_if(w.left && !p.mbs[w.left_at].skip) + one_if(w.top && !p.mbs[w.top_at].skip)
+            skip = w.s.mb_skip(w.kind, inc)
+        }
+        if skip { w.skipped(mut p, mut st) } else { w.macroblock(mut p, mut st)? }
+        done = w.s.end_of_slice()
+        if w.s.c.bit_pos() > w.end + 1 { fail .Truncated { what: "slice data" } }
+    }
+}
+
+@inline(always)
+priv fn one_if(c: bool) -> u32 { if c { 1 } else { 0 } }
+
+/// Checks that the current macroblock exists and is new, then finds its neighbours.
+priv fn SliceWalk.claim(mut w: SliceWalk, p: PictureSyntax) fails { transfuse.media.Error } {
+    if w.addr >= p.mbs.len() { fail .Malformed { what: "macroblock address" } }
+    if !(p.mbs[w.addr].kind is .Missing) { fail .Malformed { what: "macroblock coded twice" } }
+    w.locate(p)
+}
+
+/// Neighbouring macroblocks and their availability (6.4.9).
+@inline @overflow(wrap)
+priv fn SliceWalk.locate(mut w: SliceWalk, p: PictureSyntax) {
+    w.left_at = w.addr - 1
+    w.top_at = w.addr - w.wide
+    w.left = w.x > 0 && w.same_slice(p, w.left_at)
+    w.top = w.addr >= w.wide && w.same_slice(p, w.top_at)
+    w.corner = w.x > 0 && w.addr >= w.wide && w.same_slice(p, w.top_at - 1)
+}
+
+@inline(always)
+priv fn SliceWalk.same_slice(w: SliceWalk, p: PictureSyntax, at: u64) -> bool {
+    let mb = p.mbs[at]
+    mb.slice == w.slice && !(mb.kind is .Missing)
+}
+
+/// Stores the finished macroblock and moves to the next address.
+@inline @overflow(wrap)
+priv fn SliceWalk.finish(mut w: SliceWalk, mut p: PictureSyntax, mut st: ParseState, mb: Mb, right: BorderSyntax, bottom: BorderSyntax) {
+    p.mbs[w.addr] = mb
+    st.top[w.x] = bottom
+    st.left = right
+    w.addr += 1
+    w.x += 1
+    if w.x == w.wide { w.x = 0 }
+}
+
+/// P_Skip or B_Skip.
+@overflow(wrap)
+priv fn SliceWalk.skipped(mut w: SliceWalk, mut p: PictureSyntax, mut st: ParseState) {
+    let mb = Mb {
+        kind: .Inter, slice: w.slice, field: w.field, qp: w.qp.to_i8(), bypass: w.lossless && w.qp + w.qp_offset == 0,
+        levels_at: p.levels.len().to_u32(), mvds_at: p.mvds.len().to_u32(), skip: true,
+    }
+    let direct = w.kind is .B
+    if direct { set_direct(mut mb) } else { mb.refs[0] = [0; 4] }
+    w.qp_changed = false
+    let border = BorderSyntax { direct }
+    w.finish(mut p, mut st, mb, border, border)
+}
+
+priv fn set_direct(mut mb: Mb) {
+    mb.part = .P8x8
+    mb.sub = [.S4x4; 4]
+    mb.direct = 15
+}
+
+/// `macroblock_layer()` (7.3.5).
+@overflow(wrap)
+priv fn SliceWalk.macroblock(mut w: SliceWalk, mut p: PictureSyntax, mut st: ParseState) fails { transfuse.media.Error } {
+    let mb = Mb {
+        slice: w.slice, field: w.field, levels_at: p.levels.len().to_u32(), mvds_at: p.mvds.len().to_u32(),
+    }
+    let right = BorderSyntax {}
+    let bottom = BorderSyntax {}
+    let intra_types = match w.kind { .I => 0u32, .P => 5, .B => 23 }
+    let kind = w.mb_type(p, st)
+    if kind >= intra_types {
+        kind -= intra_types
+        if kind > 25 { fail .Malformed { what: "mb_type" } }
+        if kind == 25 { return w.pcm(mut p, mut st, mb)? }
+        let usable = !w.constrained_intra
+        w.intra_left = w.left && (usable || !(p.mbs[w.left_at].kind is .Inter))
+        w.intra_top = w.top && (usable || !(p.mbs[w.top_at].kind is .Inter))
+        w.intra_corner = w.corner && (usable || !(p.mbs[w.top_at - 1].kind is .Inter))
+        if kind == 0 {
+            mb.transform8 = w.transform_8x8 && w.transform_flag(p)
+            mb.kind = if mb.transform8 { .I8x8 } else { .I4x4 }
+            w.intra_modes(p, mut mb)?
+        } else {
+            mb.kind = .I16x16
+            mb.luma16_mode = ((kind - 1) & 3).to_u8()
+            mb.cbp = ((((kind - 1) >> 2) % 3 << 4) | (if kind > 12 { 15 } else { 0 })).to_u8()
+            if !w.has(PLANE_NEEDS[(3 & mb.luma16_mode).to_u64()], 0) { fail .Malformed { what: "Intra16x16PredMode" } }
+        }
+        if w.chroma_rows > 0 { mb.chroma_mode = w.chroma_mode(p)? }
+    } else {
+        mb.kind = .Inter
+        let whole = w.inter(mut p, st, mut mb, mut right, mut bottom, kind)?
+        mb.cbp = w.coded_block_pattern(p, false)?
+        if (mb.cbp & 15) != 0 && w.transform_8x8 && whole { mb.transform8 = w.transform_flag(p) }
+    }
+    if mb.kind is .I4x4 | .I8x8 { mb.cbp = w.coded_block_pattern(p, true)? }
+    if mb.cbp > 15 && w.chroma_rows == 0 { fail .Malformed { what: "mb_type with chroma coefficients" } }
+
+    if mb.cbp != 0 || mb.kind is .I16x16 {
+        w.qp_delta()?
+        w.load_counts(p, st, mb)
+        if w.cabac {
+            w.residual_cabac(mut p.levels, mut mb, st, mut right, mut bottom)
+        } else {
+            w.residual_cavlc(mut p.levels, mut mb)?
+        }
+        w.store_counts(mut right, mut bottom)
+        mb.levels_len = p.levels.len().to_u32() - mb.levels_at
+    } else {
+        w.qp_changed = false
+    }
+    mb.qp = w.qp.to_i8()
+    mb.bypass = w.lossless && w.qp + w.qp_offset == 0
+    w.finish(mut p, mut st, mb, right, bottom)
+}
+
+/// `ue(v)` without failures: past the end it reads zeros, and codes over 32 bits become the largest value.
+@inline @overflow(wrap)
+priv fn SliceWalk.ue(mut w: SliceWalk) -> u32 {
+    let bits = w.r.peek32()
+    let zeros = bits.leading_zeros()
+    if zeros < 16 {
+        w.r.skip(2 * zeros + 1)
+        return (bits >> (31 - 2 * zeros)) - 1
+    }
+    w.long_ue(zeros)
+}
+
+@cold @overflow(wrap)
+priv fn SliceWalk.long_ue(mut w: SliceWalk, zeros: u32) -> u32 {
+    w.r.skip(zeros)
+    if zeros > 31 { return 0xffffffff }
+    let v = w.r.peek32() >> (31 - zeros)
+    w.r.skip(zeros + 1)
+    v - 1
+}
+
+@inline @overflow(wrap)
+priv fn SliceWalk.se(mut w: SliceWalk) -> i32 {
+    let k = w.ue()
+    let half = (k >> 1).to_i32()
+    if (k & 1) != 0 { half + 1 } else { -half }
+}
+
+@inline(always) @overflow(wrap)
+priv fn SliceWalk.bit(mut w: SliceWalk) -> u32 {
+    let v = w.r.peek32() >> 31
+    w.r.skip(1)
+    v
+}
+
+/// `mb_type` by table 7-11, 7-13 or 7-14, the intra types after the inter types.
+priv fn SliceWalk.mb_type(mut w: SliceWalk, p: PictureSyntax, st: ParseState) -> u32 {
+    if !w.cabac { return w.ue() }
+    match w.kind {
+        .I => {
+            let left = w.left && !(p.mbs[w.left_at].kind is .I4x4 | .I8x8)
+            let top = w.top && !(p.mbs[w.top_at].kind is .I4x4 | .I8x8)
+            w.s.mb_type_i(one_if(left) + one_if(top))
+        },
+        .P => w.s.mb_type_p(),
+        .B => w.s.mb_type_b(one_if(w.left && !st.left.direct) + one_if(w.top && !st.top[w.x].direct)),
+    }
+}
+
+/// `transform_size_8x8_flag`.
+priv fn SliceWalk.transform_flag(mut w: SliceWalk, p: PictureSyntax) -> bool {
+    if !w.cabac { return w.bit() != 0 }
+    w.s.transform8(one_if(w.left && p.mbs[w.left_at].transform8) + one_if(w.top && p.mbs[w.top_at].transform8))
+}
+
+/// Neighbouring samples each Intra 4x4 and 8x8 mode needs: 1 left, 2 top, 4 corner.
+priv const BLOCK_NEEDS: [u8; 16] = [2, 1, 0, 2, 7, 7, 7, 2, 1, 0, 0, 0, 0, 0, 0, 0]
+/// The same for Intra 16x16 modes.
+priv const PLANE_NEEDS: [u8; 4] = [2, 1, 0, 7]
+/// The same for chroma modes.
+priv const CHROMA_NEEDS: [u8; 4] = [0, 1, 2, 7]
+
+/// Whether the samples in `needs` are available to the 4x4 or larger block at raster index `at`.
+@inline @overflow(wrap)
+priv fn SliceWalk.has(w: SliceWalk, needs: u8, at: u64) -> bool {
+    let inner_x = (at & 3) > 0
+    let inner_y = at > 3
+    let left = inner_x || w.intra_left
+    let top = inner_y || w.intra_top
+    let corner = if inner_x { top } else if inner_y { left } else { w.intra_corner }
+    let have = one_if(left) | (one_if(top) << 1) | (one_if(corner) << 2)
+    (needs.to_u32() & (have ^ 7)) == 0
+}
+
+/// Intra 4x4 or 8x8 prediction modes (8.3.1.1, 8.3.2.1).
+@overflow(wrap)
+priv fn SliceWalk.intra_modes(mut w: SliceWalk, p: PictureSyntax, mut mb: Mb) fails { transfuse.media.Error } {
+    w.load_modes(p)
+    let step = if mb.transform8 { 4u64 } else { 1 }
+    let n = 0u64
+    while n < 16 {
+        let cell = CELL[n].to_u64()
+        let predicted = std.num.min(w.modes[cell - 1], w.modes[cell - 8]).to_i32()
+        if predicted < 0 { predicted = 2 }
+        let rem = 0i32
+        if w.cabac {
+            rem = w.s.intra4_mode()
+        } else {
+            let bits = w.r.peek32()
+            rem = if (bits >> 31) != 0 { -1 } else { (bits >> 28).to_i32() }
+            w.r.skip(if rem < 0 { 1 } else { 4 })
+        }
+        let mode = if rem < 0 { predicted } else if rem < predicted { rem } else { rem + 1 }
+        let at = Z_TO_RASTER[n].to_u64()
+        if !w.has(BLOCK_NEEDS[(mode & 15).to_u64()], at) { fail .Malformed { what: "intra prediction mode" } }
+        w.modes[cell] = mode.to_i8()
+        mb.modes[at & 15] = mode.to_u8()
+        if step == 4 {
+            for k in [1u64, 4, 5] { mb.modes[(at + k) & 15] = mode.to_u8() }
+            for k in [1u64, 8, 9] { w.modes[cell + k] = mode.to_i8() }
+        }
+        n += step
+    }
+}
+
+/// Fills the borders of `modes`: -1 forces the prediction to DC, as 2 stands for other intra kinds.
+@overflow(wrap)
+priv fn SliceWalk.load_modes(mut w: SliceWalk, p: PictureSyntax) {
+    for k in 0..4u64 {
+        w.modes[8 + 8 * k] = -1
+        w.modes[1 + k] = -1
+    }
+    if w.intra_left {
+        let mb = p.mbs[w.left_at]
+        let own = mb.kind is .I4x4 | .I8x8
+        for k in 0..4u64 { w.modes[8 + 8 * k] = if own { mb.modes[3 + 4 * k].to_i8() } else { 2 } }
+    }
+    if w.intra_top {
+        let mb = p.mbs[w.top_at]
+        let own = mb.kind is .I4x4 | .I8x8
+        for k in 0..4u64 { w.modes[1 + k] = if own { mb.modes[12 + k].to_i8() } else { 2 } }
+    }
+}
+
+/// `intra_chroma_pred_mode`.
+priv fn SliceWalk.chroma_mode(mut w: SliceWalk, p: PictureSyntax) -> u8 fails { transfuse.media.Error } {
+    let mode = if w.cabac {
+        w.s.chroma_mode(one_if(w.left && p.mbs[w.left_at].chroma_mode != 0) + one_if(w.top && p.mbs[w.top_at].chroma_mode != 0))
+    } else {
+        w.ue()
+    }
+    if mode > 3 || !w.has(CHROMA_NEEDS[(mode & 3).to_u64()], 0) { fail .Malformed { what: "intra_chroma_pred_mode" } }
+    mode.to_u8()
+}
+
+/// `coded_block_pattern`, mapped by table 9-4 in CAVLC slices.
+priv fn SliceWalk.coded_block_pattern(mut w: SliceWalk, p: PictureSyntax, intra: bool) -> u8 fails { transfuse.media.Error } {
+    let chroma = w.chroma_rows > 0
+    if w.cabac {
+        let left = if w.left { p.mbs[w.left_at].cbp.to_u32() } else { 15 }
+        let top = if w.top { p.mbs[w.top_at].cbp.to_u32() } else { 15 }
+        return w.s.coded_block_pattern(left, top, chroma).to_u8()
+    }
+    let code = w.ue().to_u64()
+    if code >= (if chroma { 48 } else { 16 }) { fail .Malformed { what: "coded_block_pattern" } }
+    if chroma {
+        if intra { CBP_INTRA[code] } else { CBP_INTER[code] }
+    } else {
+        if intra { CBP_INTRA_LUMA[code] } else { CBP_INTER_LUMA[code] }
+    }
+}
+
+/// `mb_qp_delta`, applied by equation 7-39.
+@overflow(wrap)
+priv fn SliceWalk.qp_delta(mut w: SliceWalk) fails { transfuse.media.Error } {
+    let delta = if w.cabac { w.s.qp_delta(one_if(w.qp_changed)) } else { w.se() }
+    let half = w.qp_offset >> 1
+    if delta < -26 - half || delta > 25 + half { fail .Malformed { what: "mb_qp_delta" } }
+    w.qp_changed = delta != 0
+    if delta != 0 {
+        let span = 52 + w.qp_offset
+        w.qp = (w.qp + delta + span + w.qp_offset) % span - w.qp_offset
+    }
+}
+
+/// Inverse scans (tables 8-13 and 8-14): scan position to raster index.
+const ZIGZAG_4: [u8; 16] = [
+    0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15,
+]
+const FIELD_4: [u8; 16] = [
+    0, 4, 1, 8, 12, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+]
+const ZIGZAG_8: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+const FIELD_8: [u8; 64] = [
+    0, 8, 16, 1, 9, 24, 32, 17, 2, 25, 40, 48, 56, 33, 10, 3,
+    18, 41, 49, 57, 26, 11, 4, 19, 34, 42, 50, 58, 27, 12, 5, 20,
+    35, 43, 51, 59, 28, 13, 6, 21, 36, 44, 52, 60, 29, 14, 22, 37,
+    45, 53, 61, 30, 7, 15, 38, 46, 54, 62, 23, 31, 39, 47, 55, 63,
+]
+/// The 8x8 scans as the four 16-coefficient blocks CAVLC interleaves: `[block * 16 + i]` is scan position `4 * i + block`.
+const ZIGZAG_8_SPLIT: [u8; 64] = [
+    0, 9, 17, 18, 12, 40, 27, 7, 35, 57, 29, 30, 58, 38, 53, 47,
+    1, 2, 24, 11, 19, 48, 20, 14, 42, 50, 22, 37, 59, 31, 60, 55,
+    8, 3, 32, 4, 26, 41, 13, 21, 49, 43, 15, 44, 52, 39, 61, 62,
+    16, 10, 25, 5, 33, 34, 6, 28, 56, 36, 23, 51, 45, 46, 54, 63,
+]
+const FIELD_8_SPLIT: [u8; 64] = [
+    0, 9, 2, 56, 18, 26, 34, 27, 35, 28, 36, 29, 45, 7, 54, 39,
+    8, 24, 25, 33, 41, 11, 42, 12, 43, 13, 44, 14, 53, 15, 62, 47,
+    16, 32, 40, 10, 49, 4, 50, 5, 51, 6, 52, 22, 61, 38, 23, 55,
+    1, 17, 48, 3, 57, 19, 58, 20, 59, 21, 60, 37, 30, 46, 31, 63,
+]
+
+/// Table 9-4 (a), then (b) for ChromaArrayType 0 and 3.
+const CBP_INTRA: [u8; 48] = [
+    47, 31, 15, 0, 23, 27, 29, 30, 7, 11, 13, 14, 39, 43, 45, 46,
+    16, 3, 5, 10, 12, 19, 21, 26, 28, 35, 37, 42, 44, 1, 2, 4,
+    8, 17, 18, 20, 24, 6, 9, 22, 25, 32, 33, 34, 36, 40, 38, 41,
+]
+const CBP_INTER: [u8; 48] = [
+    0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13,
+    14, 6, 9, 31, 35, 37, 42, 44, 33, 34, 36, 40, 39, 43, 45, 46,
+    17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
+]
+const CBP_INTRA_LUMA: [u8; 16] = [
+    15, 0, 7, 11, 13, 14, 3, 5, 10, 12, 1, 2, 4, 8, 6, 9,
+]
+const CBP_INTER_LUMA: [u8; 16] = [
+    0, 1, 2, 4, 8, 3, 5, 10, 12, 15, 7, 11, 13, 14, 6, 9,
+]
+
+/// Prediction lists of the two partitions of `B_*` types 4 to 21 by `(mb_type - 4) / 2`: bit 0 for list
+/// 0, bit 1 for list 1, the second partition from bit 2.
+priv const B_LISTS: [u8; 9] = [0b0101, 0b1010, 0b1001, 0b0110, 0b1101, 0b1110, 0b0111, 0b1011, 0b1111]
+/// Lists of the sub-macroblock types of table 7-18, and their shapes. Type 0 is direct.
+priv const B_SUB_LISTS: [u8; 16] = [0, 1, 2, 3, 1, 1, 2, 2, 3, 3, 1, 2, 3, 0, 0, 0]
+priv const B_SUB_SHAPES: [SubPart; 16] = [
+    .S4x4, .S8x8, .S8x8, .S8x8, .S8x4, .S4x8, .S8x4, .S4x8, .S8x4, .S4x8, .S4x4, .S4x4, .S4x4, .S8x8, .S8x8, .S8x8,
+]
+priv const P_SUB_SHAPES: [SubPart; 4] = [.S8x8, .S8x4, .S4x8, .S4x4]
+
+/// `mb_pred()` or `sub_mb_pred()` of an inter macroblock (7.3.5.1, 7.3.5.2). Returns whether the
+/// macroblock may use the 8x8 transform.
+@overflow(wrap)
+priv fn SliceWalk.inter(mut w: SliceWalk, mut p: PictureSyntax, st: ParseState, mut mb: Mb, mut right: BorderSyntax, mut bottom: BorderSyntax, kind: u32) -> bool fails { transfuse.media.Error } {
+    // Lists used by each quadrant.
+    let lists: [u8; 4] = [1; 4]
+    let whole = true
+    let one_ref = false
+    if w.kind is .P {
+        mb.part = if kind == 0 { .P16x16 } else if kind == 1 { .P16x8 } else if kind == 2 { .P8x16 } else { .P8x8 }
+        one_ref = kind == 4
+    } else if kind == 0 {
+        set_direct(mut mb)
+        right.direct = true
+        bottom.direct = true
+        return w.direct_8x8_inference
+    } else if kind < 4 {
+        lists = [kind.to_u8(); 4]
+    } else if kind < 22 {
+        let both = B_LISTS[((kind - 4) >> 1).to_u64()]
+        let first = both & 3
+        let second = both >> 2
+        let rows = (kind & 1) == 0
+        mb.part = if rows { .P16x8 } else { .P8x16 }
+        lists = if rows { [first, first, second, second] } else { [first, second, first, second] }
+    } else {
+        mb.part = .P8x8
+    }
+    if mb.part is .P8x8 {
+        for q in 0..4u64 {
+            if w.kind is .P {
+                let sub = if w.cabac { w.s.sub_type_p() } else { w.ue() }
+                if sub > 3 { fail .Malformed { what: "sub_mb_type" } }
+                mb.sub[q] = P_SUB_SHAPES[(sub & 3).to_u64()]
+            } else {
+                let sub = if w.cabac { w.s.sub_type_b() } else { w.ue() }
+                if sub > 12 { fail .Malformed { what: "sub_mb_type" } }
+                mb.sub[q] = B_SUB_SHAPES[(sub & 15).to_u64()]
+                lists[q] = B_SUB_LISTS[(sub & 15).to_u64()]
+                if sub == 0 { mb.direct |= (1u32 << q.to_u32()).to_u8() }
+            }
+            let direct = lists[q] == 0
+            whole = whole && (if direct { w.direct_8x8_inference } else { mb.sub[q] is .S8x8 })
+        }
+    }
+    let count = if w.kind is .B { 2u64 } else { 1 }
+    if w.cabac { w.load_motion(p, st, count) }
+    for l in 0..count {
+        for part in 0..part_count(mb.part) {
+            let q = first_quadrant(mb.part, part)
+            if ((lists[q & 3] >> l.to_u8()) & 1) == 0 { continue }
+            let ref = if one_ref || w.num_ref[l] == 1 { 0u32 } else { w.ref_idx(l, q) }
+            if ref >= w.num_ref[l] { fail .Malformed { what: "ref_idx" } }
+            w.set_refs(mut mb, l, part, ref)
+        }
+    }
+    for l in 0..count {
+        for part in 0..part_count(mb.part) {
+            let q = first_quadrant(mb.part, part)
+            if ((lists[q & 3] >> l.to_u8()) & 1) == 0 { continue }
+            let cell = l * 64 + 9 + (q & 1) * 2 + (q >> 1) * 16
+            match mb.part {
+                .P16x16 => w.vector(mut p.mvds, cell, 4, 4)?,
+                .P16x8 => w.vector(mut p.mvds, cell, 4, 2)?,
+                .P8x16 => w.vector(mut p.mvds, cell, 2, 4)?,
+                .P8x8 => match mb.sub[q & 3] {
+                    .S8x8 => w.vector(mut p.mvds, cell, 2, 2)?,
+                    .S8x4 => {
+                        w.vector(mut p.mvds, cell, 2, 1)?
+                        w.vector(mut p.mvds, cell + 8, 2, 1)?
+                    },
+                    .S4x8 => {
+                        w.vector(mut p.mvds, cell, 1, 2)?
+                        w.vector(mut p.mvds, cell + 1, 1, 2)?
+                    },
+                    .S4x4 => {
+                        w.vector(mut p.mvds, cell, 1, 1)?
+                        w.vector(mut p.mvds, cell + 1, 1, 1)?
+                        w.vector(mut p.mvds, cell + 8, 1, 1)?
+                        w.vector(mut p.mvds, cell + 9, 1, 1)?
+                    },
+                },
+            }
+        }
+        if w.cabac {
+            for k in 0..4u64 {
+                right.mvd[l * 4 + k] = w.mvd[l * 64 + 12 + 8 * k]
+                bottom.mvd[l * 4 + k] = w.mvd[l * 64 + 33 + k]
+            }
+        }
+    }
+    whole
+}
+
+@inline(always)
+priv fn part_count(part: Part) -> u64 { match part { .P16x16 => 1, .P16x8 | .P8x16 => 2, .P8x8 => 4 } }
+
+/// The top left quadrant of macroblock partition `i`.
+@inline(always)
+priv fn first_quadrant(part: Part, i: u64) -> u64 { if part is .P16x8 { i * 2 } else { i } }
+
+@inline
+priv fn SliceWalk.set_refs(mut w: SliceWalk, mut mb: Mb, l: u64, part: u64, ref: u32) {
+    let v = ref.to_i8()
+    if mb.part is .P16x16 {
+        mb.refs[l] = [v; 4]
+        return
+    }
+    let q = first_quadrant(mb.part, part)
+    let flag = one_if(ref > 0).to_u8()
+    mb.refs[l][q & 3] = v
+    w.refs[ref_cell(l, q)] = flag
+    if mb.part is .P8x8 { return }
+    let other = if mb.part is .P16x8 { q + 1 } else { q + 2 }
+    mb.refs[l][other & 3] = v
+    w.refs[ref_cell(l, other)] = flag
+}
+
+@inline(always) @overflow(wrap)
+priv fn ref_cell(l: u64, q: u64) -> u64 { l * 16 + 5 + (q & 1) + (q >> 1) * 4 }
+
+/// `ref_idx_lX`, with `te(v)` in CAVLC slices.
+@overflow(wrap)
+priv fn SliceWalk.ref_idx(mut w: SliceWalk, l: u64, q: u64) -> u32 {
+    if w.cabac {
+        let cell = ref_cell(l, q)
+        return w.s.ref_idx((w.refs[cell - 1] + 2 * w.refs[cell - 4]).to_u32())
+    }
+    if w.num_ref[l] == 2 { w.bit() ^ 1 } else { w.ue() }
+}
+
+/// One `mvd_lX` for the `wide` by `high` blocks at `cell`.
+@overflow(wrap)
+priv fn SliceWalk.vector(mut w: SliceWalk, mut mvds: Vec<Mv>, cell: u64, wide: u64, high: u64) fails { transfuse.media.Error } {
+    let x = 0i32
+    let y = 0i32
+    if w.cabac {
+        let near = w.mvd[(cell - 1) & 127] + w.mvd[(cell - 8) & 127]
+        x = w.s.mvd(false, near & 0xffff)
+        y = w.s.mvd(true, near >> 16)
+        let size = std.num.min(magnitude(x), 255) | (std.num.min(magnitude(y), 255) << 16)
+        for j in 0..high {
+            for i in 0..wide { w.mvd[(cell + 8 * j + i) & 127] = size }
+        }
+    } else {
+        x = w.se()
+        y = w.se()
+    }
+    if x < -32768 || x > 32767 || y < -32768 || y > 32767 { fail .Malformed { what: "motion vector difference" } }
+    mvds.push(Mv { x: x.to_i16(), y: y.to_i16() })
+}
+
+@inline(always) @overflow(wrap)
+priv fn magnitude(v: i32) -> u32 { if v < 0 { (-v).to_u32() } else { v.to_u32() } }
+
+/// Fills the borders of `refs` and `mvd` for the first `count` lists and clears the rest.
+@overflow(wrap)
+priv fn SliceWalk.load_motion(mut w: SliceWalk, p: PictureSyntax, st: ParseState, count: u64) {
+    w.refs = [0; 32]
+    for l in 0..count {
+        for k in 0..4u64 {
+            let row = l * 64 + 8 + 8 * k
+            w.mvd[row] = if w.left { st.left.mvd[l * 4 + k] } else { 0 }
+            for i in 1..5u64 { w.mvd[row + i] = 0 }
+        }
+        for k in 0..4u64 { w.mvd[l * 64 + 1 + k] = if w.top { st.top[w.x].mvd[l * 4 + k] } else { 0 } }
+        if w.left {
+            let refs = p.mbs[w.left_at].refs[l]
+            w.refs[l * 16 + 4] = one_if(refs[1] > 0).to_u8()
+            w.refs[l * 16 + 8] = one_if(refs[3] > 0).to_u8()
+        }
+        if w.top {
+            let refs = p.mbs[w.top_at].refs[l]
+            w.refs[l * 16 + 1] = one_if(refs[2] > 0).to_u8()
+            w.refs[l * 16 + 2] = one_if(refs[3] > 0).to_u8()
+        }
+    }
+}
+
+/// Columns and rows of 4x4 blocks in `plane`; none in the chroma planes of monochrome pictures.
+@inline(always)
+priv fn SliceWalk.blocks(w: SliceWalk, plane: u64) -> (u64, u64) {
+    if plane == 0 || w.chroma is .C444 { (4, 4) } else if w.chroma_rows > 0 { (2, w.chroma_rows) } else { (0, 0) }
+}
+
+/// Fills the borders of `counts` and clears the rest. An unavailable neighbour is `COUNT_ABSENT` in CAVLC
+/// slices, and 1 for intra and 0 for inter macroblocks in CABAC slices (9.3.3.1.1.9).
+@overflow(wrap)
+priv fn SliceWalk.load_counts(mut w: SliceWalk, p: PictureSyntax, st: ParseState, mb: Mb) {
+    let absent = if !w.cabac { COUNT_ABSENT } else if mb.kind is .Inter { 0u8 } else { 1u8 }
+    // With 4:4:4 CABAC, blocks of the 4x4 transform don't count as neighbours of 8x8 blocks.
+    let only8 = w.cabac && mb.transform8 && w.chroma is .C444
+    let left = [absent; 12]
+    let top = [absent; 12]
+    if w.left { left = if only8 && counts_4x4(p.mbs[w.left_at]) { [0; 12] } else { st.left.counts } }
+    if w.top { top = if only8 && counts_4x4(p.mbs[w.top_at]) { [0; 12] } else { st.top[w.x].counts } }
+    for plane in 0..3u64 {
+        let (cols, rows) = w.blocks(plane)
+        for k in 0..cols { w.counts[plane * 64 + 1 + k] = top[plane * 4 + k] }
+        for k in 0..rows {
+            let row = plane * 64 + 8 + 8 * k
+            w.counts[row] = left[plane * 4 + k]
+            for i in 1..5u64 { w.counts[row + i] = 0 }
+        }
+    }
+}
+
+priv fn counts_4x4(mb: Mb) -> bool { !mb.transform8 && !(mb.kind is .Pcm) }
+
+@overflow(wrap)
+priv fn SliceWalk.store_counts(w: SliceWalk, mut right: BorderSyntax, mut bottom: BorderSyntax) {
+    for plane in 0..3u64 {
+        let (cols, rows) = w.blocks(plane)
+        for k in 0..rows { right.counts[plane * 4 + k] = w.counts[plane * 64 + 8 + 8 * k + cols] }
+        for k in 0..cols { bottom.counts[plane * 4 + k] = w.counts[plane * 64 + 8 * rows + 1 + k] }
+    }
+}
+
+priv const DC_SCAN_420: [u8; 4] = [0, 1, 2, 3]
+/// Equation 8-305.
+priv const DC_SCAN_422: [u8; 8] = [0, 2, 1, 4, 6, 3, 5, 7]
+
+/// `residual()` with CAVLC.
+@overflow(wrap)
+priv fn SliceWalk.residual_cavlc(mut w: SliceWalk, mut levels: Vec<i32>, mut mb: Mb) fails { transfuse.media.Error } {
+    let planes = if w.chroma is .C444 { 3u64 } else { 1 }
+    for plane in 0..planes { w.luma_cavlc(mut levels, mut mb, plane)? }
+    if mb.cbp < 16 { return }
+    let scan: [u8] = if w.field { FIELD_4 } else { ZIGZAG_4 }
+    for plane in 1..3u64 {
+        let block = (plane * 32 + 16).to_i32()
+        if w.chroma_rows == 2 {
+            cavlc_block(mut w.r, mut levels, COLUMN_DC_420, block, DC_SCAN_420)?
+        } else {
+            cavlc_block(mut w.r, mut levels, COLUMN_DC_422, block, DC_SCAN_422)?
+        }
+    }
+    if mb.cbp < 32 { return }
+    for plane in 1..3u64 {
+        for n in 0..2 * w.chroma_rows {
+            w.count_block(mut levels, plane * 64 + 9 + (n & 1) + 8 * (n >> 1), (plane * 32 + n).to_i32(), scan[1..16])?
+        }
+    }
+}
+
+/// Parses the block at `cell` with nC from its neighbours, and records its coefficient count.
+@inline(always) @overflow(wrap)
+priv fn SliceWalk.count_block(mut w: SliceWalk, mut levels: Vec<i32>, cell: u64, block: i32, scan: [u8]) -> u32 fails { transfuse.media.Error } {
+    let column = cavlc_column(w.counts[cell - 1], w.counts[cell - 8])
+    let count = cavlc_block(mut w.r, mut levels, column, block, scan)?
+    w.counts[cell] = count.to_u8()
+    count
+}
+
+/// `residual_luma()` with CAVLC, for luma or a 4:4:4 chroma plane.
+@overflow(wrap)
+priv fn SliceWalk.luma_cavlc(mut w: SliceWalk, mut levels: Vec<i32>, mut mb: Mb, plane: u64) fails { transfuse.media.Error } {
+    let scan: [u8] = if w.field { FIELD_4 } else { ZIGZAG_4 }
+    let base = plane * 64
+    let block = (plane * 32).to_i32()
+    let ac_only = mb.kind is .I16x16
+    if ac_only {
+        let column = cavlc_column(w.counts[base + 8], w.counts[base + 1])
+        let count = cavlc_block(mut w.r, mut levels, column, block + 16, scan)?
+        if plane == 0 { mark_dc(levels, mut mb, count) }
+        scan = scan[1..16]
+    }
+    for q in 0..4u64 {
+        if ((mb.cbp >> q.to_u8()) & 1) == 0 { continue }
+        if mb.transform8 {
+            // Four interleaved blocks share the coefficients of the 8x8 block (7.3.5.3.1).
+            let split: [u8] = if w.field { FIELD_8_SPLIT } else { ZIGZAG_8_SPLIT }
+            let head = levels.len()
+            levels.push(0)
+            let sum = 0u32
+            for i in 0..4u64 {
+                sum += w.count_block(mut levels, base + CELL[q * 4 + i].to_u64(), -1, split[i * 16..i * 16 + 16])?
+            }
+            if sum == 0 {
+                levels.truncate(head)
+            } else {
+                levels[head] = block_header((plane * 32 + q * 4).to_u32(), sum)
+                if plane == 0 { mb.coded |= QUADRANT_BLOCKS[q] }
+            }
+        } else {
+            for n in q * 4..q * 4 + 4 {
+                let count = w.count_block(mut levels, base + CELL[n & 15].to_u64(), block + n.to_i32(), scan)?
+                if count > 0 && plane == 0 { mb.coded |= 1u16 << Z_TO_RASTER[n & 15].to_u16() }
+            }
+        }
+    }
+}
+
+/// Marks the blocks whose DC coefficient is among the last `count` levels.
+@overflow(wrap)
+priv fn mark_dc(levels: Vec<i32>, mut mb: Mb, count: u32) {
+    for i in levels.len() - count.to_u64()..levels.len() {
+        mb.coded |= 1u16 << (position_of(levels[i]) & 15).to_u16()
+    }
+}
+
+/// ctxBlockCat of table 9-42 for the DC, AC, 4x4 and 8x8 blocks of plane 0; Cb is 6 to 9 and Cr 10 to 13.
+priv const CAT_DC: [u8; 3] = [0, 6, 10]
+priv const CAT_AC: [u8; 3] = [1, 7, 11]
+priv const CAT_4X4: [u8; 3] = [2, 8, 12]
+priv const CAT_8X8: [u8; 3] = [5, 9, 13]
+
+/// `residual()` with CABAC.
+@overflow(wrap)
+priv fn SliceWalk.residual_cabac(mut w: SliceWalk, mut levels: Vec<i32>, mut mb: Mb, st: ParseState, mut right: BorderSyntax, mut bottom: BorderSyntax) {
+    let absent = if mb.kind is .Inter { 0u32 } else { 7 }
+    let near_left = if w.left { st.left.dc } else { absent }
+    let near_top = if w.top { st.top[w.x].dc } else { absent }
+    let near = near_left | (near_top << 8)
+    let dc = 0u32
+    let planes = if w.chroma is .C444 { 3u64 } else { 1 }
+    for plane in 0..planes { w.luma_cabac(mut levels, mut mb, plane, near, mut dc) }
+    if mb.cbp > 15 {
+        for plane in 1..3u64 {
+            if !w.s.coded_block_flag(3, dc_inc(near, plane)) { continue }
+            dc |= 1 << plane.to_u32()
+            let block = (plane * 32 + 16).to_u32()
+            if w.chroma_rows == 2 {
+                w.s.residual(3, w.field, block, DC_SCAN_420, 0, 3, mut levels)
+            } else {
+                w.s.residual(3, w.field, block, DC_SCAN_422, 0, 7, mut levels)
+            }
+        }
+    }
+    right.dc = dc
+    bottom.dc = dc
+    if mb.cbp < 32 { return }
+    let scan: [u8] = if w.field { FIELD_4 } else { ZIGZAG_4 }
+    for plane in 1..3u64 {
+        for n in 0..2 * w.chroma_rows {
+            w.flag_block(mut levels, plane * 64 + 9 + (n & 1) + 8 * (n >> 1), 4, (plane * 32 + n).to_u32(), scan, 1)
+        }
+    }
+}
+
+/// ctxIdxInc of a DC block's `coded_block_flag`, from the left flags with the top ones from bit 8.
+@inline(always) @overflow(wrap)
+priv fn dc_inc(near: u32, plane: u64) -> u32 {
+    let v = near >> plane.to_u32()
+    (v & 1) + ((v >> 7) & 2)
+}
+
+/// Parses the 4x4 block at `cell` from scan position `first`, and records its `coded_block_flag`.
+@inline(always) @overflow(wrap)
+priv fn SliceWalk.flag_block(mut w: SliceWalk, mut levels: Vec<i32>, cell: u64, cat: u32, block: u32, scan: [u8], first: u32) -> bool {
+    let inc = w.counts[cell - 1] + 2 * w.counts[cell - 8]
+    if !w.s.coded_block_flag(cat, inc.to_u32()) { return false }
+    w.counts[cell] = 1
+    w.s.residual(cat, w.field, block, scan, first, 15, mut levels)
+    true
+}
+
+/// `residual_luma()` with CABAC, for luma or a 4:4:4 chroma plane.
+@overflow(wrap)
+priv fn SliceWalk.luma_cabac(mut w: SliceWalk, mut levels: Vec<i32>, mut mb: Mb, plane: u64, near: u32, mut dc: u32) {
+    let scan: [u8] = if w.field { FIELD_4 } else { ZIGZAG_4 }
+    let base = plane * 64
+    let block = (plane * 32).to_u32()
+    let cat = CAT_4X4[plane].to_u32()
+    let first = 0u32
+    if mb.kind is .I16x16 {
+        let cat_dc = CAT_DC[plane].to_u32()
+        if w.s.coded_block_flag(cat_dc, dc_inc(near, plane)) {
+            dc |= 1 << plane.to_u32()
+            let count = w.s.residual(cat_dc, w.field, block + 16, scan, 0, 15, mut levels)
+            if plane == 0 { mark_dc(levels, mut mb, count) }
+        }
+        cat = CAT_AC[plane].to_u32()
+        first = 1
+    }
+    for q in 0..4u64 {
+        if ((mb.cbp >> q.to_u8()) & 1) == 0 { continue }
+        if mb.transform8 {
+            let cell = base + CELL[q * 4].to_u64()
+            let cat8 = CAT_8X8[plane].to_u32()
+            // Only 4:4:4 codes the flag; it is 1 otherwise.
+            if w.chroma is .C444 && !w.s.coded_block_flag(cat8, (w.counts[cell - 1] + 2 * w.counts[cell - 8]).to_u32()) { continue }
+            for k in [0u64, 1, 8, 9] { w.counts[cell + k] = 1 }
+            w.s.residual(cat8, w.field, block + (q * 4).to_u32(), if w.field { FIELD_8 } else { ZIGZAG_8 }, 0, 63, mut levels)
+            if plane == 0 { mb.coded |= QUADRANT_BLOCKS[q] }
+        } else {
+            for n in q * 4..q * 4 + 4 {
+                let coded = w.flag_block(mut levels, base + CELL[n & 15].to_u64(), cat, block + n.to_u32(), scan, first)
+                if coded && plane == 0 { mb.coded |= 1u16 << Z_TO_RASTER[n & 15].to_u16() }
+            }
+        }
+    }
+}
+
+/// I_PCM: aligned samples, then the arithmetic decoder restarts.
+@overflow(wrap)
+priv fn SliceWalk.pcm(mut w: SliceWalk, mut p: PictureSyntax, mut st: ParseState, head: Mb) fails { transfuse.media.Error } {
+    let r = transfuse.bits.Reader { data: w.r.data, pos: if w.cabac { w.s.c.bit_pos() } else { w.r.pos } }
+    r.pos = (r.pos + 7) & ~7u64
+    let (cols, rows) = w.blocks(1)
+    let chroma = 2 * 16 * cols * rows
+    if r.pos + 256 * w.luma_bits.to_u64() + chroma * w.chroma_bits.to_u64() > w.end { fail .Truncated { what: "PCM samples" } }
+    p.levels.reserve(256 + chroma)
+    for _ in 0..256u64 {
+        p.levels.push((r.peek32() >> (32 - w.luma_bits)).to_i32())
+        r.skip(w.luma_bits)
+    }
+    for _ in 0..chroma {
+        p.levels.push((r.peek32() >> (32 - w.chroma_bits)).to_i32())
+        r.skip(w.chroma_bits)
+    }
+    if w.cabac { w.s.resume(r.pos / 8) } else { w.r.pos = r.pos }
+    let mb = Mb { kind: .Pcm, coded: 0xffff, cbp: 0x2f, levels_len: (256 + chroma).to_u32(), ..head }
+    let count = if w.cabac { 1u8 } else { 16u8 }
+    let border = BorderSyntax { counts: [count; 12], dc: 7 }
+    w.qp_changed = false
+    w.finish(mut p, mut st, mb, border, border)
+}

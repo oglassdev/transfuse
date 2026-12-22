@@ -169,7 +169,7 @@ priv fn Dpb.fill_gap(mut d: Dpb, sps: Sps, prev: u32, frame_num: u32, mut out: V
     if frame_num == prev { return }
     let missing = (frame_num - prev - 1) & mask
     let skipped = if missing.to_u64() > d.max_refs { missing - d.max_refs.to_u32() } else { 0 }
-    if skipped > 0 { d.poc.advance(sps, PocInput { frame_num: (prev + skipped) & mask }) }
+    if skipped > 0 && sps.poc_type != 0 { d.poc.advance(sps, PocInput { frame_num: (prev + skipped) & mask }) }
     for i in skipped..missing {
         let num = (prev + 1 + i) & mask
         d.slide_window(num, d.max_refs - 1, d.entries.len())

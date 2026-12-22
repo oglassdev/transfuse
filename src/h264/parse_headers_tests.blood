@@ -1,0 +1,63 @@
+namespace transfuse.h264
+
+/// The parameter sets and the start of the first slice of CABAST3_Sony_E, without NAL header bytes.
+priv const CABAST3_SPS: [u8; 9] = [0x4d, 0x40, 0x15, 0x8d, 0x8d, 0x30, 0x2c, 0x12, 0x88]
+priv const CABAST3_PPS: [u8; 4] = [0xee, 0x08, 0x15, 0xc8]
+priv const CABAST3_SLICE: [u8; 16] = [0xb8, 0x00, 0x02, 0x00, 0x00, 0x3f, 0xad, 0xe6, 0x57, 0xf3, 0x38, 0x7f, 0xec, 0xe8, 0x76, 0x91]
+
+test "h264 headers of a main profile stream" {
+    let sps = parse_sps(CABAST3_SPS)?
+    assert sps.profile == 77 && sps.level == 21
+    assert sps.mbs_wide == 22 && sps.mbs_high == 18
+    assert sps.crop == transfuse.media.Crop { left: 0, top: 0, width: 352, height: 288 }
+    assert sps.poc_type == 0 && sps.frame_mbs_only
+    let all: Vec<Option<Sps>> = [.Some(move sps)]
+    let pps = parse_pps(CABAST3_PPS, all)?
+    assert pps.cabac && pps.id == 0
+    let sets: Vec<Option<Pps>> = [.Some(move pps)]
+    let h = parse_slice_header(CABAST3_SLICE, 5, 1, all, sets)?
+    assert h.idr && h.kind is .I && h.first_mb == 0 && h.frame_num == 0
+    assert h.structure is .Frame
+}
+
+test "h264 truncated and dangling headers fail" {
+    for n in 0..8u64 {
+        let failed = try { let _ = parse_sps(CABAST3_SPS[..n])?; false } catch {
+            transfuse.media.Error.Truncated { .. } => true,
+            _ => false,
+        }
+        assert failed
+    }
+    let none: Vec<Option<Pps>> = [.None]
+    let dangling = try { let _ = parse_slice_header(CABAST3_SLICE, 5, 1, [], none)?; false } catch {
+        transfuse.media.Error.Malformed { .. } => true,
+        _ => false,
+    }
+    assert dangling
+}
+
+test "h264 scaling lists fall back through the sequence to the defaults" {
+    let sps = parse_sps(CABAST3_SPS)?
+    let all: Vec<Option<Sps>> = [.Some(sps.clone())]
+    let pps = parse_pps(CABAST3_PPS, all)?
+    assert resolve_scaling(sps, pps) == ScalingLists { l4: [[16; 16]; 6], l8: [[16; 64]; 6] }
+
+    let coded: [u8; 64] = [0; 64]
+    for i in 0..64u64 { coded[i] = (i + 1).to_u8() }
+    // Only Intra Cb 4x4 is sent; Cr repeats it, and everything else is a default list.
+    sps.scaling = [.Absent, .Coded { values: coded }, .Absent, .Absent, .Absent, .Absent, .Absent, .Absent]
+    let seq = resolve_scaling(sps, pps)
+    assert seq.l4[0] == [6, 13, 20, 28, 13, 20, 28, 32, 20, 28, 32, 37, 28, 32, 37, 42]
+    assert seq.l4[1] == [1, 2, 6, 7, 3, 5, 8, 13, 4, 9, 12, 14, 10, 11, 15, 16]
+    assert seq.l4[2] == seq.l4[1]
+    assert seq.l4[3][0] == 10 && seq.l4[5] == seq.l4[3]
+    assert seq.l8[0][63] == 42 && seq.l8[1][63] == 35
+
+    // A picture-level list that is absent repeats the sequence's, but `Default` means the default.
+    pps.scaling = [.Default, .Absent, .Absent, .Absent, .Coded { values: coded }, .Absent]
+    let pic = resolve_scaling(sps, pps)
+    assert pic.l4[1] == seq.l4[0]
+    assert pic.l4[3] == seq.l4[3]
+    assert pic.l4[5] == seq.l4[1]
+    assert pic.l8 == seq.l8
+}

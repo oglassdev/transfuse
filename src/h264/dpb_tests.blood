@@ -1,0 +1,134 @@
+namespace transfuse.h264
+
+priv fn dpb_sps(poc_type: u32, max_ref_frames: u32) -> Sps {
+    Sps {
+        id: 0, profile: 77, constraints: 0, level: 40, chroma: .C420, separate_planes: false,
+        luma_bits: 8, chroma_bits: 8, lossless: false, scaling: [], frame_num_bits: 4, poc_type,
+        poc_lsb_bits: 4, delta_poc_always_zero: true, offset_non_ref: -2, offset_top_to_bottom: 1,
+        poc_cycle: [4], max_ref_frames, gaps_allowed: true, mbs_wide: 1, mbs_high: 2,
+        frame_mbs_only: false, mbaff: false, direct_8x8_inference: true,
+        crop: transfuse.media.Crop { left: 0, top: 0, width: 16, height: 32 },
+        reorder_frames: .None, max_dec_buffering: .Some(max_ref_frames),
+    }
+}
+
+priv fn header(kind: SliceKind, is_ref: bool, frame_num: u32, poc_lsb: u32, num_ref: [u32; 2]) -> SliceHeader {
+    SliceHeader {
+        nal_ref_idc: if is_ref { 1 } else { 0 }, idr: false, first_mb: 0, kind, pps_id: 0, frame_num, structure: .Frame,
+        mbaff: false, idr_pic_id: 0, poc_lsb, delta_poc_bottom: 0, delta_poc: [0, 0], redundant_pic_cnt: 0,
+        direct_spatial: true, num_ref, ref_changes: [[], []], weights: .None, no_output_of_prior_pics: false,
+        long_term_idr: false, adaptive_marking: false, mmco: [], cabac_init_idc: 0, qp: 26, deblock_mode: 0,
+        alpha_offset: 0, beta_offset: 0, data_pos: 0,
+    }
+}
+
+/// Runs headers through a buffer, following which picture each slot holds.
+priv struct Run { dpb: Dpb, sps: Sps, held: Vec<i32>, shown: Vec<i32>, greys: u32 }
+
+priv fn Run.new(sps: Sps) -> Run {
+    Run { dpb: Dpb.new(), sps: sps.clone(), held: [-1 for _ in 0..32], shown: [], greys: 0 }
+}
+
+priv fn Run.apply(mut r: Run, actions: [Action]) {
+    for a in actions {
+        match a {
+            .Grey { slot } => { r.held[slot.to_u64()] = -1; r.greys += 1 },
+            .Output { slot } => r.shown.push(r.held[slot.to_u64()]),
+        }
+    }
+}
+
+/// Decodes one picture and returns its lists as the picture order counts of the pictures in them, -1 for grey.
+priv fn Run.picture(mut r: Run, h: SliceHeader) -> [Vec<i32>; 2] {
+    let out: Vec<Action> = []
+    let target = r.dpb.begin(r.sps, h, mut out)
+    let refs = r.dpb.slice_refs(r.sps, h, mut out)
+    r.apply(out)
+    out.clear()
+    let lists = [[r.held[p.slot.to_u64()] for p in refs.lists[0]], [r.held[p.slot.to_u64()] for p in refs.lists[1]]]
+    if !target.second_field { r.held[target.slot.to_u64()] = target.pic.poc }
+    r.dpb.finish(r.sps, h, mut out)
+    r.apply(out)
+    lists
+}
+
+priv fn Run.end(mut r: Run) {
+    let out: Vec<Action> = []
+    r.dpb.flush(mut out)
+    r.apply(out)
+}
+
+test "h264 B pictures reorder and see references by distance" {
+    let r = Run.new(dpb_sps(0, 3))
+    r.picture(SliceHeader { idr: true, ..header(.I, true, 0, 0, [0, 0]) })
+    assert r.picture(header(.P, true, 1, 8, [1, 0]))[0] == [0]
+    assert r.picture(header(.P, true, 2, 4, [2, 0]))[0] == [8, 0]
+    let b = r.picture(header(.B, false, 3, 2, [3, 3]))
+    assert b[0] == [0, 4, 8]
+    assert b[1] == [4, 8, 0]
+    let b = r.picture(header(.B, false, 3, 6, [2, 1]))
+    assert b[0] == [4, 0]
+    assert b[1] == [8]
+    assert r.picture(header(.P, true, 3, 11, [3, 0]))[0] == [4, 8, 0]
+    // Only the low 4 bits are sent, so 2 after 11 means 18.
+    assert r.picture(header(.P, true, 4, 2, [3, 0]))[0] == [11, 4, 8]
+    r.end()
+    assert r.shown == [0, 2, 4, 6, 8, 11, 18]
+    assert r.greys == 0
+}
+
+test "h264 long-term references and list modification" {
+    let r = Run.new(dpb_sps(0, 3))
+    r.picture(SliceHeader { idr: true, ..header(.I, true, 0, 0, [0, 0]) })
+    r.picture(header(.P, true, 1, 2, [1, 0]))
+    // Picture 0 becomes long-term with index 1.
+    r.picture(SliceHeader { adaptive_marking: true, mmco: [.MaxLongIdx { plus1: 2 }, .ShortToLong { diff: 2, idx: 1 }], ..header(.P, true, 2, 4, [2, 0]) })
+    let h = header(.P, true, 3, 6, [3, 0])
+    assert r.picture(h)[0] == [4, 2, 0]
+    let h = SliceHeader { ref_changes: [[.LongTerm { pic_num: 1 }, .Sub { diff: 2 }], []], ..header(.P, true, 4, 8, [3, 0]) }
+    assert r.picture(h)[0] == [0, 4, 6]
+    // Forgetting everything restarts the order at this picture.
+    r.picture(SliceHeader { adaptive_marking: true, mmco: [.UnmarkAll], ..header(.P, true, 5, 10, [1, 0]) })
+    assert r.picture(header(.P, true, 1, 1, [2, 0]))[0] == [10, -1]
+    r.end()
+    assert r.shown == [0, 2, 4, 6, 8, 10, 1]
+}
+
+test "h264 gaps in frame_num push references out of the window" {
+    let r = Run.new(dpb_sps(1, 2))
+    r.picture(SliceHeader { idr: true, ..header(.I, true, 0, 0, [0, 0]) })
+    // Frame 1 is inferred, so frame 2 sees it, missing, before frame 0.
+    assert r.picture(header(.P, true, 2, 0, [2, 0]))[0] == [-1, 0]
+    assert r.greys == 1
+    let b = r.picture(header(.P, false, 3, 0, [1, 0]))
+    assert b[0] == [8]
+    r.end()
+    // Non-reference pictures come 2 before the place of a reference.
+    assert r.shown == [0, 6, 8]
+}
+
+test "h264 field pairs share a slot and their lists alternate parity" {
+    let sps = dpb_sps(0, 2)
+    let d = Dpb.new()
+    let out: Vec<Action> = []
+    let h = SliceHeader { idr: true, structure: .Top, ..header(.I, true, 0, 0, [0, 0]) }
+    let first = d.begin(sps, h, mut out)
+    d.finish(sps, h, mut out)
+    let h = SliceHeader { structure: .Bottom, ..header(.P, true, 0, 1, [1, 0]) }
+    let second = d.begin(sps, h, mut out)
+    assert second.second_field && second.slot == first.slot
+    assert [p.id for p in d.slice_refs(sps, h, mut out).lists[0]] == [1]
+    d.finish(sps, h, mut out)
+
+    let h = SliceHeader { structure: .Top, ..header(.P, true, 1, 2, [2, 0]) }
+    assert !d.begin(sps, h, mut out).second_field
+    assert [p.id for p in d.slice_refs(sps, h, mut out).lists[0]] == [1, 2]
+    d.finish(sps, h, mut out)
+    let h = SliceHeader { structure: .Bottom, ..header(.P, true, 1, 3, [3, 0]) }
+    assert d.begin(sps, h, mut out).second_field
+    // Bottom of frame 0, top of frame 1, top of frame 0.
+    assert [p.id for p in d.slice_refs(sps, h, mut out).lists[0]] == [2, 5, 1]
+    d.finish(sps, h, mut out)
+    d.flush(mut out)
+    assert out == [.Output { slot: 0 }, .Output { slot: 1 }]
+}

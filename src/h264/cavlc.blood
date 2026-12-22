@@ -1,0 +1,129 @@
+namespace transfuse.h264
+
+/// Columns of table 9-5 as `cavlc_block` takes them.
+const COLUMN_DC_420: u64 = 3
+const COLUMN_DC_422: u64 = 4
+priv const COLUMN_FIXED: u64 = 5
+
+/// The column for `nC` (9.2.1).
+priv const COLUMN: [u8; 32] = [0, 0, 1, 1, 2, 2, 2, 2, 5, 5, 5, 5, 5, 5, 5, 5, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// Stands for the coefficient count of a block that isn't available.
+const COUNT_ABSENT: u8 = 64
+
+/// The column of table 9-5 for the coefficient counts of the left and top blocks.
+@inline(always) @overflow(wrap)
+fn cavlc_column(left: u8, top: u8) -> u64 {
+    let sum = left.to_u32() + top.to_u32()
+    let nc = if sum < 64 { (sum + 1) >> 1 } else { sum & 63 }
+    COLUMN[(nc & 31).to_u64()].to_u64()
+}
+
+/// The magnitude `pack_level` can hold.
+priv const LEVEL_LIMIT: u32 = 1 << 21
+
+/// `residual_block_cavlc` (7.3.5.3.2) for a block of `scan.len()` coefficients. Appends the
+/// coefficients, highest scan position first, after a header for `block` unless `block` is negative.
+/// Returns TotalCoeff.
+@overflow(wrap)
+fn cavlc_block(mut r: transfuse.bits.Reader, mut levels: Vec<i32>, column: u64, block: i32, scan: [u8]) -> u32 fails { transfuse.media.Error } {
+    let bits = r.peek32()
+    let token = if column == COLUMN_FIXED {
+        COEFF_TOKEN_FIXED[(bits >> 26).to_u64()].to_u32()
+    } else {
+        let zeros = std.num.min(bits.leading_zeros(), 15)
+        COEFF_TOKEN[column * 128 + (zeros * 8 + (((bits << zeros) << 1) >> 29)).to_u64()].to_u32()
+    }
+    let used = token & 31
+    let count = token >> 8
+    if count == 0 && used != 0 {
+        r.skip(used)
+        return 0
+    }
+    let most = scan.len().to_u32()
+    if used == 0 || count > most { fail .Malformed { what: "coeff_token" } }
+    if block >= 0 { levels.push(block_header(block.to_u32(), count)) }
+
+    let ones = (token >> 5) & 3
+    let value: [i32; 16] = [0; 16]
+    let signs = bits << used
+    for i in 0..ones { value[i.to_u64()] = 1 - 2 * ((signs << i) >> 31).to_i32() }
+    r.skip(used + ones)
+    if count > ones { cavlc_levels(mut r, mut value, ones, count)? }
+
+    let zeros = 0u32
+    if count < most {
+        let bits = r.peek32()
+        let lead = std.num.min(bits.leading_zeros(), 15)
+        let next = (bits << lead) << 1
+        let code = if most >= 15 {
+            TOTAL_ZEROS[(count * 64 + lead * 4 + (next >> 30)).to_u64() & 1023]
+        } else if most == 4 {
+            TOTAL_ZEROS_420[(count * 16 + std.num.min(lead, 7) * 2 + (next >> 31)).to_u64() & 63]
+        } else {
+            TOTAL_ZEROS_422[(count * 32 + std.num.min(lead, 7) * 4 + (next >> 30)).to_u64() & 255]
+        }
+        zeros = (code >> 4).to_u32()
+        if code == 0 || count + zeros > most { fail .Malformed { what: "total_zeros" } }
+        r.skip((code & 15).to_u32())
+    }
+
+    let at = count + zeros - 1
+    let i = 0u64
+    while true {
+        levels.push(pack_level(value[i & 15], scan[at.to_u64()].to_u32()))
+        i += 1
+        if i == count.to_u64() { return count }
+        if zeros > 0 {
+            let bits = r.peek32()
+            let code = RUN_BEFORE[(std.num.min(zeros, 7) * 8 + (bits >> 29)).to_u64() & 63].to_u32()
+            let run = code >> 4
+            if code == 0 {
+                let lead = bits.leading_zeros()
+                run = lead + 4
+                r.skip(lead + 1)
+            } else {
+                r.skip(code & 15)
+            }
+            if run > zeros { fail .Malformed { what: "run_before" } }
+            zeros -= run
+            at -= run
+        }
+        at -= 1
+    }
+    count
+}
+
+/// Reads the levels after the trailing ones (9.2.2).
+@inline(always) @overflow(wrap)
+priv fn cavlc_levels(mut r: transfuse.bits.Reader, mut value: [i32; 16], ones: u32, count: u32) fails { transfuse.media.Error } {
+    let size = if count > 10 && ones < 3 { 1u32 } else { 0 }
+    let extra = if ones < 3 { 2u32 } else { 0 }
+    for i in ones..count {
+        let bits = r.peek32()
+        let prefix = bits.leading_zeros()
+        let code = 0u32
+        if prefix < 14 || (prefix == 14 && size > 0) {
+            code = (prefix << size) + (((bits << prefix) & 0x7fffffff) >> (31 - size))
+            r.skip(prefix + 1 + size)
+        } else if prefix == 14 {
+            code = 14 + ((bits << 15) >> 28)
+            r.skip(19)
+        } else {
+            // Profiles of up to 14 bits stay below a prefix of 26.
+            if prefix > 25 { fail .Malformed { what: "level_prefix" } }
+            r.skip(prefix + 1)
+            let suffix = prefix - 3
+            code = (15 << size) + (r.peek32() >> (32 - suffix)) + (1 << suffix) - 4096
+            if size == 0 { code += 15 }
+            r.skip(suffix)
+        }
+        code += extra
+        extra = 0
+        let magnitude = (code + 2) >> 1
+        if magnitude >= LEVEL_LIMIT { fail .Malformed { what: "coefficient level" } }
+        value[i.to_u64() & 15] = if (code & 1) == 0 { magnitude.to_i32() } else { -magnitude.to_i32() }
+        if size == 0 { size = 1 }
+        if magnitude > (3 << (size - 1)) && size < 6 { size += 1 }
+    }
+}
