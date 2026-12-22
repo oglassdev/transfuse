@@ -1,39 +1,40 @@
 namespace transfuse.conform
 
-priv struct Tally { name: str, counts: [u64; 9] }
+priv struct Tally { name: str, counts: [u64; 10] }
 
 /// Collects outcomes into the table file and the printed summary.
 pub struct Report {
     pub table: str
     pub failures: u64
     priv show: u64
+    priv threads: u64
     priv lines: Vec<str>
     priv reasons: Vec<Tally>
     priv groups: Vec<Tally>
     priv codecs: Vec<Tally>
 }
 
-pub fn Report.new(show: u64) -> Report {
-    Report { table: "stream\tgroup\tstatus\tdetail\tffmpeg\n", failures: 0, show, lines: [], reasons: [], groups: [], codecs: [] }
+pub fn Report.new(show: u64, threads: u64) -> Report {
+    Report { table: "stream\tgroup\tstatus\tdetail\tffmpeg\n", failures: 0, show, threads, lines: [], reasons: [], groups: [], codecs: [] }
 }
 
 pub fn Report.add(mut r: Report, s: Stream, o: Outcome) {
     let codec = codec_name(s.codec)
     r.table.push("$codec/${s.name}\t$codec ${o.group}\t${o.status.name()}\t${o.detail}\t${o.note}\n")
-    if o.status is .Hash { r.lines.push("hash $codec/${s.name} [${o.group}] ${o.detail}") }
+    if o.status is .Hash | .Official { r.lines.push("${o.status.name()} $codec/${s.name} [${o.group}] ${o.detail}") }
     if o.status.is_failure() {
         r.failures += 1
         if r.failures <= r.show { r.lines.push("${o.status.name()} $codec/${s.name} [${o.group}] ${o.detail}") }
     }
     if o.status is .Unsupported { bump(mut r.reasons, "$codec ${o.detail}", o.status) }
     bump(mut r.groups, "$codec ${o.group}", o.status)
-    bump(mut r.codecs, "$codec total", o.status)
+    bump(mut r.codecs, "$codec total, ${r.threads} thread${if r.threads == 1 { "" } else { "s" }}", o.status)
 }
 
 priv fn bump(mut tallies: Vec<Tally>, name: str, s: Status) {
     let at = tallies.len()
     for i in 0..tallies.len() { if tallies[i].name == name { at = i } }
-    if at == tallies.len() { tallies.push(Tally { name: name.clone(), counts: [0; 9] }) }
+    if at == tallies.len() { tallies.push(Tally { name: name.clone(), counts: [0; 10] }) }
     tallies[at].counts[s.index()] += 1
 }
 

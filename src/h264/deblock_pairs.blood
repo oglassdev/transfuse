@@ -153,7 +153,7 @@ priv fn plane_qp(mbs: [Mb], rules: [FilterRule], at: u64, p: u64, bits: u32) -> 
 /// bS of a top edge between a frame and a field macroblock (`mixedModeEdgeFlag` 1).
 @inline(always) @overflow(wrap)
 priv fn mixed_top(mbs: [Mb], addr: u64, up: u64) -> u32 {
-    if mbs[addr].kind.is_intra() || mbs[up].kind.is_intra() { return ALL3 }
+    if mbs[addr].filters_as_intra() || mbs[up].filters_as_intra() { return ALL3 }
     0x0101_0101 + spread_nibble((mbs[addr].coded.to_u32() | (mbs[up].coded.to_u32() >> 12)) & 15)
 }
 
@@ -170,7 +170,7 @@ priv fn mixed_side(mbs: [Mb], g: FilterGrid, addr: u64) -> MixedSide {
         let p = near.at(-1, y.to_i32(), 16, 16)
         if p.mb == NO_MB { return out }
         out.of[y] = (p.mb & 1).to_u8()
-        out.bs[y] = if mbs[addr].kind.is_intra() || mbs[p.mb].kind.is_intra() { 4 } else {
+        out.bs[y] = if mbs[addr].filters_as_intra() || mbs[p.mb].filters_as_intra() { 4 } else {
             let coded = (mbs[addr].coded.to_u32() >> (y / 4 * 4).to_u32()) | (mbs[p.mb].coded.to_u32() >> (p.y / 4 * 4 + 3).to_u32())
             if (coded & 1) != 0 { 2 } else { 1 }
         }

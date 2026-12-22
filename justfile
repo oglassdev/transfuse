@@ -44,7 +44,7 @@ build-bench-encode:
 # e.g. `just conform cabac`, `just conform "hevc main 10"`. Run `just build` first.
 [positional-arguments]
 @conform *args:
-    out/conform --corpus "{{shared}}/corpus" --reference "{{shared}}/out/ref" "$@"
+    out/conform --corpus "{{shared}}/corpus" --reference "{{shared}}/out/ref" --official "{{shared}}/refs/conformance" "$@"
 
 # Compare our H.264 encoder with libx264: BD-rate, speed, and whether our decoder and FFmpeg agree
 # on its streams, e.g. `just bench-encode --quick`, `just bench-encode screen`. `just build` first.

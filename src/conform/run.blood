@@ -1,21 +1,22 @@
 namespace transfuse.conform
 
 /// `Hash` means that the output isn't FFmpeg's, but every picture matches the hash its stream carries.
+/// `Official` means that FFmpeg's output is different or missing, but ours is the one that ITU-T publishes.
 @derive(Copy, Eq)
-pub enum Status { Exact, Hash, Mismatch, Count, Error, Trap, Timeout, Unsupported, NoReference }
+pub enum Status { Exact, Hash, Official, Mismatch, Count, Error, Trap, Timeout, Unsupported, NoReference }
 
 /// The order of the summary.
-pub const STATUSES: [Status; 9] = [.Exact, .Hash, .Mismatch, .Count, .Error, .Trap, .Timeout, .Unsupported, .NoReference]
+pub const STATUSES: [Status; 10] = [.Exact, .Hash, .Official, .Mismatch, .Count, .Error, .Trap, .Timeout, .Unsupported, .NoReference]
 
 pub fn Status.name(s: Status) -> str {
     match s {
-        .Exact => "exact", .Hash => "hash", .Mismatch => "mismatch", .Count => "count", .Error => "error",
+        .Exact => "exact", .Hash => "hash", .Official => "official", .Mismatch => "mismatch", .Count => "count", .Error => "error",
         .Trap => "trap", .Timeout => "timeout", .Unsupported => "unsupported", .NoReference => "noref",
     }
 }
 
 /// Whether the decoder did something wrong, as opposed to refusing a stream or lacking a reference.
-pub fn Status.is_failure(s: Status) -> bool { !(s is .Exact | .Hash | .Unsupported | .NoReference) }
+pub fn Status.is_failure(s: Status) -> bool { !(s is .Exact | .Hash | .Official | .Unsupported | .NoReference) }
 
 pub struct Outcome { pub group: str, pub status: Status, pub detail: str, pub note: str }
 
@@ -23,7 +24,11 @@ pub struct Setup {
     /// The decoder program, then arguments that go before `decode`.
     pub decoder: Vec<str>
     pub reference_dir: str
+    /// Official conformance packages, if there are any.
+    pub official_dir: str
     pub timeout_ns: u64
+    /// Threads of the decoder.
+    pub threads: u64
 }
 
 /// Decodes one stream with both programs and compares every frame. Never fails: a problem with
@@ -35,7 +40,10 @@ pub fn check_stream(s: Stream, setup: Setup) -> Outcome needs { std.sys.Fs, std.
     let traits = traits_of(s, reference) ?? Traits { group: "unknown", grid: .None }
     let (status, detail) = try {
         let (status, detail) = judge(s, setup, reference, traits)?
-        if s.codec is .Hevc && status is .Mismatch | .Count | .NoReference { judge_by_hash(s, setup, reference, status, detail)? } else { (status, detail) }
+        if !(status is .Mismatch | .Count | .NoReference) { (status, detail) }
+        else if official_yuv(s, setup.official_dir) is .Some(yuv) { judge_official(s, setup, yuv, detail)? }
+        else if s.codec is .Hevc { judge_by_hash(s, setup, reference, status, detail)? }
+        else { (status, detail) }
     } catch {
         std.sys.IoError { kind: .TimedOut, .. } => (Status.Timeout, "still running after ${setup.timeout_ns / 1_000_000_000} s"),
         std.sys.IoError { kind, path } => (Status.Error, "$path: ${kind.message()}"),
@@ -77,7 +85,7 @@ priv fn judge(s: Stream, setup: Setup, r: Reference, traits: Traits) -> (Status,
 priv fn judge_by_hash(s: Stream, setup: Setup, r: Reference, status: Status, detail: str) -> (Status, str) needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(setup.decoder[0])
     cmd.args = [a.clone() for a in setup.decoder[1..]]
-    for a in ["decode", s.path.clone(), "--verify", "-t", "1"] { cmd.args.push(a.clone()) }
+    for a in ["decode", s.path.clone(), "--verify", "-t", "${setup.threads}"] { cmd.args.push(a.clone()) }
     std.sys.timeout(mut cmd, setup.timeout_ns)
     let run = std.sys.Process.run_status(cmd)?
     let message = last_line(run.stderr)
@@ -92,7 +100,7 @@ priv fn judge_by_hash(s: Stream, setup: Setup, r: Reference, status: Status, det
 
 priv fn decoder_args(s: Stream, setup: Setup, format: str) -> Vec<str> {
     let args = [a.clone() for a in setup.decoder[1..]]
-    for a in ["decode", s.path.clone(), "-o", "-", "-f", format.clone(), "-t", "1"] { args.push(a.clone()) }
+    for a in ["decode", s.path.clone(), "-o", "-", "-f", format.clone(), "-t", "${setup.threads}"] { args.push(a.clone()) }
     args
 }
 

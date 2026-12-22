@@ -1,0 +1,48 @@
+namespace transfuse.conform
+
+/// The decoded video of the stream's official conformance package: the `.yuv` in a folder of `dir`
+/// named like the stream, ignoring case.
+fn official_yuv(s: Stream, dir: str) -> Option<str> needs { std.sys.Fs } {
+    let name = std.text.lower(s.name.split(".")[0])
+    for package in std.sys.Fs.list(dir) ?? [] {
+        if std.text.lower(package.name) != name { continue }
+        for file in std.sys.Fs.list("$dir/${package.name}") ?? [] {
+            if std.text.lower(file.name).ends_with(".yuv") { return .Some("$dir/${package.name}/${file.name}") }
+        }
+    }
+    .None
+}
+
+/// Compares our output with the official one, for when FFmpeg's isn't the same or can't be used.
+/// `detail` says what came of comparing with FFmpeg.
+fn judge_official(s: Stream, setup: Setup, yuv: str, detail: str) -> (Status, str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(setup.decoder[0])
+    cmd.args = decoder_args(s, setup, "framemd5")
+    std.sys.timeout(mut cmd, setup.timeout_ns)
+    let run = std.sys.Process.run_status(cmd)?
+    if !(run.status is .Code { code: 0 }) { return (.Error, last_line(run.stderr)) }
+    let ours = parse_framemd5(run.stdout)
+    let theirs = sum_frames(yuv, ours)?
+    let same = 0u64
+    for i in 0..ours.len() { if i < theirs.len() && ours[i].hash == theirs[i].hash { same += 1 } }
+    if same == ours.len() && same == theirs.len() && same > 0 { return (.Official, "all $same frames match the official ones (against FFmpeg: $detail)") }
+    (.Mismatch, "$same of our ${ours.len()} frames match the ${if theirs.len() > ours.len() { "longer " } else { "" }}official video (against FFmpeg: $detail)")
+}
+
+/// The hashes of a raw video cut into frames as large as `ours`, and one more if it is longer.
+fn sum_frames(yuv: str, ours: [FrameSum]) -> Vec<FrameSum> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(yuv, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let sums: Vec<FrameSum> = []
+    let at = 0u64
+    let frame = std.bytes.Bytes.new()
+    for i in 0..ours.len() + 1 {
+        let size = if i < ours.len() { ours[i].size } else { 1 }
+        frame.clear()
+        while frame.len() < size && std.sys.Fs.read_at(fd, at + frame.len(), size - frame.len(), mut frame)? > 0 {}
+        if frame.len() == 0 { break }
+        at += frame.len()
+        sums.push(FrameSum { size: frame.len(), hash: std.enc.hex_str(std.crypto.md5(frame)) })
+    }
+    sums
+}

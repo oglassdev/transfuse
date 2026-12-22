@@ -5,14 +5,18 @@ namespace transfuse.conform
 pub struct Cli {
     @cli.Command(positional: true, value_name: "FILTER", help: "Only streams whose codec/name or group contains one of these, ignoring case")
     pub filters: Vec<str>
-    @cli.Command(short: "j", value_name: "N", help: "Streams to decode at once (default: up to 12, fewer when memory is short)")
+    @cli.Command(short: "j", value_name: "N", help: "Streams to decode at once (default: up to 12, fewer when memory is short or the decoder has many threads)")
     pub jobs: Option<u64>
+    @cli.Command(short: "t", default: "1", value_name: "N", help: "Decoder threads, from 1 to 64")
+    pub threads: u64
     @cli.Command(default: "out/transfuse", value_name: "CMD", help: "Decoder to test: a program and leading arguments, split at spaces")
     pub decoder: str
     @cli.Command(default: "corpus", value_name: "DIR", help: "Folder with h264-conformance and hevc-conformance")
     pub corpus: str
     @cli.Command(default: "out/ref", value_name: "DIR", help: "Cache of FFmpeg's frame hashes")
     pub reference: str
+    @cli.Command(default: "refs/conformance", value_name: "DIR", help: "Unpacked ITU-T conformance packages, one folder per stream, for streams FFmpeg gets wrong")
+    pub official: str
     @cli.Command(default: "out/conform.tsv", value_name: "FILE", help: "Table of every result: stream, group, status, detail, FFmpeg's first complaint")
     pub table: str
     @cli.Command(default: "30", value_name: "SECONDS", help: "Time limit per stream")
@@ -36,14 +40,15 @@ priv fn run_all(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process
     let streams = find_streams(c.corpus)?
     std.sys.Fs.make_dir_all("${c.reference}/h264")?
     std.sys.Fs.make_dir_all("${c.reference}/hevc")?
-    let setup = Setup { decoder: [w.clone() for w in c.decoder.split(" ") if !w.is_empty()], reference_dir: c.reference.clone(), timeout_ns: c.timeout * 1_000_000_000 }
+    let threads = std.num.clamp(c.threads, 1, 64)
+    let setup = Setup { decoder: [w.clone() for w in c.decoder.split(" ") if !w.is_empty()], reference_dir: c.reference.clone(), official_dir: c.official.clone(), timeout_ns: c.timeout * 1_000_000_000, threads }
     if setup.decoder.is_empty() { fail std.sys.io(.Invalid, "--decoder") }
     let filters = [std.text.lower(f) for f in c.filters]
-    let jobs = std.num.max(1, c.jobs ?? default_jobs())
+    let jobs = std.num.max(1, c.jobs ?? std.num.min(default_jobs(), cpu_count() / threads))
     let results = std.tasks.for_n_bounded(streams.len(), jobs, |i: u64| -> Option<Outcome> {
         if is_wanted(streams[i], filters, setup.reference_dir) { .Some(check_stream(streams[i], setup)) } else { .None }
     })
-    let report = Report.new(c.show)
+    let report = Report.new(c.show, threads)
     for i in 0..streams.len() { if results[i] is .Some(o) { report.add(streams[i], o) } }
     std.sys.write_text(c.table, report.table)?
     std.sys.Stdio.write_out(report.summary())?
@@ -82,4 +87,10 @@ pub fn default_jobs() -> u64 needs { std.sys.Fs } {
         return std.num.clamp(kb.saturating_sub(2_000_000) / 400_000, 1, 12)
     }
     4
+}
+
+priv fn cpu_count() -> u64 needs { std.sys.Fs } {
+    let count = 0u64
+    for line in (std.sys.Fs.read_text("/proc/cpuinfo") ?? "").lines() { if line.starts_with("processor") { count += 1 } }
+    if count == 0 { 4 } else { count }
 }
