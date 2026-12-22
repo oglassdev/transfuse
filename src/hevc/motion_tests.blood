@@ -1,0 +1,327 @@
+namespace transfuse.hevc
+
+/// A 64x64 picture of four 32x32 coding tree blocks, POC 8, being derived in raster order.
+priv struct Scene {
+    sps: Sps
+    pps: Pps
+    p: PictureSyntax
+    slices: Vec<Slice>
+    frames: Vec<Frame>
+    m: Motion
+}
+
+priv fn short(slot: u16, poc: i32) -> RefPic { RefPic { slot, poc, long_term: false } }
+priv fn long(slot: u16, poc: i32) -> RefPic { RefPic { slot, poc, long_term: true } }
+priv fn mv(x: i16, y: i16) -> Mv { Mv { x, y } }
+
+priv fn no_scaling() -> ScalingFactors { ScalingFactors { sizes: [[], [], [], []] } }
+
+priv fn scene_sps() -> Sps {
+    Sps {
+        id: 0, profile: 0, level: 0, chroma: .C420, separate_planes: false, width: 64, height: 64,
+        crop: transfuse.media.Crop { left: 0, top: 0, width: 64, height: 64 }, luma_bits: 8, chroma_bits: 8,
+        poc_lsb_bits: 0, max_dec_buffering: 0, max_reorder: 0, max_latency_plus1: 0, log2_min_cb: 3, log2_ctb: 5,
+        log2_min_tb: 2, log2_max_tb: 5, max_transform_depth_inter: 0, max_transform_depth_intra: 0,
+        scaling_enabled: false, scaling: no_scaling(), amp: false, sao: false, pcm: .None, short_term_sets: [],
+        long_term_refs: false, long_term_table: [], temporal_mvp: true, strong_intra_smoothing: false,
+        transform_skip_rotation: false, transform_skip_context: false, implicit_rdpcm: false, explicit_rdpcm: false,
+        extended_precision: false, intra_smoothing_disabled: false, high_precision_offsets: false,
+        persistent_rice: false, bypass_alignment: false, ctbs_wide: 2, ctbs_high: 2,
+    }
+}
+priv fn scene_pps() -> Pps {
+    Pps {
+        id: 0, sps_id: 0, dependent_slices: false, output_flag_present: false, extra_slice_header_bits: 0,
+        sign_hiding: false, cabac_init_present: false, num_ref: [0, 0], qp: 26, constrained_intra: false,
+        transform_skip: false, cu_qp_delta: false, qg_depth: 0, cb_qp_offset: 0, cr_qp_offset: 0,
+        slice_chroma_qp_offsets: false, weighted_pred: false, weighted_bipred: false, transquant_bypass: false,
+        tiles: false, wavefront: false, tile_columns: 1, tile_rows: 1, column_bounds: [0, 2], row_bounds: [0, 2],
+        loop_filter_across_tiles: false, loop_filter_across_slices: false, deblocking_override: false,
+        deblocking_disabled: false, beta_offset: 0, tc_offset: 0, scaling: .None, lists_modification: false,
+        log2_parallel_merge: 2, slice_header_extension: false, extension: .Readable, log2_max_transform_skip: 0, cross_component: false,
+        chroma_qp_offsets: [], chroma_qp_offset_depth: 0, log2_sao_scale_luma: 0, log2_sao_scale_chroma: 0,
+    }
+}
+priv fn scene_header(kind: SliceKind, num_ref: [u32; 2]) -> SliceHeader {
+    SliceHeader {
+        nal_type: 1, temporal_id: 0, first_in_picture: false, no_output_of_prior_pics: false, pps_id: 0,
+        dependent: false, segment_addr: 0, slice_addr: 0, kind, pic_output: false, poc_lsb: 0,
+        short_term: ShortTermSet { before: [], after: [] }, long_term: [], temporal_mvp: false, sao_luma: false,
+        sao_chroma: false, num_ref, list_entries: [[], []], mvd_l1_zero: false, cabac_init: false,
+        collocated_from_l0: true, collocated_ref: 0, weights: .None, max_merge: 5, qp: 0, cb_qp_offset: 0,
+        cr_qp_offset: 0, cu_chroma_qp_offset: false, deblocking_disabled: false, beta_offset: 0, tc_offset: 0,
+        loop_filter_across: false, entry_points: [], data_at: 0,
+    }
+}
+
+priv fn scene(kind: SliceKind, move l0: Vec<RefPic>, move l1: Vec<RefPic>) -> Scene {
+    let sps = scene_sps()
+    let m = Motion.new()
+    m.reset(sps)
+    Scene {
+        sps: move sps, pps: scene_pps(), m: move m, frames: [],
+        slices: [Slice { header: scene_header(kind, [l0.len().to_u32(), l1.len().to_u32()]), refs: SliceRefs { lists: [move l0, move l1] } }],
+        p: PictureSyntax {
+            ctbs: [Ctb { slice: 0, ts_addr: i.to_u32() } for i in 0..4u64],
+            pus: [], tbs: [], levels: [], units: [], qps: [], units_wide: 16, units_high: 16,
+        },
+    }
+}
+
+/// A stored picture whose blocks are all `unit`.
+priv fn stored(poc: i32, units: u64, unit: MotionUnit) -> Frame {
+    let f = transfuse.media.Format { width: 16, height: 16, chroma: .Mono, luma_bits: 8, chroma_bits: 8 }
+    Frame {
+        poc, picture: transfuse.media.Picture.new(f, transfuse.media.Crop { left: 0, top: 0, width: 16, height: 16 }),
+        motion: Motion { units: Vec.filled(units * units, unit), units_wide: units },
+    }
+}
+
+/// Appends a block to the coding tree block that holds it. Blocks come in decoding order.
+priv fn Scene.add(mut s: Scene, pu: Pu) {
+    let rs = (pu.y >> 5).to_u64() * 2 + (pu.x >> 5).to_u64()
+    if s.p.ctbs[rs].pus_len == 0 { s.p.ctbs[rs].pus_at = s.p.pus.len().to_u32() }
+    s.p.ctbs[rs].pus_len += 1
+    s.p.pus.push(pu)
+}
+
+/// A square 2Nx2N coding unit predicted from list 0, with vector predictor 0.
+priv fn square(x: u16, y: u16, log2: u8, ref_idx: i8, mvd: Mv) -> Pu {
+    Pu {
+        x, y, w: 1u8 << log2, h: 1u8 << log2, cu_x: x, cu_y: y, cu_log2: log2, mode: .P2Nx2N, part: 0,
+        merge: false, merge_idx: 0, refs: [ref_idx, -1], mvds: [mvd, mv(0, 0)], mvp: [0, 0],
+    }
+}
+priv fn merged(x: u16, y: u16, log2: u8, merge_idx: u8) -> Pu { Pu { merge: true, merge_idx, ..square(x, y, log2, -1, mv(0, 0)) } }
+
+/// Derives the picture and returns the motion at a luma position.
+priv fn Scene.at(mut s: Scene, x: u64, y: u64) -> MotionUnit {
+    s.m.reset(s.sps)
+    let g = Geometry.of(s.sps, s.pps)
+    derive_motion(s.p, s.slices.view_of(), s.sps, s.pps, g, 8, s.frames.view_of(), mut s.m)
+    s.m.units[(y / 4) * 16 + x / 4]
+}
+
+
+/// Adds a block and sets its differences so that its vectors come out as `want`.
+@overflow(wrap)
+priv fn Scene.place(mut s: Scene, pu: Pu, want: [Mv; 2]) {
+    s.add(pu)
+    let base = s.at(pu.x.to_u64(), pu.y.to_u64())
+    let last = s.p.pus.len() - 1
+    for i in 0..2u64 { s.p.pus[last].mvds[i] = mv(want[i].x - base.mvs[i].x, want[i].y - base.mvs[i].y) }
+}
+/// Adds an 8x8 block with the given list 0 vector.
+priv fn Scene.put(mut s: Scene, x: u16, y: u16, ref_idx: i8, v: Mv) { s.place(square(x, y, 3, ref_idx, mv(0, 0)), [v, mv(0, 0)]) }
+
+priv fn uni(ref_idx: i8, poc: i32, v: Mv) -> MotionUnit {
+    MotionUnit { mvs: [v, mv(0, 0)], pocs: [poc, 0], refs: [ref_idx, -1], long: 0 }
+}
+priv fn bi(poc0: i32, v0: Mv, poc1: i32, v1: Mv) -> MotionUnit {
+    MotionUnit { mvs: [v0, v1], pocs: [poc0, poc1], refs: [0, 0], long: 0 }
+}
+
+/// The five spatial neighbours of the 8x8 block at (16, 32).
+priv fn surrounded(a1: Mv, a0: Mv, b2: Mv, b1: Mv, b0: Mv) -> Scene {
+    let s = scene(.P, [short(0, 4), short(1, 0)], [])
+    s.put(8, 24, 0, b2)
+    s.put(16, 24, 0, b1)
+    s.put(24, 24, 0, b0)
+    s.put(8, 32, 0, a1)
+    s.put(8, 40, 0, a0)
+    s
+}
+priv fn merge_at(mut s: Scene, idx: u8) -> MotionUnit {
+    s.add(merged(16, 32, 3, idx))
+    let u = s.at(16, 32)
+    s.p.pus.truncate(s.p.pus.len() - 1)
+    s.p.ctbs[2].pus_len -= 1
+    u
+}
+
+test "merge takes spatial neighbours in order and drops repeats" {
+    let s = surrounded(mv(4, 0), mv(5, 0), mv(1, 0), mv(2, 0), mv(3, 0))
+    assert merge_at(mut s, 0) == uni(0, 4, mv(4, 0))
+    assert merge_at(mut s, 1) == uni(0, 4, mv(2, 0))
+    assert merge_at(mut s, 2) == uni(0, 4, mv(3, 0))
+    assert merge_at(mut s, 3) == uni(0, 4, mv(5, 0))
+    // Four candidates leave no room for the corner.
+    assert merge_at(mut s, 4) == uni(0, 4, mv(0, 0))
+
+    // A0 repeats A1. B0 also equals A1 but is only compared with B1.
+    let r = surrounded(mv(4, 0), mv(4, 0), mv(1, 0), mv(2, 0), mv(4, 0))
+    assert merge_at(mut r, 2) == uni(0, 4, mv(4, 0))
+    assert merge_at(mut r, 3) == uni(0, 4, mv(1, 0))
+    assert merge_at(mut r, 4) == uni(0, 4, mv(0, 0))
+}
+
+test "zero candidates step through the references, then repeat the first" {
+    let s = scene(.P, [short(0, 4), short(1, 0)], [])
+    s.add(merged(0, 0, 5, 1))
+    s.add(merged(32, 0, 5, 3))
+    assert s.at(31, 31) == uni(1, 0, mv(0, 0))
+    // One neighbour, then references 0, 1 and 0.
+    assert s.at(32, 0) == uni(0, 4, mv(0, 0))
+    assert s.at(0, 32) == NO_MOTION
+}
+
+test "blocks in one parallel merge region don't see each other" {
+    let s = scene(.P, [short(0, 4)], [])
+    s.put(16, 32, 0, mv(1, 0))
+    s.put(24, 32, 0, mv(2, 0))
+    s.put(16, 40, 0, mv(3, 0))
+    s.add(merged(24, 40, 3, 0))
+    assert s.at(24, 40).mvs[0] == mv(3, 0)
+    s.pps.log2_parallel_merge = 4
+    assert s.at(24, 40).mvs[0] == mv(0, 0)
+}
+
+test "the second half of a coding unit skips the first, unless both share one list" {
+    let s = surrounded(mv(4, 0), mv(5, 0), mv(1, 0), mv(2, 0), mv(3, 0))
+    let half = Pu { w: 4, mode: .PNx2N, ..merged(16, 32, 3, 1) }
+    s.add(half)
+    s.add(Pu { x: 20, part: 1, merge_idx: 0, ..half })
+    assert s.at(16, 32).mvs[0] == mv(2, 0)
+    assert s.at(20, 32).mvs[0] == mv(2, 0)
+    s.pps.log2_parallel_merge = 3
+    assert s.at(16, 36).mvs[0] == mv(2, 0)
+    assert s.at(20, 36).mvs[0] == mv(4, 0)
+}
+
+test "B slices combine candidates, and small blocks keep only list 0" {
+    let s = scene(.B, [short(0, 4)], [short(1, 12)])
+    s.put(16, 24, 0, mv(0, 0))
+    s.p.pus[0].refs = [-1, 0]
+    s.p.pus[0].mvds = [mv(0, 0), mv(2, 0)]
+    s.put(8, 32, 0, mv(4, 0))
+    let pair = bi(4, mv(4, 0), 12, mv(2, 0))
+    assert merge_at(mut s, 2) == pair
+    assert merge_at(mut s, 3) == bi(4, mv(0, 0), 12, mv(0, 0))
+    let half = Pu { h: 4, mode: .P2NxN, ..merged(16, 32, 3, 2) }
+    s.add(half)
+    assert s.at(16, 32) == uni(0, 4, mv(4, 0))
+
+    // The same picture and vector twice isn't worth a candidate.
+    let same = scene(.B, [short(0, 4)], [short(0, 4)])
+    same.put(16, 24, 0, mv(0, 0))
+    same.p.pus[0].refs = [-1, 0]
+    same.p.pus[0].mvds = [mv(0, 0), mv(4, 0)]
+    same.put(8, 32, 0, mv(4, 0))
+    assert merge_at(mut same, 2) == bi(4, mv(0, 0), 4, mv(0, 0))
+}
+
+/// The predictor `flag` selects for the 8x8 block at (16, 32) and reference `ref_idx`.
+priv fn predicted(mut s: Scene, ref_idx: i8, flag: u8) -> Mv {
+    s.add(Pu { mvp: [flag, 0], ..square(16, 32, 3, ref_idx, mv(0, 0)) })
+    let v = s.at(16, 32).mvs[0]
+    s.p.pus.truncate(s.p.pus.len() - 1)
+    s.p.ctbs[2].pus_len -= 1
+    v
+}
+
+test "vector prediction scales by picture distance" {
+    // 4 pictures to 2. Halves round towards zero.
+    let left = scene(.P, [short(0, 4), short(1, 6)], [])
+    left.put(16, 24, 0, mv(100, -101))
+    left.put(8, 32, 0, mv(60, -61))
+    assert predicted(mut left, 0, 0) == mv(60, -61)
+    assert predicted(mut left, 0, 1) == mv(100, -101)
+    assert predicted(mut left, 1, 0) == mv(30, -30)
+    // With a block on the left, the ones above are never scaled.
+    assert predicted(mut left, 1, 1) == mv(0, 0)
+
+    let above = scene(.P, [short(0, 4), short(1, 6)], [])
+    above.put(16, 24, 1, mv(7, 7))
+    above.put(24, 24, 0, mv(100, -101))
+    assert predicted(mut above, 1, 0) == mv(7, 7)
+    assert predicted(mut above, 1, 1) == mv(50, -50)
+}
+
+test "long-term vectors are neither scaled nor mixed with short-term ones" {
+    let s = scene(.P, [long(0, 4), long(1, 0), short(2, 6)], [])
+    s.put(8, 32, 0, mv(60, -61))
+    assert predicted(mut s, 1, 0) == mv(60, -61)
+    assert predicted(mut s, 2, 0) == mv(0, 0)
+    s.add(merged(16, 32, 3, 0))
+    assert s.at(16, 32).long == 1
+}
+
+test "a predicted vector wraps at 16 bits" {
+    let s = scene(.P, [short(0, 4)], [])
+    s.put(8, 32, 0, mv(32767, -32768))
+    s.add(square(16, 32, 3, 0, mv(10, -1)))
+    assert s.at(16, 32).mvs[0] == mv(-32759, 32767)
+}
+
+test "neighbours in another slice or tile are unavailable" {
+    let s = scene(.P, [short(0, 4)], [])
+    s.put(16, 24, 0, mv(9, 9))
+    assert merge_at(mut s, 0).mvs[0] == mv(9, 9)
+    s.p.ctbs[2].tile = 1
+    assert merge_at(mut s, 0).mvs[0] == mv(0, 0)
+    s.p.ctbs[2].tile = 0
+    s.p.ctbs[2].slice = 1
+    s.slices.push(Slice { header: scene_header(.P, [1, 0]), refs: SliceRefs { lists: [[short(0, 2)], []] } })
+    assert merge_at(mut s, 0) == uni(0, 2, mv(0, 0))
+}
+
+priv fn with_collocated(kind: SliceKind, move l0: Vec<RefPic>, move l1: Vec<RefPic>, unit: MotionUnit) -> Scene {
+    let s = scene(kind, move l0, move l1)
+    s.slices[0].header.temporal_mvp = true
+    s.frames = [stored(4, 16, unit)]
+    s
+}
+
+test "temporal prediction reads the bottom right block, then the centre" {
+    let s = with_collocated(.P, [short(0, 4), short(1, 0)], [], uni(0, 0, mv(80, 40)))
+    s.frames[0].motion.units[4 * 16 + 4] = uni(0, 0, mv(12, -12))
+    // Only corners of 16x16 blocks count.
+    s.frames[0].motion.units[4 * 16 + 5] = uni(0, 0, mv(99, 99))
+    s.add(square(0, 0, 4, 0, mv(0, 0)))
+    assert s.at(0, 0).mvs[0] == mv(12, -12)
+    // Twice the distance.
+    s.p.pus[0].refs[0] = 1
+    assert s.at(0, 0).mvs[0] == mv(24, -24)
+    s.frames[0].motion.units[4 * 16 + 4] = NO_MOTION
+    assert s.at(0, 0).mvs[0] == mv(160, 80)
+
+    // The bottom right block of the last row in a coding tree block is out of reach.
+    let low = with_collocated(.P, [short(0, 4)], [], uni(0, 0, mv(80, 40)))
+    low.frames[0].motion.units[8 * 16 + 4] = uni(0, 0, mv(1, 1))
+    low.add(square(0, 16, 4, 0, mv(0, 0)))
+    assert low.at(0, 16).mvs[0] == mv(80, 40)
+
+    // Long-term and short-term don't mix.
+    let far = with_collocated(.P, [long(0, 4)], [], uni(0, 0, mv(80, 40)))
+    far.add(square(0, 0, 4, 0, mv(0, 0)))
+    assert far.at(0, 0).mvs[0] == mv(0, 0)
+}
+
+test "the collocated list depends on whether the slice looks backward" {
+    let both = bi(0, mv(10, 0), 12, mv(20, 0))
+    // All references in the past: each list takes its own. List 1 scales from -8 pictures to 4.
+    let past = with_collocated(.B, [short(0, 4)], [short(0, 4)], both)
+    past.add(merged(0, 0, 4, 0))
+    assert past.at(0, 0) == bi(4, mv(10, 0), 4, mv(-10, 0))
+    // Else `collocated_from_l0_flag` 1 picks list 1 for both.
+    let mixed = with_collocated(.B, [short(0, 4)], [short(1, 12)], both)
+    mixed.add(merged(0, 0, 4, 0))
+    assert mixed.at(0, 0) == bi(4, mv(-10, 0), 12, mv(10, 0))
+}
+
+test "impossible references give a vector instead of a trap" {
+    let small = with_collocated(.P, [short(0, 4)], [], uni(0, 0, mv(80, 40)))
+    small.frames = [stored(4, 4, uni(0, 0, mv(80, 40)))]
+    small.add(square(0, 0, 4, 0, mv(0, 0)))
+    assert small.at(0, 0).mvs[0] == mv(0, 0)
+    small.frames = []
+    assert small.at(0, 0).mvs[0] == mv(0, 0)
+
+    // A reference with the current picture's own order count, and distances beyond 32 bits.
+    let s = scene(.P, [short(0, 8), short(1, 4), short(2, -2147483648)], [])
+    s.put(8, 32, 0, mv(60, -61))
+    assert predicted(mut s, 1, 0) == mv(60, -61)
+    s.put(8, 40, 1, mv(5, 5))
+    assert predicted(mut s, 0, 0) == mv(60, -61)
+    assert predicted(mut s, 2, 0) == mv(-80, -80)
+}

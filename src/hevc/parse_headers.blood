@@ -1,0 +1,735 @@
+namespace transfuse.hevc
+
+/// `Ceil(Log2(n))`, the length of a `u(v)` index into `n` entries.
+priv fn index_bits(n: u32) -> u32 { if n <= 1 { 0 } else { 32 - (n - 1).leading_zeros() } }
+
+/// `se(v)` in `low..=high`; `what` names the element in the error.
+priv fn signed(mut r: transfuse.bits.Reader, low: i32, high: i32, what: str) -> i32 fails { transfuse.media.Error } {
+    let v = r.se()?
+    if v < low || v > high { fail .Malformed { what: what.clone() } }
+    v
+}
+
+// Parameter sets.
+
+/// `profile_tier_level(1, sub_layers)` (7.3.3), as `[general_profile_idc, general_level_idc]`.
+priv fn profile_tier_level(mut r: transfuse.bits.Reader, sub_layers: u32) -> [u32; 2] fails { transfuse.media.Error } {
+    let profile = r.u(8)? & 31
+    let compatible = r.u(32)?
+    if profile == 0 {
+        for i in 1..32u32 { if (compatible >> (31 - i)) & 1 == 1 { profile = i; break } }
+    }
+    let _ = r.u(32)?
+    let _ = r.u(16)?
+    let level = r.u(8)?
+    let present: [u32; 8] = [0; 8]
+    if sub_layers > 0 {
+        for i in 0..8u64 { present[i] = r.u(2)? }
+        for i in 0..sub_layers.to_u64() {
+            if present[i] & 2 != 0 { for _ in 0..11u32 { let _ = r.u(8)? } }
+            if present[i] & 1 != 0 { let _ = r.u(8)? }
+        }
+    }
+    [profile, level]
+}
+
+/// Default lists for sizes above 4x4 (table 7-6), intra then inter, in up-right diagonal order.
+priv const DEFAULT_LISTS: [[u8; 64]; 2] = [
+    [
+        16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 16, 17, 16, 17, 18,
+        17, 18, 18, 17, 18, 21, 19, 20, 21, 20, 19, 21, 24, 22, 22, 24,
+        24, 22, 22, 24, 25, 25, 27, 30, 27, 25, 25, 29, 31, 35, 35, 31,
+        29, 36, 41, 44, 41, 36, 47, 54, 54, 47, 65, 70, 65, 88, 88, 115,
+    ],
+    [
+        16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 18,
+        18, 18, 18, 18, 18, 20, 20, 20, 20, 20, 20, 20, 24, 24, 24, 24,
+        24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 28, 28, 28, 28, 28,
+        28, 33, 33, 33, 33, 33, 41, 41, 41, 41, 54, 54, 54, 71, 71, 91,
+    ],
+]
+
+/// `ScalingList` by `sizeId * 6 + matrixId`, in scan order, with the DC factor of the larger sizes.
+struct CodedLists { lists: Vec<[u8; 64]>, dc: [u8; 24] }
+
+priv fn default_list(size: u64, matrix: u64) -> [u8; 64] {
+    if size == 0 { [16; 64] } else { DEFAULT_LISTS[matrix / 3] }
+}
+
+fn CodedLists.standard() -> CodedLists {
+    let lists: Vec<[u8; 64]> = []
+    for size in 0..4u64 { for matrix in 0..6u64 { lists.push(default_list(size, matrix)) } }
+    CodedLists { lists, dc: [16; 24] }
+}
+
+/// `scaling_list_data()` (7.3.4).
+priv fn CodedLists.parse(mut r: transfuse.bits.Reader) -> CodedLists fails { transfuse.media.Error } {
+    let out = CodedLists.standard()
+    for size in 0..4u64 {
+        let step: u64 = if size == 3 { 3 } else { 1 }
+        for m in 0..6 / step {
+            let matrix = m * step
+            let at = size * 6 + matrix
+            if !r.flag()? {
+                let delta = r.ue_max(m.to_u32(), "scaling_list_pred_matrix_id_delta")?.to_u64()
+                if delta != 0 {
+                    let list = out.lists[at - delta * step]
+                    out.lists[at] = list
+                    out.dc[at] = out.dc[at - delta * step]
+                }
+                continue
+            }
+            let next = 8i32
+            if size > 1 {
+                next = signed(mut r, -7, 247, "scaling_list_dc_coef_minus8")? + 8
+                out.dc[at] = next.to_u8()
+            }
+            let list: [u8; 64] = [0; 64]
+            for i in 0..(if size == 0 { 16u64 } else { 64 }) {
+                next = (next + signed(mut r, -128, 127, "scaling_list_delta_coef")? + 256) % 256
+                if next == 0 { fail .Malformed { what: "a scaling factor is 0" } }
+                list[i] = next.to_u8()
+            }
+            out.lists[at] = list
+        }
+        // 32x32 chroma, only used by 4:4:4, reuses the 16x16 lists (7-50, 7-51).
+        if size == 3 {
+            for matrix in 0..6u64 {
+                if matrix % 3 != 0 {
+                    let list = out.lists[12 + matrix]
+                    out.lists[18 + matrix] = list
+                    out.dc[18 + matrix] = out.dc[12 + matrix]
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Expands scan-ordered lists into matrices (7-44 to 7-51).
+fn CodedLists.expand(c: CodedLists) -> ScalingFactors {
+    let out = ScalingFactors { sizes: [[], [], [], []] }
+    for size in 0..4u64 {
+        let side: u64 = 4 << size
+        let coded: u64 = if size == 0 { 4 } else { 8 }
+        let shift: u64 = if size == 0 { 0 } else { size - 1 }
+        let factors: Vec<u8> = [0u8 for _ in 0..6 * side * side]
+        for matrix in 0..6u64 {
+            let at = matrix * side * side
+            let list = c.lists[size * 6 + matrix]
+            let grid: [u8; 64] = [0; 64]
+            // Up-right diagonal scan (6.5.3).
+            let i = 0u64
+            for d in 0..2 * coded - 1 {
+                for x in 0..coded {
+                    if d >= x && d - x < coded { grid[(d - x) * coded + x] = list[i]; i += 1 }
+                }
+            }
+            for y in 0..side { for x in 0..side { factors[at + y * side + x] = grid[(y >> shift) * coded + (x >> shift)] } }
+            if size > 1 { factors[at] = c.dc[size * 6 + matrix] }
+        }
+        out.sizes[size] = factors
+    }
+    out
+}
+
+/// `st_ref_pic_set(sets.len())` (7.3.7, 7.4.8). `sets` holds the sets of the SPS parsed so far, all
+/// of them when `in_slice`.
+priv fn short_term_set(mut r: transfuse.bits.Reader, sets: [ShortTermSet], in_slice: bool) -> ShortTermSet fails { transfuse.media.Error } {
+    let index = sets.len()
+    let before: Vec<RpsEntry> = []
+    let after: Vec<RpsEntry> = []
+    if index > 0 && r.flag()? {
+        let back = if in_slice { r.ue_max(index.to_u32() - 1, "delta_idx_minus1")?.to_u64() + 1 } else { 1 }
+        let source = sets[index - back]
+        let negative = r.flag()?
+        let size = r.ue_max(32767, "abs_delta_rps_minus1")?.to_i32() + 1
+        let shift = if negative { -size } else { size }
+        // The source's entries in order of j, then the source's own picture: delta, used, kept.
+        let deltas: Vec<i32> = [e.delta for e in source.before]
+        for e in source.after { deltas.push(e.delta) }
+        deltas.push(0)
+        let entries: Vec<RpsEntry> = []
+        for d in deltas {
+            let used = r.flag()?
+            let kept = used || r.flag()?
+            if kept { entries.push(RpsEntry { delta: d + shift, used }) }
+        }
+        // The spec's merge order is by distance from the current picture.
+        entries.sort_by { (a: RpsEntry, b: RpsEntry) -> std.Ordering => a.delta.cmp(b.delta) }
+        for i in 0..entries.len() {
+            let low = entries[entries.len() - 1 - i]
+            if low.delta < 0 { before.push(low) }
+            if entries[i].delta > 0 { after.push(entries[i]) }
+        }
+    } else {
+        let count = r.ue_max(16, "num_negative_pics")?
+        let positive = r.ue_max(16 - count, "num_positive_pics")?
+        let delta = 0i32
+        for _ in 0..count {
+            delta -= r.ue_max(32767, "delta_poc_s0_minus1")?.to_i32() + 1
+            before.push(RpsEntry { delta, used: r.flag()? })
+        }
+        delta = 0
+        for _ in 0..positive {
+            delta += r.ue_max(32767, "delta_poc_s1_minus1")?.to_i32() + 1
+            after.push(RpsEntry { delta, used: r.flag()? })
+        }
+    }
+    if before.len() + after.len() > 16 { fail .Malformed { what: "a reference picture set has more than 16 pictures" } }
+    ShortTermSet { before, after }
+}
+
+/// `hrd_parameters(1, sub_layers)` (E.2.2): nothing here affects decoding.
+priv fn skip_hrd(mut r: transfuse.bits.Reader, sub_layers: u32) fails { transfuse.media.Error } {
+    let nal = r.flag()?
+    let vcl = r.flag()?
+    let sub_pic = false
+    if nal || vcl {
+        sub_pic = r.flag()?
+        if sub_pic { let _ = r.u(19)? }
+        let _ = r.u(8)?
+        if sub_pic { let _ = r.u(4)? }
+        let _ = r.u(15)?
+    }
+    for _ in 0..=sub_layers {
+        let fixed_general = r.flag()?
+        let fixed = fixed_general || r.flag()?
+        let low_delay = false
+        if fixed { let _ = r.ue()? } else { low_delay = r.flag()? }
+        let count = if low_delay { 1 } else { r.ue_max(31, "cpb_cnt_minus1")? + 1 }
+        for _ in 0..count * ((if nal { 1u32 } else { 0 }) + (if vcl { 1u32 } else { 0 })) {
+            for _ in 0..(if sub_pic { 4u32 } else { 2 }) { let _ = r.ue()? }
+            let _ = r.u(1)?
+        }
+    }
+}
+
+/// `vui_parameters()` (E.2.1): read only to reach the extensions after it.
+priv fn skip_vui(mut r: transfuse.bits.Reader, sub_layers: u32) fails { transfuse.media.Error } {
+    if r.flag()? && r.u(8)? == 255 { let _ = r.u(32)? }
+    if r.flag()? { let _ = r.u(1)? }
+    if r.flag()? {
+        let _ = r.u(4)?
+        if r.flag()? { let _ = r.u(24)? }
+    }
+    if r.flag()? { for _ in 0..2u32 { let _ = r.ue()? } }
+    let _ = r.u(3)?
+    if r.flag()? { for _ in 0..4u32 { let _ = r.ue()? } }
+    if r.flag()? {
+        let _ = r.u(32)?
+        let _ = r.u(32)?
+        if r.flag()? { let _ = r.ue()? }
+        if r.flag()? { skip_hrd(mut r, sub_layers)? }
+    }
+    if r.flag()? {
+        let _ = r.u(3)?
+        for _ in 0..5u32 { let _ = r.ue()? }
+    }
+}
+
+/// The most luma samples in a picture this decoder accepts, so a header can't ask for absurd memory.
+priv const MAX_PICTURE: u64 = 8192 * 8192
+
+/// Version 1 profiles define no extensions: their decoders must ignore whatever the extension fields hold.
+priv fn Sps.has_extensions(s: Sps) -> bool { s.profile == 0 || s.profile > 3 }
+
+/// `seq_parameter_set_rbsp()` (7.3.2.2) from the payload after the NAL unit header.
+pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
+    let r = transfuse.bits.Reader.new(payload)
+    let _ = r.u(4)?
+    let sub_layers = r.u(3)?
+    if sub_layers == 7 { fail .Malformed { what: "sps_max_sub_layers_minus1" } }
+    let _ = r.u(1)?
+    let ptl = profile_tier_level(mut r, sub_layers)?
+    let id = r.ue_max(15, "sps_seq_parameter_set_id")?
+    let chroma: transfuse.media.Chroma = match r.ue_max(3, "chroma_format_idc")? {
+        0 => .Mono,
+        1 => .C420,
+        2 => .C422,
+        _ => .C444,
+    }
+    if chroma is .C444 && r.flag()? { fail .Unsupported { what: "separate_colour_plane_flag" } }
+    let width = r.ue_max(65535, "pic_width_in_luma_samples")?.to_u64()
+    let height = r.ue_max(65535, "pic_height_in_luma_samples")?.to_u64()
+    if width == 0 || height == 0 { fail .Malformed { what: "empty picture" } }
+    if width * height > MAX_PICTURE { fail .Unsupported { what: "pictures above 8192x8192 samples" } }
+    let crop = transfuse.media.Crop { left: 0, top: 0, width, height }
+    if r.flag()? {
+        let sx: u64 = if chroma is .C420 | .C422 { 2 } else { 1 }
+        let sy: u64 = if chroma is .C420 { 2 } else { 1 }
+        let left = r.ue_max(65535, "conf_win_left_offset")?.to_u64() * sx
+        let right = r.ue_max(65535, "conf_win_right_offset")?.to_u64() * sx
+        let top = r.ue_max(65535, "conf_win_top_offset")?.to_u64() * sy
+        let bottom = r.ue_max(65535, "conf_win_bottom_offset")?.to_u64() * sy
+        if left + right >= width || top + bottom >= height { fail .Malformed { what: "conformance window" } }
+        crop = transfuse.media.Crop { left, top, width: width - left - right, height: height - top - bottom }
+    }
+    let luma_bits = 8 + r.ue_max(8, "bit_depth_luma_minus8")?
+    let chroma_bits = 8 + r.ue_max(8, "bit_depth_chroma_minus8")?
+    if luma_bits > 14 || chroma_bits > 14 { fail .Unsupported { what: "more than 14 bits per sample" } }
+    let poc_lsb_bits = 4 + r.ue_max(12, "log2_max_pic_order_cnt_lsb_minus4")?
+    let max_dec_buffering = 1u32
+    let max_reorder = 0u32
+    let max_latency_plus1 = 0u32
+    let all_layers = r.flag()?
+    for _ in (if all_layers { 0 } else { sub_layers })..=sub_layers {
+        max_dec_buffering = 1 + r.ue_max(15, "sps_max_dec_pic_buffering_minus1")?
+        max_reorder = r.ue_max(max_dec_buffering - 1, "sps_max_num_reorder_pics")?
+        max_latency_plus1 = r.ue()?
+    }
+
+    let log2_min_cb = 3 + r.ue_max(3, "log2_min_luma_coding_block_size_minus3")?
+    let log2_ctb = log2_min_cb + r.ue_max(6 - log2_min_cb, "log2_diff_max_min_luma_coding_block_size")?
+    if log2_ctb < 4 { fail .Malformed { what: "coding tree blocks smaller than 16x16" } }
+    let mask = (1u64 << log2_min_cb) - 1
+    if width & mask != 0 || height & mask != 0 { fail .Malformed { what: "picture size not a multiple of the coding block size" } }
+    let log2_min_tb = 2 + r.ue_max(log2_min_cb - 3, "log2_min_luma_transform_block_size_minus2")?
+    let largest_tb = std.num.min(log2_ctb, 5)
+    let log2_max_tb = log2_min_tb + r.ue_max(largest_tb - log2_min_tb, "log2_diff_max_min_luma_transform_block_size")?
+    let max_transform_depth_inter = r.ue_max(log2_ctb - log2_min_tb, "max_transform_hierarchy_depth_inter")?
+    let max_transform_depth_intra = r.ue_max(log2_ctb - log2_min_tb, "max_transform_hierarchy_depth_intra")?
+    let scaling_enabled = r.flag()?
+    let lists = if scaling_enabled && r.flag()? { CodedLists.parse(mut r)? } else { CodedLists.standard() }
+
+    let amp = r.flag()?
+    let sao = r.flag()?
+    let pcm: Option<Pcm> = .None
+    if r.flag()? {
+        let luma = 1 + r.u(4)?
+        let chroma = 1 + r.u(4)?
+        if luma > luma_bits || chroma > chroma_bits { fail .Malformed { what: "PCM bit depth" } }
+        let log2_min = 3 + r.ue_max(2, "log2_min_pcm_luma_coding_block_size_minus3")?
+        if log2_min > largest_tb { fail .Malformed { what: "log2_min_pcm_luma_coding_block_size_minus3" } }
+        let log2_max = log2_min + r.ue_max(largest_tb - log2_min, "log2_diff_max_min_pcm_luma_coding_block_size")?
+        pcm = .Some(Pcm { luma_bits: luma, chroma_bits: chroma, log2_min, log2_max, loop_filter_disabled: r.flag()? })
+    }
+
+    let short_term_sets: Vec<ShortTermSet> = []
+    for _ in 0..r.ue_max(64, "num_short_term_ref_pic_sets")? {
+        let set = short_term_set(mut r, short_term_sets, false)?
+        short_term_sets.push(set)
+    }
+    let long_term_refs = r.flag()?
+    let long_term_table: Vec<LongTermRef> = []
+    if long_term_refs {
+        for _ in 0..r.ue_max(32, "num_long_term_ref_pics_sps")? {
+            let poc = r.u(poc_lsb_bits)?.to_i32()
+            long_term_table.push(LongTermRef { poc, has_msb: false, used: r.flag()? })
+        }
+    }
+    let temporal_mvp = r.flag()?
+    let strong_intra_smoothing = r.flag()?
+    if r.flag()? { skip_vui(mut r, sub_layers)? }
+
+    // Flags of sps_extension_present_flag: range, multilayer, 3D, screen content, 4 reserved.
+    let extensions = if r.flag()? && (ptl[0] == 0 || ptl[0] > 3) { r.u(8)? } else { 0 }
+    let range = if extensions & 0x80 != 0 { r.u(9)? } else { 0 }
+    if extensions & 0x40 != 0 { let _ = r.u(1)? }
+    // A 3D extension belongs to other layers, and hides whatever follows it.
+    if extensions & 0x20 == 0 && extensions & 0x10 != 0 {
+        if r.flag()? || r.flag()? || r.u(2)? != 0 || r.flag()? { fail .Unsupported { what: "screen content coding tools" } }
+    }
+    if range & 0x10 != 0 { fail .Unsupported { what: "extended_precision_processing_flag" } }
+
+    Sps {
+        id, profile: ptl[0], level: ptl[1], chroma, separate_planes: false, width, height, crop,
+        luma_bits, chroma_bits, poc_lsb_bits, max_dec_buffering, max_reorder, max_latency_plus1,
+        log2_min_cb, log2_ctb, log2_min_tb, log2_max_tb, max_transform_depth_inter, max_transform_depth_intra,
+        scaling_enabled, scaling: lists.expand(), amp, sao, pcm, short_term_sets, long_term_refs, long_term_table,
+        temporal_mvp, strong_intra_smoothing,
+        transform_skip_rotation: range & 0x100 != 0,
+        transform_skip_context: range & 0x80 != 0,
+        implicit_rdpcm: range & 0x40 != 0,
+        explicit_rdpcm: range & 0x20 != 0,
+        extended_precision: false,
+        intra_smoothing_disabled: range & 8 != 0,
+        high_precision_offsets: range & 4 != 0,
+        persistent_rice: range & 2 != 0,
+        bypass_alignment: range & 1 != 0,
+        ctbs_wide: (width + (1u64 << log2_ctb) - 1) >> log2_ctb,
+        ctbs_high: (height + (1u64 << log2_ctb) - 1) >> log2_ctb,
+    }
+}
+
+/// Tile sizes as boundaries, without the last one, which depends on the SPS.
+priv fn tile_bounds(mut r: transfuse.bits.Reader, count: u32) -> Vec<u32> fails { transfuse.media.Error } {
+    let bounds: Vec<u32> = [0]
+    let at = 0u32
+    for _ in 1..count {
+        at += r.ue_max(8191, "tile size")? + 1
+        bounds.push(at)
+    }
+    bounds
+}
+
+/// `pic_parameter_set_rbsp()` (7.3.2.3) from the payload after the NAL unit header. The SPS may
+/// arrive later, so limits that depend on it are left to `resolve_tiles`.
+pub fn parse_pps(payload: [u8]) -> Pps fails { transfuse.media.Error } {
+    let r = transfuse.bits.Reader.new(payload)
+    let id = r.ue_max(63, "pps_pic_parameter_set_id")?
+    let sps_id = r.ue_max(15, "pps_seq_parameter_set_id")?
+    let dependent_slices = r.flag()?
+    let output_flag_present = r.flag()?
+    let extra_slice_header_bits = r.u(3)?
+    let sign_hiding = r.flag()?
+    let cabac_init_present = r.flag()?
+    let num_ref = [1 + r.ue_max(14, "num_ref_idx_l0_default_active_minus1")?, 1 + r.ue_max(14, "num_ref_idx_l1_default_active_minus1")?]
+    let qp = 26 + signed(mut r, -62, 25, "init_qp_minus26")?
+    let constrained_intra = r.flag()?
+    let transform_skip = r.flag()?
+    let cu_qp_delta = r.flag()?
+    let qg_depth = if cu_qp_delta { r.ue_max(3, "diff_cu_qp_delta_depth")? } else { 0 }
+    let cb_qp_offset = signed(mut r, -12, 12, "pps_cb_qp_offset")?
+    let cr_qp_offset = signed(mut r, -12, 12, "pps_cr_qp_offset")?
+    let slice_chroma_qp_offsets = r.flag()?
+    let weighted_pred = r.flag()?
+    let weighted_bipred = r.flag()?
+    let transquant_bypass = r.flag()?
+    let tiles = r.flag()?
+    let wavefront = r.flag()?
+    let tile_columns = 1u32
+    let tile_rows = 1u32
+    let column_bounds: Vec<u32> = []
+    let row_bounds: Vec<u32> = []
+    let loop_filter_across_tiles = true
+    if tiles {
+        tile_columns = 1 + r.ue_max(511, "num_tile_columns_minus1")?
+        tile_rows = 1 + r.ue_max(511, "num_tile_rows_minus1")?
+        if !r.flag()? {
+            column_bounds = tile_bounds(mut r, tile_columns)?
+            row_bounds = tile_bounds(mut r, tile_rows)?
+        }
+        loop_filter_across_tiles = r.flag()?
+    }
+    let loop_filter_across_slices = r.flag()?
+    let deblocking_override = false
+    let deblocking_disabled = false
+    let beta_offset = 0i32
+    let tc_offset = 0i32
+    if r.flag()? {
+        deblocking_override = r.flag()?
+        deblocking_disabled = r.flag()?
+        if !deblocking_disabled {
+            beta_offset = 2 * signed(mut r, -6, 6, "pps_beta_offset_div2")?
+            tc_offset = 2 * signed(mut r, -6, 6, "pps_tc_offset_div2")?
+        }
+    }
+    let scaling: Option<ScalingFactors> = .None
+    if r.flag()? { scaling = .Some(CodedLists.parse(mut r)?.expand()) }
+    let lists_modification = r.flag()?
+    let log2_parallel_merge = 2 + r.ue_max(4, "log2_parallel_merge_level_minus2")?
+    let slice_header_extension = r.flag()?
+
+    let p = Pps {
+        id, sps_id, dependent_slices, output_flag_present, extra_slice_header_bits, sign_hiding, cabac_init_present,
+        num_ref, qp, constrained_intra, transform_skip, cu_qp_delta, qg_depth, cb_qp_offset, cr_qp_offset,
+        slice_chroma_qp_offsets, weighted_pred, weighted_bipred, transquant_bypass, tiles, wavefront,
+        tile_columns, tile_rows, column_bounds, row_bounds, loop_filter_across_tiles, loop_filter_across_slices,
+        deblocking_override, deblocking_disabled, beta_offset, tc_offset, scaling, lists_modification,
+        log2_parallel_merge, slice_header_extension, extension: .Readable, log2_max_transform_skip: 2,
+        cross_component: false, chroma_qp_offsets: [], chroma_qp_offset_depth: 0, log2_sao_scale_luma: 0, log2_sao_scale_chroma: 0,
+    }
+    if r.flag()? {
+        p.extension = try { pps_extensions(mut r, mut p)? } catch {
+            transfuse.media.Error.Malformed { .. } | transfuse.media.Error.Truncated { .. } => .Malformed,
+            transfuse.media.Error.Unsupported { .. } => .Unsupported,
+        }
+    }
+    p
+}
+
+/// Everything after `pps_extension_present_flag`.
+priv fn pps_extensions(mut r: transfuse.bits.Reader, mut p: Pps) -> PpsExtension fails { transfuse.media.Error } {
+    let extensions = r.u(8)?
+    if extensions & 0x80 != 0 {
+        // Some streams give a size above the largest transform block, which means no limit.
+        if p.transform_skip { p.log2_max_transform_skip = 2 + std.num.min(r.ue()?, 3) }
+        p.cross_component = r.flag()?
+        if r.flag()? {
+            p.chroma_qp_offset_depth = r.ue_max(3, "diff_cu_chroma_qp_offset_depth")?
+            for _ in 0..=r.ue_max(5, "chroma_qp_offset_list_len_minus1")? {
+                p.chroma_qp_offsets.push([signed(mut r, -12, 12, "cb_qp_offset_list")?, signed(mut r, -12, 12, "cr_qp_offset_list")?])
+            }
+        }
+        p.log2_sao_scale_luma = r.ue_max(6, "log2_sao_offset_scale_luma")?
+        p.log2_sao_scale_chroma = r.ue_max(6, "log2_sao_offset_scale_chroma")?
+    }
+    // Multilayer and 3D extensions belong to other layers, and hide whatever follows them.
+    if extensions & 0x60 == 0 && extensions & 0x10 != 0 && (r.flag()? || r.flag()?) { return .Unsupported }
+    .Readable
+}
+
+priv fn resolve_bounds(mut bounds: Vec<u32>, count: u32, size: u32) fails { transfuse.media.Error } {
+    if count > size { fail .Malformed { what: "more tiles than coding tree blocks" } }
+    if bounds.is_empty() {
+        for i in 0..count { bounds.push(i * size / count) }
+    }
+    if bounds[bounds.len() - 1] >= size { fail .Malformed { what: "tiles exceed the picture" } }
+    bounds.push(size)
+}
+
+/// Completes a freshly parsed PPS with the SPS it activates: tile boundaries (6.5.1), and the limits
+/// `parse_pps` couldn't check.
+pub fn resolve_tiles(mut pps: Pps, sps: Sps) fails { transfuse.media.Error } {
+    if !sps.has_extensions() {
+        pps.log2_max_transform_skip = 2
+        pps.cross_component = false
+        pps.chroma_qp_offsets.clear()
+        pps.log2_sao_scale_luma = 0
+        pps.log2_sao_scale_chroma = 0
+    } else if pps.extension is .Malformed {
+        fail .Malformed { what: "picture parameter set extension" }
+    } else if pps.extension is .Unsupported {
+        fail .Unsupported { what: "screen content coding tools" }
+    }
+    resolve_bounds(mut pps.column_bounds, pps.tile_columns, sps.ctbs_wide.to_u32())?
+    resolve_bounds(mut pps.row_bounds, pps.tile_rows, sps.ctbs_high.to_u32())?
+    let depth = sps.log2_ctb - sps.log2_min_cb
+    if pps.qg_depth > depth { fail .Malformed { what: "diff_cu_qp_delta_depth" } }
+    if pps.chroma_qp_offset_depth > depth { fail .Malformed { what: "diff_cu_chroma_qp_offset_depth" } }
+    if pps.log2_parallel_merge > sps.log2_ctb { fail .Malformed { what: "log2_parallel_merge_level_minus2" } }
+    if pps.cross_component && !(sps.chroma is .C444) { fail .Malformed { what: "cross_component_prediction_enabled_flag" } }
+    if !pps.chroma_qp_offsets.is_empty() && sps.chroma is .Mono { fail .Malformed { what: "chroma_qp_offset_list_enabled_flag" } }
+    if pps.log2_sao_scale_luma > sps.luma_bits - std.num.min(sps.luma_bits, 10) { fail .Malformed { what: "log2_sao_offset_scale_luma" } }
+    if pps.log2_sao_scale_chroma > sps.chroma_bits - std.num.min(sps.chroma_bits, 10) { fail .Malformed { what: "log2_sao_offset_scale_chroma" } }
+}
+
+// Slice headers.
+
+/// Whether `nal_type` is an intra random access point: BLA, IDR, CRA or reserved.
+pub fn is_irap(nal_type: u32) -> bool { nal_type >= 16 && nal_type <= 23 }
+pub fn is_idr(nal_type: u32) -> bool { nal_type == 19 || nal_type == 20 }
+
+/// `pred_weight_table()` (7.3.6.3). Without screen content coding no reference has the current
+/// picture's order count, so every flag is present.
+priv fn weight_table(mut r: transfuse.bits.Reader, sps: Sps, num_ref: [u32; 2]) -> WeightTable fails { transfuse.media.Error } {
+    let has_chroma = !(sps.chroma is .Mono)
+    let luma_denom = r.ue_max(7, "luma_log2_weight_denom")?
+    let chroma_denom = luma_denom
+    if has_chroma {
+        let v = luma_denom.to_i32() + signed(mut r, -7, 7, "delta_chroma_log2_weight_denom")?
+        if v < 0 || v > 7 { fail .Malformed { what: "delta_chroma_log2_weight_denom" } }
+        chroma_denom = v.to_u32()
+    }
+    let shift_luma = if sps.high_precision_offsets { 0i32 } else { sps.luma_bits.to_i32() - 8 }
+    let shift_chroma = if sps.high_precision_offsets { 0i32 } else { sps.chroma_bits.to_i32() - 8 }
+    let half_luma: i32 = 1 << (sps.luma_bits.to_i32() - 1 - shift_luma)
+    let half_chroma: i32 = 1 << (sps.chroma_bits.to_i32() - 1 - shift_chroma)
+    let lists: [Vec<Weight>; 2] = [[], []]
+    for list in 0..2u64 {
+        let count = num_ref[list].to_u64()
+        let luma: [bool; 16] = [false; 16]
+        let chroma: [bool; 16] = [false; 16]
+        for i in 0..count { luma[i] = r.flag()? }
+        if has_chroma { for i in 0..count { chroma[i] = r.flag()? } }
+        for i in 0..count {
+            let w = Weight { w: [1 << luma_denom.to_i32(), 1 << chroma_denom.to_i32(), 1 << chroma_denom.to_i32()], o: [0; 3] }
+            if luma[i] {
+                w.w[0] += signed(mut r, -128, 127, "delta_luma_weight")?
+                w.o[0] = signed(mut r, -half_luma, half_luma - 1, "luma_offset")? << shift_luma
+            }
+            if chroma[i] {
+                for c in 1..3u64 {
+                    w.w[c] += signed(mut r, -128, 127, "delta_chroma_weight")?
+                    let delta = signed(mut r, -4 * half_chroma, 4 * half_chroma - 1, "delta_chroma_offset")?
+                    let offset = half_chroma + delta - ((half_chroma * w.w[c]) >> chroma_denom.to_i32())
+                    w.o[c] = std.num.clamp(offset, -half_chroma, half_chroma - 1) << shift_chroma
+                }
+            }
+            lists[list].push(w)
+        }
+    }
+    WeightTable { luma_denom, chroma_denom, lists }
+}
+
+/// `NumPicTotalCurr` (7-57): the references the current picture may use.
+pub fn SliceHeader.num_current_refs(h: SliceHeader) -> u32 {
+    let n = 0u32
+    for e in h.short_term.before { if e.used { n += 1 } }
+    for e in h.short_term.after { if e.used { n += 1 } }
+    for e in h.long_term { if e.used { n += 1 } }
+    n
+}
+
+/// The long-term part of the reference picture set (7.3.6.1, 7-52). Entries with an MSB hold the
+/// signalled delta in `poc` for now: `Dpb` can't resolve it before it knows the picture's count.
+priv fn long_term_set(mut r: transfuse.bits.Reader, sps: Sps, poc_lsb: u32) -> Vec<LongTermRef> fails { transfuse.media.Error } {
+    let table = sps.long_term_table.len().to_u32()
+    let from_sps = if table > 0 { r.ue_max(table, "num_long_term_sps")? } else { 0 }
+    let coded = r.ue_max(16, "num_long_term_pics")?
+    let out: Vec<LongTermRef> = []
+    let cycle = 0u32
+    for i in 0..from_sps + coded {
+        let e = LongTermRef { poc: 0, has_msb: false, used: false }
+        if i < from_sps {
+            let index = r.u(index_bits(table))?.to_u64()
+            if index >= table.to_u64() { fail .Malformed { what: "lt_idx_sps" } }
+            e = sps.long_term_table[index]
+        } else {
+            e.poc = r.u(sps.poc_lsb_bits)?.to_i32()
+            e.used = r.flag()?
+        }
+        if i == from_sps { cycle = 0 }
+        if r.flag()? {
+            // Counts are 32 bits, so more cycles than this can't name a picture.
+            cycle += r.ue_max((1u32 << (31 - sps.poc_lsb_bits)) - 1, "delta_poc_msb_cycle_lt")?
+            if cycle >> (31 - sps.poc_lsb_bits) != 0 { fail .Malformed { what: "delta_poc_msb_cycle_lt" } }
+            e.has_msb = true
+            e.poc = e.poc - poc_lsb.to_i32() - (cycle << sps.poc_lsb_bits).to_i32()
+        }
+        out.push(e)
+    }
+    if out.len() > 16 { fail .Malformed { what: "more than 16 long-term reference pictures" } }
+    out
+}
+
+/// Converts entry point offsets, which count the emulation prevention bytes in `removed`, into
+/// offsets in the unescaped payload (7-55).
+priv fn entry_points(sizes: [u64], data_at: u64, removed: [u64], len: u64) -> Vec<u64> {
+    let escaped = data_at
+    let skipped = 0u64
+    while skipped < removed.len() && removed[skipped] <= escaped { escaped += 1; skipped += 1 }
+    let out: Vec<u64> = []
+    for size in sizes {
+        escaped += size
+        while skipped < removed.len() && removed[skipped] < escaped { skipped += 1 }
+        out.push(std.num.min(escaped - skipped, len))
+    }
+    out
+}
+
+/// `slice_segment_header()` (7.3.6.1). `payload` starts after the NAL unit header, and `removed`
+/// lists the emulation prevention bytes taken out of it, as offsets in the escaped payload. `prev` is
+/// the previous slice segment of the same picture, which dependent segments continue.
+pub fn parse_slice_header(
+    payload: [u8], removed: [u64], nal_type: u32, temporal_id: u32,
+    sps_list: [Option<Sps>], pps_list: [Option<Pps>], prev: Option<view SliceHeader>,
+) -> SliceHeader fails { transfuse.media.Error } {
+    let r = transfuse.bits.Reader.new(payload)
+    let first_in_picture = r.flag()?
+    let no_output_of_prior_pics = is_irap(nal_type) && r.flag()?
+    let pps_id = r.ue_max(63, "slice_pic_parameter_set_id")?
+    let .Some(pps) = pps_list[pps_id.to_u64()] else { fail .Malformed { what: "a slice names a missing PPS" } }
+    let .Some(sps) = sps_list[pps.sps_id.to_u64()] else { fail .Malformed { what: "a PPS names a missing SPS" } }
+    let dependent = false
+    let segment_addr = 0u32
+    if !first_in_picture {
+        dependent = pps.dependent_slices && r.flag()?
+        let ctbs = (sps.ctbs_wide * sps.ctbs_high).to_u32()
+        segment_addr = r.u(index_bits(ctbs))?
+        if segment_addr >= ctbs { fail .Malformed { what: "slice_segment_address" } }
+    }
+    let h = if dependent {
+        let .Some(p) = prev else { fail .Malformed { what: "a dependent slice segment comes first" } }
+        if p.pps_id != pps_id { fail .Malformed { what: "a dependent slice segment changes the PPS" } }
+        SliceHeader { dependent: true, first_in_picture: false, segment_addr, ..p.to_owned() }
+    } else {
+        let h = independent_header(mut r, nal_type, sps, pps)?
+        SliceHeader { temporal_id, first_in_picture, no_output_of_prior_pics, pps_id, segment_addr, slice_addr: segment_addr, ..h }
+    }
+
+    let sizes: Vec<u64> = []
+    if pps.tiles || pps.wavefront {
+        let most = (if pps.wavefront { sps.ctbs_high.to_u32() } else { pps.tile_rows }) * pps.tile_columns - 1
+        let count = r.ue_max(most, "num_entry_point_offsets")?
+        if count > 0 {
+            let bits = 1 + r.ue_max(31, "offset_len_minus1")?
+            for _ in 0..count { sizes.push(r.u(bits)?.to_u64() + 1) }
+        }
+    }
+    if pps.slice_header_extension {
+        for _ in 0..r.ue_max(256, "slice_segment_header_extension_length")? { let _ = r.u(8)? }
+    }
+    // byte_alignment()
+    if !r.flag()? { fail .Malformed { what: "slice header alignment" } }
+    h.data_at = (r.pos + 7) / 8
+    if h.data_at >= payload.len() { fail .Truncated { what: "slice data" } }
+    h.entry_points = entry_points(sizes, h.data_at, removed, payload.len())
+    h
+}
+
+/// The part of the header that only independent slice segments have. The caller fills in the rest.
+priv fn independent_header(mut r: transfuse.bits.Reader, nal_type: u32, sps: Sps, pps: Pps) -> SliceHeader fails { transfuse.media.Error } {
+    let _ = r.u(pps.extra_slice_header_bits)?
+    let kind: SliceKind = match r.ue_max(2, "slice_type")? { 0 => .B, 1 => .P, _ => .I }
+    if is_irap(nal_type) && !(kind is .I) { fail .Malformed { what: "inter slice in a random access picture" } }
+    let h = SliceHeader {
+        nal_type, temporal_id: 0, first_in_picture: false, no_output_of_prior_pics: false, pps_id: 0, dependent: false,
+        segment_addr: 0, slice_addr: 0, kind, pic_output: true, poc_lsb: 0, short_term: ShortTermSet { before: [], after: [] },
+        long_term: [], temporal_mvp: false, sao_luma: false, sao_chroma: false, num_ref: [0, 0], list_entries: [[], []],
+        mvd_l1_zero: false, cabac_init: false, collocated_from_l0: true, collocated_ref: 0, weights: .None, max_merge: 5,
+        qp: 0, cb_qp_offset: 0, cr_qp_offset: 0, cu_chroma_qp_offset: false, deblocking_disabled: pps.deblocking_disabled,
+        beta_offset: pps.beta_offset, tc_offset: pps.tc_offset, loop_filter_across: pps.loop_filter_across_slices,
+        entry_points: [], data_at: 0,
+    }
+    if pps.output_flag_present { h.pic_output = r.flag()? }
+    if !is_idr(nal_type) {
+        h.poc_lsb = r.u(sps.poc_lsb_bits)?
+        if !r.flag()? {
+            h.short_term = short_term_set(mut r, sps.short_term_sets, true)?
+        } else {
+            let sets = sps.short_term_sets.len()
+            let index = r.u(index_bits(sets.to_u32()))?.to_u64()
+            if index >= sets { fail .Malformed { what: "short_term_ref_pic_set_idx" } }
+            h.short_term = sps.short_term_sets[index].clone()
+        }
+        if sps.long_term_refs { h.long_term = long_term_set(mut r, sps, h.poc_lsb)? }
+        if sps.temporal_mvp { h.temporal_mvp = r.flag()? }
+    }
+    if sps.sao {
+        h.sao_luma = r.flag()?
+        if !(sps.chroma is .Mono) { h.sao_chroma = r.flag()? }
+    }
+    if !(kind is .I) {
+        let b = kind is .B
+        h.num_ref = [pps.num_ref[0], if b { pps.num_ref[1] } else { 0 }]
+        if r.flag()? {
+            h.num_ref[0] = 1 + r.ue_max(14, "num_ref_idx_l0_active_minus1")?
+            if b { h.num_ref[1] = 1 + r.ue_max(14, "num_ref_idx_l1_active_minus1")? }
+        }
+        let total = h.num_current_refs()
+        if total == 0 { fail .Malformed { what: "an inter slice has no reference pictures" } }
+        if pps.lists_modification && total > 1 {
+            for list in 0..(if b { 2u64 } else { 1 }) {
+                if r.flag()? {
+                    for _ in 0..h.num_ref[list] {
+                        let entry = r.u(index_bits(total))?
+                        if entry >= total { fail .Malformed { what: "list_entry" } }
+                        h.list_entries[list].push(entry)
+                    }
+                }
+            }
+        }
+        if b { h.mvd_l1_zero = r.flag()? }
+        if pps.cabac_init_present { h.cabac_init = r.flag()? }
+        if h.temporal_mvp {
+            if b { h.collocated_from_l0 = r.flag()? }
+            let count = h.num_ref[if h.collocated_from_l0 { 0 } else { 1 }]
+            if count > 1 { h.collocated_ref = r.ue_max(count - 1, "collocated_ref_idx")? }
+        }
+        if (if b { pps.weighted_bipred } else { pps.weighted_pred }) { h.weights = .Some(weight_table(mut r, sps, h.num_ref)?) }
+        h.max_merge = 5 - r.ue_max(4, "five_minus_max_num_merge_cand")?
+    }
+    h.qp = pps.qp + signed(mut r, -100, 100, "slice_qp_delta")?
+    if h.qp < -6 * (sps.luma_bits.to_i32() - 8) || h.qp > 51 { fail .Malformed { what: "slice_qp_delta" } }
+    if pps.slice_chroma_qp_offsets {
+        h.cb_qp_offset = signed(mut r, -12, 12, "slice_cb_qp_offset")?
+        h.cr_qp_offset = signed(mut r, -12, 12, "slice_cr_qp_offset")?
+        if (pps.cb_qp_offset + h.cb_qp_offset).abs() > 12 || (pps.cr_qp_offset + h.cr_qp_offset).abs() > 12 {
+            fail .Malformed { what: "chroma QP offset" }
+        }
+    }
+    if sps.has_extensions() && !pps.chroma_qp_offsets.is_empty() { h.cu_chroma_qp_offset = r.flag()? }
+    if pps.deblocking_override && r.flag()? {
+        h.deblocking_disabled = r.flag()?
+        if !h.deblocking_disabled {
+            h.beta_offset = 2 * signed(mut r, -6, 6, "slice_beta_offset_div2")?
+            h.tc_offset = 2 * signed(mut r, -6, 6, "slice_tc_offset_div2")?
+        }
+    }
+    if pps.loop_filter_across_slices && (h.sao_luma || h.sao_chroma || !h.deblocking_disabled) {
+        h.loop_filter_across = r.flag()?
+    }
+    h
+}

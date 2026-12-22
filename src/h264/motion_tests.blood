@@ -1,0 +1,354 @@
+namespace transfuse.h264
+
+priv fn mv(x: i16, y: i16) -> Mv { Mv { x, y } }
+
+priv fn sps_of(wide: u64, high: u64, inference: bool) -> Sps {
+    Sps {
+        id: 0, profile: 100, constraints: 0, level: 40, chroma: .C420, separate_planes: false,
+        luma_bits: 8, chroma_bits: 8, lossless: false, scaling: [], frame_num_bits: 4, poc_type: 0,
+        poc_lsb_bits: 4, delta_poc_always_zero: false, offset_non_ref: 0, offset_top_to_bottom: 0,
+        poc_cycle: [], max_ref_frames: 4, gaps_allowed: false, mbs_wide: wide, mbs_high: high,
+        frame_mbs_only: true, mbaff: false, direct_8x8_inference: inference,
+        crop: transfuse.media.Crop { left: 0, top: 0, width: wide * 16, height: high * 16 },
+        reorder_frames: .None, max_dec_buffering: .None,
+    }
+}
+
+priv fn slice_of(kind: SliceKind, spatial: bool, list0: Vec<RefPic>, list1: Vec<RefPic>) -> Slice {
+    Slice {
+        header: SliceHeader {
+            nal_ref_idc: 1, idr: false, first_mb: 0, kind, pps_id: 0, frame_num: 0, structure: .Frame,
+            mbaff: false, idr_pic_id: 0, poc_lsb: 0, delta_poc_bottom: 0, delta_poc: [0, 0],
+            redundant_pic_cnt: 0, direct_spatial: spatial,
+            num_ref: [list0.len().to_u32(), list1.len().to_u32()], ref_changes: [[], []],
+            weights: .None, no_output_of_prior_pics: false, long_term_idr: false,
+            adaptive_marking: false, mmco: [], cabac_init_idc: 0, qp: 26, deblock_mode: 0,
+            alpha_offset: 0, beta_offset: 0, data_pos: 0,
+        },
+        refs: SliceRefs { lists: [list0.clone(), list1.clone()] },
+    }
+}
+
+/// Frame number `n`, in pool slot `n`.
+priv fn ref_frame(n: i32, poc: i32) -> RefPic {
+    RefPic { slot: n.to_u16(), structure: .Frame, id: n * 4, long_term: false, poc, field_poc: [poc, poc] }
+}
+
+/// One field of frame `n`.
+priv fn ref_field(n: i32, poc: i32, bottom: bool) -> RefPic {
+    let structure = if bottom { Structure.Bottom } else { Structure.Top }
+    RefPic { structure, id: n * 4 + (if bottom { 2 } else { 1 }), ..ref_frame(n, poc) }
+}
+
+priv fn p_slice() -> Slice { slice_of(.P, true, [ref_frame(1, 0), ref_frame(2, 2)], []) }
+
+priv fn syntax_of(wide: u64, high: u64) -> PictureSyntax {
+    PictureSyntax { mbs_wide: wide, mbs_high: high, mbs: [], levels: [], mvds: [] }
+}
+
+priv fn push(mut p: PictureSyntax, mb: Mb, mvds: Vec<Mv>) {
+    p.mbs.push(Mb { mvds_at: p.mvds.len().to_u32(), ..mb })
+    for d in mvds { p.mvds.push(d) }
+}
+
+/// A 16x16 macroblock; `ref1` below 0 leaves list 1 out, likewise `ref0`.
+priv fn whole(ref0: i8, ref1: i8) -> Mb { Mb { kind: .Inter, refs: [[ref0; 4], [ref1; 4]] } }
+
+priv fn skipped() -> Mb { Mb { kind: .Inter, skip: true } }
+priv fn direct16() -> Mb { Mb { kind: .Inter, skip: true, part: .P8x8, direct: 15 } }
+
+priv fn motion_of(p: PictureSyntax, slices: [Slice], sps: Sps, target: RefPic, frames: [Frame]) -> Motion {
+    let m = Motion.new()
+    m.reset(sps)
+    derive_motion(p, slices, sps, target, frames, mut m)
+    m
+}
+
+priv fn p_motion(p: PictureSyntax) -> Motion {
+    motion_of(p, [p_slice()], sps_of(p.mbs_wide, p.mbs_high, true), ref_frame(3, 4), [])
+}
+
+/// A pool where slot 2 has motion `col` and the others are grey substitutes.
+priv fn pool(move col: Motion) -> Vec<Frame> {
+    let f = transfuse.media.Format { width: 16, height: 16, chroma: .Mono, luma_bits: 8, chroma_bits: 8 }
+    let crop = transfuse.media.Crop { left: 0, top: 0, width: 16, height: 16 }
+    [
+        Frame { picture: transfuse.media.Picture.new(f, crop), motion: Motion.new() },
+        Frame { picture: transfuse.media.Picture.new(f, crop), motion: Motion.new() },
+        Frame { picture: transfuse.media.Picture.new(f, crop), motion: move col },
+    ]
+}
+
+priv fn blank(sps: Sps) -> Motion {
+    let m = Motion.new()
+    m.reset(sps)
+    m
+}
+
+priv fn set_quad(mut m: Motion, l: u64, mb: u64, q: u64, ref: i8, pic: i32, v: Mv) {
+    m.refs[l][mb * 4 + q] = ref
+    m.pics[l][mb * 4 + q] = pic
+    for i in 0..4u64 { m.mvs[l][mb * 16 + (q & 2) * 4 + (q & 1) * 2 + (i & 1) + (i >> 1) * 4] = v }
+}
+
+/// The macroblock's vectors in one list, raster order.
+priv fn blocks(m: Motion, l: u64, mb: u64) -> Vec<Mv> { [m.mvs[l][mb * 16 + i] for i in 0..16u64] }
+/// The top left vector of each quadrant.
+priv fn quads(m: Motion, l: u64, mb: u64) -> Vec<Mv> { [m.mvs[l][mb * 16 + (q & 2) * 4 + (q & 1) * 2] for q in 0..4u64] }
+priv fn refs(m: Motion, l: u64, mb: u64) -> Vec<i8> { [m.refs[l][mb * 4 + q] for q in 0..4u64] }
+
+test "median prediction, single matching reference, D for a missing C, and wrap" {
+    let p = syntax_of(3, 2)
+    push(mut p, whole(0, -1), [mv(4, 8)])
+    push(mut p, whole(0, -1), [mv(2, 0)])
+    // Only A is available, so it predicts even with another reference.
+    push(mut p, whole(1, -1), [mv(1, 1)])
+    push(mut p, whole(0, -1), [mv(-10, 0)])
+    push(mut p, whole(1, -1), [mv(0, 0)])
+    push(mut p, whole(0, -1), [mv(32767, 0)])
+    let m = p_motion(p)
+    assert blocks(m, 0, 0) == [mv(4, 8) for _ in 0..16u64]
+    assert m.mvs[0][16] == mv(6, 8)
+    assert m.mvs[0][32] == mv(7, 9)
+    assert m.mvs[0][48] == mv(-6, 8)
+    assert m.mvs[0][64] == mv(7, 9)
+    assert m.mvs[0][80] == mv(-32763, 8)
+    assert refs(m, 0, 4) == [1i8, 1, 1, 1]
+    assert m.pics[0][16] == 8
+    assert refs(m, 1, 4) == [-1i8, -1, -1, -1]
+    assert m.pics[1][16] == -1
+}
+
+test "neighbours in other slices, intra and missing macroblocks" {
+    let p = syntax_of(2, 3)
+    push(mut p, whole(0, -1), [mv(4, 8)])
+    push(mut p, whole(0, -1), [mv(0, 0)])
+    push(mut p, Mb { slice: 1, ..whole(0, -1) }, [mv(1, 0)])
+    push(mut p, Mb { slice: 1, kind: .I4x4 }, [])
+    // A is missing, B is (1, 0), C is intra: the only matching reference is B.
+    push(mut p, Mb { slice: 1, ..whole(0, -1) }, [mv(0, 5)])
+    push(mut p, Mb {}, [])
+    let m = motion_of(p, [p_slice(), p_slice()], sps_of(2, 3, true), ref_frame(3, 4), [])
+    assert m.mvs[0][32] == mv(1, 0)
+    assert m.mvs[0][64] == mv(1, 5)
+    for mb in [3u64, 5] {
+        assert refs(m, 0, mb) == [-1i8, -1, -1, -1]
+        assert blocks(m, 0, mb) == [mv(0, 0) for _ in 0..16u64]
+    }
+}
+
+/// Neighbours of macroblock 3: D is (10, 20) and A (50, 60) with reference 0, B is (30, 40) with reference 1.
+priv fn directional(mb: Mb, mvds: Vec<Mv>) -> Vec<Mv> {
+    let p = syntax_of(2, 2)
+    push(mut p, whole(0, -1), [mv(10, 20)])
+    push(mut p, whole(1, -1), [mv(20, 20)])
+    push(mut p, whole(0, -1), [mv(40, 40)])
+    push(mut p, mb, mvds)
+    quads(p_motion(p), 0, 3)
+}
+
+test "16x8 and 8x16 partitions prefer one neighbour" {
+    let wide = Mb { kind: .Inter, part: .P16x8 }
+    let tall = Mb { kind: .Inter, part: .P8x16 }
+    let none = [-1i8; 4]
+    assert directional(Mb { refs: [[1, 1, 0, 0], none], ..wide }, [mv(1, 0), mv(0, 1)]) == [mv(31, 40), mv(31, 40), mv(50, 61), mv(50, 61)]
+    // Without a match both halves fall back to the median.
+    assert directional(Mb { refs: [[0, 0, 1, 1], none], ..wide }, [mv(0, 0), mv(0, 0)]) == [mv(30, 40), mv(30, 40), mv(50, 60), mv(50, 60)]
+    assert directional(Mb { refs: [[0, 1, 0, 1], none], ..tall }, [mv(1, 0), mv(0, 1)]) == [mv(51, 60), mv(30, 41), mv(51, 60), mv(30, 41)]
+}
+
+test "sub-macroblock partitions see only decoded neighbours" {
+    let p = syntax_of(1, 1)
+    let mb = Mb { kind: .Inter, part: .P8x8, sub: [.S4x4, .S8x8, .S8x4, .S4x8], refs: [[0; 4], [-1; 4]] }
+    push(mut p, mb, [
+        mv(1, 0), mv(2, 0), mv(0, 5), mv(0, 0),
+        mv(10, 10),
+        mv(0, 0), mv(1, 1),
+        mv(-3, 0), mv(0, 0),
+    ])
+    assert blocks(p_motion(p), 0, 0) == [
+        mv(1, 0), mv(3, 0), mv(13, 10), mv(13, 10),
+        mv(1, 5), mv(1, 0), mv(13, 10), mv(13, 10),
+        mv(1, 5), mv(1, 5), mv(10, 10), mv(13, 10),
+        mv(2, 6), mv(2, 6), mv(10, 10), mv(13, 10),
+    ]
+}
+
+test "P_Skip is still beside a missing or still neighbour, else predicted" {
+    let p = syntax_of(2, 2)
+    push(mut p, whole(0, -1), [mv(8, 8)])
+    push(mut p, skipped(), [])
+    push(mut p, whole(0, -1), [mv(4, 4)])
+    push(mut p, skipped(), [])
+    let m = p_motion(p)
+    assert m.mvs[0][16] == mv(0, 0)
+    assert m.mvs[0][48] == mv(0, 0)
+    assert refs(m, 0, 3) == [0i8, 0, 0, 0]
+    assert m.pics[0][12] == 4
+
+    let q = syntax_of(2, 2)
+    push(mut q, whole(0, -1), [mv(8, 8)])
+    push(mut q, whole(0, -1), [mv(0, 2)])
+    push(mut q, whole(0, -1), [mv(-4, -4)])
+    push(mut q, skipped(), [])
+    assert p_motion(q).mvs[0][48] == mv(8, 8)
+
+    // A still neighbour with another reference doesn't count.
+    let r = syntax_of(2, 2)
+    push(mut r, whole(0, -1), [mv(8, 8)])
+    push(mut r, whole(1, -1), [mv(-8, -8)])
+    push(mut r, whole(0, -1), [mv(-4, -4)])
+    push(mut r, skipped(), [])
+    assert p_motion(r).mvs[0][48] == mv(4, 4)
+}
+
+/// Macroblock 3 is B_Skip. Its spatial prediction is (8, 8) in list 0 and (0, 2) in list 1, both reference 0.
+priv fn spatial_motion(inference: bool, long_term: bool) -> Motion {
+    let sps = sps_of(2, 2, inference)
+    let col = blank(sps)
+    set_quad(mut col, 0, 3, 0, 0, 4, mv(5, 5))
+    col.mvs[0][48] = mv(1, -1)
+    set_quad(mut col, 0, 3, 1, 0, 4, mv(2, 0))
+    set_quad(mut col, 1, 3, 2, 0, 4, mv(0, 0))
+    set_quad(mut col, 0, 3, 3, 1, 8, mv(0, 0))
+    let p = syntax_of(2, 2)
+    push(mut p, whole(0, -1), [mv(8, 8)])
+    push(mut p, whole(1, 0), [mv(12, -8), mv(6, 6)])
+    push(mut p, whole(-1, 0), [mv(-10, -4)])
+    push(mut p, direct16(), [])
+    let first = RefPic { long_term, ..ref_frame(2, 8) }
+    let s = slice_of(.B, true, [ref_frame(1, 0), ref_frame(3, 2)], [first])
+    motion_of(p, [s], sps, ref_frame(4, 4), pool(move col))
+}
+
+test "spatial direct zeroes blocks whose co-located block is still" {
+    let m = spatial_motion(true, false)
+    assert m.mvs[1][32] == mv(-4, 2)
+    assert refs(m, 0, 3) == [0i8, 0, 0, 0]
+    assert refs(m, 1, 3) == [0i8, 0, 0, 0]
+    assert quads(m, 0, 3) == [mv(0, 0), mv(8, 8), mv(0, 0), mv(8, 8)]
+    assert quads(m, 1, 3) == [mv(0, 0), mv(0, 2), mv(0, 0), mv(0, 2)]
+    // The corner block stands for its quadrant.
+    assert m.mvs[0][48 + 5] == mv(0, 0)
+
+    let fine = spatial_motion(false, false)
+    assert fine.mvs[0][48] == mv(0, 0)
+    assert fine.mvs[0][48 + 5] == mv(8, 8)
+    assert fine.mvs[1][48 + 5] == mv(0, 2)
+
+    let long = spatial_motion(true, true)
+    assert quads(long, 0, 3) == [mv(8, 8), mv(8, 8), mv(8, 8), mv(8, 8)]
+}
+
+test "spatial direct without neighbours, and with one list unused" {
+    let p = syntax_of(3, 1)
+    push(mut p, direct16(), [])
+    push(mut p, whole(-1, 0), [mv(6, 6)])
+    push(mut p, direct16(), [])
+    let s = slice_of(.B, true, [ref_frame(1, 0)], [ref_frame(1, 8)])
+    let m = motion_of(p, [s], sps_of(3, 1, true), ref_frame(4, 4), pool(Motion.new()))
+    assert refs(m, 0, 0) == [0i8, 0, 0, 0]
+    assert refs(m, 1, 0) == [0i8, 0, 0, 0]
+    assert m.mvs[1][0] == mv(0, 0)
+    // Macroblock 0 is still in both lists, so list 0 predicts (0, 0) from it and list 1 (6, 6).
+    assert m.mvs[1][16] == mv(6, 6)
+    assert refs(m, 0, 2) == [-1i8, -1, -1, -1]
+    assert refs(m, 1, 2) == [0i8, 0, 0, 0]
+    assert m.mvs[1][32] == mv(6, 6)
+}
+
+test "direct quadrants use the macroblock's neighbours and then serve as neighbours" {
+    let p = syntax_of(2, 1)
+    push(mut p, whole(0, -1), [mv(8, 0)])
+    push(mut p, Mb { kind: .Inter, part: .P8x8, direct: 2, refs: [[0, -1, 0, 0], [-1; 4]] }, [mv(10, 10), mv(0, 30), mv(0, 0)])
+    let s = slice_of(.B, true, [ref_frame(1, 0)], [ref_frame(1, 8)])
+    let m = motion_of(p, [s], sps_of(2, 1, true), ref_frame(4, 4), pool(Motion.new()))
+    assert quads(m, 0, 1) == [mv(18, 10), mv(8, 0), mv(8, 30), mv(8, 10)]
+    assert refs(m, 1, 1) == [-1i8, -1, -1, -1]
+}
+
+test "temporal direct maps references by identity and scales by distance" {
+    let sps = sps_of(1, 1, true)
+    let col = blank(sps)
+    set_quad(mut col, 0, 0, 0, 0, 4, mv(16, -8))
+    // This picture has left list 0, so index 0 stands in.
+    set_quad(mut col, 0, 0, 1, 0, 160, mv(16, -8))
+    set_quad(mut col, 1, 0, 3, 2, 20, mv(16, -8))
+    let p = syntax_of(1, 1)
+    push(mut p, direct16(), [])
+    let long = RefPic { long_term: true, ..ref_frame(5, 1) }
+    let s = slice_of(.B, false, [ref_frame(3, 2), ref_frame(1, 0), long], [ref_frame(2, 8)])
+    let m = motion_of(p, [s], sps, ref_frame(4, 4), pool(move col))
+    assert refs(m, 0, 0) == [1i8, 0, 0, 2]
+    assert refs(m, 1, 0) == [0i8, 0, 0, 0]
+    assert [m.pics[0][q] for q in 0..4u64] == [4, 12, 12, 20]
+    assert quads(m, 0, 0) == [mv(8, -4), mv(5, -3), mv(0, 0), mv(16, -8)]
+    assert quads(m, 1, 0) == [mv(-8, 4), mv(-11, 5), mv(0, 0), mv(0, 0)]
+}
+
+test "temporal direct in a bottom field with a co-located frame" {
+    let sps = sps_of(1, 2, true)
+    let col = blank(sps)
+    set_quad(mut col, 0, 0, 0, 0, 4, mv(8, 16))
+    set_quad(mut col, 0, 1, 2, 0, 4, mv(4, -7))
+    let p = syntax_of(1, 1)
+    push(mut p, direct16(), [])
+    let s = slice_of(.B, false, [ref_field(1, 0, false), ref_field(1, 0, true)], [ref_field(2, 8, true)])
+    let m = motion_of(p, [s], sps, ref_field(4, 4, true), pool(move col))
+    assert m.fields
+    assert m.field[1]
+    // The bottom field's only macroblock follows the top field's.
+    assert refs(m, 0, 0) == [-1i8, -1, -1, -1]
+    assert refs(m, 0, 1) == [1i8, 0, 1, 0]
+    assert quads(m, 0, 1) == [mv(4, 4), mv(0, 0), mv(2, -1), mv(0, 0)]
+    assert quads(m, 1, 1) == [mv(-4, -4), mv(0, 0), mv(-2, 2), mv(0, 0)]
+}
+
+test "temporal direct in a frame with a co-located field pair" {
+    let sps = sps_of(1, 2, true)
+    let col = blank(sps)
+    col.fields = true
+    // The bottom field is nearer in output order. Macroblock 1 lies over its lower half.
+    set_quad(mut col, 0, 1, 2, 0, 5, mv(8, 4))
+    set_quad(mut col, 0, 1, 3, 1, 6, mv(8, -4))
+    let p = syntax_of(1, 2)
+    push(mut p, Mb { kind: .I16x16 }, [])
+    push(mut p, direct16(), [])
+    let first = RefPic { field_poc: [8, 3], ..ref_frame(2, 3) }
+    let s = slice_of(.B, false, [ref_frame(3, 2), RefPic { long_term: true, ..ref_frame(1, 0) }], [first])
+    let m = motion_of(p, [s], sps, ref_frame(4, 4), pool(move col))
+    assert !m.fields
+    assert refs(m, 0, 1) == [1i8, 1, 1, 1]
+    assert quads(m, 0, 1) == [mv(8, 8), mv(8, -8), mv(8, 8), mv(8, -8)]
+}
+
+test "a second field's co-located picture can be the first field of its frame" {
+    let sps = sps_of(1, 2, true)
+    let frames = pool(Motion.new())
+    let m = blank(sps)
+    let p = syntax_of(1, 1)
+    push(mut p, whole(0, -1), [mv(12, 4)])
+    derive_motion(p, [slice_of(.P, true, [ref_field(1, 0, false)], [])], sps, ref_field(2, 8, false), frames, mut m)
+    let b = syntax_of(1, 1)
+    push(mut b, direct16(), [])
+    let s = slice_of(.B, false, [RefPic { long_term: true, ..ref_field(1, 0, false) }], [ref_field(2, 8, false)])
+    derive_motion(b, [s], sps, ref_field(2, 9, true), frames, mut m)
+    assert m.mvs[0][0] == mv(12, 4)
+    assert m.mvs[0][16] == mv(12, 4)
+}
+
+test "direct prediction survives unusable co-located pictures" {
+    let small = blank(sps_of(1, 1, true))
+    let frames = pool(move small)
+    let p = syntax_of(2, 1)
+    push(mut p, direct16(), [])
+    push(mut p, direct16(), [])
+    for slot in [1i32, 2, 900] {
+        for spatial in [true, false] {
+            let s = slice_of(.B, spatial, [ref_frame(1, 0)], [ref_frame(slot, 8)])
+            let m = motion_of(p, [s], sps_of(2, 1, false), ref_frame(4, 4), frames)
+            assert refs(m, 0, 1) == [0i8, 0, 0, 0]
+            assert blocks(m, 1, 1) == [mv(0, 0) for _ in 0..16u64]
+        }
+    }
+}

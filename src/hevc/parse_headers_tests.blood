@@ -1,0 +1,41 @@
+namespace transfuse.hevc
+
+test "entry points skip emulation prevention bytes" {
+    // Escaped bytes 5 and 9 were removed; data starts at unescaped byte 4 (escaped 4).
+    let points = entry_points([3, 4, 100], 4, [5, 9], 20)
+    // Escaped starts: 7, 11, 111.
+    assert points.len() == 3
+    assert points[0] == 6
+    assert points[1] == 9
+    assert points[2] == 20
+}
+
+test "inter reference picture set prediction" {
+    // Source: -1, -3 (unused) | 2. Predict with deltaRps = -1, dropping the source's -3.
+    let sets = [ShortTermSet {
+        before: [RpsEntry { delta: -1, used: true }, RpsEntry { delta: -3, used: false }],
+        after: [RpsEntry { delta: 2, used: true }],
+    }]
+    // flag 1, sign 1, abs_delta_minus1 ue(0) = 1, then used 1 | 0,0 | 1 | 1
+    let bits: [u8; 2] = [0b1111_0011, 0b1000_0000]
+    let r = transfuse.bits.Reader.new(bits)
+    let set = short_term_set(mut r, sets, false)?
+    assert set.before.len() == 2
+    assert set.before[0].delta == -1 && set.before[0].used
+    assert set.before[1].delta == -2 && set.before[1].used
+    assert set.after.len() == 1
+    assert set.after[0].delta == 1 && set.after[0].used
+}
+
+test "default scaling factors follow the diagonal scan" {
+    let f = CodedLists.standard().expand()
+    assert f.sizes[0].len() == 6 * 16
+    assert f.sizes[3].len() == 6 * 1024
+    assert f.sizes[1][63] == 115
+    assert f.sizes[1][3 * 64 + 63] == 91
+    assert f.sizes[1][3 * 8 + 1] == 16
+    assert f.sizes[1][7 * 8] == f.sizes[1][7]
+    assert f.sizes[2][255] == 115
+    assert f.sizes[3][1023] == 115
+    assert f.sizes[3][1024 + 1023] == 115
+}

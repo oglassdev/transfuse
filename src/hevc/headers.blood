@@ -14,8 +14,8 @@ pub struct ShortTermSet {
 @derive(Copy, Eq)
 pub struct RpsEntry { pub delta: i32, pub used: bool }
 
-/// A long-term reference of the current picture. `poc` is the full count when `has_msb`, else only
-/// its `MaxPicOrderCntLsb` remainder.
+/// A long-term reference of the current picture. `poc` is relative to the current picture's count
+/// when `has_msb`, else it is only the count's `MaxPicOrderCntLsb` remainder.
 @derive(Copy, Eq)
 pub struct LongTermRef { pub poc: i32, pub has_msb: bool, pub used: bool }
 
@@ -31,7 +31,7 @@ pub struct Sps {
     pub luma_bits: u32
     pub chroma_bits: u32
     pub poc_lsb_bits: u32
-    /// Values of the highest temporal sub-layer.
+    /// Values of the highest temporal sub-layer. `max_dec_buffering` is `sps_max_dec_pic_buffering_minus1 + 1`.
     pub max_dec_buffering: u32
     pub max_reorder: u32
     /// `sps_max_latency_increase_plus1`.
@@ -79,6 +79,10 @@ pub struct Pcm {
     pub loop_filter_disabled: bool
 }
 
+/// What parsing the PPS extensions gave. Only an error once the SPS has a profile that defines them.
+@derive(Copy, Eq)
+pub enum PpsExtension { Readable, Malformed, Unsupported }
+
 pub struct Pps {
     pub id: u32
     pub sps_id: u32
@@ -122,6 +126,7 @@ pub struct Pps {
     pub lists_modification: bool
     pub log2_parallel_merge: u32
     pub slice_header_extension: bool
+    pub extension: PpsExtension
     // Range extension.
     pub log2_max_transform_skip: u32
     pub cross_component: bool

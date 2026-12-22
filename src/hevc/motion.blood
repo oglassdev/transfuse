@@ -1,0 +1,411 @@
+namespace transfuse.hevc
+
+pub fn Motion.new() -> Motion { Motion { units: [], units_wide: 0 } }
+
+/// Sizes the field for the next picture and marks every block as not inter predicted.
+/// `derive_motion` relies on this: a block without motion is intra or not decoded yet.
+pub fn Motion.reset(mut m: Motion, sps: Sps) {
+    m.units_wide = sps.width / 4
+    let n = m.units_wide * (sps.height / 4)
+    if m.units.len() != n {
+        m.units = Vec.filled(n, NO_MOTION)
+    } else {
+        for u in mut m.units { u = NO_MOTION }
+    }
+}
+
+/// A prediction block in 4x4 units.
+@derive(Copy)
+priv struct PredBlock { x: i32, y: i32, w: i32, h: i32 }
+
+/// What one slice contributes to vector prediction.
+priv struct SliceMotion {
+    bipred: bool
+    refs: [[RefPic; 16]; 2]
+    /// Reference indices that zero merging candidates cycle through.
+    zero_refs: u32
+    /// `NoBackwardPredFlag`.
+    no_backward: bool
+    /// The list to take from a collocated block that has both, unless `no_backward`.
+    col_list: u64
+    col_poc: i32
+    /// Slot of `ColPic`, or `NO_COL`.
+    col_slot: u64
+    poc: i32
+    /// `Log2ParMrgLevel - 2`: parallel merge regions in units.
+    merge_level: i32
+}
+priv const NO_COL: u64 = 0xffff_ffff
+
+/// The coding tree block being derived and which blocks around it may be read.
+@derive(Copy)
+priv struct MotionScope {
+    wide: i32
+    high: i32
+    ctb_x: i32
+    ctb_y: i32
+    /// Coding tree block size in units, as a shift.
+    shift: i32
+    /// Bit `3 * dy + dx` for the block at `(ctb_x + dx - 1, ctb_y + dy - 1)`: same slice, same tile
+    /// and not later in decoding order.
+    open: u32
+}
+
+/// Vector prediction for a whole picture (8.5.3.2), after `Motion.reset`.
+/// `poc` is the current picture's; `slices` are those `Ctb.slice` refers to.
+pub fn derive_motion(p: PictureSyntax, slices: [Slice], sps: Sps, pps: Pps, g: Geometry, poc: i32, frames: [Frame], mut m: Motion) {
+    let wide = m.units_wide
+    let current = NO_SLICE
+    let sm = no_slice_motion()
+    for rs32 in g.ts_to_rs {
+        let rs = rs32.to_u64()
+        let ctb = p.ctbs[rs]
+        if ctb.pus_len == 0 || ctb.slice.to_u64() >= slices.len() { continue }
+        if ctb.slice != current {
+            current = ctb.slice
+            sm = slice_motion(slices[current.to_u64()], pps, poc, frames, m)
+        }
+        let scope = ctb_scope(p.ctbs.view_of(), rs, sps, m)
+        let col: [MotionUnit] = if sm.col_slot == NO_COL { [] } else { frames[sm.col_slot].motion.units.view_of() }
+        let first = ctb.pus_at.to_u64()
+        for pu in p.pus.view_of()[first..first + ctb.pus_len.to_u64()] {
+            let b = PredBlock { x: (pu.x >> 2).to_i32(), y: (pu.y >> 2).to_i32(), w: (pu.w >> 2).to_i32(), h: (pu.h >> 2).to_i32() }
+            let unit = pu_motion(m.units.view_of(), scope, sm, col, pu, b)
+            for y in b.y.to_u64()..(b.y + b.h).to_u64() {
+                let at = y * wide + b.x.to_u64()
+                let row = m.units.slice_mut(at, at + b.w.to_u64())
+                for cell in mut row { cell = unit }
+            }
+        }
+    }
+}
+
+priv fn no_slice_motion() -> SliceMotion {
+    let none = RefPic { slot: 0, poc: 0, long_term: false }
+    SliceMotion {
+        bipred: false, refs: [[none; 16]; 2], zero_refs: 0, no_backward: true,
+        col_list: 0, col_poc: 0, col_slot: NO_COL, poc: 0, merge_level: 0,
+    }
+}
+
+priv fn slice_motion(s: Slice, pps: Pps, poc: i32, frames: [Frame], m: Motion) -> SliceMotion {
+    let h = s.header
+    let out = no_slice_motion()
+    out.bipred = h.kind is .B
+    out.poc = poc
+    out.merge_level = (std.num.max(pps.log2_parallel_merge, 2) - 2).to_i32()
+    out.zero_refs = if out.bipred { std.num.min(h.num_ref[0], h.num_ref[1]) } else { h.num_ref[0] }
+    for x in 0..2u64 {
+        for i in 0..std.num.min(s.refs.lists[x].len(), 16) {
+            let r = s.refs.lists[x][i]
+            out.refs[x][i] = r
+            if r.poc > poc { out.no_backward = false }
+        }
+    }
+    out.col_list = if h.collocated_from_l0 { 1 } else { 0 }
+    let from: u64 = if out.bipred && !h.collocated_from_l0 { 1 } else { 0 }
+    let at = h.collocated_ref.to_u64()
+    if h.temporal_mvp && at < s.refs.lists[from].len() {
+        let r = s.refs.lists[from][at]
+        let slot = r.slot.to_u64()
+        // A grey substitute or a picture of another size has no usable motion.
+        if slot < frames.len() && frames[slot].motion.units_wide == m.units_wide && frames[slot].motion.units.len() == m.units.len() {
+            out.col_slot = slot
+            out.col_poc = r.poc
+        }
+    }
+    out
+}
+
+priv fn ctb_scope(ctbs: [Ctb], rs: u64, sps: Sps, m: Motion) -> MotionScope {
+    let wide = sps.ctbs_wide
+    let x = rs % wide
+    let y = rs / wide
+    let here = ctbs[rs]
+    let open = 1u32 << 4
+    if x > 0 && same_region(here, ctbs[rs - 1]) { open |= 1 << 3 }
+    if y > 0 {
+        if x > 0 && same_region(here, ctbs[rs - wide - 1]) { open |= 1 }
+        if same_region(here, ctbs[rs - wide]) { open |= 1 << 1 }
+        if x + 1 < wide && same_region(here, ctbs[rs - wide + 1]) { open |= 1 << 2 }
+    }
+    MotionScope {
+        wide: m.units_wide.to_i32(), high: (sps.height / 4).to_i32(),
+        ctb_x: x.to_i32(), ctb_y: y.to_i32(), shift: (sps.log2_ctb - 2).to_i32(), open,
+    }
+}
+priv fn same_region(a: Ctb, b: Ctb) -> bool { a.slice == b.slice && a.tile == b.tile }
+
+@inline(always) @overflow(wrap)
+priv fn is_inter(u: MotionUnit) -> bool { (u.refs[0] & u.refs[1]) >= 0 }
+@inline(always) @overflow(wrap)
+priv fn is_long(u: MotionUnit, list: u64) -> bool { (u.long >> list.to_u8()) & 1 != 0 }
+@inline(always) @overflow(wrap)
+priv fn same_mv(a: Mv, b: Mv) -> bool { a.x == b.x && a.y == b.y }
+/// Within one slice equal indices mean equal references.
+@inline(always) @overflow(wrap)
+priv fn same_motion(a: MotionUnit, b: MotionUnit) -> bool {
+    a.refs[0] == b.refs[0] && a.refs[1] == b.refs[1] && same_mv(a.mvs[0], b.mvs[0]) && same_mv(a.mvs[1], b.mvs[1])
+}
+
+/// Motion at a unit position when it is available for prediction (6.4.2), else `NO_MOTION`. Blocks
+/// later in decoding order have no motion yet, so only slices, tiles and picture edges need a check.
+@inline(always) @overflow(wrap)
+priv fn neighbour(units: [MotionUnit], s: MotionScope, x: i32, y: i32) -> MotionUnit {
+    let dx = (x >> s.shift) - s.ctb_x + 1
+    let dy = (y >> s.shift) - s.ctb_y + 1
+    if (s.open >> (3 * dy + dx).to_u32()) & 1 == 0 || x >= s.wide || y >= s.high { return NO_MOTION }
+    units[(y * s.wide + x).to_u64()]
+}
+
+priv fn pu_motion(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [MotionUnit], pu: Pu, b: PredBlock) -> MotionUnit {
+    if pu.merge {
+        let u = merge(units, s, sm, col, pu, b)
+        // 8x4 and 4x8 blocks are never bi-predicted.
+        if b.w + b.h == 3 && u.refs[0] >= 0 && u.refs[1] >= 0 { set_list(mut u, 1, NO_MOTION) }
+        return u
+    }
+    let u = NO_MOTION
+    for x in 0..2u64 {
+        if pu.refs[x] < 0 { continue }
+        let i = pu.refs[x].to_u64() & 15
+        let target = sm.refs[x][i]
+        let base = predict_mv(units, s, sm, col, b, x, target, pu.mvp[x].to_u64())
+        u.mvs[x] = add_mv(base, pu.mvds[x])
+        u.refs[x] = pu.refs[x]
+        u.pocs[x] = target.poc
+        if target.long_term { u.long |= 1u8 << x.to_u8() }
+    }
+    u
+}
+
+@inline(always) @overflow(wrap)
+priv fn add_mv(a: Mv, b: Mv) -> Mv { Mv { x: a.x + b.x, y: a.y + b.y } }
+
+/// Copies one list's motion from `from`.
+@inline(always)
+priv fn set_list(mut u: MotionUnit, list: u64, from: MotionUnit) {
+    u.mvs[list] = from.mvs[list]
+    u.pocs[list] = from.pocs[list]
+    u.refs[list] = from.refs[list]
+    let bit = 1u8 << list.to_u8()
+    u.long = (u.long & ~bit) | (from.long & bit)
+}
+@inline(always)
+priv fn set_ref(mut u: MotionUnit, list: u64, index: u64, r: RefPic, mv: Mv) {
+    u.mvs[list] = mv
+    u.pocs[list] = r.poc
+    u.refs[list] = index.to_i8()
+    if r.long_term { u.long |= 1u8 << list.to_u8() }
+}
+
+/// Table 8-7.
+priv const COMBINED_L0: [u8; 12] = [0, 1, 0, 2, 1, 2, 0, 3, 1, 3, 2, 3]
+priv const COMBINED_L1: [u8; 12] = [1, 0, 2, 0, 2, 1, 3, 0, 3, 1, 3, 2]
+
+/// Merge mode (8.5.3.2.2). Builds the candidate list only up to `merge_idx`.
+priv fn merge(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [MotionUnit], pu: Pu, block: PredBlock) -> MotionUnit {
+    let level = sm.merge_level
+    let b = block
+    let second = pu.part == 1
+    if level > 0 && pu.cu_log2 == 3 {
+        // All blocks of an 8x8 coding unit share the list of its 2Nx2N block.
+        b = PredBlock { x: (pu.cu_x >> 2).to_i32(), y: (pu.cu_y >> 2).to_i32(), w: 2, h: 2 }
+        second = false
+    }
+    let want = std.num.min(pu.merge_idx.to_u64(), 4)
+    let list = [NO_MOTION; 5]
+    let n = 0u64
+
+    // Spatial candidates (8.5.3.2.3).
+    let a1 = if second && pu.mode is .PNx2N | .PnLx2N | .PnRx2N { NO_MOTION } else { merge_neighbour(units, s, level, b, b.x - 1, b.y + b.h - 1) }
+    if is_inter(a1) {
+        if want == 0 { return a1 }
+        list[0] = a1
+        n = 1
+    }
+    let b1 = if second && pu.mode is .P2NxN | .P2NxnU | .P2NxnD { NO_MOTION } else { merge_neighbour(units, s, level, b, b.x + b.w - 1, b.y - 1) }
+    if is_inter(b1) && !same_motion(a1, b1) {
+        if want == n { return b1 }
+        list[n] = b1
+        n += 1
+    }
+    let b0 = merge_neighbour(units, s, level, b, b.x + b.w, b.y - 1)
+    if is_inter(b0) && !same_motion(b1, b0) {
+        if want == n { return b0 }
+        list[n] = b0
+        n += 1
+    }
+    let a0 = merge_neighbour(units, s, level, b, b.x - 1, b.y + b.h)
+    if is_inter(a0) && !same_motion(a1, a0) {
+        if want == n { return a0 }
+        list[n] = a0
+        n += 1
+    }
+    if n != 4 {
+        let b2 = merge_neighbour(units, s, level, b, b.x - 1, b.y - 1)
+        if is_inter(b2) && !same_motion(a1, b2) && !same_motion(b1, b2) {
+            if want == n { return b2 }
+            list[n] = b2
+            n += 1
+        }
+    }
+
+    if col.len() != 0 {
+        let u = NO_MOTION
+        for x in 0..(if sm.bipred { 2u64 } else { 1 }) {
+            if temporal(s, sm, col, b, x, sm.refs[x][0]) is .Some(mv) { set_ref(mut u, x, 0, sm.refs[x][0], mv) }
+        }
+        if is_inter(u) {
+            if want == n { return u }
+            list[n] = u
+            n += 1
+        }
+    }
+
+    // Combined bi-predictive candidates (8.5.3.2.4).
+    if sm.bipred && n > 1 {
+        let original = n
+        for i in 0..original * (original - 1) {
+            let l0 = list[COMBINED_L0[i].to_u64()]
+            let l1 = list[COMBINED_L1[i].to_u64()]
+            if l0.refs[0] < 0 || l1.refs[1] < 0 { continue }
+            if l0.pocs[0] == l1.pocs[1] && same_mv(l0.mvs[0], l1.mvs[1]) { continue }
+            let u = l0
+            set_list(mut u, 1, l1)
+            if want == n { return u }
+            list[n] = u
+            n += 1
+        }
+    }
+
+    // Zero candidates (8.5.3.2.5).
+    let i = if want - n < sm.zero_refs.to_u64() { want - n } else { 0 }
+    let u = NO_MOTION
+    set_ref(mut u, 0, i, sm.refs[0][i], Mv { x: 0, y: 0 })
+    if sm.bipred { set_ref(mut u, 1, i, sm.refs[1][i], Mv { x: 0, y: 0 }) }
+    u
+}
+
+/// `neighbour`, except that blocks in the same parallel merge region don't see each other.
+@inline(always)
+priv fn merge_neighbour(units: [MotionUnit], s: MotionScope, level: i32, b: PredBlock, x: i32, y: i32) -> MotionUnit {
+    if (b.x >> level) == (x >> level) && (b.y >> level) == (y >> level) { return NO_MOTION }
+    neighbour(units, s, x, y)
+}
+
+/// Motion vector prediction (8.5.3.2.6 and 8.5.3.2.7) for `list` and its reference `target`.
+priv fn predict_mv(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [MotionUnit], b: PredBlock, list: u64, target: RefPic, want: u64) -> Mv {
+    let a0 = neighbour(units, s, b.x - 1, b.y + b.h)
+    let a1 = neighbour(units, s, b.x - 1, b.y + b.h - 1)
+    let left = is_inter(a0) || is_inter(a1)
+    let a: Option<Mv> = .None
+    if left {
+        a = exact(a0, list, target)
+        if a is .None { a = exact(a1, list, target) }
+        if a is .None { a = scaled(a0, list, target, sm.poc) }
+        if a is .None { a = scaled(a1, list, target, sm.poc) }
+        if want == 0 {
+            if a is .Some(mv) { return mv }
+        }
+    }
+    let b0 = neighbour(units, s, b.x + b.w, b.y - 1)
+    let b1 = neighbour(units, s, b.x + b.w - 1, b.y - 1)
+    let b2 = neighbour(units, s, b.x - 1, b.y - 1)
+    let above = exact(b0, list, target)
+    if above is .None { above = exact(b1, list, target) }
+    if above is .None { above = exact(b2, list, target) }
+    if !left {
+        a = above
+        if want == 0 {
+            if a is .Some(mv) { return mv }
+        }
+        above = scaled(b0, list, target, sm.poc)
+        if above is .None { above = scaled(b1, list, target, sm.poc) }
+        if above is .None { above = scaled(b2, list, target, sm.poc) }
+    }
+
+    // The candidate list of (8-170), one entry at a time.
+    let n = 0u64
+    if a is .Some(first) {
+        if want == 0 { return first }
+        n = 1
+        if above is .Some(second) {
+            if !same_mv(first, second) { return second }
+        }
+    } else {
+        if above is .Some(only) {
+            if want == 0 { return only }
+            n = 1
+        }
+    }
+    if want == n && col.len() != 0 {
+        if temporal(s, sm, col, b, list, target) is .Some(mv) { return mv }
+    }
+    Mv { x: 0, y: 0 }
+}
+
+/// The neighbour's vector to the same picture as `target`, preferring the same list.
+@inline(always)
+priv fn exact(u: MotionUnit, list: u64, target: RefPic) -> Option<Mv> {
+    if u.refs[list] >= 0 && u.pocs[list] == target.poc { return .Some(u.mvs[list]) }
+    if u.refs[1 - list] >= 0 && u.pocs[1 - list] == target.poc { return .Some(u.mvs[1 - list]) }
+    .None
+}
+
+/// The neighbour's vector to any picture of the same kind, scaled by distance if it is short-term.
+priv fn scaled(u: MotionUnit, list: u64, target: RefPic, poc: i32) -> Option<Mv> {
+    let x = if u.refs[list] >= 0 && is_long(u, list) == target.long_term {
+        list
+    } else if u.refs[1 - list] >= 0 && is_long(u, 1 - list) == target.long_term {
+        1 - list
+    } else {
+        return .None
+    }
+    if target.long_term { return .Some(u.mvs[x]) }
+    .Some(scale_mv(u.mvs[x], distance(poc, u.pocs[x]), distance(poc, target.poc)))
+}
+
+/// Temporal prediction (8.5.3.2.8): the bottom right collocated block, then the centre.
+@overflow(wrap)
+priv fn temporal(s: MotionScope, sm: SliceMotion, col: [MotionUnit], b: PredBlock, list: u64, target: RefPic) -> Option<Mv> {
+    let x = b.x + b.w
+    let y = b.y + b.h
+    if (b.y >> s.shift) == (y >> s.shift) && x < s.wide && y < s.high {
+        let found = collocated(s, sm, col, x, y, list, target)
+        if found is .Some(_) { return found }
+    }
+    collocated(s, sm, col, b.x + (b.w >> 1), b.y + (b.h >> 1), list, target)
+}
+
+/// 8.5.3.2.9. Collocated motion is read at the corner of each 16x16 block.
+@overflow(wrap)
+priv fn collocated(s: MotionScope, sm: SliceMotion, col: [MotionUnit], x: i32, y: i32, list: u64, target: RefPic) -> Option<Mv> {
+    let u = col[((y & -4) * s.wide + (x & -4)).to_u64()]
+    if !is_inter(u) { return .None }
+    let from = if u.refs[0] < 0 { 1u64 } else if u.refs[1] < 0 { 0 } else if sm.no_backward { list } else { sm.col_list }
+    if is_long(u, from) != target.long_term { return .None }
+    if target.long_term { return .Some(u.mvs[from]) }
+    .Some(scale_mv(u.mvs[from], distance(sm.col_poc, u.pocs[from]), distance(sm.poc, target.poc)))
+}
+
+/// `DiffPicOrderCnt(a, b)`. Wrapping only matters for order counts no valid stream has.
+@inline(always) @overflow(wrap)
+priv fn distance(a: i32, b: i32) -> i32 { a - b }
+
+/// Scales a vector that spans `from` pictures to span `to` (8-179 to 8-183).
+@overflow(wrap)
+priv fn scale_mv(mv: Mv, from: i32, to: i32) -> Mv {
+    if from == to || from == 0 { return mv }
+    let td = std.num.clamp(from, -128, 127)
+    let tb = std.num.clamp(to, -128, 127)
+    let tx = (16384 + ((if td < 0 { -td } else { td }) >> 1)) / td
+    let factor = std.num.clamp((tb * tx + 32) >> 6, -4096, 4095)
+    Mv { x: scale_component(mv.x, factor), y: scale_component(mv.y, factor) }
+}
+@inline(always) @overflow(wrap)
+priv fn scale_component(v: i16, factor: i32) -> i16 {
+    let product = factor * v.to_i32()
+    let size = if product < 0 { (127 - product) >> 8 } else { (product + 127) >> 8 }
+    std.num.clamp(if product < 0 { -size } else { size }, -32768, 32767).to_i16()
+}
