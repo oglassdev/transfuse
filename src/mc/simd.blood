@@ -1,0 +1,69 @@
+// Vector steps that motion compensation of both codecs shares. Vectors always span 16 samples.
+namespace transfuse.mc
+
+@inline(always)
+pub fn load16(s: [i16], at: u64) -> simd<i16, 16> { std.simd.i16x16.load_slice(s, at) }
+
+@inline(always)
+pub fn splat16(v: i16) -> simd<i16, 16> { std.simd.i16x16.splat(v) }
+
+@inline(always)
+pub fn clamp16(v: simd<i16, 16>, lo: i16, hi: i16) -> simd<i16, 16> {
+    std.simd.i16x16.min(std.simd.i16x16.max(v, splat16(lo)), splat16(hi))
+}
+
+/// Averages with upward rounding. Sums must fit 16 bits.
+@inline(always) @overflow(wrap)
+pub fn mean16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { (a + b + splat16(1)) >> splat16(1) }
+
+/// The first `w` lanes from `d`, the rest 0.
+@inline(always)
+pub fn fetch_part(d: [i16], w: u64) -> simd<i16, 16> {
+    let z = 0i16
+    if w == 16 { return load16(d, 0) }
+    if w == 8 { return std.simd.i16x16.from_array([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], z, z, z, z, z, z, z, z]) }
+    if w == 4 { return std.simd.i16x16.from_array([d[0], d[1], d[2], d[3], z, z, z, z, z, z, z, z, z, z, z, z]) }
+    std.simd.i16x16.from_array([d[0], d[1], z, z, z, z, z, z, z, z, z, z, z, z, z, z])
+}
+
+/// Writes the first `w` lanes, 2, 4 or 8, to `d`.
+@inline(always)
+pub fn store_part(v: simd<i16, 16>, mut d: [i16], w: u64) {
+    let x = v.to_array()
+    d[0] = x[0]; d[1] = x[1]
+    if w >= 4 { d[2] = x[2]; d[3] = x[3] }
+    if w == 8 { d[4] = x[4]; d[5] = x[5]; d[6] = x[6]; d[7] = x[7] }
+}
+
+/// Two alternating factors for `madd`.
+@inline(always)
+pub fn pairs(a: i16, b: i16) -> simd<i16, 16> { std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b]) }
+
+/// Interleaves lanes 0..4 and 8..12 of two vectors; `clip_pack` undoes this order.
+@inline(always)
+pub fn zip_low(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3], x[8], y[8], x[9], y[9], x[10], y[10], x[11], y[11]])
+}
+
+/// Interleaves lanes 4..8 and 12..16.
+@inline(always)
+pub fn zip_high(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7], x[12], y[12], x[13], y[13], x[14], y[14], x[15], y[15]])
+}
+
+/// Clamps sums made from `zip_low` and `zip_high` to `0..=max` and puts them back in order.
+@inline(always) @overflow(wrap)
+pub fn clip_pack(low: simd<i32, 8>, high: simd<i32, 8>, max: i16) -> simd<i16, 16> {
+    let zero = std.simd.i32x8.splat(0)
+    let top = std.simd.i32x8.splat(max.to_i32())
+    let x = std.simd.i32x8.min(std.simd.i32x8.max(low, zero), top).to_array()
+    let y = std.simd.i32x8.min(std.simd.i32x8.max(high, zero), top).to_array()
+    std.simd.i16x16.from_array([
+        x[0].to_i16(), x[1].to_i16(), x[2].to_i16(), x[3].to_i16(), y[0].to_i16(), y[1].to_i16(), y[2].to_i16(), y[3].to_i16(),
+        x[4].to_i16(), x[5].to_i16(), x[6].to_i16(), x[7].to_i16(), y[4].to_i16(), y[5].to_i16(), y[6].to_i16(), y[7].to_i16(),
+    ])
+}

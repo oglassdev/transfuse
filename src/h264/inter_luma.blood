@@ -1,48 +1,51 @@
 namespace transfuse.h264
 
-/// Row distance of the buffer that holds blocks reaching outside the picture: 21 rows of
-/// up to 21 samples, and room for whole vector loads, in 704 samples.
-priv const PAD_STRIDE: u64 = 32
-
-/// Copies `w` by `h` samples from `(x, y)`, each coordinate clamped into the plane (8-239, 8-240).
-@cold @overflow(wrap)
-priv fn pad_block(src: [i16], p: transfuse.media.Plane, x: i32, y: i32, w: u64, h: u64, mut out: [i16]) {
-    let right = p.width.to_i32() - 1
-    let bottom = p.height.to_i32() - 1
-    for j in 0..h {
-        let row = p.at + std.num.clamp(y + j.to_i32(), 0, bottom).to_u64() * p.stride
-        let s = src[row..row + p.width]
-        for i in 0..w { out[j * PAD_STRIDE + i] = s[std.num.clamp(x + i.to_i32(), 0, right).to_u64()] }
-    }
-}
-
-/// Whether columns `x..x + w` and rows `y..y + h` are all inside the plane.
-@inline(always) @overflow(wrap)
-priv fn is_inside(p: transfuse.media.Plane, x: i32, y: i32, w: u64, h: u64) -> bool {
-    x >= 0 && y >= 0 && x.to_i64() + w.to_i64() <= p.width.to_i64() && y.to_i64() + h.to_i64() <= p.height.to_i64()
-}
-
 /// Writes the prediction of a `w` by `h` block at quarter-sample position `(x, y)` of a plane to
-/// `dst[to..]` (8.4.2.2.1).
+/// `dst[to..]`, or averages it with what is there if `mix` (8.4.2.2.1).
 @overflow(wrap)
-priv fn luma_block(src: [i16], p: transfuse.media.Plane, x: i32, y: i32, w: u64, h: u64, bits: u32, mut dst: [i16], to: u64) {
-    let fx = (x & 3).to_u64()
-    let fy = (y & 3).to_u64()
-    if is_inside(p, (x >> 2) - 2, (y >> 2) - 2, w + 5, h + 5) {
-        let at = p.at + (y >> 2).to_u64() * p.stride + (x >> 2).to_u64()
-        return luma_wide(src, at, p.stride, fx, fy, w, h, bits, mut dst, to)
+priv fn luma_block(src: [i16], p: transfuse.media.Plane, x: i32, y: i32, w: u64, h: u64, bits: u32, mut dst: [i16], to: u64, mix: bool) {
+    let ix = x >> 2
+    let iy = y >> 2
+    let j = LumaJob { at: 0, stride: p.stride, fx: (x & 3).to_u64(), fy: (y & 3).to_u64(), h, max: ((1i32 << bits.to_i32()) - 1).to_i16(), to, mix }
+    // Samples the filters reach to the left or above, 2 of the 5 extra.
+    let mx = if j.fx == 0 { 0i32 } else { 2 }
+    let my = if j.fy == 0 { 0i32 } else { 2 }
+    if transfuse.mc.is_inside(p, ix - mx, iy - my, w + (if mx == 0 { 0 } else { 5 }), h + (if my == 0 { 0 } else { 5 })) {
+        j.at = p.at + iy.to_u64() * p.stride + ix.to_u64()
+        return luma_run(src, j, w, bits, mut dst)
     }
-    if p.width == 0 || p.height == 0 { return }
-    let pad = [0i16; 704]
-    pad_block(src, p, (x >> 2) - 2, (y >> 2) - 2, w + 5, h + 5, mut pad)
-    luma_wide(pad, 2 * PAD_STRIDE + 2, PAD_STRIDE, fx, fy, w, h, bits, mut dst, to)
+    luma_padded(src, p, ix, iy, j, w, bits, mut dst)
 }
 
-/// Any bit depth. Every position of table 8-12 is one of the full, `b`, `h` and `j` samples, or the
+@cold @overflow(wrap)
+priv fn luma_padded(src: [i16], p: transfuse.media.Plane, ix: i32, iy: i32, j: LumaJob, w: u64, bits: u32, mut dst: [i16]) {
+    if p.width == 0 || p.height == 0 { return }
+    let pad = [0i16; 880]
+    transfuse.mc.pad_block(src, p, ix - 2, iy - 2, w + 5, j.h + 5, mut pad)
+    luma_run(pad, LumaJob { at: 2 * transfuse.mc.PAD_STRIDE + 2, stride: transfuse.mc.PAD_STRIDE, ..j }, w, bits, mut dst)
+}
+
+@inline(always)
+priv fn luma_run(src: [i16], j: LumaJob, w: u64, bits: u32, mut dst: [i16]) {
+    if bits <= 10 { luma_fast(src, j, w, bits > 8, mut dst) } else { luma_wide(src, j, w, mut dst) }
+}
+
+/// Up to 14 bits. Every position of table 8-12 is one of the full, `b`, `h` and `j` samples, or the
 /// average of two.
 @overflow(wrap)
-priv fn luma_wide(src: [i16], at: u64, stride: u64, fx: u64, fy: u64, w: u64, h: u64, bits: u32, mut dst: [i16], to: u64) {
-    let max = (1i32 << bits.to_i32()) - 1
+priv fn luma_wide(src: [i16], j: LumaJob, w: u64, mut dst: [i16]) {
+    let out = [0i16; 512]
+    luma_samples(src, j.at, j.stride, j.fx, j.fy, w, j.h, j.max.to_i32(), mut out, 0)
+    for y in 0..j.h { emit_row(out[y * PRED_STRIDE..y * PRED_STRIDE + w], j.mix, mut dst[j.to + y * PRED_STRIDE..j.to + y * PRED_STRIDE + w]) }
+}
+
+@inline @overflow(wrap)
+priv fn emit_row(s: [i16], mix: bool, mut d: [i16]) {
+    for i in 0..d.len() { d[i] = merge(d[i], s[i].to_i32(), mix) }
+}
+
+@overflow(wrap)
+priv fn luma_samples(src: [i16], at: u64, stride: u64, fx: u64, fy: u64, w: u64, h: u64, max: i32, mut dst: [i16], to: u64) {
     // Positions with a fraction of 3 lean towards the next row or column.
     let below = if fy == 3 { at + stride } else { at }
     let right = if fx == 3 { 1u64 } else { 0 }
