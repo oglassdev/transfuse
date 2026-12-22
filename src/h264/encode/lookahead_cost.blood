@@ -1,0 +1,422 @@
+namespace transfuse.h264.encode
+
+/// Motion of a low-resolution block, in samples of the full-size picture: half-sample steps here.
+@derive(Copy, Eq)
+struct Shift { x: i32, y: i32 }
+
+/// Blocks of one picture predicted from one other.
+struct Inter {
+    shifts: Vec<Shift>
+    costs: Vec<u16>
+    /// Of the cheaper of this and intra prediction, over all blocks.
+    sum: u64
+}
+
+/// Luma weighting `(sample * scale + round >> 6) + offset`.
+@derive(Copy, Eq)
+struct Fade { scale: i32, offset: i32 }
+struct Faded { distance: u64, fade: Fade, inter: Inter }
+
+/// Which prediction a block of a B picture uses: bit 0 for list 0, bit 1 for list 1, 0 for intra.
+@derive(Copy)
+struct PairBlock { cost: u16, lists: u8 }
+/// Blocks of a B picture between the pictures `back` earlier and `ahead` later.
+struct Pair { back: u64, ahead: u64, blocks: Vec<PairBlock>, sum: u64 }
+
+/// SATD that one bit of side information is worth.
+priv const LOW_LAMBDA: i32 = 2
+/// Longest shift, about the vertical vector limit of level 3 and up.
+priv const MAX_SHIFT: i32 = 500
+
+@inline(always)
+priv fn load8(s: [i16], at: u64) -> simd<i16, 8> { std.simd.i16x8.load_slice(s, at) }
+@inline(always)
+priv fn splat8(v: i16) -> simd<i16, 8> { std.simd.i16x8.splat(v) }
+@inline(always) @overflow(wrap)
+priv fn abs8(v: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.max(v, splat8(0) - v) }
+@inline(always) @overflow(wrap)
+priv fn total8(v: simd<i16, 8>) -> i32 { std.simd.i32x4.reduce_add(std.simd.i16x8.madd(v, splat8(1))) }
+
+/// One step of the horizontal Hadamard transform on two rows of two 4x4 blocks, keeping only what the
+/// sum of magnitudes needs: `|a + b| + |a - b|` is `2 * max(|a|, |b|)`.
+@inline(always) @overflow(wrap)
+priv fn hadamard_rows(p: simd<i16, 8>, q: simd<i16, 8>) -> simd<i16, 8> {
+    let a = p.to_array()
+    let b = q.to_array()
+    let even = std.simd.i16x8.from_array([a[0], b[0], a[2], b[2], a[4], b[4], a[6], b[6]])
+    let odd = std.simd.i16x8.from_array([a[1], b[1], a[3], b[3], a[5], b[5], a[7], b[7]])
+    let s = (even + odd).to_array()
+    let d = (even - odd).to_array()
+    let x = std.simd.i16x8.from_array([s[0], s[1], d[0], d[1], s[4], s[5], d[4], d[5]])
+    let y = std.simd.i16x8.from_array([s[2], s[3], d[2], d[3], s[6], s[7], d[6], d[7]])
+    std.simd.i16x8.max(abs8(x), abs8(y))
+}
+
+/// Half the sum of transformed magnitudes of two 4x4 blocks side by side, spread over the lanes.
+@inline(always) @overflow(wrap)
+priv fn satd8x4(d0: simd<i16, 8>, d1: simd<i16, 8>, d2: simd<i16, 8>, d3: simd<i16, 8>) -> simd<i16, 8> {
+    let a = d0 + d1
+    let b = d0 - d1
+    let c = d2 + d3
+    let d = d2 - d3
+    hadamard_rows(a + c, a - c) + hadamard_rows(b + d, b - d)
+}
+
+/// Row of the reference at a half-sample position. `fx` and `fy` are 0 or 1.
+@inline(always) @overflow(wrap)
+priv fn half_row(s: [i16], at: u64, stride: u64, fx: i32, fy: i32) -> simd<i16, 8> {
+    let one = splat8(1)
+    let a = s[at..at + 9]
+    if fy == 0 {
+        if fx == 0 { return load8(a, 0) }
+        return (load8(a, 0) + load8(a, 1) + one) >> one
+    }
+    let b = s[at + stride..at + stride + 9]
+    if fx == 0 { return (load8(a, 0) + load8(b, 0) + one) >> one }
+    (load8(a, 0) + load8(a, 1) + load8(b, 0) + load8(b, 1) + splat8(2)) >> splat8(2)
+}
+
+/// The sample a block shifted by `s` starts at, kept inside the padding.
+@inline(always) @overflow(wrap)
+priv fn place(size: LowSize, x: u64, y: u64, s: Shift) -> u64 {
+    let px = std.num.clamp(x.to_i32() + (s.x >> 1), -16, size.wide.to_i32() * 8 + 8)
+    let py = std.num.clamp(y.to_i32() + (s.y >> 1), -16, size.high.to_i32() * 8 + 8)
+    (size.at.to_i32() + py * size.stride.to_i32() + px).to_u64()
+}
+
+/// The 8x8 block being predicted.
+@inline(always)
+priv fn copy_block(cur: [i16], size: LowSize, x: u64, y: u64) -> [i16; 64] {
+    let out = [0i16; 64]
+    for i in 0..8u64 {
+        let from = size.at + (y + i) * size.stride + x
+        let row = cur[from..from + 8]
+        for j in 0..8u64 { out[8 * i + j] = row[j] }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn sad_at(cur: [i16; 64], ref: [i16], size: LowSize, x: u64, y: u64, s: Shift) -> i32 {
+    let at = place(size, x, y, s)
+    let c = cur[0..64]
+    let sum = splat8(0)
+    for i in 0..8u64 {
+        sum = sum + abs8(load8(c, 8 * i) - half_row(ref, at + i * size.stride, size.stride, s.x & 1, s.y & 1))
+    }
+    total8(sum)
+}
+
+@overflow(wrap)
+priv fn satd_at(cur: [i16; 64], ref: [i16], size: LowSize, x: u64, y: u64, s: Shift) -> i32 {
+    let at = place(size, x, y, s)
+    let w = size.stride
+    let (fx, fy) = (s.x & 1, s.y & 1)
+    let c = cur[0..64]
+    let sum = splat8(0)
+    for half in 0..2u64 {
+        let a = 32 * half
+        let b = at + 4 * half * w
+        sum = sum + satd8x4(
+            load8(c, a) - half_row(ref, b, w, fx, fy), load8(c, a + 8) - half_row(ref, b + w, w, fx, fy),
+            load8(c, a + 16) - half_row(ref, b + 2 * w, w, fx, fy), load8(c, a + 24) - half_row(ref, b + 3 * w, w, fx, fy),
+        )
+    }
+    total8(sum)
+}
+
+/// SATD of the average of two predictions.
+@overflow(wrap)
+priv fn satd_mean(cur: [i16], ref0: [i16], ref1: [i16], size: LowSize, x: u64, y: u64, s0: Shift, s1: Shift) -> i32 {
+    let from = size.at + y * size.stride + x
+    let at0 = place(size, x, y, s0)
+    let at1 = place(size, x, y, s1)
+    let w = size.stride
+    let sum = splat8(0)
+    for half in 0..2u64 {
+        let i = 4 * half * w
+        sum = sum + satd8x4(
+            mean_diff(cur, ref0, ref1, from + i, at0 + i, at1 + i, w, s0, s1),
+            mean_diff(cur, ref0, ref1, from + i + w, at0 + i + w, at1 + i + w, w, s0, s1),
+            mean_diff(cur, ref0, ref1, from + i + 2 * w, at0 + i + 2 * w, at1 + i + 2 * w, w, s0, s1),
+            mean_diff(cur, ref0, ref1, from + i + 3 * w, at0 + i + 3 * w, at1 + i + 3 * w, w, s0, s1),
+        )
+    }
+    total8(sum)
+}
+@inline(always) @overflow(wrap)
+priv fn mean_diff(cur: [i16], ref0: [i16], ref1: [i16], from: u64, at0: u64, at1: u64, w: u64, s0: Shift, s1: Shift) -> simd<i16, 8> {
+    let one = splat8(1)
+    let p = half_row(ref0, at0, w, s0.x & 1, s0.y & 1) + half_row(ref1, at1, w, s1.x & 1, s1.y & 1)
+    load8(cur, from) - ((p + one) >> one)
+}
+
+/// Intra cost of every block, predicted from source samples. Fills `intra`.
+priv fn intra_costs(luma: [i16], size: LowSize) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(size.wide * size.high)
+    for by in 0..size.high {
+        for bx in 0..size.wide { out.push(std.num.min(intra_cost(luma, size, bx, by) + 3 * LOW_LAMBDA, 65535).to_u16()) }
+    }
+    out
+}
+
+/// The best of DC, vertical, horizontal and gradient prediction.
+@overflow(wrap)
+priv fn intra_cost(s: [i16], size: LowSize, bx: u64, by: u64) -> i32 {
+    let w = size.stride
+    let at = size.at + by * 8 * w + bx * 8
+    let top = load8(s, at - w)
+    let left = [0i16; 8]
+    let left_sum = 0i32
+    for i in 0..8u64 {
+        left[i] = s[at + i * w - 1]
+        left_sum += left[i].to_i32()
+    }
+    let top_sum = total8(top)
+    let dc = if bx > 0 && by > 0 {
+        (left_sum + top_sum + 8) >> 4
+    } else if bx > 0 {
+        (left_sum + 4) >> 3
+    } else if by > 0 {
+        (top_sum + 4) >> 3
+    } else {
+        128
+    }
+    let zero = splat8(0)
+    let best = intra_satd(s, at, w, splat8(dc.to_i16()), left, 0, 0)
+    if by > 0 { best = std.num.min(best, intra_satd(s, at, w, top, left, 0, 0)) }
+    if bx > 0 { best = std.num.min(best, intra_satd(s, at, w, zero, left, 1, 0)) }
+    if bx > 0 && by > 0 { best = std.num.min(best, intra_satd(s, at, w, top, left, 1, s[at - w - 1])) }
+    best
+}
+
+/// SATD against rows `base + use_left * (left[y] - corner)`.
+@inline(always) @overflow(wrap)
+priv fn intra_satd(s: [i16], at: u64, w: u64, base: simd<i16, 8>, left: [i16; 8], use_left: i16, corner: i16) -> i32 {
+    let sum = splat8(0)
+    for half in 0..2u64 {
+        let i = 4 * half
+        let a = at + i * w
+        sum = sum + satd8x4(
+            load8(s, a) - base - splat8(use_left * (left[i] - corner)),
+            load8(s, a + w) - base - splat8(use_left * (left[i + 1] - corner)),
+            load8(s, a + 2 * w) - base - splat8(use_left * (left[i + 2] - corner)),
+            load8(s, a + 3 * w) - base - splat8(use_left * (left[i + 3] - corner)),
+        )
+    }
+    total8(sum)
+}
+
+/// Bits of a signed Exp-Golomb code.
+@inline(always) @overflow(wrap)
+priv fn code_length(v: i32) -> i32 {
+    let code = if v > 0 { 2 * v } else { 1 - 2 * v }
+    63 - 2 * code.to_u32().leading_zeros().to_i32()
+}
+@inline(always) @overflow(wrap)
+priv fn shift_cost(s: Shift, p: Shift) -> i32 { LOW_LAMBDA * (code_length(s.x - p.x) + code_length(s.y - p.y)) }
+
+@inline(always)
+priv fn median(a: i32, b: i32, c: i32) -> i32 { std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c)) }
+
+/// Sums of columns and rows, less their average: enough to find the motion of the whole picture.
+struct Profile { columns: Vec<i32>, rows: Vec<i32> }
+
+priv fn profile_of(luma: [i16], size: LowSize) -> Profile {
+    let w = size.wide * 8
+    let h = size.high * 8
+    let columns: Vec<i32> = Vec.filled(w, 0)
+    let rows: Vec<i32> = Vec.with_capacity(h)
+    for y in 0..h {
+        let at = size.at + y * size.stride
+        rows.push(add_row(luma[at..at + w], mut columns.view_of_mut()))
+    }
+    centre(mut rows)
+    centre(mut columns)
+    Profile { columns: move columns, rows: move rows }
+}
+@overflow(wrap)
+priv fn add_row(row: [i16], mut columns: [i32]) -> i32 {
+    let sum = 0i32
+    for i in 0..std.num.min(row.len(), columns.len()) {
+        sum += row[i].to_i32()
+        columns[i] += row[i].to_i32()
+    }
+    sum
+}
+priv fn centre(mut v: Vec<i32>) {
+    let mean = (v.fold(0i64) { a, x => a + x.to_i64() } / v.len().to_i64()).to_i32()
+    for x in mut v { x -= mean }
+}
+
+/// The shift that lines up two profiles best, up to a quarter of their length.
+@overflow(wrap)
+priv fn align(cur: [i32], ref: [i32]) -> i32 {
+    let n = std.num.min(cur.len(), ref.len())
+    let reach = std.num.min(n / 4, (MAX_SHIFT / 2).to_u64())
+    let best = 0i32
+    let least = std.u64.MAX
+    for k in 0..2 * reach + 1 {
+        // 0, 1, -1, 2, -2 and so on, so that ties keep the shorter shift.
+        let d = (k + 1) / 2
+        let overlap = n - d
+        let (a, b) = if k & 1 == 1 { (cur[0..overlap], ref[d..n]) } else { (cur[d..n], ref[0..overlap]) }
+        let total = distance_between(a, b) * n / overlap
+        if total < least { least = total; best = if k & 1 == 1 { d.to_i32() } else { -d.to_i32() } }
+    }
+    best
+}
+@overflow(wrap)
+priv fn distance_between(a: [i32], b: [i32]) -> u64 {
+    let sum = 0i64
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let d = a[i] - b[i]
+        sum += (if d < 0 { -d } else { d }).to_i64()
+    }
+    sum.to_u64()
+}
+priv fn find_pan(cur: Profile, ref: Profile) -> Shift {
+    Shift { x: 2 * align(cur.columns.view_of(), ref.columns.view_of()), y: 2 * align(cur.rows.view_of(), ref.rows.view_of()) }
+}
+
+/// Predicts every block of `cur` from `ref`. `nearer` is the same picture's motion against the
+/// reference one step closer, `distance` how far `ref` is, and `pan` the whole picture's motion.
+priv fn inter_costs(cur: [i16], ref: [i16], intra: [u16], size: LowSize, nearer: [Shift], distance: i32, pan: Shift) -> Inter {
+    let n = size.wide * size.high
+    let shifts: Vec<Shift> = Vec.with_capacity(n)
+    let costs: Vec<u16> = Vec.with_capacity(n)
+    let sum = 0u64
+    let zero = Shift { x: 0, y: 0 }
+    for by in 0..size.high {
+        for bx in 0..size.wide {
+            let i = by * size.wide + bx
+            let left = if bx > 0 { shifts[i - 1] } else { zero }
+            let top = if by > 0 { shifts[i - size.wide] } else { left }
+            let corner = if by > 0 && bx + 1 < size.wide { shifts[i - size.wide + 1] } else { top }
+            let further = if nearer.len() == n { extend(nearer[i], distance) } else { zero }
+            let (s, cost) = search_block(cur, ref, size, bx * 8, by * 8, [left, top, corner, further, pan])
+            shifts.push(s)
+            costs.push(cost.to_u16())
+            sum += std.num.min(cost.to_u16(), intra[i]).to_u64()
+        }
+    }
+    Inter { shifts: move shifts, costs: move costs, sum }
+}
+/// Motion over `distance - 1` pictures continued to `distance`.
+@inline(always) @overflow(wrap)
+priv fn extend(s: Shift, distance: i32) -> Shift {
+    if distance < 2 { return s }
+    limit(Shift { x: s.x + s.x / (distance - 1), y: s.y + s.y / (distance - 1) })
+}
+@inline(always)
+priv fn limit(s: Shift) -> Shift { Shift { x: std.num.clamp(s.x, -MAX_SHIFT, MAX_SHIFT), y: std.num.clamp(s.y, -MAX_SHIFT, MAX_SHIFT) } }
+
+@overflow(wrap)
+priv fn search_block(source: [i16], ref: [i16], size: LowSize, x: u64, y: u64, near: [Shift; 5]) -> (Shift, i32) {
+    let cur = copy_block(source, size, x, y)
+    let p = Shift { x: median(near[0].x, near[1].x, near[2].x), y: median(near[0].y, near[1].y, near[2].y) }
+    let best = Shift { x: 0, y: 0 }
+    let cost = sad_at(cur, ref, size, x, y, best) + shift_cost(best, p)
+    let tried = p
+    for i in 0..6u64 {
+        let s = if i == 0 { p } else { near[i - 1] }
+        if (s.x == 0 && s.y == 0) || (i > 0 && s == tried) { continue }
+        tried = s
+        let c = sad_at(cur, ref, size, x, y, s) + shift_cost(s, p)
+        if c < cost { cost = c; best = s }
+    }
+    // An average error below one needs no search.
+    if cost > 64 {
+        best = Shift { x: best.x & -2, y: best.y & -2 }
+        cost = sad_at(cur, ref, size, x, y, best) + shift_cost(best, p)
+        // Hexagons of radius 2. Each step only has the three corners the last one didn't see.
+        let from = 0u64
+        let count = 6u64
+        for _ in 0..16 {
+            let centre = best
+            let towards = 6u64
+            for k in from..from + count {
+                let corner = HEXAGON[k % 6]
+                let s = limit(Shift { x: centre.x + 2 * corner[0], y: centre.y + 2 * corner[1] })
+                let c = sad_at(cur, ref, size, x, y, s) + shift_cost(s, p)
+                if c < cost { cost = c; best = s; towards = k % 6 }
+            }
+            if towards == 6 { break }
+            from = towards + 5
+            count = 3
+        }
+        // The four nearest samples, then half samples.
+        for i in 0..3i32 {
+            let step = if i == 0 { 2 } else { 1 }
+            let centre = best
+            for k in 0..4u64 {
+                let s = limit(Shift { x: centre.x + step * CROSS[k][0], y: centre.y + step * CROSS[k][1] })
+                let c = sad_at(cur, ref, size, x, y, s) + shift_cost(s, p)
+                if c < cost { cost = c; best = s }
+            }
+            if i > 0 && best == centre { break }
+        }
+    }
+    (best, satd_at(cur, ref, size, x, y, best) + shift_cost(best, p))
+}
+/// Clockwise.
+priv const HEXAGON: [[i32; 2]; 6] = [[-2, 0], [-1, -2], [1, -2], [2, 0], [1, 2], [-1, 2]]
+priv const CROSS: [[i32; 2]; 4] = [[0, -1], [-1, 0], [1, 0], [0, 1]]
+
+/// Chooses between both references, their average and intra for every block.
+priv fn pair_costs(cur: [i16], ref0: [i16], ref1: [i16], intra: [u16], size: LowSize, a: Inter, b: Inter, back: u64, ahead: u64) -> Pair {
+    let blocks: Vec<PairBlock> = Vec.with_capacity(size.wide * size.high)
+    let sum = 0u64
+    for i in 0..size.wide * size.high {
+        let best = PairBlock { cost: intra[i], lists: 0 }
+        if a.costs[i] < best.cost { best = PairBlock { cost: a.costs[i], lists: 1 } }
+        if b.costs[i] < best.cost { best = PairBlock { cost: b.costs[i], lists: 2 } }
+        let mean = satd_mean(cur, ref0, ref1, size, i % size.wide * 8, i / size.wide * 8, a.shifts[i], b.shifts[i]) + 4 * LOW_LAMBDA
+        if mean < best.cost.to_i32() { best = PairBlock { cost: mean.to_u16(), lists: 3 } }
+        sum += best.cost.to_u64()
+        blocks.push(best)
+    }
+    Pair { back, ahead, blocks: move blocks, sum }
+}
+
+/// Weights that turn `ref`'s brightness and contrast into `cur`'s, or `None` when they already match.
+priv fn estimate_fade(cur: PlaneStats, ref: PlaneStats) -> Option<Fade> {
+    // A nearly flat picture says nothing about contrast.
+    let ratio = if ref.deviation < 1.0 || cur.deviation < 0.25 { 1.0 } else { cur.deviation / ref.deviation }
+    let scale = std.f64.clamp(std.f64.round(ratio * 64.0), 1.0, 127.0)
+    let offset = std.f64.clamp(std.f64.round(cur.mean - ref.mean * scale / 64.0), -128.0, 127.0)
+    if scale == 64.0 && offset == 0.0 { return .None }
+    .Some(Fade { scale: scale.to_i32(), offset: offset.to_i32() })
+}
+
+@overflow(wrap)
+priv fn apply_fade(ref: [i16], f: Fade) -> Vec<i16> {
+    let out: Vec<i16> = Vec.filled(ref.len(), 0)
+    let d = out.view_of_mut()
+    if ref.len() == d.len() {
+        for i in 0..d.len() { d[i] = std.num.clamp(((ref[i].to_i32() * f.scale + 32) >> 6) + f.offset, 0, 255).to_i16() }
+    }
+    out
+}
+
+/// Weighted prediction of `cur` from `ref`, if it beats `plain` clearly.
+priv fn faded_costs(cur: LowFrame, ref: LowFrame, size: LowSize, plain: Inter, nearer: [Shift], distance: u64, pan: Shift) -> Option<Faded> {
+    let .Some(fade) = estimate_fade(cur.stats[0], ref.stats[0]) else { return .None }
+    let weighted = apply_fade(ref.luma.view_of(), fade)
+    // A quick look, without a search, at a quarter of the blocks.
+    let (before, after) = (0u64, 0u64)
+    let i = 0u64
+    while i < plain.costs.len() {
+        let (x, y) = (i % size.wide * 8, i / size.wide * 8)
+        let block = copy_block(cur.luma.view_of(), size, x, y)
+        let still = satd_at(block, weighted.view_of(), size, x, y, Shift { x: 0, y: 0 })
+        let c = std.num.min(still, satd_at(block, weighted.view_of(), size, x, y, plain.shifts[i]))
+        before += std.num.min(plain.costs[i], cur.intra[i]).to_u64()
+        after += std.num.min(c, cur.intra[i].to_i32()).to_u64()
+        i += 4
+    }
+    if after * 64 >= before * 63 { return .None }
+    let inter = inter_costs(cur.luma.view_of(), weighted.view_of(), cur.intra.view_of(), size, nearer, distance.to_i32(), pan)
+    if inter.sum * 32 >= plain.sum * 31 { return .None }
+    .Some(Faded { distance, fade, inter: move inter })
+}

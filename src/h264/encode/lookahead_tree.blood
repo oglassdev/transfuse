@@ -1,0 +1,74 @@
+namespace transfuse.h264.encode
+
+/// How much the rest of the window gains from each macroblock of a picture, in SATD.
+struct Importance { future: Vec<f32> }
+
+/// Credits the macroblocks that `s` predicts from: each passes on the share of its information that it
+/// takes from its references, `1 - inter / intra`, of its own content and of what depends on it.
+priv fn propagate(frames: [LowFrame], base: u64, size: LowSize, s: Step, own: [f32], mut to: Vec<Importance>, first: u64) {
+    if s.kind is .I { return }
+    let f = frames[s.frame - base]
+    let n = size.wide * size.high
+    let lo = s.lo - first
+    let hi = s.hi - first
+    if s.kind is .P {
+        let inter = f.best_before(s.frame - s.lo)
+        for i in 0..n {
+            let amount = passed_on(f, i, inter.costs[i], own[i])
+            if amount > 0.0 { credit(mut to[lo].future, size, i, inter.shifts[i], amount) }
+        }
+        return
+    }
+    let pair = f.pair(s.frame - s.lo, s.hi - s.frame)
+    let a = f.before[s.frame - s.lo - 1]
+    let b = f.after[s.hi - s.frame - 1]
+    for i in 0..n {
+        let block = pair.blocks[i]
+        if block.lists == 0 { continue }
+        let amount = passed_on(f, i, block.cost, own[i])
+        if block.lists == 3 { amount = amount / 2.0 }
+        if block.lists & 1 != 0 { credit(mut to[lo].future, size, i, a.shifts[i], amount) }
+        if block.lists & 2 != 0 { credit(mut to[hi].future, size, i, b.shifts[i], amount) }
+    }
+}
+
+@inline(always)
+priv fn passed_on(f: LowFrame, i: u64, inter: u16, own: f32) -> f32 {
+    let intra = f.intra[i]
+    if inter >= intra { return 0.0 }
+    own * (intra - inter).to_f32() / intra.to_f32()
+}
+
+/// Spreads `amount` over the up to four macroblocks under macroblock `i` shifted by `s`. Parts
+/// outside the picture go to its edge.
+@inline(always) @overflow(wrap)
+priv fn credit(mut to: Vec<f32>, size: LowSize, i: u64, s: Shift, amount: f32) {
+    let x = (i % size.wide).to_i32() * 16 + s.x
+    let y = (i / size.wide).to_i32() * 16 + s.y
+    let fx = (x & 15).to_f32() / 16.0
+    let fy = (y & 15).to_f32() / 16.0
+    let right = size.wide.to_i32() - 1
+    let bottom = size.high.to_i32() - 1
+    let x0 = std.num.clamp(x >> 4, 0, right).to_u64()
+    let x1 = std.num.clamp((x >> 4) + 1, 0, right).to_u64()
+    let y0 = std.num.clamp(y >> 4, 0, bottom).to_u64() * size.wide
+    let y1 = std.num.clamp((y >> 4) + 1, 0, bottom).to_u64() * size.wide
+    to[y0 + x0] += amount * (1.0 - fx) * (1.0 - fy)
+    to[y0 + x1] += amount * fx * (1.0 - fy)
+    to[y1 + x0] += amount * (1.0 - fx) * fy
+    to[y1 + x1] += amount * fx * fy
+}
+
+/// QP offsets from texture alone: errors count for less where the picture is busy.
+priv fn texture_offsets(f: LowFrame, strength: f64) -> Vec<f32> {
+    if strength == 0.0 { return Vec.filled(f.masking.len(), 0.0f32) }
+    let k = strength.to_f32()
+    [k * (m - MEAN_MASKING) for m in f.masking]
+}
+/// `LowFrame.masking` of ordinary video.
+priv const MEAN_MASKING: f32 = 8.0
+
+/// A macroblock's information that later pictures can reuse, in SATD: more where QP is lower.
+priv fn own_information(f: LowFrame, texture: [f32]) -> Vec<f32> {
+    [f.intra[i].to_f32() * std.f32.exp2(-texture[i] / 6.0) for i in 0..f.intra.len()]
+}

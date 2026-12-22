@@ -1,0 +1,104 @@
+namespace transfuse.h264.encode
+
+@derive(Copy)
+pub enum RateMode {
+    /// The same QP for all P pictures, without per-macroblock offsets.
+    Constant { qp: i32 },
+    /// Constant quality on libx264's scale.
+    Crf { crf: f64 },
+    /// Average over the whole stream.
+    Bitrate { bits_per_second: f64 },
+}
+
+/// How pictures share bits, for rate control. Indexes `RateControl.bits`.
+@derive(Copy, Eq)
+enum RateKind { Intra, Forward, Between }
+fn RateKind.index(k: RateKind) -> u64 { match k { .Intra => 0, .Forward => 1, .Between => 2 } }
+
+/// Lookahead costs by `RateKind`, and how many pictures they are for.
+@derive(Copy)
+struct RateWindow { costs: [f64; 3], frames: f64 }
+
+@derive(Copy)
+struct InFlight { kind: RateKind, cost: f64, qp: f64 }
+
+struct RateControl {
+    mode: RateMode
+    /// Bits per picture to aim for.
+    target: f64
+    frame_rate: f64
+    /// Added to constant quality QPs for what `Tree` offsets take away on average.
+    shift: f64
+    /// Bits times `2^(qp / 6)` per unit of cost, as a ratio of sums over coded pictures.
+    bits: [f64; 3]
+    costs: [f64; 3]
+    /// Bits times `2^(qp / 6)` of all coded pictures: what they would take at QP 0.
+    demand: f64
+    spent: f64
+    coded: f64
+    in_flight: Vec<InFlight>
+}
+
+/// Typical yield of each kind, worth as much as one picture until real ones arrive.
+priv const FIRST_YIELD: [f64; 3] = [5.5, 4.5, 3.0]
+/// QP lost to macroblock-tree offsets on average video.
+priv const TREE_SHIFT: f64 = 6.0
+
+fn RateControl.new(mode: RateMode, frame_rate: f64, tree: bool) -> RateControl {
+    RateControl {
+        mode, frame_rate, target: if mode is .Bitrate { bits_per_second } { bits_per_second / frame_rate } else { 0.0 },
+        shift: if tree { TREE_SHIFT } else { 0.0 }, bits: [0.0; 3], costs: [0.0; 3],
+        demand: 0.0, spent: 0.0, coded: 0.0, in_flight: [],
+    }
+}
+
+/// The QP of a P picture now. `ahead` covers the pictures not planned yet, this one included, and
+/// `complexity` is what their average macroblock's difficulty adds.
+fn RateControl.base_qp(r: RateControl, ahead: RateWindow, complexity: f64) -> f64 {
+    match r.mode {
+        .Constant { qp } => qp.to_f64(),
+        .Crf { crf } => crf + r.shift + complexity,
+        .Bitrate { .. } => {
+            // The constant QP that would have spent the budget on everything known so far.
+            let demand = r.demand
+            let spent = r.spent
+            for f in r.in_flight {
+                let at_zero = r.estimate(f.kind) * f.cost
+                demand += at_zero
+                spent += at_zero / std.f64.exp2(f.qp / 6.0)
+            }
+            for k in [RateKind.Intra, RateKind.Forward, RateKind.Between] { demand += r.estimate(k) * ahead.costs[k.index()] }
+            let planned = r.coded + r.in_flight.len().to_f64()
+            let budget = (planned + ahead.frames) * r.target
+            // Pay a deficit back slowly, slower as the stream gets longer.
+            let seconds = std.f64.max(planned / r.frame_rate, 1.0)
+            let tolerance = r.target * r.frame_rate * std.f64.sqrt(seconds)
+            let correction = std.f64.clamp(1.0 + (spent - planned * r.target) / tolerance, 0.5, 2.0)
+            std.f64.clamp(6.0 * std.f64.log2(std.f64.max(demand / budget * correction, 1.0)), 0.0, 51.0)
+        },
+    }
+}
+
+priv fn RateControl.estimate(r: RateControl, kind: RateKind) -> f64 {
+    let i = kind.index()
+    let typical = std.f64.max(r.costs[i] * 0.05, 1.0)
+    (r.bits[i] + FIRST_YIELD[i] * typical) / (r.costs[i] + typical)
+}
+
+fn RateControl.planned(mut r: RateControl, kind: RateKind, cost: f64, qp: f64) {
+    if r.mode is .Bitrate { .. } { r.in_flight.push(InFlight { kind, cost, qp }) }
+}
+
+/// Learns from the oldest planned picture that hasn't been reported.
+fn RateControl.report(mut r: RateControl, bits: f64) {
+    if r.in_flight.is_empty() { return }
+    let f = r.in_flight[0]
+    r.in_flight.drop_front(1)
+    let at_zero = bits * std.f64.exp2(f.qp / 6.0)
+    let i = f.kind.index()
+    r.bits[i] = r.bits[i] * 0.95 + at_zero
+    r.costs[i] = r.costs[i] * 0.95 + f.cost
+    r.demand += at_zero
+    r.spent += bits
+    r.coded += 1.0
+}

@@ -1,0 +1,176 @@
+namespace transfuse.h264.encode
+
+/// Samples around the low-resolution picture. Blocks may start 16 samples outside it.
+priv const LOW_PAD: u64 = 24
+
+/// The low-resolution grid: one 8x8 block per macroblock.
+@derive(Copy)
+struct LowSize {
+    wide: u64
+    high: u64
+    stride: u64
+    /// Index of the top left sample.
+    at: u64
+    len: u64
+}
+fn LowSize.of(mbs_wide: u64, mbs_high: u64) -> LowSize {
+    let stride = mbs_wide * 8 + 2 * LOW_PAD
+    LowSize { wide: mbs_wide, high: mbs_high, stride, at: LOW_PAD * stride + LOW_PAD, len: stride * (mbs_high * 8 + 2 * LOW_PAD) }
+}
+
+@derive(Copy)
+struct PlaneStats { mean: f64, deviation: f64 }
+
+/// What the lookahead keeps of a source picture.
+struct LowFrame {
+    /// Half-size luma at 8 bits, padded.
+    luma: Vec<i16>
+    profile: Profile
+    /// Y, Cb and Cr on an 8-bit scale.
+    stats: [PlaneStats; 3]
+    /// By macroblock: how well its texture hides errors, as the mean of `log2(2 * variance + C2)` of its 8x8 blocks.
+    masking: Vec<f32>
+    /// By block: SATD of the best intra prediction.
+    intra: Vec<u16>
+    intra_sum: u64
+    /// `before[d - 1]` predicts from the picture `d` earlier, `after[d - 1]` from `d` later.
+    before: Vec<Inter>
+    after: Vec<Inter>
+    /// `before` again with weighted prediction, where that is clearly cheaper.
+    faded: Vec<Faded>
+    pairs: Vec<Pair>
+}
+
+/// `C2` of the SSIM definition for 8-bit samples: below this the eye, and SSIM, see any error.
+priv const SSIM_C2: f64 = 58.5225
+
+fn LowFrame.new(p: transfuse.media.Picture, size: LowSize) -> LowFrame {
+    let plane = p.layout.planes[0]
+    let shift = p.layout.format.luma_bits - 8
+    let luma = halve(p.samples.view_of(), plane, size, shift)
+    let chroma_shift = p.layout.format.chroma_bits - 8
+    LowFrame {
+        stats: [
+            stats_of(luma.view_of(), size.at, size.stride, size.wide * 8, size.high * 8, 0),
+            plane_stats(p, 1, chroma_shift), plane_stats(p, 2, chroma_shift),
+        ],
+        masking: masking(p.samples.view_of(), plane, size, shift),
+        profile: profile_of(luma.view_of(), size), luma: move luma, intra: [], intra_sum: 0, before: [], after: [], faded: [], pairs: [],
+    }
+}
+
+/// The better of plain and weighted prediction from `distance` pictures earlier.
+fn LowFrame.best_before(f: LowFrame, distance: u64) -> view Inter {
+    if f.faded.find_index({ w => w.distance == distance }) is .Some(i) { return f.faded[i].inter }
+    f.before[distance - 1]
+}
+fn LowFrame.has_pair(f: LowFrame, back: u64, ahead: u64) -> bool { f.pairs.any { p => p.back == back && p.ahead == ahead } }
+fn LowFrame.pair(f: LowFrame, back: u64, ahead: u64) -> view Pair {
+    f.pairs[f.pairs.find_index { p => p.back == back && p.ahead == ahead } ?? 0]
+}
+
+/// Averages 2x2 samples and replicates the edges.
+priv fn halve(src: [i16], p: transfuse.media.Plane, size: LowSize, shift: u32) -> Vec<i16> {
+    let out: Vec<i16> = Vec.filled(size.len, 0)
+    let w = size.wide * 8
+    for y in 0..size.high * 8 {
+        let a = p.at + 2 * y * p.stride
+        let b = a + p.stride
+        let at = size.at + y * size.stride
+        halve_row(src[a..a + 2 * w], src[b..b + 2 * w], mut out.slice_mut(at, at + w), shift.to_i32())
+    }
+    pad(mut out, size)
+    out
+}
+@overflow(wrap)
+priv fn halve_row(a: [i16], b: [i16], mut d: [i16], shift: i32) {
+    let round = 2 << shift
+    let down = shift + 2
+    let n = d.len()
+    if a.len() < 2 * n || b.len() < 2 * n { return }
+    for i in 0..n {
+        let sum = a[2 * i].to_i32() + a[2 * i + 1].to_i32() + b[2 * i].to_i32() + b[2 * i + 1].to_i32()
+        d[i] = ((sum + round) >> down).to_i16()
+    }
+}
+
+priv fn pad(mut s: Vec<i16>, size: LowSize) {
+    let w = size.wide * 8
+    let h = size.high * 8
+    for y in 0..h {
+        let at = size.at + y * size.stride
+        let left = s[at]
+        let right = s[at + w - 1]
+        for i in at - LOW_PAD..at { s[i] = left }
+        for i in at + w..at + w + LOW_PAD { s[i] = right }
+    }
+    let first = LOW_PAD * size.stride
+    let last = (LOW_PAD + h - 1) * size.stride
+    for y in 0..LOW_PAD {
+        s.copy_within(y * size.stride, first, size.stride)
+        s.copy_within(last + (y + 1) * size.stride, last, size.stride)
+    }
+}
+
+priv fn plane_stats(p: transfuse.media.Picture, plane: u64, shift: u32) -> PlaneStats {
+    let q = p.layout.planes[plane]
+    if q.width == 0 || q.height == 0 { return PlaneStats { mean: 128.0, deviation: 0.0 } }
+    stats_of(p.samples.view_of(), q.at, q.stride, q.width, q.height, shift)
+}
+priv fn stats_of(s: [i16], at: u64, stride: u64, w: u64, h: u64, shift: u32) -> PlaneStats {
+    let sum = 0i64
+    let squares = 0i64
+    for y in 0..h {
+        let from = at + y * stride
+        let (a, b) = sums(s[from..from + w])
+        sum += a
+        squares += b
+    }
+    let n = (w * h).to_f64()
+    let unit = (1u64 << shift.to_u64()).to_f64()
+    let mean = sum.to_f64() / n
+    let variance = std.f64.max(squares.to_f64() / n - mean * mean, 0.0)
+    PlaneStats { mean: mean / unit, deviation: std.f64.sqrt(variance) / unit }
+}
+@overflow(wrap)
+priv fn sums(row: [i16]) -> (i64, i64) {
+    let sum = 0i64
+    let squares = 0i64
+    for v in row {
+        sum += v.to_i64()
+        squares += (v.to_i32() * v.to_i32()).to_i64()
+    }
+    (sum, squares)
+}
+
+priv fn masking(src: [i16], p: transfuse.media.Plane, size: LowSize, shift: u32) -> Vec<f32> {
+    let unit = (1u64 << (2 * shift).to_u64()).to_f64()
+    let out: Vec<f32> = Vec.with_capacity(size.wide * size.high)
+    for my in 0..size.high {
+        for mx in 0..size.wide {
+            let at = p.at + (my * p.stride + mx) * 16
+            let total = 0.0
+            for i in 0..4u64 {
+                let variance = variance8(src, at + (i & 1) * 8 + (i >> 1) * 8 * p.stride, p.stride).to_f64() / 4096.0 / unit
+                total += std.f64.log2(2.0 * variance + SSIM_C2)
+            }
+            out.push((total / 4.0).to_f32())
+        }
+    }
+    out
+}
+
+/// 4096 times the variance of an 8x8 block.
+@inline @overflow(wrap)
+priv fn variance8(s: [i16], at: u64, stride: u64) -> i64 {
+    let ones = std.simd.i16x8.splat(1)
+    let sum = std.simd.i32x4.splat(0)
+    let squares = std.simd.i32x4.splat(0)
+    for y in 0..8u64 {
+        let v = std.simd.i16x8.load_slice(s, at + y * stride)
+        sum = sum + std.simd.i16x8.madd(v, ones)
+        squares = squares + std.simd.i16x8.madd(v, v)
+    }
+    let total = std.simd.i32x4.reduce_add(sum).to_i64()
+    64 * std.simd.i32x4.reduce_add(squares).to_i64() - total * total
+}

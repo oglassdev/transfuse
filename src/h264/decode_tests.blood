@@ -63,15 +63,17 @@ test "h264 decode of a PCM picture and a skipped one" {
     }
 }
 
-test "h264 decode hands over what comes out before a failure" {
+test "h264 decode hands over every decoded picture before a failure" {
     provide { std.tasks.PoolTasks } {
-        let data = tiny_stream()
-        // An IDR picture brings out everything before it.
-        data.push_bytes(tiny_stream())
-        // A picture that ends in its header.
-        data.push_bytes([0, 0, 1, 0x41, 0x9a, 0x01])
-        let (shown, failure) = raw_pictures(data)
-        assert failure is .Some(_)
-        assert shown.len() == 2
+        let first = tiny_stream()
+        let second = first.clone()
+        // A picture that ends in its header, then one that ends in its first macroblock.
+        first.push_bytes([0, 0, 1, 0x41, 0x9a, 0x01])
+        second.push_bytes([0, 0, 1, 0x65, 0x88, 0x84, 0x0d])
+        for data in [first, second] {
+            let (shown, failure) = raw_pictures(data)
+            assert failure is .Some(_)
+            assert shown.len() == 2
+        }
     }
 }

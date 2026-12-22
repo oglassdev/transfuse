@@ -1,0 +1,41 @@
+namespace transfuse.h264.encode
+
+/// Bits spent on `n` pictures by a pretend encoder that needs `scale` times the usual bits, whose
+/// material gets `harder` times harder halfway and whose sizes are reported three pictures late.
+priv fn spend(bits_per_second: f64, n: u64, scale: f64, harder: f64) -> f64 {
+    let r = RateControl.new(.Bitrate { bits_per_second }, 25.0, false)
+    let sizes: Vec<f64> = []
+    let total = 0.0
+    for i in 0..n {
+        let kind = if i == 0 { RateKind.Intra } else if i % 4 == 1 { RateKind.Forward } else { RateKind.Between }
+        let usual = [100000.0f64, 40000.0, 20000.0]
+        let hard = if i < n / 2 { 1.0 } else { harder }
+        let left = std.num.min(n - i, 40).to_f64()
+        let ahead = RateWindow { costs: [if i == 0 { usual[0] } else { 0.0 }, left / 4.0 * usual[1] * hard, left * 0.75 * usual[2] * hard], frames: left }
+        let qp = r.base_qp(ahead, 0.0)
+        let cost = usual[kind.index()] * (if i == 0 { 1.0 } else { hard })
+        r.planned(kind, cost, qp)
+        let bits = cost * [8.0f64, 7.0, 3.0][kind.index()] * scale / std.f64.exp2(qp / 6.0)
+        sizes.push(bits)
+        total += bits
+        if i >= 3 { r.report(sizes[i - 3]) }
+    }
+    total
+}
+
+test "an average bitrate is met whatever the material costs" {
+    for scale in [0.4f64, 1.0, 2.5] {
+        // 20 seconds. A harder second half can't be foreseen, and paying for it at once would hurt.
+        let even = spend(500000.0, 500, scale, 1.0)
+        assert even > 9800000.0 && even < 10200000.0
+        let uneven = spend(500000.0, 500, scale, 3.0)
+        assert uneven > 9500000.0 && uneven < 11500000.0
+    }
+}
+
+test "constant quality adds only what the picture's difficulty asks" {
+    let r = RateControl.new(.Crf { crf: 20.0 }, 25.0, false)
+    let ahead = RateWindow { costs: [1.0; 3], frames: 3.0 }
+    assert r.base_qp(ahead, 0.0) == 20.0
+    assert r.base_qp(ahead, 1.5) == 21.5
+}

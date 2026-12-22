@@ -1,0 +1,538 @@
+namespace transfuse.h264.encode
+
+pub struct LookaheadOptions {
+    /// Coded size, which source pictures must have.
+    pub mbs_wide: u64
+    pub mbs_high: u64
+    pub frame_rate: f64
+    pub rate: RateMode
+    /// Pictures to look at beyond the last coded P or I picture.
+    pub window: u64 = 40
+    /// Longest run of B pictures.
+    pub max_b: u64 = 3
+    /// Choose run lengths by cost. Otherwise every run has `max_b`.
+    pub adaptive_b: bool = true
+    /// Levels of B pictures that others refer to. Capped at `refs - 2`.
+    pub pyramid: u64 = 1
+    /// `max_num_ref_frames`.
+    pub refs: u64 = 3
+    /// Limits on the distance between IDR pictures. A cut sooner than `min_key` gets an I picture.
+    pub min_key: u64 = 25
+    pub max_key: u64 = 250
+    pub scene_cuts: bool = true
+    pub weighted: bool = true
+    /// Strength of QP offsets by texture: 3 follows SSIM fully, 0 is best for PSNR.
+    pub texture: f64 = 1.0
+    /// QP decrease per doubling of a macroblock's value to later pictures.
+    pub tree: f64 = 2.0
+    /// Quantiser step ratios of P to I and of B to P pictures.
+    pub ip_ratio: f64 = 1.4
+    pub pb_ratio: f64 = 1.3
+    /// Without `tree`, 1 keeps QP constant and 0 the bits per picture.
+    pub complexity_share: f64 = 0.6
+}
+
+/// One picture to code. Plans come in coding order; pictures are named by display number.
+pub struct Plan {
+    pub frame: u64
+    pub kind: transfuse.h264.SliceKind
+    pub idr: bool
+    pub reference: bool
+    /// Relative to the last IDR picture, 2 per picture.
+    pub poc: i32
+    /// Before taking it modulo `MaxFrameNum`.
+    pub frame_num: u32
+    /// All usable references, nearest first: list 0 has the earlier pictures, list 1 the later ones. This
+    /// differs from the initial order of 8.2.4.2 when a P picture follows a reference B picture.
+    pub refs: [Vec<u64>; 2]
+    /// The reference to drop after this picture with `memory_management_control_operation` 1. `None` when
+    /// nothing goes, or when the sliding window drops the right one.
+    pub drop: Option<u64>
+    /// For P pictures, by list 0 entry, when the brightness changes. Offsets are on the 8-bit scale.
+    pub weights: Option<transfuse.h264.WeightTable>
+    pub qp: i32
+    /// To add to `qp`, by macroblock address, or empty when all are 0. Sums stay in 0..=51.
+    pub qp_offsets: Vec<i8>
+    /// By list: every macroblock's estimated motion to the first reference, as a starting point.
+    pub hints: [Vec<transfuse.h264.Mv>; 2]
+    /// Estimated SATD at half size.
+    pub cost: u64
+}
+
+/// A picture's place in the coding order. `lo` and `hi` are the nearest references around it.
+@derive(Copy)
+struct Step {
+    frame: u64
+    kind: transfuse.h264.SliceKind
+    idr: bool
+    reference: bool
+    lo: u64
+    hi: u64
+    /// Where a B picture's QP sits between that of its P picture, 0, and the last level, 1.
+    level: f64
+}
+
+@derive(Copy)
+struct StoredRef { frame: u64, between: bool, stats: [PlaneStats; 3] }
+
+pub struct Lookahead {
+    o: LookaheadOptions
+    size: LowSize
+    /// Pictures from display number `base` on; the first `analysed` have their costs.
+    frames: Vec<LowFrame>
+    base: u64
+    analysed: u64
+    finished: bool
+    /// First picture that has no plan.
+    start: u64
+    last_idr: u64
+    frame_num: u32
+    /// References in coding order.
+    stored: Vec<StoredRef>
+    /// B pictures inside a run by its length: `lo`, `hi` and `frame` count from the picture before the run.
+    runs: Vec<Vec<Step>>
+    /// Steps of the current run, last first, with their QP offsets.
+    queue: Vec<Step>
+    queue_offsets: Vec<Vec<f32>>
+    ahead: RateWindow
+    complexity: f64
+    rate: RateControl
+}
+
+/// Pictures analysed together, so that threads have work.
+priv const BATCH: u64 = 8
+
+pub fn Lookahead.new(o: LookaheadOptions) -> Lookahead {
+    let options = o.clone()
+    options.refs = std.num.max(o.refs, 1)
+    options.max_b = if options.refs < 2 { 0 } else { std.num.min(o.max_b, 16) }
+    options.window = std.num.max(o.window, options.max_b + 2)
+    if o.rate is .Constant { .. } { options.tree = 0.0; options.texture = 0.0 }
+    let levels = std.num.min(o.pyramid, std.num.max(options.refs, 2) - 2)
+    let runs: Vec<Vec<Step>> = []
+    for n in 0..options.max_b + 1 {
+        let run: Vec<Step> = []
+        split_run(0, n + 1, 1, levels, mut run)
+        let deepest = run.fold(1.0) { a, s => std.f64.max(a, s.level) }
+        for s in mut run { s.level = s.level / deepest }
+        runs.push(move run)
+    }
+    let rate = RateControl.new(o.rate, o.frame_rate, options.tree > 0.0)
+    Lookahead {
+        size: LowSize.of(o.mbs_wide, o.mbs_high), o: move options, frames: [], base: 0, analysed: 0, finished: false,
+        start: 0, last_idr: 0, frame_num: 0, stored: [], runs: move runs, queue: [], queue_offsets: [],
+        ahead: RateWindow { costs: [0.0; 3], frames: 0.0 }, complexity: 0.0, rate: move rate,
+    }
+}
+
+/// Appends the B pictures between `lo` and `hi` in coding order. `level` counts from 1.
+priv fn split_run(lo: u64, hi: u64, level: u64, levels: u64, mut out: Vec<Step>) {
+    let step = Step { frame: 0, kind: .B, idr: false, reference: false, lo, hi, level: level.to_f64() }
+    if hi - lo >= 4 && level <= levels {
+        let middle = (lo + hi) / 2
+        out.push(Step { frame: middle, reference: true, ..step })
+        split_run(lo, middle, level + 1, levels, mut out)
+        split_run(middle, hi, level + 1, levels, mut out)
+        return
+    }
+    for k in lo + 1..hi { out.push(Step { frame: k, ..step }) }
+}
+
+/// Takes the next picture in display order. Only a small copy is kept.
+pub fn Lookahead.push(mut la: Lookahead, p: transfuse.media.Picture) needs { std.tasks.Tasks } {
+    la.frames.push(LowFrame.new(p, la.size))
+    if la.frames.len() - la.analysed >= BATCH { la.analyse() }
+}
+
+/// No more pictures will come: `next` plans all that are left.
+pub fn Lookahead.finish(mut la: Lookahead) needs { std.tasks.Tasks } {
+    la.finished = true
+    la.analyse()
+}
+
+/// The next picture to code, or `None` until more pictures are pushed. With a target bitrate, plans
+/// depend on the sizes reported before: report each picture the same number of plans later every time.
+pub fn Lookahead.next(mut la: Lookahead) -> Option<Plan> needs { std.tasks.Tasks } {
+    if la.queue.is_empty() && !la.plan_run() { return .None }
+    let step = la.queue.try_pop() ?? return .None
+    let offsets = la.queue_offsets.try_pop() ?? return .None
+    .Some(la.emit(step, offsets))
+}
+
+/// The size of a coded picture, in coding order.
+pub fn Lookahead.report(mut la: Lookahead, bits: u64) { la.rate.report(bits.to_f64()) }
+
+/// Fills in the costs of new pictures: intra, and inter against every reference in reach.
+priv fn Lookahead.analyse(mut la: Lookahead) needs { std.tasks.Tasks } {
+    let from = la.analysed
+    let n = la.frames.len()
+    if from == n { return }
+    let size = la.size
+    let frames = la.frames.view_of()
+    let fresh: Vec<u64> = [i for i in from..n]
+    let intra = std.tasks.par_map_dynamic(fresh.view_of(), 1) { i => intra_costs(frames[i].luma.view_of(), size) }
+    let at = from
+    for costs in move intra {
+        la.frames[at].intra_sum = costs.fold(0u64) { a, v => a + v.to_u64() }
+        la.frames[at].intra = move costs
+        at += 1
+    }
+
+    // Each task follows one picture outwards in one direction, so motion can start from the nearer reference.
+    let reach = la.o.max_b + 1
+    let weighted = la.o.weighted
+    let max_b = la.o.max_b
+    let jobs: Vec<u64> = [2 * i for i in from..n]
+    for i in from - std.num.min(from, max_b)..n { jobs.push(2 * i + 1) }
+    let views = la.frames.view_of()
+    let found = std.tasks.par_map_dynamic(jobs.view_of(), 1) { j =>
+        if j & 1 == 0 { search_before(views, j / 2, reach, weighted, size) } else { search_after(views, j / 2, max_b, size) }
+    }
+    let i = 0u64
+    for result in move found {
+        let (inters, faded) = move result
+        let f = jobs[i] / 2
+        if jobs[i] & 1 == 0 {
+            la.frames[f].before = move inters
+            la.frames[f].faded = move faded
+        } else {
+            la.frames[f].after.append_move(move inters)
+        }
+        i += 1
+    }
+    la.analysed = n
+}
+
+priv fn search_before(frames: [LowFrame], i: u64, reach: u64, weighted: bool, size: LowSize) -> (Vec<Inter>, Vec<Faded>) {
+    let f = frames[i]
+    let inters: Vec<Inter> = []
+    let faded: Vec<Faded> = []
+    for d in 1..std.num.min(reach, i) + 1 {
+        let ref = frames[i - d]
+        let nearer: [Shift] = if d > 1 { inters[d - 2].shifts.view_of() } else { [] }
+        let pan = find_pan(f.profile, ref.profile)
+        let inter = inter_costs(f.luma.view_of(), ref.luma.view_of(), f.intra.view_of(), size, nearer, d.to_i32(), pan)
+        if weighted {
+            if faded_costs(f, ref, size, inter, nearer, d, pan) is .Some(w) { faded.push(move w) }
+        }
+        inters.push(move inter)
+    }
+    (move inters, move faded)
+}
+priv fn search_after(frames: [LowFrame], i: u64, reach: u64, size: LowSize) -> (Vec<Inter>, Vec<Faded>) {
+    let f = frames[i]
+    let inters: Vec<Inter> = []
+    let had = f.after.len()
+    for d in had + 1..std.num.min(reach, frames.len() - 1 - i) + 1 {
+        let nearer: [Shift] = if d == 1 { [] } else if d - 1 == had { f.after[d - 2].shifts.view_of() } else { inters[d - 2 - had].shifts.view_of() }
+        let ref = frames[i + d]
+        let pan = find_pan(f.profile, ref.profile)
+        inters.push(inter_costs(f.luma.view_of(), ref.luma.view_of(), f.intra.view_of(), size, nearer, d.to_i32(), pan))
+    }
+    (move inters, [])
+}
+
+/// Cost of predicting picture `i` from the one before.
+priv fn Lookahead.step_change(la: Lookahead, i: u64) -> u64 { la.frames[i - la.base].best_before(1).sum }
+
+/// Whether picture `i` starts a scene: neither it nor the next one resembles either of the two before.
+/// The next ones tell a cut from a flash. `end` limits which pictures count.
+priv fn Lookahead.is_cut(la: Lookahead, i: u64, end: u64, since_key: u64) -> bool {
+    // A key picture gets cheaper the longer the last one has served.
+    let served = std.f64.min(since_key.to_f64() / la.o.max_key.to_f64(), 1.0)
+    let threshold = if since_key < la.o.min_key { 0.94 } else { 0.92 - 0.25 * served }
+    // Chance matches make a new scene look less new. A jump from calm to calm gives it away.
+    let jump = la.step_change(i)
+    let calm = i + 1 < end && la.step_change(i + 1) * 5 < jump * 2 && (since_key < 2 || la.step_change(i - 1) * 5 < jump * 2)
+    if calm { threshold = std.f64.min(threshold, 0.65) }
+    for m in i..std.num.min(i + 2, end) {
+        let f = la.frames[m - la.base]
+        for d in m + 1 - i..m + 3 - i {
+            if d > f.before.len() { continue }
+            if f.best_before(d).sum.to_f64() < threshold * f.intra_sum.to_f64() { return false }
+        }
+    }
+    true
+}
+
+/// Decides the types of the next run of pictures and their QP offsets.
+priv fn Lookahead.plan_run(mut la: Lookahead) -> bool needs { std.tasks.Tasks } {
+    let known = la.base + la.analysed
+    if known == la.start || (!la.finished && known < la.start + la.o.window) { return false }
+    let end = std.num.min(known, la.start + la.o.window)
+    la.compare_pairs(end)
+    let steps = la.arrange(end)
+
+    // The first run ends with the first step that isn't a B picture, in display order.
+    let count = 1u64
+    while count < steps.len() && steps[count].kind is .B { count += 1 }
+    let offsets = la.offsets(steps.view_of(), count, end)
+    la.ahead = RateWindow { costs: [0.0; 3], frames: steps.len().to_f64() }
+    for s in steps { la.ahead.costs[rate_kind(s.kind).index()] += la.step_cost(s).to_f64() }
+    la.complexity = la.window_complexity(end)
+    la.start = steps[0].frame + 1
+    for i in 0..count {
+        la.queue.push(steps[count - 1 - i])
+    }
+    la.queue_offsets = move offsets
+    la.queue_offsets.reverse()
+    true
+}
+
+priv fn rate_kind(k: transfuse.h264.SliceKind) -> RateKind { match k { .I => .Intra, .B => .Between, .P => .Forward } }
+
+/// Fills in the B costs any run inside the window may need.
+priv fn Lookahead.compare_pairs(mut la: Lookahead, end: u64) needs { std.tasks.Tasks } {
+    let base = la.base
+    let wanted: Vec<Step> = []
+    for lo in la.start - std.num.min(la.start, 1)..end {
+        for run in la.runs {
+            for s in run {
+                let t = Step { frame: lo + s.frame, lo: lo + s.lo, hi: lo + s.hi, ..s }
+                if t.hi >= end || la.frames[t.frame - base].has_pair(t.frame - t.lo, t.hi - t.frame) { continue }
+                if !(wanted.any { w => w.frame == t.frame && w.lo == t.lo && w.hi == t.hi }) { wanted.push(t) }
+            }
+        }
+    }
+    let frames = la.frames.view_of()
+    let size = la.size
+    let pairs = std.tasks.par_map_dynamic(wanted.view_of(), 1) { s =>
+        let f = frames[s.frame - base]
+        let back = s.frame - s.lo
+        let ahead = s.hi - s.frame
+        pair_costs(
+            f.luma.view_of(), frames[s.lo - base].luma.view_of(), frames[s.hi - base].luma.view_of(), f.intra.view_of(),
+            size, f.before[back - 1], f.after[ahead - 1], back, ahead,
+        )
+    }
+    let i = 0u64
+    for pair in move pairs {
+        la.frames[wanted[i].frame - base].pairs.push(move pair)
+        i += 1
+    }
+}
+
+/// The cheapest coding order for the pictures from `start` to `end`.
+priv fn Lookahead.arrange(la: Lookahead, end: u64) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let at = la.start
+    let key = la.last_idr
+    while at < end {
+        let kind = la.key_at(at, end, key)
+        if kind is .Some(idr) {
+            if idr { key = at }
+            out.push(Step { frame: at, kind: .I, idr, reference: true, lo: at, hi: at, level: 0.0 })
+            at += 1
+            continue
+        }
+        // Runs can't cross a key picture.
+        let stop = at + 1
+        while stop < end && la.key_at(stop, end, key) is .None { stop += 1 }
+        la.arrange_scene(at - 1, stop - 1, mut out)
+        at = stop
+    }
+    out
+}
+
+/// `Some(true)` for an IDR picture, `Some(false)` for another I picture.
+priv fn Lookahead.key_at(la: Lookahead, i: u64, end: u64, last_idr: u64) -> Option<bool> {
+    if i == 0 { return .Some(true) }
+    let since = i - last_idr
+    if since >= la.o.max_key { return .Some(true) }
+    if la.o.scene_cuts && la.is_cut(i, end, since) { return .Some(since >= la.o.min_key) }
+    .None
+}
+
+/// Shortest path from picture `from` to `last`, both P or I, where an edge is a run of B pictures and
+/// the P picture after it.
+priv fn Lookahead.arrange_scene(la: Lookahead, from: u64, last: u64, mut out: Vec<Step>) {
+    let n = last - from
+    let best: Vec<u64> = [0]
+    let run: Vec<u64> = [0]
+    for j in 1..n + 1 {
+        let longest = std.num.min(la.o.max_b, j - 1)
+        let cost = std.u64.MAX
+        let choice = 0u64
+        for b in (if la.o.adaptive_b { 0 } else { longest })..longest + 1 {
+            let hi = from + j
+            let c = best[j - b - 1] + la.frames[hi - la.base].best_before(b + 1).sum
+            for s in la.runs[b] { c += la.pair_cost(hi - b - 1, s) }
+            if c <= cost { cost = c; choice = b }
+        }
+        best.push(cost)
+        run.push(choice)
+    }
+    let ends: Vec<u64> = []
+    let j = n
+    while j > 0 {
+        ends.push(j)
+        j -= run[j] + 1
+    }
+    ends.reverse()
+    for e in ends {
+        let hi = from + e
+        let lo = hi - run[e] - 1
+        out.push(Step { frame: hi, kind: .P, idr: false, reference: true, lo, hi, level: 0.0 })
+        for s in la.runs[run[e]] { out.push(Step { frame: lo + s.frame, lo: lo + s.lo, hi: lo + s.hi, ..s }) }
+    }
+}
+priv fn Lookahead.pair_cost(la: Lookahead, before: u64, s: Step) -> u64 {
+    la.frames[before + s.frame - la.base].pair(s.frame - s.lo, s.hi - s.frame).sum
+}
+priv fn Lookahead.step_cost(la: Lookahead, s: Step) -> u64 {
+    match s.kind {
+        .I => la.frames[s.frame - la.base].intra_sum,
+        .P => la.frames[s.frame - la.base].best_before(s.frame - s.lo).sum,
+        .B => la.pair_cost(0, s),
+    }
+}
+
+/// QP offsets of the first `count` steps, from texture and from what the window takes from them.
+priv fn Lookahead.offsets(la: Lookahead, steps: [Step], count: u64, end: u64) -> Vec<Vec<f32>> {
+    let n = la.size.wide * la.size.high
+    if la.o.tree == 0.0 && la.o.texture == 0.0 { return [[] for _ in 0..count] }
+    // The picture before the window may be a reference too.
+    let first = la.start - std.num.min(la.start, 1)
+    let gains: Vec<Importance> = []
+    let result: Vec<Vec<f32>> = []
+    let used = if la.o.tree > 0.0 { steps.len() } else { count }
+    if la.o.tree > 0.0 { gains = [Importance { future: Vec.filled(n, 0.0f32) } for _ in first..end] }
+    let k = la.o.tree.to_f32()
+    for back in 0..used {
+        let i = used - 1 - back
+        let s = steps[i]
+        let f = la.frames[s.frame - la.base]
+        let offsets = texture_offsets(f, la.o.texture)
+        if la.o.tree > 0.0 {
+            let information = own_information(f, offsets.view_of())
+            let total: Vec<f32> = [information[m] + gains[s.frame - first].future[m] for m in 0..n]
+            propagate(la.frames.view_of(), la.base, la.size, s, total.view_of(), mut gains, first)
+            if i < count {
+                for m in 0..n { offsets[m] = offsets[m] - k * std.f32.log2(total[m] / information[m]) }
+            }
+        }
+        if i < count { result.push(move offsets) }
+    }
+    result.reverse()
+    result
+}
+
+/// What the window's average difficulty adds to QP when there is no tree to spread bits by.
+priv fn Lookahead.window_complexity(la: Lookahead, end: u64) -> f64 {
+    if la.o.tree > 0.0 { return 0.0 }
+    let sum = 0u64
+    for i in la.start..end {
+        let f = la.frames[i - la.base]
+        sum += if f.before.is_empty() { f.intra_sum } else { f.best_before(1).sum }
+    }
+    let average = sum.to_f64() / ((end - la.start) * la.size.wide * la.size.high).to_f64()
+    6.0 * (1.0 - la.o.complexity_share) * std.f64.log2((average + 1.0) / TYPICAL_COST)
+}
+/// Cost of an average macroblock of ordinary video at half size.
+priv const TYPICAL_COST: f64 = 100.0
+
+priv fn Lookahead.emit(mut la: Lookahead, s: Step, offsets: Vec<f32>) -> Plan {
+    let cost = la.step_cost(s)
+    let kind = rate_kind(s.kind)
+    let base = la.rate.base_qp(la.ahead, la.complexity)
+    la.ahead.costs[kind.index()] -= cost.to_f64()
+    la.ahead.frames -= 1.0
+    la.rate.planned(kind, cost.to_f64(), base)
+    let precise = base + match s.kind {
+        .I => -6.0 * std.f64.log2(la.o.ip_ratio),
+        .P => 0.0,
+        .B => 6.0 * std.f64.log2(la.o.pb_ratio) * s.level,
+    }
+    let qp = std.f64.clamp(std.f64.round(precise), 0.0, 51.0)
+    let rounded: Vec<i8> = [(std.f64.clamp(std.f64.round(precise + x.to_f64()), 0.0, 51.0) - qp).to_i32().to_i8() for x in offsets]
+    if rounded.all({ v => v == 0 }) { rounded.clear() }
+
+    if s.idr {
+        la.last_idr = s.frame
+        la.frame_num = 0
+        la.stored.clear()
+    }
+    let f = la.frames[s.frame - la.base]
+    let refs: [Vec<u64>; 2] = [[], []]
+    if !(s.kind is .I) {
+        refs[0] = [r.frame for r in la.stored if r.frame < s.frame]
+        refs[0].sort()
+        refs[0].reverse()
+        refs[1] = [r.frame for r in la.stored if r.frame > s.frame]
+        refs[1].sort()
+    }
+    let hints: [Vec<transfuse.h264.Mv>; 2] = [[], []]
+    if s.kind is .P { hints[0] = to_vectors(f.best_before(s.frame - s.lo).shifts.view_of()) }
+    if s.kind is .B {
+        hints[0] = to_vectors(f.before[s.frame - s.lo - 1].shifts.view_of())
+        hints[1] = to_vectors(f.after[s.hi - s.frame - 1].shifts.view_of())
+    }
+    let plan = Plan {
+        frame: s.frame, kind: s.kind, idr: s.idr, reference: s.reference, poc: 2 * (s.frame - la.last_idr).to_i32(),
+        frame_num: la.frame_num, drop: .None, weights: if s.kind is .P { la.weights(s, refs[0].view_of()) } else { .None },
+        refs: move refs, qp: qp.to_i32(), qp_offsets: move rounded, hints: move hints, cost,
+    }
+    if s.reference {
+        la.frame_num += 1
+        plan.drop = la.store(StoredRef { frame: s.frame, between: s.kind is .B, stats: f.stats })
+    }
+    if la.queue.is_empty() { la.forget() }
+    plan
+}
+
+/// Shifts are whole samples, vectors quarters.
+priv fn to_vectors(shifts: [Shift]) -> Vec<transfuse.h264.Mv> {
+    [transfuse.h264.Mv { x: (4 * s.x).to_i16(), y: (4 * s.y).to_i16() } for s in shifts]
+}
+
+/// Adds a reference and returns the one to drop explicitly, if any. The rest of the run and the next
+/// P picture keep what they need; reference B pictures go before older P pictures.
+priv fn Lookahead.store(mut la: Lookahead, r: StoredRef) -> Option<u64> {
+    let dropped: Option<u64> = .None
+    if la.stored.len() >= la.o.refs {
+        let newest = la.stored.fold(0u64) { a, x => if x.between { a } else { std.num.max(a, x.frame) } }
+        let choice = 0u64
+        let rank = std.u64.MAX
+        for i in 0..la.stored.len() {
+            let x = la.stored[i]
+            let used = la.queue.any { s => s.lo == x.frame || s.hi == x.frame }
+            let needed = used || (r.between && x.frame == newest)
+            let score = (if needed { 1u64 << 62 } else { 0 }) + (if x.between { 0 } else { 1u64 << 61 }) + x.frame
+            if score < rank { rank = score; choice = i }
+        }
+        if choice > 0 { dropped = .Some(la.stored[choice].frame) }
+        let _ = la.stored.try_remove(choice)
+    }
+    la.stored.push(r)
+    dropped
+}
+
+priv fn Lookahead.weights(la: Lookahead, s: Step, refs: [u64]) -> Option<transfuse.h264.WeightTable> {
+    let f = la.frames[s.frame - la.base]
+    let near = f.faded.find_index { w => w.distance == s.frame - s.lo } ?? return .None
+    let none = transfuse.h264.Weight { w: [64, 64, 64], o: [0, 0, 0] }
+    let entries: Vec<transfuse.h264.Weight> = Vec.filled(refs.len(), none)
+    for i in 0..refs.len() {
+        let at = la.stored.find_index { r => r.frame == refs[i] } ?? continue
+        let from = la.stored[at].stats
+        let luma = if refs[i] == s.lo { Option.Some(f.faded[near].fade) } else { estimate_fade(f.stats[0], from[0]) }
+        let planes = [luma, estimate_fade(f.stats[1], from[1]), estimate_fade(f.stats[2], from[2])]
+        for p in 0..3u64 {
+            if planes[p] is .Some(w) {
+                entries[i].w[p] = w.scale
+                entries[i].o[p] = w.offset
+            }
+        }
+    }
+    .Some(transfuse.h264.WeightTable { luma_denom: 6, chroma_denom: 6, lists: [move entries, []] })
+}
+
+/// Frees pictures that no later decision looks at.
+priv fn Lookahead.forget(mut la: Lookahead) {
+    let keep = la.start - std.num.min(la.start, la.o.max_b + 1)
+    if keep > la.base {
+        la.frames.drop_front(keep - la.base)
+        la.analysed -= keep - la.base
+        la.base = keep
+    }
+}
