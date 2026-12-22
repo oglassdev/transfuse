@@ -1,0 +1,156 @@
+namespace transfuse.h264
+
+/// Two 32x32 pictures, I and P, encoded with CAVLC and then with CABAC and the 8x8 transform.
+const CAVLC_STREAM: [u8; 313] = [
+    0, 0, 0, 1, 103, 77, 64, 10, 216, 146, 91, 1, 16, 0, 0, 3, 0, 16, 0, 0, 3, 3, 32, 241,
+    34, 98, 96, 0, 0, 0, 1, 104, 200, 140, 14, 75, 32, 0, 0, 1, 101, 136, 132, 63, 246, 194, 196, 31,
+    141, 138, 0, 4, 225, 42, 11, 160, 0, 205, 182, 249, 77, 195, 248, 114, 158, 224, 60, 68, 89, 111, 146, 127,
+    82, 219, 215, 214, 120, 195, 129, 129, 14, 112, 96, 20, 21, 130, 58, 107, 45, 28, 127, 25, 84, 52, 242, 195,
+    203, 0, 4, 188, 164, 193, 211, 127, 207, 239, 41, 239, 31, 118, 192, 136, 19, 5, 160, 76, 127, 51, 250, 70,
+    58, 61, 25, 68, 150, 124, 115, 145, 122, 193, 224, 25, 40, 42, 1, 155, 217, 118, 143, 205, 135, 223, 72, 244,
+    63, 19, 198, 6, 0, 33, 192, 30, 16, 21, 10, 134, 102, 132, 69, 220, 151, 83, 229, 121, 96, 229, 138, 92,
+    115, 135, 144, 129, 46, 250, 7, 69, 143, 209, 104, 19, 5, 160, 76, 67, 255, 81, 7, 177, 252, 0, 208, 118,
+    228, 3, 227, 135, 55, 136, 190, 38, 192, 43, 44, 14, 136, 199, 163, 120, 78, 174, 186, 10, 67, 150, 3, 128,
+    1, 108, 14, 16, 0, 25, 160, 72, 224, 90, 50, 36, 3, 35, 114, 6, 160, 251, 128, 186, 34, 29, 158, 128,
+    17, 119, 80, 110, 127, 159, 240, 3, 56, 5, 132, 60, 0, 195, 109, 19, 53, 171, 192, 247, 196, 2, 192, 149,
+    30, 52, 13, 6, 118, 23, 224, 135, 201, 195, 40, 188, 16, 32, 168, 56, 10, 249, 141, 225, 132, 177, 122, 31,
+    64, 177, 132, 109, 112, 231, 29, 246, 6, 157, 121, 67, 16, 191, 62, 128, 0, 0, 0, 1, 65, 154, 59, 30,
+    88,
+]
+const CABAC_STREAM: [u8; 319] = [
+    0, 0, 0, 1, 103, 100, 0, 10, 172, 177, 36, 182, 2, 32, 0, 0, 3, 0, 32, 0, 0, 6, 65, 226,
+    68, 196, 192, 0, 0, 0, 1, 104, 232, 140, 14, 75, 34, 192, 0, 0, 1, 101, 136, 132, 63, 215, 138, 139,
+    167, 53, 123, 111, 255, 99, 201, 154, 74, 98, 100, 160, 101, 154, 97, 250, 135, 87, 199, 122, 103, 122, 107, 77,
+    129, 46, 102, 52, 14, 169, 25, 100, 208, 196, 206, 202, 68, 236, 215, 32, 167, 23, 149, 231, 230, 238, 237, 203,
+    173, 177, 43, 44, 220, 170, 137, 196, 27, 107, 74, 68, 112, 237, 255, 90, 181, 137, 111, 162, 14, 221, 56, 188,
+    49, 76, 186, 197, 202, 238, 191, 10, 89, 194, 237, 185, 248, 104, 143, 14, 9, 218, 248, 113, 200, 99, 104, 255,
+    14, 66, 107, 234, 195, 173, 62, 138, 125, 151, 170, 236, 29, 177, 107, 114, 93, 104, 213, 20, 45, 107, 224, 60,
+    61, 160, 209, 237, 57, 84, 23, 238, 32, 182, 26, 195, 59, 58, 88, 245, 19, 146, 67, 232, 195, 148, 121, 200,
+    255, 71, 196, 32, 199, 75, 78, 77, 204, 124, 249, 99, 216, 114, 188, 229, 208, 254, 0, 169, 204, 240, 82, 184,
+    90, 91, 63, 138, 234, 74, 37, 104, 15, 98, 205, 187, 95, 221, 194, 78, 202, 226, 53, 26, 123, 39, 22, 72,
+    238, 45, 184, 222, 23, 44, 29, 182, 109, 6, 102, 236, 143, 251, 123, 154, 249, 69, 146, 150, 100, 19, 11, 139,
+    19, 206, 153, 248, 67, 86, 191, 160, 243, 188, 45, 247, 194, 249, 166, 200, 91, 35, 211, 105, 10, 84, 17, 254,
+    201, 136, 106, 140, 178, 127, 218, 117, 104, 36, 232, 132, 143, 144, 190, 1, 143, 31, 201, 191, 55, 0, 0, 0,
+    1, 65, 154, 59, 31, 151, 128,
+]
+
+/// The parameter sets and slices of a stream with one slice per picture.
+struct Parsed { sps: Sps, pps: Pps, headers: Vec<SliceHeader>, payloads: Vec<Vec<u8>> }
+
+fn parse_units(data: [u8]) -> Parsed fails { transfuse.media.Error } {
+    let sps: Vec<Option<Sps>> = []
+    let pps: Vec<Option<Pps>> = []
+    let headers: Vec<SliceHeader> = []
+    let payloads: Vec<Vec<u8>> = []
+    for span in transfuse.bits.split_annexb(data) {
+        let nal = data[span.from..span.to]
+        let bytes = transfuse.bits.unescape(nal[1..]).bytes
+        match nal[0] & 31 {
+            7 => sps.push(.Some(parse_sps(bytes)?)),
+            8 => pps.push(.Some(parse_pps(bytes, sps)?)),
+            1 | 5 => {
+                headers.push(parse_slice_header(bytes, (nal[0] & 31).to_u32(), (nal[0] >> 5).to_u32(), sps, pps)?)
+                payloads.push(move bytes)
+            },
+            _ => {},
+        }
+    }
+    let .Some(s) = sps.pop() ?? .None else { fail .Malformed { what: "test stream" } }
+    let .Some(p) = pps.pop() ?? .None else { fail .Malformed { what: "test stream" } }
+    Parsed { sps: move s, pps: move p, headers: move headers, payloads: move payloads }
+}
+
+fn parse_one(u: Parsed, i: u64, payload: [u8], h: SliceHeader) -> PictureSyntax fails { transfuse.media.Error } {
+    let p = PictureSyntax.new()
+    let st = ParseState.new()
+    p.reset(u.sps, h.structure)
+    st.reset(u.sps)
+    parse_slice(mut p, mut st, payload, u.sps, u.pps, h, i.to_u16())?
+    p
+}
+
+fn missing(p: PictureSyntax) -> u64 {
+    let n = 0u64
+    for mb in p.mbs { if mb.kind is .Missing { n += 1 } }
+    n
+}
+
+fn error_of(u: Parsed, payload: [u8], h: SliceHeader) -> str {
+    try { parse_one(u, 0, payload, h)?; "none" } catch {
+        transfuse.media.Error.Malformed { what } => what.clone(),
+        transfuse.media.Error.Truncated { .. } => "truncated",
+        transfuse.media.Error.Unsupported { .. } => "unsupported",
+    }
+}
+
+test "slices of both entropy modes cover the picture" {
+    for cabac in [false, true] {
+        let u = if cabac { parse_units(CABAC_STREAM)? } else { parse_units(CAVLC_STREAM)? }
+        assert u.pps.cabac == cabac && u.headers.len() == 2
+        for i in 0..2u64 {
+            let p = parse_one(u, i, u.payloads[i], u.headers[i])?
+            assert missing(p) == 0
+            for mb in p.mbs {
+                assert (mb.kind.is_intra() || i == 1) && mb.qp == u.headers[i].qp.to_i8()
+                // Walk the blocks: headers and counts must tile the macroblock's levels.
+                let at = mb.levels_at.to_u64()
+                let end = at + mb.levels_len.to_u64()
+                while at < end { at += 1 + (p.levels[at] >> 8).to_u64() }
+                assert at == end
+            }
+        }
+        // Cutting the data short is an error, not a trap.
+        let h = u.headers[0].clone()
+        let cut = (h.data_pos / 8 + 20)
+        if !cabac { assert error_of(u, u.payloads[0][0..cut], h) != "none" }
+    }
+}
+
+/// A 32x32 CAVLC slice whose data is `text`.
+fn hand_made(u: Parsed, kind: SliceKind) -> SliceHeader {
+    let h = u.headers[0].clone()
+    h.kind = kind
+    h.data_pos = 0
+    if kind is .P { h.num_ref = [2, 0] }
+    h
+}
+
+test "P macroblocks keep references and vector differences" {
+    let u = parse_units(CAVLC_STREAM)?
+    let h = hand_made(u, .P)
+    // One skipped macroblock, P_L0_L0_8x16 with ref_idx 0 and 1 and mvd (3, -1) and (0, 0), two skipped.
+    let p = parse_one(u, 0, pack_bits("010 011 1 0 00110 011 1 1 1 011"), h)?
+    assert missing(p) == 0
+    assert p.mbs[0].skip && p.mbs[0].refs[0] == [0; 4]
+    let mb = p.mbs[1]
+    assert !mb.skip && mb.part == .P8x16 && mb.refs[0] == [0, 1, 0, 1] && mb.refs[1] == [-1; 4]
+    assert p.mvds == [Mv { x: 3, y: -1 }, Mv { x: 0, y: 0 }]
+    assert p.mbs[2].skip && p.mbs[3].skip
+    assert error_of(u, pack_bits("00110"), h) == "mb_skip_run"
+}
+
+test "intra modes need their neighbours" {
+    let u = parse_units(CAVLC_STREAM)?
+    let h = hand_made(u, .I)
+    // I_16x16 with DC prediction, then with horizontal prediction from the left.
+    let dc = "00100 1 1 1 "
+    let across = "011 1 1 1 "
+    let p = parse_one(u, 0, pack_bits("$dc$across"), h)?
+    assert p.mbs[0].luma16_mode == 2 && p.mbs[1].luma16_mode == 1 && missing(p) == 2
+    assert error_of(u, pack_bits(across), h) == "Intra16x16PredMode"
+    // The third macroblock starts a row, so it has no left neighbour.
+    assert error_of(u, pack_bits("$dc$dc$across"), h) == "Intra16x16PredMode"
+}
+
+test "a macroblock can't be coded twice" {
+    let u = parse_units(CAVLC_STREAM)?
+    let h = hand_made(u, .I)
+    let p = PictureSyntax.new()
+    let st = ParseState.new()
+    p.reset(u.sps, h.structure)
+    st.reset(u.sps)
+    let data = pack_bits("00100 1 1 1")
+    parse_slice(mut p, mut st, data, u.sps, u.pps, h, 0)?
+    let again = try { parse_slice(mut p, mut st, data, u.sps, u.pps, h, 1)?; false } catch { transfuse.media.Error.Malformed { .. } => true, _ => ? }
+    assert again
+}

@@ -1,0 +1,62 @@
+namespace transfuse.h264
+
+/// Packs a string of `0`, `1` and spaces, ending it with a stop bit.
+fn pack_bits(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let acc = 0u32
+    let n = 0u32
+    let t: [u8] = text
+    for i in 0..t.len() + 1 {
+        if i < t.len() && t[i] == 32 { continue }
+        acc = (acc << 1) | (if i == t.len() || t[i] == 49 { 1 } else { 0 })
+        n += 1
+        if n == 8 { out.push(acc.to_u8()); acc = 0; n = 0 }
+    }
+    if n > 0 { out.push((acc << (8 - n)).to_u8()) }
+    out
+}
+
+const PLAIN_SCAN: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+/// Parses one block and checks that it uses every bit. The levels come back in scan order, `level * 100 + position`.
+fn coefficients_of(text: str, column: u64, size: u64) -> Vec<i32> fails { transfuse.media.Error } {
+    let data = pack_bits(text)
+    let r = transfuse.bits.Reader.new(data)
+    let levels: Vec<i32> = []
+    let count = cavlc_block(mut r, mut levels, column, -1, PLAIN_SCAN[0..size])?
+    if r.more_rbsp_data() || r.overrun() || count.to_u64() != levels.len() { fail .Malformed { what: "test block" } }
+    levels.reverse()
+    levels.map { c => level_of(c) * 100 + position_of(c).to_i32() }
+}
+
+test "CAVLC blocks combine levels and runs" {
+    assert coefficients_of("1", 0, 16)? == []
+    // 0 3 0 1 -1 -1 0 1
+    assert coefficients_of("0000100 011 1 0010 111 10 1 1 01", 0, 16)? == [301, 103, -96, -95, 107]
+    // A single 1 after 15 zeros, and after 14 zeros behind another 1.
+    assert coefficients_of("01 0 000000001", 0, 16)? == [115]
+    assert coefficients_of("001 0 0 000000 00000000001", 0, 16)? == [100, 115]
+    // Chroma DC: 4:2:0 with four coefficients, 4:2:2 with one after seven zeros.
+    assert coefficients_of("0000000 000 1", 3, 4)? == [100, 101, 102, 103]
+    assert coefficients_of("01 1 00000", 4, 8)? == [-93]
+}
+
+test "CAVLC levels escape" {
+    // Prefix 14 with 4 suffix bits, 15 with 12 and 16 with 13. The first level's code gains 2.
+    assert coefficients_of("000101 000000000000001 0011 1", 0, 16)? == [-1000]
+    assert coefficients_of("000101 0000000000000001 000000000001 1", 0, 16)? == [-1700]
+    assert coefficients_of("000101 00000000000000001 0000000000000 1", 0, 16)? == [206500]
+}
+
+fn rejects(text: str, size: u64) -> bool {
+    try { coefficients_of(text, 0, size)?; false } catch { transfuse.media.Error.Malformed { .. } | transfuse.media.Error.Truncated { .. } | transfuse.media.Error.Unsupported { .. } => true }
+}
+
+test "CAVLC rejects unassigned codes and overfull blocks" {
+    assert rejects("0000000000000001", 16)
+    assert rejects("01 0 000000000", 16)
+    // 16 coefficients, or 15 zeros before the last one, in a 15-coefficient block.
+    assert rejects("0000000000001000 000 1111111111111", 15)
+    assert rejects("01 0 000000001", 15)
+    assert rejects("000101 000000000000000000000000001 0", 16)
+}

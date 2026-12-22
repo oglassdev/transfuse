@@ -1,10 +1,291 @@
 namespace transfuse.h264
 
-/// Decodes an Annex B stream and hands every picture to `emit` in output order.
-pub fn decode<E>(data: [u8], emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
-    if data.is_empty() {
-        let f = transfuse.media.Format { width: 16, height: 16, chroma: .C420, luma_bits: 8, chroma_bits: 8 }
-        emit(transfuse.media.Picture.new(f, transfuse.media.Crop { left: 0, top: 0, width: 16, height: 16 }))?
+/// Pictures parsed at the same time, at most, and the coded bytes after which a batch ends early.
+priv const BATCH_PICTURES: u64 = 16
+priv const BATCH_BYTES: u64 = 8_000_000
+
+/// A picture the control phase has planned, with what the parse phase makes of it. Jobs are reused
+/// from batch to batch to keep their buffers.
+priv struct Job {
+    /// `seq_parameter_set_id`.
+    sps: u64
+    target: Target
+    /// Carried out before and after decoding the picture.
+    before: Vec<Action>
+    after: Vec<Action>
+    slices: Vec<Slice>
+    /// The unescaped NAL unit payload of each slice.
+    payloads: Vec<Vec<u8>>
+    syntax: PictureSyntax
+    state: ParseState
+    failure: Option<transfuse.media.Error>
+}
+
+/// What planning a NAL unit led to.
+@derive(Copy, Eq)
+priv enum Plan {
+    Done,
+    /// Nothing happened yet: decode the planned pictures, then plan the unit again.
+    RunFirst,
+}
+
+/// The decoder works in batches of pictures: the headers of a batch are parsed and its references
+/// planned in decoding order, then its slices are parsed in parallel, then its pictures are
+/// reconstructed in decoding order.
+priv struct Decoder {
+    /// By id, with the bytes they came from. They only change between batches.
+    sps: Vec<Option<Sps>>
+    pps: Vec<Option<Pps>>
+    sps_bytes: Vec<Vec<u8>>
+    pps_bytes: Vec<Vec<u8>>
+    /// By `pps_id`. Out of date while `stale_scales`.
+    scales: Vec<Option<Scales>>
+    stale_scales: bool
+    dpb: Dpb
+    /// The format every picture in the buffer has.
+    format: Option<transfuse.media.Format>
+    /// The first `planned` jobs are waiting.
+    jobs: Vec<Job>
+    planned: u64
+    planned_bytes: u64
+    /// The last planned job still takes slices.
+    open: bool
+    pool: Vec<Frame>
+    lines: RowLines
+}
+
+priv fn Decoder.new() -> Decoder {
+    Decoder {
+        sps: [.None for _ in 0..32], pps: [.None for _ in 0..256],
+        sps_bytes: [[] for _ in 0..32], pps_bytes: [[] for _ in 0..256],
+        scales: [.None for _ in 0..256], stale_scales: false,
+        dpb: Dpb.new(), format: .None, jobs: [], planned: 0, planned_bytes: 0, open: false, pool: [], lines: RowLines.new(),
     }
-    fail .Unsupported { what: "decoding isn't implemented yet" }
+}
+
+/// Decodes an Annex B stream and hands every picture to `emit` in output order. Pictures that come
+/// out before a failure are still handed over.
+pub fn decode<E>(data: [u8], emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+    let d = Decoder.new()
+    for span in transfuse.bits.split_annexb(data) {
+        let nal = data[span.from..span.to]
+        loop {
+            let plan = try d.plan_nal(nal)
+            match move plan {
+                .Ok(plan) => { if plan == Plan.Done { break } },
+                .Err(e) => {
+                    d.drop_open()
+                    d.run_batch<E>(emit)?
+                    fail e
+                },
+            }
+            d.run_batch<E>(emit)?
+        }
+    }
+    d.close_picture()
+    d.run_batch<E>(emit)?
+    let rest: Vec<Action> = []
+    d.dpb.flush(mut rest)
+    for a in rest { if a is .Output { slot } { emit(d.pool[slot.to_u64()].picture)? } }
+}
+
+priv fn Decoder.plan_nal(mut d: Decoder, nal: [u8]) -> Plan fails { transfuse.media.Error } {
+    let ref_idc = ((nal[0] >> 5) & 3).to_u32()
+    let kind = (nal[0] & 31).to_u32()
+    match kind {
+        1 | 5 => d.plan_slice(nal, kind, ref_idc)?,
+        2 | 3 | 4 => { fail .Unsupported { what: "data partitioning" } },
+        7 | 8 => d.plan_parameter_set(nal[1..], kind == 7)?,
+        9 | 10 | 11 => { d.close_picture(); .Done },
+        // Supplemental information, filler and auxiliary pictures don't affect the primary pictures,
+        // and units of other views (types 14, 15 and 20) leave the base view alone.
+        _ => .Done,
+    }
+}
+
+/// Stores a parameter set. A changed one waits until the pictures that use the old one are decoded.
+priv fn Decoder.plan_parameter_set(mut d: Decoder, escaped: [u8], is_sps: bool) -> Plan fails { transfuse.media.Error } {
+    d.close_picture()
+    let payload = transfuse.bits.unescape(escaped).bytes
+    if is_sps {
+        let sps = parse_sps(payload)?
+        let id = sps.id.to_u64()
+        if d.sps_bytes[id] == payload { return .Done }
+        if d.planned > 0 { return .RunFirst }
+        d.sps_bytes[id] = payload
+        d.sps[id] = .Some(move sps)
+    } else {
+        let pps = parse_pps(payload, d.sps)?
+        let id = pps.id.to_u64()
+        if d.pps_bytes[id] == payload { return .Done }
+        if d.planned > 0 { return .RunFirst }
+        d.pps_bytes[id] = payload
+        d.pps[id] = .Some(move pps)
+    }
+    d.stale_scales = true
+    .Done
+}
+
+priv fn Decoder.plan_slice(mut d: Decoder, nal: [u8], nal_type: u32, ref_idc: u32) -> Plan fails { transfuse.media.Error } {
+    let payload = transfuse.bits.unescape(nal[1..]).bytes
+    let h = parse_slice_header(payload, nal_type, ref_idc, d.sps, d.pps)?
+    if h.redundant_pic_cnt > 0 { return .Done }
+    if h.mbaff { fail .Unsupported { what: "macroblock-adaptive frame/field coding" } }
+    let .Some(pps) = d.pps[h.pps_id.to_u64()] else { fail .Malformed { what: "missing picture parameter set" } }
+    let sps_id = pps.sps_id.to_u64()
+    let .Some(sps) = d.sps[sps_id] else { fail .Malformed { what: "missing sequence parameter set" } }
+
+    if d.open && !same_picture(d.jobs[d.planned - 1].slices[0].header, h, sps) { d.close_picture() }
+    if !d.open {
+        if d.planned >= BATCH_PICTURES || d.planned_bytes >= BATCH_BYTES { return .RunFirst }
+        let format = format_of(sps)
+        if d.format is .Some(old) && old != format && !h.idr { fail .Malformed { what: "picture format change without an IDR picture" } }
+        d.format = .Some(format)
+        if d.planned == d.jobs.len() { d.jobs.push(Job.new()) }
+        let job = std.Vec.replace(mut d.jobs, d.planned, Job.new()) ?? Job.new()
+        job.before.clear()
+        job.after.clear()
+        job.slices.clear()
+        job.payloads.clear()
+        job.failure = .None
+        job.sps = sps_id
+        job.target = d.dpb.begin(sps, h, mut job.before)
+        d.jobs[d.planned] = move job
+        d.planned += 1
+        d.open = true
+    }
+    let at = d.planned - 1
+    if d.jobs[at].slices.len() >= 65535 { fail .Malformed { what: "too many slices" } }
+    let refs = d.dpb.slice_refs(sps, h, mut d.jobs[at].before)
+    d.planned_bytes += payload.len()
+    d.jobs[at].slices.push(Slice { header: h, refs })
+    d.jobs[at].payloads.push(payload)
+    .Done
+}
+
+priv fn Job.new() -> Job {
+    let pic = RefPic { slot: 0, structure: .Frame, id: 0, long_term: false, poc: 0, field_poc: [0, 0] }
+    Job {
+        sps: 0, target: Target { slot: 0, second_field: false, pic }, before: [], after: [], slices: [], payloads: [],
+        syntax: PictureSyntax.new(), state: ParseState.new(), failure: .None,
+    }
+}
+
+priv fn format_of(sps: Sps) -> transfuse.media.Format {
+    transfuse.media.Format {
+        width: sps.mbs_wide * 16, height: sps.mbs_high * 16, chroma: sps.chroma, luma_bits: sps.luma_bits, chroma_bits: sps.chroma_bits,
+    }
+}
+
+/// Ends the picture that still takes slices, if any.
+priv fn Decoder.close_picture(mut d: Decoder) {
+    if !d.open { return }
+    d.open = false
+    let at = d.planned - 1
+    if d.sps[d.jobs[at].sps] is .Some(sps) { d.dpb.finish(sps, d.jobs[at].slices[0].header, mut d.jobs[at].after) }
+}
+
+/// Forgets the picture that still takes slices, after a failure in it.
+priv fn Decoder.drop_open(mut d: Decoder) {
+    if d.open { d.planned -= 1 }
+    d.open = false
+}
+
+/// Decodes the planned pictures.
+priv fn Decoder.run_batch<E>(mut d: Decoder, emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+    let count = d.planned
+    d.planned = 0
+    d.planned_bytes = 0
+    if d.stale_scales { d.build_scales() }
+    parse_jobs(mut d.jobs.slice_mut(0, count), d.sps, d.pps)
+    for i in 0..count {
+        for a in d.jobs[i].before { d.act<E>(a, i, emit)? }
+        if d.jobs[i].failure is .Some(e) { fail e.clone() }
+        d.reconstruct(i)
+        for a in d.jobs[i].after { d.act<E>(a, i, emit)? }
+    }
+}
+
+priv fn Decoder.build_scales(mut d: Decoder) {
+    for id in 0..d.pps.len() {
+        let scales: Option<Scales> = .None
+        if d.pps[id] is .Some(pps) {
+            if d.sps[pps.sps_id.to_u64()] is .Some(sps) { scales = .Some(Scales.build(resolve_scaling(sps, pps))) }
+        }
+        d.scales[id] = move scales
+    }
+    d.stale_scales = false
+}
+
+priv fn parse_jobs(mut jobs: [Job], sps: [Option<Sps>], pps: [Option<Pps>]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut jobs, 1) { _, mut one =>
+        for i in 0..one.len() {
+            let parsed = try parse_job(mut one[i], sps, pps)
+            one[i].failure = parsed.err()
+        }
+    }
+}
+
+priv fn parse_job(mut job: Job, sps: [Option<Sps>], pps: [Option<Pps>]) fails { transfuse.media.Error } {
+    let .Some(s) = sps[job.sps] else { return }
+    job.syntax.reset(s, job.target.pic.structure)
+    job.state.reset(s)
+    for i in 0..job.slices.len() {
+        let .Some(p) = pps[job.slices[i].header.pps_id.to_u64()] else { continue }
+        parse_slice(mut job.syntax, mut job.state, job.payloads[i], s, p, job.slices[i].header, i.to_u16())?
+    }
+    for mb in job.syntax.mbs { if mb.kind is .Missing { fail .Malformed { what: "missing macroblocks" } } }
+}
+
+priv fn Decoder.act<E>(mut d: Decoder, a: Action, job: u64, emit: |transfuse.media.Picture| -> () from {} fails E) fails E {
+    match a {
+        .Output { slot } => emit(d.pool[slot.to_u64()].picture)?,
+        .Grey { slot } => {
+            if d.sps[d.jobs[job].sps] is .Some(sps) {
+                let frame = Frame { picture: transfuse.media.Picture.new(format_of(sps), sps.crop), motion: Motion.new() }
+                frame.picture.fill_grey()
+                d.grow_pool(slot.to_u64())
+                d.pool[slot.to_u64()] = move frame
+            }
+        },
+    }
+}
+
+priv fn Frame.empty() -> Frame {
+    let layout = transfuse.media.Layout.of(transfuse.media.Format { width: 0, height: 0, chroma: .Mono, luma_bits: 8, chroma_bits: 8 })
+    Frame {
+        picture: transfuse.media.Picture { layout, crop: transfuse.media.Crop { left: 0, top: 0, width: 0, height: 0 }, samples: [] },
+        motion: Motion.new(),
+    }
+}
+
+priv fn Decoder.grow_pool(mut d: Decoder, slot: u64) {
+    while d.pool.len() <= slot { d.pool.push(Frame.empty()) }
+}
+
+/// Derives motion, reconstructs and deblocks a parsed picture into its slot.
+priv fn Decoder.reconstruct(mut d: Decoder, at: u64) needs { std.tasks.Tasks } {
+    let .Some(sps) = d.sps[d.jobs[at].sps] else { return }
+    let target = d.jobs[at].target
+    let slot = target.slot.to_u64()
+    d.grow_pool(slot)
+    // A second field may refer to the first, so that stays in the pool while a copy is completed.
+    let work = if target.second_field { d.pool[slot].clone() } else { std.Vec.replace(mut d.pool, slot, Frame.empty()) ?? Frame.empty() }
+    if !target.second_field {
+        let format = format_of(sps)
+        if work.picture.layout.format != format { work.picture = transfuse.media.Picture.new(format, sps.crop) }
+        work.picture.crop = sps.crop
+        work.motion.reset(sps)
+    }
+    let job = d.jobs[at]
+    derive_motion(job.syntax, job.slices, sps, target.pic, d.pool, mut work.motion)
+    d.lines.reset(job.syntax.mbs_wide, job.syntax.mbs_high, sps.chroma)
+    let ctx = ReconContext {
+        layout: work.picture.layout, pps: d.pps, scales: d.scales, slices: job.slices, syntax: job.syntax, motion: work.motion,
+        frames: d.pool, target: target.pic, lines: d.lines,
+    }
+    recon_picture(ctx, mut work.picture.samples)
+    let edges = DeblockContext { layout: work.picture.layout, target: target.pic, pps: d.pps, slices: job.slices, syntax: job.syntax, motion: work.motion }
+    deblock_picture(edges, mut work.picture.samples)
+    d.pool[slot] = move work
 }

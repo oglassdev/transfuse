@@ -1,11 +1,11 @@
 namespace transfuse.hevc
 
-/// 6x4 CTBs of 16 samples, with 2x2 tiles split at column 2 and row 1.
-priv fn tiled() -> Geometry fails { transfuse.media.Error } {
-    let sps = Sps {
+/// 6x4 CTBs of 16 samples, 4 bit order counts, one reordered picture.
+priv fn small_sps() -> Sps {
+    Sps {
         id: 0, profile: 1, level: 30, chroma: .C420, separate_planes: false, width: 96, height: 64,
         crop: transfuse.media.Crop { left: 0, top: 0, width: 96, height: 64 }, luma_bits: 8, chroma_bits: 8,
-        poc_lsb_bits: 4, max_dec_buffering: 1, max_reorder: 0, max_latency_plus1: 0, log2_min_cb: 3, log2_ctb: 4,
+        poc_lsb_bits: 4, max_dec_buffering: 4, max_reorder: 1, max_latency_plus1: 0, log2_min_cb: 3, log2_ctb: 4,
         log2_min_tb: 2, log2_max_tb: 4, max_transform_depth_inter: 0, max_transform_depth_intra: 0,
         scaling_enabled: false, scaling: ScalingFactors { sizes: [[], [], [], []] }, amp: false, sao: false, pcm: .None,
         short_term_sets: [], long_term_refs: false, long_term_table: [], temporal_mvp: false, strong_intra_smoothing: false,
@@ -13,6 +13,11 @@ priv fn tiled() -> Geometry fails { transfuse.media.Error } {
         extended_precision: false, intra_smoothing_disabled: false, high_precision_offsets: false, persistent_rice: false,
         bypass_alignment: false, ctbs_wide: 6, ctbs_high: 4,
     }
+}
+
+/// `small_sps` with 2x2 tiles split at column 2 and row 1.
+priv fn tiled() -> Geometry fails { transfuse.media.Error } {
+    let sps = small_sps()
     // A PPS with 2 tile columns, the first 2 wide, and 2 tile rows, the first 1 high.
     let bits: [u8; 6] = [0b1100_0000, 0b0111_0001, 0b1000_0100, 0b1001_0001, 0b0111_0001, 0b0010_0000]
     let pps = parse_pps(bits)?

@@ -36,8 +36,7 @@ pub struct ParseState {
 pub fn ParseState.new() -> ParseState { ParseState { top: [], left: BorderSyntax {} } }
 
 pub fn ParseState.reset(mut st: ParseState, sps: Sps) {
-    st.top.truncate(sps.mbs_wide)
-    while st.top.len() < sps.mbs_wide { st.top.push(BorderSyntax {}) }
+    st.top = [BorderSyntax {} for _ in 0..sps.mbs_wide]
 }
 
 /// The state of one slice. Values of neighbouring 4x4 blocks sit on grids eight wide where block
@@ -601,7 +600,7 @@ priv fn SliceWalk.inter(mut w: SliceWalk, mut p: PictureSyntax, st: ParseState, 
 priv fn part_count(part: Part) -> u64 { match part { .P16x16 => 1, .P16x8 | .P8x16 => 2, .P8x8 => 4 } }
 
 /// The top left quadrant of macroblock partition `i`.
-@inline(always)
+@inline(always) @overflow(wrap)
 priv fn first_quadrant(part: Part, i: u64) -> u64 { if part is .P16x8 { i * 2 } else { i } }
 
 @inline

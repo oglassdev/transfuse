@@ -17,7 +17,7 @@ pub struct Cli {
     pub table: str
     @cli.Command(default: "30", value_name: "SECONDS", help: "Time limit per stream")
     pub timeout: u64
-    @cli.Command(default: "30", value_name: "N", help: "Failures to print")
+    @cli.Command(default: "12", value_name: "N", help: "Failures to print")
     pub show: u64
 }
 

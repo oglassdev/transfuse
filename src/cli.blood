@@ -70,6 +70,8 @@ priv struct Sink {
     raw: std.bytes.Bytes
     text: std.bytes.Bytes
     frames: u64
+    /// Names the output in error messages.
+    name: str
 }
 
 priv fn Sink.put(mut s: Sink, p: transfuse.media.Picture, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -92,8 +94,8 @@ priv fn Sink.put(mut s: Sink, p: transfuse.media.Picture, fd: std.os.Fd) needs {
 /// inside a function that needs `Tasks`.
 priv fn Sink.put_or_exit(mut s: Sink, p: transfuse.media.Picture, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     try { s.put(p, fd)? } catch {
-        std.sys.IoError { kind, path } => {
-            if !(kind is .BrokenPipe) { complain("$path: ${kind.message()}") }
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .BrokenPipe) { complain("${s.name}: ${kind.message()}") }
             std.sys.Process.exit(1)
         },
     }
@@ -121,7 +123,7 @@ priv fn decode_file(file: str, output: str, format: OutputFormat) needs { std.sy
     let codec = detect(data)?
     let fd = if output == "-" { std.os.from_raw(1) } else { std.sys.Fs.open(output, .Truncate)? }
     defer std.sys.Fs.close_quiet(move fd)
-    let sink = Sink { codec, format, raw: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), frames: 0 }
+    let sink = Sink { codec, format, raw: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), frames: 0, name: output.clone() }
     match codec {
         .H264 => transfuse.h264.decode<std.tasks.NoError>(data) { p => sink.put_or_exit(p, fd) }?,
         .Hevc => transfuse.hevc.decode<std.tasks.NoError>(data) { p => sink.put_or_exit(p, fd) }?,
