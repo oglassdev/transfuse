@@ -192,7 +192,6 @@ test "decisions don't depend on threads, timing or bit depth" {
 /// Follows the decoder's reference marking and checks that every plan can be decoded.
 priv fn check_references(plans: Vec<Plan>, refs: u64) needs { std.test.Asserts } {
     let stored: Vec<u64> = []
-    let numbers: Vec<u32> = []
     let seen: Vec<u64> = []
     let expected = 0u32
     for p in plans {

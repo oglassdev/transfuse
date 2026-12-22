@@ -85,7 +85,7 @@ priv fn place(size: LowSize, x: u64, y: u64, s: Shift) -> u64 {
 }
 
 /// The 8x8 block being predicted.
-@inline(always)
+@inline(always) @overflow(wrap)
 priv fn copy_block(cur: [i16], size: LowSize, x: u64, y: u64) -> [i16; 64] {
     let out = [0i16; 64]
     for i in 0..8u64 {
@@ -317,18 +317,21 @@ priv fn search_block(source: [i16], ref: [i16], size: LowSize, x: u64, y: u64, n
     let p = Shift { x: median(near[0].x, near[1].x, near[2].x), y: median(near[0].y, near[1].y, near[2].y) }
     let best = Shift { x: 0, y: 0 }
     let cost = sad_at(cur, ref, size, x, y, best) + shift_cost(best, p)
-    let tried = p
+    let starts = [p, near[0], near[1], near[2], near[3], near[4]]
     for i in 0..6u64 {
-        let s = if i == 0 { p } else { near[i - 1] }
-        if (s.x == 0 && s.y == 0) || (i > 0 && s == tried) { continue }
-        tried = s
+        let s = starts[i]
+        let seen = s.x == 0 && s.y == 0
+        for j in 0..i { seen = seen || starts[j] == s }
+        if seen { continue }
         let c = sad_at(cur, ref, size, x, y, s) + shift_cost(s, p)
         if c < cost { cost = c; best = s }
     }
     // An average error below one needs no search.
     if cost > 64 {
-        best = Shift { x: best.x & -2, y: best.y & -2 }
-        cost = sad_at(cur, ref, size, x, y, best) + shift_cost(best, p)
+        if (best.x | best.y) & 1 != 0 {
+            best = Shift { x: best.x & -2, y: best.y & -2 }
+            cost = sad_at(cur, ref, size, x, y, best) + shift_cost(best, p)
+        }
         // Hexagons of radius 2. Each step only has the three corners the last one didn't see.
         let from = 0u64
         let count = 6u64

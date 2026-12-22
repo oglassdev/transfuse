@@ -240,7 +240,7 @@ priv fn Lookahead.step_change(la: Lookahead, i: u64) -> u64 { la.frames[i - la.b
 priv fn Lookahead.is_cut(la: Lookahead, i: u64, end: u64, since_key: u64) -> bool {
     // A key picture gets cheaper the longer the last one has served.
     let served = std.f64.min(since_key.to_f64() / la.o.max_key.to_f64(), 1.0)
-    let threshold = if since_key < la.o.min_key { 0.94 } else { 0.92 - 0.25 * served }
+    let threshold = if since_key < la.o.min_key { 0.94 } else { 0.94 - 0.25 * served * served }
     // Chance matches make a new scene look less new. A jump from calm to calm gives it away.
     let jump = la.step_change(i)
     let calm = i + 1 < end && la.step_change(i + 1) * 5 < jump * 2 && (since_key < 2 || la.step_change(i - 1) * 5 < jump * 2)
@@ -355,8 +355,8 @@ priv fn Lookahead.arrange_scene(la: Lookahead, from: u64, last: u64, mut out: Ve
         let choice = 0u64
         for b in (if la.o.adaptive_b { 0 } else { longest })..longest + 1 {
             let hi = from + j
-            let c = best[j - b - 1] + la.frames[hi - la.base].best_before(b + 1).sum
-            for s in la.runs[b] { c += la.pair_cost(hi - b - 1, s) }
+            let between = la.runs[b].fold(0u64) { a, s => a + la.pair_cost(hi - b - 1, s) }
+            let c = best[j - b - 1] + la.frames[hi - la.base].best_before(b + 1).sum + between * B_PERCENT / 100
             if c <= cost { cost = c; choice = b }
         }
         best.push(cost)
@@ -376,6 +376,9 @@ priv fn Lookahead.arrange_scene(la: Lookahead, from: u64, last: u64, mut out: Ve
         for s in la.runs[run[e]] { out.push(Step { frame: lo + s.frame, lo: lo + s.lo, hi: lo + s.hi, ..s }) }
     }
 }
+/// B pictures code less of what prediction leaves, because their quantiser is coarser. Forcing the
+/// resulting picture types on libx264 at constant QP was most efficient between 80 and 90.
+priv const B_PERCENT: u64 = 85
 priv fn Lookahead.pair_cost(la: Lookahead, before: u64, s: Step) -> u64 {
     la.frames[before + s.frame - la.base].pair(s.frame - s.lo, s.hi - s.frame).sum
 }
