@@ -1,0 +1,152 @@
+namespace transfuse.fuzz
+
+/// How to run children.
+pub struct Setup {
+    /// This program.
+    pub program: str
+    /// Arguments that select the streams and the seed.
+    pub selection: Vec<str>
+    pub timeout_ns: u64
+    /// Peak resident memory above this is a failure.
+    pub limit_mb: u64
+}
+
+/// Something a case did that it must not do.
+pub struct Failure {
+    /// The same for failures with the same cause: a trap and where it happened, `hang` or `memory`.
+    pub kind: str
+    /// The whole message.
+    pub text: str
+    pub number: u64
+}
+
+/// What one child process reported.
+pub struct Log {
+    pub cases: u64
+    pub pictures: u64
+    pub decoded: u64
+    pub errors: u64
+    pub slowest: (u64, u64)
+    pub largest: (u64, u64)
+    pub outcomes: Vec<(u64, str)>
+    pub failures: Vec<Failure>
+}
+
+pub fn Log.new() -> Log { Log { cases: 0, pictures: 0, decoded: 0, errors: 0, slowest: (0, 0), largest: (0, 0), outcomes: [], failures: [] } }
+
+/// The cases one chain of child processes runs: `first`, `first + step` and so on.
+@derive(Copy)
+pub struct Lane { pub first: u64, pub step: u64, pub count: u64, pub threads: u64 }
+
+/// Runs a lane until `stop_ns`. When a child ends, the next one goes on from there.
+pub fn watch(lane: Lane, setup: Setup, stop_ns: u64) -> Log needs { std.sys.Process, std.sys.Clock } {
+    let log = Log.new()
+    let next = lane.first
+    let left = lane.count
+    while left > 0 && std.sys.Clock.now() < stop_ns {
+        let args = ["--worker", "$next,${lane.step},$left"].to_vec()
+        for a in setup.selection { args.push(a.clone()) }
+        let before = log.cases
+        let stopped = try { follow(args, lane.threads, setup, stop_ns, mut log)? } catch {
+            std.sys.IoError { kind, path } => {
+                log.failures.push(Failure { kind: "can't run a child", text: "$path: ${kind.message()}", number: next })
+                break
+            },
+        }
+        let ran = log.cases - before
+        if stopped || ran == 0 { break }
+        left -= std.num.min(left, ran)
+        next += ran * lane.step
+    }
+    log
+}
+
+/// Runs one child until it ends, fails or reaches `stop_ns`, and returns whether it was the last.
+priv fn follow(args: [str], threads: u64, setup: Setup, stop_ns: u64, mut log: Log) -> bool needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = std.sys.command("bash")
+    // Address space beyond this makes an allocation trap instead of taking the machine's memory.
+    let kb = 1024 * (3 * setup.limit_mb + 1024)
+    for a in ["-c", "ulimit -c 0; ulimit -v $kb; export BLOOD_THREADS=$threads; exec \"$$@\"", "bash", setup.program.clone()] { cmd.args.push(a.clone()) }
+    for a in args { cmd.args.push(a.clone()) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options)?
+    defer std.sys.IoChild.abort(move child)
+    let text = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    // The case that is running, and since when.
+    let running: Option<u64> = .None
+    let since = std.sys.Clock.now()
+    let last = ""
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= stop_ns { return true }
+        if now > since + setup.timeout_ns {
+            log.fail_case(running ?? 0, "hang", "still running after ${setup.timeout_ns / 1_000_000_000} s")
+            return false
+        }
+        chunk.clear()
+        let got = try { child.read_stdout_within(mut chunk, 200_000_000)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            e => fail e,
+        }
+        if got == 0 { break }
+        text.push_bytes(chunk.view_of())
+        let bytes = text.view_of()
+        let end = bytes.len()
+        while end > 0 && bytes[end - 1] != 10 { end -= 1 }
+        let lines = std.text.from_utf8_lossy(bytes[..end])
+        text = std.bytes.Bytes.from_vec(bytes[end..].to_vec())
+        for line in lines.lines() {
+            let words = line.split(" ")
+            if words[0] == "start" && words.len() == 2 {
+                running = .Some(words[1].parse_u64() ?? 0)
+                since = std.sys.Clock.now()
+                last = ""
+            } else if words[0] == "done" && words.len() > 5 {
+                log.add(words, setup.limit_mb)
+                running = .None
+                since = std.sys.Clock.now()
+            } else {
+                last.push("$line\n")
+            }
+        }
+    }
+    let .Some(number) = running else {
+        if last.is_empty() { return false }
+        fail std.sys.io(.Invalid, last.trim())
+    }
+    let status = child.wait_within(5_000_000_000)?
+    let cause = trap_line(last) ?? "ended with ${if status is .Some(s) { std.text.show(s) } else { "no status" }}"
+    log.fail_case(number, cause, last)
+    false
+}
+
+/// The line that names a trap, without the values that vary from case to case.
+priv fn trap_line(text: str) -> Option<str> {
+    for line in text.lines() {
+        if line.starts_with("blood trap: ") { return .Some(line.replace("blood trap: ", "").split(": ")[0].clone()) }
+        // From a build with a sanitizer.
+        if line.starts_with("SUMMARY: ") { return .Some(line.replace("SUMMARY: ", "").clone()) }
+        if line.starts_with("blood crash: ") { return .Some(line.replace("blood crash: ", "").split(" addr=")[0].clone()) }
+    }
+    .None
+}
+
+priv fn Log.fail_case(mut l: Log, number: u64, kind: str, text: str) {
+    l.cases += 1
+    l.failures.push(Failure { kind: kind.clone(), text: text.clone(), number })
+}
+
+/// Takes in the words of a `done` line.
+priv fn Log.add(mut l: Log, words: [str], limit_mb: u64) {
+    let number = words[1].parse_u64() ?? 0
+    let ms = words[2].parse_u64() ?? 0
+    let kb = words[3].parse_u64() ?? 0
+    l.cases += 1
+    l.pictures += words[4].parse_u64() ?? 0
+    if words[6] == "decoded" { l.decoded += 1 } else { l.errors += 1 }
+    if ms > l.slowest.0 { l.slowest = (ms, number) }
+    if kb > l.largest.0 { l.largest = (kb, number) }
+    l.outcomes.push((number, std.text.join(words[4..].to_vec(), " ")))
+    if kb > 1024 * limit_mb { l.failures.push(Failure { kind: "memory", text: "peak ${kb / 1024} MB", number }) }
+}

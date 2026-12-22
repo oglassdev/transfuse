@@ -48,34 +48,32 @@ priv fn run<E>(data: [u8], verify: bool, emit: |transfuse.media.Picture| -> () f
             else { lane[0].pool.reconstruct(parsed, planner.parameters, verify) }
         }
         out.hand_over<E>(parsed, lanes[1].pool, emit)?
+        if out.failure is .Some(e) { fail e.clone() }
         parsed.store_motion(mut store)
         std.mem.swap(mut parsed, mut lanes[0].batch)
-        // The batch just parsed still says in which order to hand over what is already decoded.
-        if out.failure is .Some(_) {
-            ended = true
-            out.hand_over<E>(parsed, lanes[1].pool, emit)?
-            parsed.clear()
-        }
     }
     let rest: Vec<Action> = []
     planner.finish(mut rest)
     for a in rest { out.act<E>(a, lanes[1].pool, emit)? }
-    if out.failure is .Some(e) { fail e.clone() }
     if unplanned is .Some(e) { fail e.clone() }
     out.count
 }
 
-/// Hands over what comes out around the pictures of a reconstructed batch, in decoding order. After a
-/// failure, plans only order the output of pictures from before it.
+/// Hands over what comes out around the pictures of a reconstructed batch, in decoding order. At a
+/// failure, hands over everything decoded before it and stops.
 priv fn Output.hand_over<E>(mut o: Output, b: Batch, pool: Pool, emit: |transfuse.media.Picture| -> () from {} fails E) fails E {
     for i in 0..b.len {
         let job = b.jobs[i]
         for a in job.plan.before { o.act<E>(a, pool, emit)? }
-        if o.failure is .None { o.failure = o.settle(job, if i < pool.mismatches.len() { pool.mismatches[i] } else { .None }) }
+        o.failure = o.settle(job, if i < pool.mismatches.len() { pool.mismatches[i] } else { .None })
         let slot = job.plan.target.slot.to_u64()
         while o.waiting.len() <= slot { o.waiting.push(false) }
         o.waiting[slot] = o.failure is .None
         for a in job.plan.after { o.act<E>(a, pool, emit)? }
+        if o.failure is .Some(_) {
+            for a in job.plan.rest { o.act<E>(a, pool, emit)? }
+            return
+        }
     }
 }
 

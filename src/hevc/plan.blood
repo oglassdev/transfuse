@@ -28,6 +28,8 @@ pub struct PicturePlan {
     /// Pool actions to run before and after decoding the picture.
     pub before: Vec<Action>
     pub after: Vec<Action>
+    /// What is still to be output if decoding ends after this picture.
+    pub rest: Vec<Action>
     pub hash: Option<PictureHash>
 }
 
@@ -141,6 +143,8 @@ priv fn Planner.close(mut p: Planner) -> Option<PicturePlan> {
     p.skipping = false
     if p.open.is_empty() { return .None }
     p.dpb.finish(mut p.open[0].after)
+    let end = p.dpb.clone()
+    end.flush(mut p.open[0].rest)
     try { .Some(p.open.pop()?) } catch { std.NotFound { .. } => .None }
 }
 
@@ -171,7 +175,7 @@ priv fn Planner.add_segment(mut p: Planner, span: transfuse.bits.NalSpan, nal: N
         let before: Vec<Action> = []
         let target = p.dpb.begin(p.parameters[parameters].sps, header, mut before)
         if target.skip { p.skipping = true; return }
-        p.open.push(PicturePlan { parameters, target, segments: [], slices: [], before: move before, after: [], hash: .None })
+        p.open.push(PicturePlan { parameters, target, segments: [], slices: [], before: move before, after: [], rest: [], hash: .None })
     }
     if p.open.is_empty() { fail .Malformed { what: "a picture lacks its first slice" } }
     let refs = if header.dependent { SliceRefs { lists: [[], []] } } else { p.dpb.slice_refs(header)? }

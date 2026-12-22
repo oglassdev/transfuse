@@ -61,3 +61,12 @@ test "h264 scaling lists fall back through the sequence to the defaults" {
     assert pic.l4[5] == seq.l4[1]
     assert pic.l8 == seq.l8
 }
+
+test "h264 reference frames of a huge picture stay within level 6.2" {
+    // 8192x4352 with `max_num_ref_frames` 5, then 6.
+    let sps: [u8; 10] = [0x42, 0x00, 0x3e, 0xd9, 0x80, 0x08, 0x00, 0x02, 0x21, 0x90]
+    assert parse_sps(sps)?.max_ref_frames == 5
+    sps[4] = 0xc0
+    let error = try { let _ = parse_sps(sps)?; "" } catch { e => e.message() }
+    assert error == "malformed stream: max_num_ref_frames"
+}

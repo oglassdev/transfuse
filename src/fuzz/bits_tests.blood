@@ -1,0 +1,18 @@
+namespace transfuse.fuzz
+
+test "replacing the size codes of a parameter set changes only the size" {
+    // 352x288, main profile.
+    let payload: [u8; 9] = [0x4d, 0x40, 0x15, 0x8d, 0x8d, 0x30, 0x2c, 0x12, 0x88]
+    let at = size_position(.H264, payload) ?? 0
+    let changed = replace_codes(payload, at, [119, 0]) ?? []
+    let (before, after) = (transfuse.h264.parse_sps(payload)?, transfuse.h264.parse_sps(changed)?)
+    assert after.mbs_wide == 120 && after.mbs_high == 1
+    assert after.max_ref_frames == before.max_ref_frames && after.level == before.level && after.frame_mbs_only == before.frame_mbs_only
+}
+
+test "escape undoes unescape" {
+    let payload: [u8; 9] = [0, 0, 1, 0, 0, 0, 0, 3, 7]
+    let escaped = escape(payload)
+    assert escaped == [0, 0, 3, 1, 0, 0, 3, 0, 0, 3, 3, 7]
+    assert transfuse.bits.unescape(escaped).bytes == payload
+}

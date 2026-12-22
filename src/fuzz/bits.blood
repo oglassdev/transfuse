@@ -1,0 +1,78 @@
+namespace transfuse.fuzz
+
+/// Puts emulation prevention bytes back into a payload (7.3.1.1 in both specifications).
+pub fn escape(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.reserve(bytes.len() + 16)
+    let zeros = 0u32
+    for b in bytes {
+        if zeros >= 2 && b <= 3 { out.push(3); zeros = 0 }
+        out.push(b)
+        zeros = if b == 0 { zeros + 1 } else { 0 }
+    }
+    out
+}
+
+/// Replaces the `ue(v)` codes at bit `at` of a payload with `values` and moves up what follows.
+/// `None` when there are no such codes.
+pub fn replace_codes(payload: [u8], at: u64, values: [u32]) -> Option<Vec<u8>> {
+    let r = transfuse.bits.Reader.new(payload)
+    let w = transfuse.h264.encode.BitWriter.new()
+    if at >= payload.len() * 8 { return .None }
+    while r.pos + 32 <= at { w.u(32, r.u(32) ?? return .None) }
+    let rest = (at - r.pos).to_u32()
+    w.u(rest, r.u(rest) ?? return .None)
+    for _ in values { let _ = r.ue() ?? return .None }
+    for v in values { w.ue(v) }
+    while r.remaining() >= 32 { w.u(32, r.u(32) ?? return .None) }
+    let last = r.remaining().to_u32()
+    w.u(last, r.u(last) ?? return .None)
+    .Some(w.into_aligned(0))
+}
+
+/// Where the picture width, followed by the height, is coded in a sequence parameter set payload.
+pub fn size_position(codec: transfuse.Codec, payload: [u8]) -> Option<u64> {
+    try { .Some(match codec { .H264 => h264_size(payload)?, .Hevc => hevc_size(payload)? }) } catch {
+        .Malformed { .. } | .Truncated { .. } | .Unsupported { .. } => .None,
+    }
+}
+
+priv fn h264_size(payload: [u8]) -> u64 fails { transfuse.media.Error } {
+    let r = transfuse.bits.Reader.new(payload)
+    let profile = r.u(8)?
+    r.u(16)?
+    r.ue()?
+    if !(profile is 66 | 77 | 88) {
+        if r.ue()? == 3 { r.u(1)? }
+        r.ue()?
+        r.ue()?
+        r.u(1)?
+        if r.flag()? { fail .Unsupported { what: "scaling lists" } }
+    }
+    r.ue()?
+    match r.ue()? {
+        0 => { r.ue()? },
+        1 => {
+            r.u(1)?
+            r.ue()?
+            r.ue()?
+            for _ in 0..r.ue_max(255, "cycle")? { r.ue()? }
+        },
+        _ => {},
+    }
+    r.ue()?
+    r.u(1)?
+    r.pos
+}
+
+priv fn hevc_size(payload: [u8]) -> u64 fails { transfuse.media.Error } {
+    let r = transfuse.bits.Reader.new(payload)
+    r.u(4)?
+    if r.u(3)? != 0 { fail .Unsupported { what: "sub-layers" } }
+    // `sps_temporal_id_nesting_flag` and the general profile, tier and level.
+    for _ in 0..3u32 { r.u(32)? }
+    r.u(1)?
+    r.ue()?
+    if r.ue()? == 3 { r.u(1)? }
+    r.pos
+}

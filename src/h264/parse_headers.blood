@@ -2,6 +2,8 @@ namespace transfuse.h264
 
 /// The largest picture any level allows (table A-1), and the longest side that goes with it (A.3.1).
 priv const MAX_FRAME_MBS: u32 = 139264
+/// `MaxDpbMbs` of level 6.2.
+pub const MAX_DPB_MBS: u32 = 696320
 priv const MAX_SIDE_MBS: u32 = 1055
 
 /// Raster index of each zig-zag position (6.4.5 and 8.5.6). Scaling lists always use the frame scan.
@@ -110,6 +112,7 @@ pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
     let mbaff = if frame_mbs_only { false } else { r.flag()? }
     let high = if frame_mbs_only { map_high } else { 2 * map_high }
     if high > MAX_SIDE_MBS || wide * high > MAX_FRAME_MBS { fail .Malformed { what: "picture size" } }
+    if max_ref_frames > MAX_DPB_MBS / (wide * high) { fail .Malformed { what: "max_num_ref_frames" } }
     let direct_8x8_inference = r.flag()?
     if !frame_mbs_only && !direct_8x8_inference { fail .Malformed { what: "direct_8x8_inference_flag" } }
 

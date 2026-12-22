@@ -14,6 +14,8 @@ pub struct Target {
 pub enum Action {
     /// Fill the slot with a grey picture without motion: it stands in for a missing reference.
     Grey { slot: u16 },
+    /// The slot only got this field: show its rows in place of the other field's too.
+    Repeat { slot: u16, field: Structure },
     /// The picture in the slot is next in output order.
     Output { slot: u16 },
 }
@@ -86,7 +88,9 @@ pub fn Dpb.new() -> Dpb {
 
 /// `MaxDpbFrames` (A.3.1), or what the stream itself promises.
 priv fn dpb_frames(sps: Sps) -> u64 {
-    if sps.max_dec_buffering is .Some(n) { return std.num.min(n.to_u64(), 16) }
+    let frame = sps.mbs_wide * sps.mbs_high
+    let most = std.num.min(MAX_DPB_MBS.to_u64() / frame, 16)
+    if sps.max_dec_buffering is .Some(n) { return std.num.min(n.to_u64(), most) }
     // `constraint_set3_flag` turns level 1.1 into 1b in the older profiles.
     let level_1b = sps.level == 11 && (sps.constraints & 8) != 0 && (sps.profile == 66 || sps.profile == 77 || sps.profile == 88)
     let mbs = if sps.level <= 10 || level_1b { 396u64 }
@@ -100,8 +104,8 @@ priv fn dpb_frames(sps: Sps) -> u64 {
         else if sps.level <= 42 { 34816 }
         else if sps.level <= 50 { 110400 }
         else if sps.level <= 52 { 184320 }
-        else { 696320 }
-    std.num.min(mbs / (sps.mbs_wide * sps.mbs_high), 16)
+        else { MAX_DPB_MBS.to_u64() }
+    std.num.min(mbs / frame, 16)
 }
 
 /// Starts a picture given its first slice header.
@@ -485,6 +489,7 @@ priv fn Dpb.claim_long_idx(mut d: Dpb, idx: u32, to: u64) {
 /// Stores a finished picture for output, or outputs it right away (C.4.5.1, C.4.5.2).
 priv fn Dpb.store(mut d: Dpb, slot: u16, mut out: Vec<Action>) {
     let e = d.entries[d.index_of(slot)]
+    if e.fields != 3 { out.push(.Repeat { slot, field: if e.fields == 1 { .Top } else { .Bottom } }) }
     if (e.short | e.long) != 0 {
         d.make_room(e.id, mut out)
     } else {

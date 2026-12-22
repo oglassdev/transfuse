@@ -1,0 +1,39 @@
+namespace transfuse.hevc
+
+// A 16x16 intra stream that may hold two pictures back for reordering.
+priv const SETS: [u8; 38] = [
+    0, 0, 1, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0xa0, 0x88, 0x45, 0xe4, 0x75,
+    0xbc, 0x16, 0x08, 0, 0, 1, 0x44, 0x01, 0xc0, 0x71, 0x80, 0x12,
+]
+priv const FIRST: [u8; 12] = [0, 0, 1, 0x26, 0x01, 0xaf, 0xb8, 0x00, 0x9d, 0xe3, 0xfe, 0x57]
+priv const SECOND: [u8; 13] = [0, 0, 1, 0x02, 0x01, 0xd8, 0xf0, 0xb8, 0x00, 0x9d, 0xe3, 0xfe, 0x57]
+
+/// The number of pictures `decode` hands over, and its error.
+priv fn count_pictures(units: [[u8]]) -> (u64, str) needs { std.tasks.Tasks } {
+    let data = SETS[..].to_vec()
+    for u in units { data.push_bytes(u) }
+    let count = 0u64
+    let error = try {
+        decode<std.tasks.NoError>(data) { _ => count += 1 }?
+        ""
+    } catch { e => e.message() }
+    (count, error)
+}
+
+test "h265 pictures waiting at a failure come out even if a later picture would drop them" {
+    // The picture order count 2 is cut off. `no_output_of_prior_pics_flag` is set in the last unit.
+    let cut: [u8; 8] = [0, 0, 1, 0x02, 0x01, 0xd9, 0x70, 0x12]
+    let drop: [u8; 12] = [0, 0, 1, 0x26, 0x01, 0xef, 0xb8, 0x00, 0x9d, 0xe3, 0xfe, 0x57]
+    provide { std.tasks.PoolTasks } {
+        assert count_pictures([FIRST[..], SECOND[..]]) == (2, "")
+        assert count_pictures([FIRST[..], SECOND[..], cut[..], drop[..]]) == (2, "truncated stream: slice segment data")
+    }
+}
+
+test "h265 reference picture sets fit the decoded picture buffer" {
+    // Sixteen missing pictures, one more than fit beside the current one.
+    let greedy: [u8; 18] = [0, 0, 1, 0x02, 0x01, 0xd9, 0x01, 0x1f, 0xff, 0xff, 0xff, 0xfe, 0xb8, 0x00, 0x9d, 0xe3, 0xfe, 0x57]
+    provide { std.tasks.PoolTasks } {
+        assert count_pictures([FIRST[..], greedy[..]]) == (1, "malformed stream: more reference pictures than fit the decoded picture buffer")
+    }
+}

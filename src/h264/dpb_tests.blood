@@ -34,6 +34,7 @@ priv fn Run.apply(mut r: Run, actions: [Action]) {
         match a {
             .Grey { slot } => { r.held[slot.to_u64()] = -1; r.greys += 1 },
             .Output { slot } => r.shown.push(r.held[slot.to_u64()]),
+            .Repeat { .. } => {},
         }
     }
 }

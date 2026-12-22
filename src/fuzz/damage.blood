@@ -1,0 +1,160 @@
+namespace transfuse.fuzz
+
+/// A stream as its NAL units, each without start code.
+pub struct Units { pub codec: transfuse.Codec, pub list: Vec<Vec<u8>> }
+
+pub fn Units.split(codec: transfuse.Codec, data: [u8]) -> Units {
+    Units { codec, list: [data[n.from..n.to].to_vec() for n in transfuse.bits.split_annexb(data)] }
+}
+
+pub fn Units.join(u: Units) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for n in u.list {
+        out.push_bytes([0, 0, 0, 1])
+        out.push_bytes(n)
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum Role { Slice, Sps, OtherSet, Other }
+
+priv fn Units.role(u: Units, i: u64) -> Role {
+    let first = u.list[i][0].to_u32()
+    match u.codec {
+        .H264 => match first & 31 { 1 | 5 => .Slice, 7 => .Sps, 8 => .OtherSet, _ => .Other },
+        .Hevc => {
+            let kind = (first >> 1) & 63
+            if kind <= 21 { .Slice } else if kind == 33 { .Sps } else if kind == 32 || kind == 34 { .OtherSet } else { .Other }
+        },
+    }
+}
+
+priv fn header_len(codec: transfuse.Codec) -> u64 { match codec { .H264 => 1, .Hevc => 2 } }
+
+/// Keeps a part short enough to decode in some milliseconds: the parameter sets and slices of a
+/// random length, usually from the start.
+pub fn Units.shorten(mut u: Units, mut rng: std.rand.Rng) {
+    let budget = [6_000u64, 25_000, 100_000, 250_000][rng.below(4)]
+    let skip = if rng.below(8) == 0 { rng.below(u.list.len()) } else { 0 }
+    let kept: Vec<Vec<u8>> = []
+    let slices = 0u64
+    for i in 0..u.list.len() {
+        let slice = u.role(i) == Role.Slice
+        if slice && i < skip { continue }
+        if slice && slices > 0 && u.list[i].len() > budget { break }
+        budget = budget.saturating_sub(u.list[i].len())
+        kept.push(u.list[i].clone())
+        if slice { slices += 1 }
+    }
+    if !kept.is_empty() { u.list = move kept }
+}
+
+/// Damages the stream in one to four ways. `donor` is another stream of the same codec.
+pub fn Units.damage(mut u: Units, donor: Units, mut rng: std.rand.Rng) {
+    for _ in 0..1 + std.num.min(rng.below(4), rng.below(4)) {
+        if u.list.is_empty() { return }
+        match rng.below(16) {
+            0 | 1 | 2 => { let i = u.pick_header(mut rng); u.flip_bits(i, true, mut rng) },
+            3 | 4 | 5 => { let i = u.pick_header(mut rng); u.change_code(i, mut rng) },
+            6 => { let i = rng.below(u.list.len()); u.flip_bits(i, false, mut rng) },
+            7 => { let i = rng.below(u.list.len()); u.overwrite(i, mut rng) },
+            8 => { let _ = u.list.remove(rng.below(u.list.len())) ?? [] },
+            9 => {
+                let copy = u.list[rng.below(u.list.len())].clone()
+                u.list.insert(rng.below(u.list.len() + 1), move copy) ?? ()
+            },
+            10 => { let (a, b) = (rng.below(u.list.len()), rng.below(u.list.len())); u.list.swap(a, b) },
+            11 => { let i = rng.below(u.list.len()); u.cut(i, mut rng) },
+            12 => {
+                u.list.truncate(1 + rng.below(u.list.len()))
+                u.cut(u.list.len() - 1, mut rng)
+            },
+            13 => u.resize_picture(mut rng),
+            14 => u.borrow_sets(donor, mut rng),
+            _ => u.borrow_unit(donor, mut rng),
+        }
+    }
+}
+
+/// A random unit, mostly parameter sets and the first slices, which reach the most code.
+priv fn Units.pick_header(u: Units, mut rng: std.rand.Rng) -> u64 {
+    let n = u.list.len()
+    for _ in 0..4u32 {
+        let i = if rng.below(2) == 0 { rng.below(std.num.min(n, 8)) } else { rng.below(n) }
+        if u.role(i) != Role.Other { return i }
+    }
+    rng.below(n)
+}
+
+/// Flips a few bits, only near the start of the unit if `header`.
+priv fn Units.flip_bits(mut u: Units, i: u64, header: bool, mut rng: std.rand.Rng) {
+    let len = u.list[i].len()
+    let range = if header { std.num.min(len, 4 + rng.below(28)) } else { len }
+    for _ in 0..1 + rng.below(3) { u.list[i][rng.below(range)] ^= 1u8 << rng.below(8).to_u8() }
+}
+
+priv fn Units.overwrite(mut u: Units, i: u64, mut rng: std.rand.Rng) {
+    let from = rng.below(u.list[i].len())
+    let to = std.num.min(u.list[i].len(), from + 1 + rng.below(32))
+    let fill = [0u8, 0xff, 0x80, 1][rng.below(4)]
+    let random = rng.below(2) == 0
+    for at in from..to { u.list[i][at] = if random { (rng.next() & 255).to_u8() } else { fill } }
+}
+
+priv fn Units.cut(mut u: Units, i: u64, mut rng: std.rand.Rng) { u.list[i].truncate(1 + rng.below(u.list[i].len())) }
+
+/// Replaces what may be an Exp-Golomb code near the start of a unit.
+priv fn Units.change_code(mut u: Units, i: u64, mut rng: std.rand.Rng) {
+    let value = match rng.below(4) {
+        0 => rng.below(4).to_u32(),
+        1 => rng.below(70).to_u32(),
+        2 => (1u32 << rng.below(32).to_u32()) - rng.below(2).to_u32(),
+        _ => 0xffff_fffe - rng.below(3).to_u32(),
+    }
+    u.edit(i, 8 * rng.below(4) + rng.below(200), [std.num.min(value, 0xffff_fffe)])
+}
+
+priv fn Units.edit(mut u: Units, i: u64, at: u64, values: [u32]) {
+    let head = header_len(u.codec)
+    if u.list[i].len() <= head { return }
+    if replace_codes(transfuse.bits.unescape(u.list[i][head..]).bytes, at, values) is .Some(changed) {
+        let unit = u.list[i][..head].to_vec()
+        unit.push_bytes(escape(changed))
+        u.list[i] = move unit
+    }
+}
+
+/// Gives a sequence parameter set another picture size, often a huge one.
+priv fn Units.resize_picture(mut u: Units, mut rng: std.rand.Rng) {
+    let sets = [i for i in 0..u.list.len() if u.role(i) == Role.Sps]
+    if sets.is_empty() { return }
+    let i = sets[rng.below(sets.len())]
+    let head = header_len(u.codec)
+    if u.list[i].len() <= head { return }
+    let at = size_position(u.codec, transfuse.bits.unescape(u.list[i][head..]).bytes) ?? return
+    let sides = [1u32, 2, 3, 8, 22, 60, 120, 255, 256, 511, 512, 1024, 4096, 8192]
+    let side: [u32; 2] = [sides[rng.below(sides.len())], sides[rng.below(sides.len())]]
+    match u.codec {
+        .H264 => u.edit(i, at, [side[0] - 1, side[1] - 1]),
+        .Hevc => u.edit(i, at, [side[0] * 8, side[1] * 8]),
+    }
+}
+
+/// Replaces or adds parameter sets of the donor.
+priv fn Units.borrow_sets(mut u: Units, donor: Units, mut rng: std.rand.Rng) {
+    for i in 0..donor.list.len() {
+        let role = donor.role(i)
+        if role == Role.Slice { break }
+        if role == Role.Other || rng.below(3) == 0 { continue }
+        let at = rng.below(std.num.min(u.list.len() + 1, 12))
+        if at < u.list.len() && u.role(at) == role { u.list[at] = donor.list[i].clone() } else { u.list.insert(at, donor.list[i].clone()) ?? () }
+    }
+}
+
+priv fn Units.borrow_unit(mut u: Units, donor: Units, mut rng: std.rand.Rng) {
+    if donor.list.is_empty() { return }
+    let from = rng.below(std.num.min(donor.list.len(), 40))
+    if donor.list[from].len() > 300_000 { return }
+    u.list.insert(rng.below(u.list.len() + 1), donor.list[from].clone()) ?? ()
+}

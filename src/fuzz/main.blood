@@ -1,0 +1,162 @@
+namespace transfuse.fuzz
+
+@derive(cli.Command)
+@cli.Command(name: "fuzz", about: "Decodes damaged conformance streams. Each must decode or end in a typed error, without a trap, a hang or much memory")
+pub struct Cli {
+    @cli.Command(positional: true, value_name: "FILTER", help: "Only streams whose codec/name contains one of these, ignoring case")
+    pub filters: Vec<str>
+    @cli.Command(default: "50", value_name: "N", help: "How long to look for failures")
+    pub seconds: u64
+    @cli.Command(value_name: "N", help: "Run exactly this many cases instead")
+    pub cases: Option<u64>
+    @cli.Command(default: "1", value_name: "S", help: "Cases are the same for the same seed and filters")
+    pub seed: u64
+    @cli.Command(value_name: "N", help: "Run only this case")
+    pub case_number: Option<u64>
+    @cli.Command(short: "t", default: "1,4", value_name: "LIST", help: "Decoder threads. Every case runs with each of these, and the results must be the same")
+    pub threads: str
+    @cli.Command(short: "j", value_name: "N", help: "Processes at once (default: up to 8, fewer when memory is short)")
+    pub jobs: Option<u64>
+    @cli.Command(default: "10", value_name: "SECONDS", help: "Time limit per case")
+    pub timeout: u64
+    @cli.Command(default: "1000", value_name: "MB", help: "Peak memory limit per case")
+    pub memory: u64
+    @cli.Command(default: "corpus", value_name: "DIR", help: "Folder with the conformance streams")
+    pub corpus: str
+    @cli.Command(default: "out/fuzz-found", value_name: "DIR", help: "Where to put the streams that fail")
+    pub out: str
+    @cli.Command(value_name: "FIRST,STEP,COUNT", help: "Used by the program itself: run these cases in this process")
+    pub worker: Option<str>
+    @cli.Command(value_name: "CODEC:PATH", help: "Used by the program itself: decode this file in this process")
+    pub file: Option<str>
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        cli.run_as<Cli>("fuzz", "") { c =>
+            try { run_all(c)? } catch {
+                std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("fuzz: $path: ${kind.message()}"); 2 },
+            }
+        }
+    }
+}
+
+priv fn run_all(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    if c.file is .Some(file) {
+        let path = file.replace("h264:", "").replace("hevc:", "")
+        let _ = run_case(0, if file.starts_with("h264:") { .H264 } else { .Hevc }, std.sys.Fs.read(path)?)?
+        return 0
+    }
+    let everything = transfuse.conform.find_streams(c.corpus)?
+    let filters = [std.text.lower(f) for f in c.filters]
+    let streams = [s.clone() for s in everything if is_wanted(s, filters)]
+    if streams.is_empty() { fail std.sys.io(.Invalid, "no stream matches") }
+    if c.worker is .Some(lane) {
+        let words = [w.parse_u64() ?? 0 for w in lane.split(",")]
+        if words.len() != 3 { fail std.sys.io(.Invalid, "--worker") }
+        for i in 0..words[2] {
+            let number = words[0] + i * words[1]
+            let one = make_case(streams, everything, c.seed, number)?
+            // Memory stays with the process, so the cases after a large one need a new one to be measured.
+            if run_case(number, one.codec, one.data)? > 300_000 { break }
+        }
+        return 0
+    }
+
+    let threads = [w.parse_u64() ?? 0 for w in c.threads.split(",")]
+    for t in threads { if t < 1 || t > 64 { fail std.sys.io(.Invalid, "--threads") } }
+    std.sys.Fs.make_dir_all(c.out)?
+    let selection = ["--seed", "${c.seed}", "--corpus", c.corpus.clone()].to_vec()
+    for f in c.filters { selection.push(f.clone()) }
+    let setup = Setup { program: std.sys.Process.self_path()?, selection, timeout_ns: c.timeout * 1_000_000_000, limit_mb: c.memory }
+    let jobs = std.num.max(1, c.jobs ?? std.num.min(transfuse.conform.default_jobs(), 8))
+    // Each lane goes through its cases once per thread count, in processes of their own.
+    let single = c.case_number is .Some(_)
+    let lanes = if single { 1 } else { std.num.max(1, jobs / threads.len()) }
+    let from = std.sys.Clock.now()
+    let endless = 1u64 << 62
+    let stop = if single || c.cases is .Some(_) { endless } else { from + c.seconds * 1_000_000_000 }
+    let logs = std.tasks.for_n_bounded(lanes * threads.len(), std.num.max(jobs, threads.len()), |i: u64| -> Log {
+        let k = i / threads.len()
+        let count = if single { 1 } else if c.cases is .Some(n) { (n + lanes - 1 - k) / lanes } else { endless }
+        watch(Lane { first: c.case_number ?? k, step: lanes, count, threads: threads[i % threads.len()] }, setup, stop)
+    })
+    let found = collect(logs, threads)
+    std.sys.Stdio.write_out(summary(logs, (std.sys.Clock.now() - from) / 1_000_000_000))?
+    for i in 0..found.len() {
+        let f = found[i]
+        let one = make_case(streams, everything, c.seed, f.number)?
+        let codec = transfuse.conform.codec_name(one.codec)
+        let path = "${c.out}/$codec-seed${c.seed}-case${f.number}.bin"
+        let counts = if f.kind == DEPENDS { [threads[0], f.threads].to_vec() } else { [f.threads].to_vec() }
+        let again = shrink(one, f.kind, counts, path, setup, 20_000_000_000)
+        let chosen = [" $a" for a in c.filters]
+        let runs = std.text.join(["$t" for t in counts], ",")
+        let note = if again { "" } else { "   # not reduced: it didn't fail again" }
+        std.sys.Stdio.write_out("\n${f.kind}\n  $codec, ${f.count} case(s), first ${f.number} from ${one.source} with ${f.threads} thread(s)\n  ${f.text.trim().replace("\n", "\n  ")}\n")?
+        std.sys.Stdio.write_out("  just fuzz${std.text.join(chosen, "")} --seed ${c.seed} --case-number ${f.number} -t $runs\n  out/transfuse decode $path -o /dev/null -t ${f.threads}$note\n")?
+    }
+    if found.is_empty() { 0 } else { 1 }
+}
+
+priv fn is_wanted(s: transfuse.conform.Stream, filters: [str]) -> bool {
+    if filters.is_empty() { return true }
+    let name = std.text.lower("${transfuse.conform.codec_name(s.codec)}/${s.name}")
+    for f in filters { if name.contains(f) { return true } }
+    false
+}
+
+priv const DEPENDS: str = "result depends on the number of threads"
+
+/// Failures with the same cause.
+priv struct Found { kind: str, text: str, number: u64, threads: u64, count: u64 }
+
+/// Groups the failures of all logs by cause, and adds the cases whose result depends on the thread count.
+priv fn collect(logs: [Log], threads: [u64]) -> Vec<Found> {
+    let found: Vec<Found> = []
+    for i in 0..logs.len() { for f in logs[i].failures { note(mut found, f, threads[i % threads.len()]) } }
+    for i in 0..logs.len() {
+        let first = i / threads.len() * threads.len()
+        if i == first { continue }
+        let (a, b) = (0u64, 0u64)
+        // Both are in ascending order, with gaps where a case failed.
+        while a < logs[first].outcomes.len() && b < logs[i].outcomes.len() {
+            let x = logs[first].outcomes[a]
+            let y = logs[i].outcomes[b]
+            if x.0 == y.0 && x.1 != y.1 {
+                let text = "${threads[0]} thread(s): ${x.1}\n${threads[i - first]} thread(s): ${y.1}"
+                note(mut found, Failure { kind: DEPENDS, text, number: x.0 }, threads[i - first])
+            }
+            if x.0 <= y.0 { a += 1 }
+            if y.0 <= x.0 { b += 1 }
+        }
+    }
+    found
+}
+
+priv fn note(mut found: Vec<Found>, f: Failure, threads: u64) {
+    for i in 0..found.len() {
+        if found[i].kind == f.kind {
+            found[i].count += 1
+            return
+        }
+    }
+    found.push(Found { kind: f.kind.clone(), text: f.text.clone(), number: f.number, threads, count: 1 })
+}
+
+priv fn summary(logs: [Log], seconds: u64) -> str {
+    let (cases, pictures, decoded, errors, failures) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    let slowest = (0u64, 0u64)
+    let largest = (0u64, 0u64)
+    for l in logs {
+        cases += l.cases
+        pictures += l.pictures
+        decoded += l.decoded
+        errors += l.errors
+        failures += l.failures.len()
+        if l.slowest.0 > slowest.0 { slowest = l.slowest }
+        if l.largest.0 > largest.0 { largest = l.largest }
+    }
+    "$cases cases in $seconds s: $decoded decoded, $errors ended in an error, $failures failed; $pictures pictures came out\nslowest ${slowest.0} ms (case ${slowest.1}), most memory ${largest.0 / 1024} MB (case ${largest.1})\n"
+}

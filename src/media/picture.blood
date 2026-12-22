@@ -95,6 +95,18 @@ pub fn Picture.fill_grey(mut p: Picture) {
     }
 }
 
+/// Copies the rows of one field over those of the other.
+pub fn Picture.repeat_field(mut p: Picture, bottom: bool) {
+    let from: u64 = if bottom { 1 } else { 0 }
+    for plane in p.layout.planes {
+        for pair in 0..plane.height / 2 {
+            let src = plane.at + (2 * pair + from) * plane.stride
+            let dst = plane.at + (2 * pair + 1 - from) * plane.stride
+            for x in 0..plane.width { p.samples[dst + x] = p.samples[src + x] }
+        }
+    }
+}
+
 /// Appends the cropped picture as FFmpeg's planar raw video: one byte per sample at 8 bits, else
 /// two bytes, little-endian. Mono pictures write luma only.
 pub fn Picture.write_raw(p: Picture, mut out: std.bytes.Bytes) {

@@ -229,8 +229,14 @@ priv fn skip_vui(mut r: transfuse.bits.Reader, sub_layers: u32, mut frame_rate: 
     }
 }
 
-/// The most luma samples in a picture this decoder accepts, so a header can't ask for absurd memory.
-priv const MAX_PICTURE: u64 = 8192 * 8192
+/// `MaxLumaPs` and the longest side of level 6.2 (A.4.1), so a header can't ask for absurd memory.
+priv const MAX_PICTURE: u64 = 35_651_584
+priv const MAX_SIDE: u64 = 16888
+
+/// `MaxDpbSize` (A-2) of level 6.2 for a picture of this many luma samples.
+priv fn max_dpb_size(samples: u64) -> u64 {
+    if samples <= MAX_PICTURE / 4 { 16 } else if samples <= MAX_PICTURE / 2 { 12 } else if samples <= MAX_PICTURE * 3 / 4 { 8 } else { 6 }
+}
 
 /// Version 1 profiles define no extensions: their decoders must ignore whatever the extension fields hold.
 priv fn Sps.has_extensions(s: Sps) -> bool { s.profile == 0 || s.profile > 3 }
@@ -254,7 +260,7 @@ pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
     let width = r.ue_max(65535, "pic_width_in_luma_samples")?.to_u64()
     let height = r.ue_max(65535, "pic_height_in_luma_samples")?.to_u64()
     if width == 0 || height == 0 { fail .Malformed { what: "empty picture" } }
-    if width * height > MAX_PICTURE { fail .Unsupported { what: "pictures above 8192x8192 samples" } }
+    if width > MAX_SIDE || height > MAX_SIDE || width * height > MAX_PICTURE { fail .Unsupported { what: "pictures above level 6.2" } }
     let crop = transfuse.media.Crop { left: 0, top: 0, width, height }
     if r.flag()? {
         let sx: u64 = if chroma is .C420 | .C422 { 2 } else { 1 }
@@ -275,7 +281,7 @@ pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
     let max_latency_plus1 = 0u32
     let all_layers = r.flag()?
     for _ in (if all_layers { 0 } else { sub_layers })..=sub_layers {
-        max_dec_buffering = 1 + r.ue_max(15, "sps_max_dec_pic_buffering_minus1")?
+        max_dec_buffering = 1 + r.ue_max(max_dpb_size(width * height).to_u32() - 1, "sps_max_dec_pic_buffering_minus1")?
         max_reorder = r.ue_max(max_dec_buffering - 1, "sps_max_num_reorder_pics")?
         max_latency_plus1 = r.ue()?
     }
@@ -678,6 +684,9 @@ priv fn independent_header(mut r: transfuse.bits.Reader, nal_type: u32, sps: Sps
             h.short_term = sps.short_term_sets[index].clone()
         }
         if sps.long_term_refs { h.long_term = long_term_set(mut r, sps, h.poc_lsb)? }
+        // Each picture that turns out to be missing takes memory.
+        let set = h.short_term.before.len() + h.short_term.after.len() + h.long_term.len()
+        if set >= max_dpb_size(sps.width * sps.height) { fail .Malformed { what: "more reference pictures than fit the decoded picture buffer" } }
         if sps.temporal_mvp { h.temporal_mvp = r.flag()? }
     }
     if sps.sao {

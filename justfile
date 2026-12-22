@@ -21,13 +21,29 @@ lint:
 test *args:
     {{dev_cpu}} blood test {{args}}
 
-# Build the optimized program to out/transfuse, and out/conform and out/bench-encode. One at a
-# time: Blood cancels a build of changed source when another one starts.
-build:
+# Build the optimized program to out/transfuse, and out/conform, out/bench-encode and out/fuzz
+[parallel]
+build: build-transfuse build-conform build-bench-encode build-fuzz
+
+[private]
+build-transfuse:
     mkdir -p out
     blood build transfuse.main --release -o out/transfuse
+
+[private]
+build-conform:
+    mkdir -p out
     blood build transfuse.conform.main --release -o out/conform
+
+[private]
+build-bench-encode:
+    mkdir -p out
     blood build transfuse.enc_bench.main --release -o out/bench-encode
+
+[private]
+build-fuzz:
+    mkdir -p out
+    blood build transfuse.fuzz.main --release -o out/fuzz
 
 # Compare out/transfuse with FFmpeg on every conformance stream, or those matching a filter,
 # e.g. `just conform cabac`, `just conform "hevc main 10"`. Run `just build` first.
@@ -46,6 +62,12 @@ build:
 [positional-arguments]
 @bench *args:
     python3 tools/bench.py --shared "{{shared}}" "$@"
+
+# Decode damaged streams for about a minute, looking for traps, hangs and runaway memory, e.g.
+# `just fuzz`, `just fuzz hevc --seed 7 --seconds 600`. Run `just build` first.
+[positional-arguments]
+@fuzz *args:
+    out/fuzz --corpus "{{shared}}/corpus" "$@"
 
 # Download the official H.264 and HEVC conformance streams into corpus/
 corpus:

@@ -71,7 +71,7 @@ pub fn run(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys
         }
         0
     } catch {
-        std.sys.IoError { kind, path } => { complain("$path: ${kind.message()}"); 1 },
+        std.sys.IoError { kind, path } => { complain(if path.is_empty() { kind.message() } else { "$path: ${kind.message()}" }); 1 },
         transfuse.media.Error.Malformed { what } => { complain("malformed stream: $what"); 1 },
         transfuse.media.Error.Truncated { what } => { complain("truncated stream: $what"); 1 },
         transfuse.media.Error.Unsupported { what } => { complain("unsupported stream: $what"); 1 },
@@ -156,14 +156,14 @@ priv fn detect(data: [u8]) -> Codec fails { transfuse.media.Error } {
 }
 
 priv fn decode_file(file: str, output: Option<str>, format: OutputFormat, verify: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
-    if output is .None && !verify && format != OutputFormat.Null { fail std.sys.io(.Invalid, "-o") }
+    if output is .None && !verify && format != OutputFormat.Null { fail std.sys.io(.Invalid, "no output, give -o OUT") }
     let data = std.sys.Fs.read(file)?
     let codec = detect(data)?
     if verify && codec is .H264 { fail .Unsupported { what: "--verify: H.264 streams carry no picture hashes" } }
     let path = output ?? "/dev/null"
     let fd = if path == "-" { std.os.from_raw(1) } else { std.sys.Fs.open(path, .Truncate)? }
     defer std.sys.Fs.close_quiet(move fd)
-    let sink = Sink { codec, format, raw: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), frames: 0, name: path.clone() }
+    let sink = Sink { codec, format, raw: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), frames: 0, name: if path == "-" { "standard output" } else { path.clone() } }
     if verify {
         let quiet = output is .None
         let n = transfuse.hevc.decode_verified<std.tasks.NoError>(data) { p => if !quiet { sink.put_or_exit(p, fd) } }?

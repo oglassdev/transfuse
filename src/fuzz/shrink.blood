@@ -1,0 +1,45 @@
+namespace transfuse.fuzz
+
+/// Whether decoding `data` in child processes, one per thread count, ends in a failure of `kind`.
+priv fn fails_alike(codec: transfuse.Codec, data: [u8], kind: str, threads: [u64], path: str, setup: Setup) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    std.sys.Fs.write_atomic(path, data) ?? return false
+    let args = ["--file", "${transfuse.conform.codec_name(codec)}:$path"].to_vec()
+    let logs: Vec<Log> = []
+    for t in threads {
+        let log = Log.new()
+        let _ = follow(args, t, setup, std.sys.Clock.now() + 2 * setup.timeout_ns, mut log) ?? return false
+        logs.push(move log)
+    }
+    collect(logs, threads).any({ f => f.kind == kind })
+}
+
+/// Drops units, then the ends of units, as long as decoding still fails in the same way. Leaves the
+/// result in `path` and says whether the failure happened again at all. Gives up after `budget_ns`.
+pub fn shrink(c: Case, kind: str, threads: [u64], path: str, setup: Setup, budget_ns: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let stop = std.sys.Clock.now() + budget_ns
+    let best = Units.split(c.codec, c.data)
+    if !fails_alike(c.codec, best.join(), kind, threads, path, setup) {
+        std.sys.Fs.write_atomic(path, c.data) ?? ()
+        return false
+    }
+    let step = std.num.max(1, best.list.len() / 2)
+    loop {
+        let at = 0u64
+        while at < best.list.len() && std.sys.Clock.now() < stop {
+            let to = std.num.min(best.list.len(), at + step)
+            let fewer = Units { codec: c.codec, list: [best.list[i].clone() for i in 0..best.list.len() if i < at || i >= to] }
+            if fails_alike(c.codec, fewer.join(), kind, threads, path, setup) { best = move fewer } else { at = to }
+        }
+        if step == 1 { break }
+        step /= 2
+    }
+    for i in 0..best.list.len() {
+        while best.list[i].len() > 1 && std.sys.Clock.now() < stop {
+            let whole = best.list[i].clone()
+            best.list[i].truncate(whole.len() / 2)
+            if !fails_alike(c.codec, best.join(), kind, threads, path, setup) { best.list[i] = move whole; break }
+        }
+    }
+    std.sys.Fs.write_atomic(path, best.join()) ?? ()
+    true
+}
