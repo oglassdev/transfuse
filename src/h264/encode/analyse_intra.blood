@@ -1,0 +1,55 @@
+namespace transfuse.h264.encode
+
+/// Whether 16x16 mode `mode` (vertical, horizontal, DC, plane) has its neighbours. Chroma modes order them
+/// as DC, horizontal, vertical, plane.
+@inline
+fn Current.has_sides(cur: Current, vertical: bool, horizontal: bool) -> bool {
+    let e = cur.sides.whole()
+    (!vertical || e.top) && (!horizontal || e.left) && (!(vertical && horizontal) || e.top_left)
+}
+
+/// Intra 16x16 with the mode that predicts best.
+@overflow(wrap)
+fn Current.try_intra16(mut cur: Current, c: PictureContext) -> Trial {
+    let t = cur.trial(.I16x16)
+    let best = 0xffff_ffffu32
+    let at = transfuse.h264.PLANE_AT[0]
+    for mode in 0..4u8 {
+        if !cur.has_sides(mode == 0 || mode == 3, mode == 1 || mode == 3) { continue }
+        let s = cur.around
+        transfuse.h264.predict16(mut s, at, mode, cur.sides.whole(), 8)
+        let cost = satd(cur.source, s, at, 16, 16)
+        if cost < best {
+            best = cost
+            t.s = s
+            t.mb.luma16_mode = mode
+        }
+    }
+    t.mb.chroma_mode = cur.predict_chroma(mut t.s)
+    cur.code_luma16(c, mut t)
+    cur.code_chroma(c, mut t)
+    cur.finish(c, mut t)
+    t
+}
+
+/// Predicts both chroma planes in the mode that fits best and returns it.
+@overflow(wrap)
+fn Current.predict_chroma(cur: Current, mut out: [i16; 1632]) -> u8 {
+    let best = 0xffff_ffffu32
+    let chosen = 0u8
+    for mode in 0..4u8 {
+        if !cur.has_sides(mode >= 2, mode == 1 || mode == 3) { continue }
+        let s = out
+        let cost = 0u32
+        for p in 1..3u64 {
+            transfuse.h264.predict_chroma(mut s, transfuse.h264.PLANE_AT[p], 8, mode, cur.sides, 8)
+            cost += satd(cur.source, s, transfuse.h264.PLANE_AT[p], 8, 8)
+        }
+        if cost < best {
+            best = cost
+            chosen = mode
+            out = s
+        }
+    }
+    chosen
+}

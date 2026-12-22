@@ -1,0 +1,62 @@
+namespace transfuse.h264.encode
+
+// Blocks lie in scratch buffers with `STRIDE` samples to a row, the source and its prediction at the same place.
+
+@inline(always) @overflow(wrap)
+priv fn size_of(v: i32) -> i32 { std.num.max(v, -v) }
+
+/// Sum of squared differences.
+@inline @overflow(wrap)
+fn ssd(a: [i16], b: [i16], at: u64, w: u64, h: u64) -> u64 {
+    let sum = 0i32
+    for y in 0..h {
+        let p = a[at + y * transfuse.h264.STRIDE..at + y * transfuse.h264.STRIDE + w]
+        let q = b[at + y * transfuse.h264.STRIDE..at + y * transfuse.h264.STRIDE + w]
+        for x in 0..w {
+            let d = p[x].to_i32() - q[x].to_i32()
+            sum += d * d
+        }
+    }
+    sum.to_u64()
+}
+
+/// Sum of absolute differences between a block and one in a plane.
+@inline @overflow(wrap)
+fn sad(a: [i16], at: u64, plane: [i16], from: u64, stride: u64, w: u64, h: u64) -> u32 {
+    let sum = 0i32
+    for y in 0..h {
+        let p = a[at + y * transfuse.h264.STRIDE..at + y * transfuse.h264.STRIDE + w]
+        let q = plane[from + y * stride..from + y * stride + w]
+        for x in 0..w { sum += size_of(p[x].to_i32() - q[x].to_i32()) }
+    }
+    sum.to_u32()
+}
+
+/// Half the sum of absolute 4x4 Hadamard coefficients of the difference: about its size in bits.
+@inline @overflow(wrap)
+fn satd(a: [i16], b: [i16], at: u64, w: u64, h: u64) -> u32 {
+    let sum = 0u32
+    for y in 0..h / 4 { for x in 0..w / 4 { sum += satd4(a, b, at + y * 4 * transfuse.h264.STRIDE + x * 4) } }
+    sum
+}
+
+@inline @overflow(wrap)
+priv fn satd4(a: [i16], b: [i16], at: u64) -> u32 {
+    let t = [0i32; 16]
+    for y in 0..4u64 {
+        let p = a[at + y * transfuse.h264.STRIDE..at + y * transfuse.h264.STRIDE + 4]
+        let q = b[at + y * transfuse.h264.STRIDE..at + y * transfuse.h264.STRIDE + 4]
+        for x in 0..4u64 { t[y * 4 + x] = p[x].to_i32() - q[x].to_i32() }
+    }
+    let u = [0i32; 16]
+    for x in 0..4u64 {
+        let v = hadamard4(t[x], t[4 + x], t[8 + x], t[12 + x])
+        for y in 0..4u64 { u[y * 4 + x] = v[y] }
+    }
+    let sum = 0i32
+    for y in 0..4u64 {
+        let v = hadamard4(u[4 * y], u[4 * y + 1], u[4 * y + 2], u[4 * y + 3])
+        for x in 0..4u64 { sum += size_of(v[x]) }
+    }
+    (sum >> 1).to_u32()
+}

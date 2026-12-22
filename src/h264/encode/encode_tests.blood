@@ -1,0 +1,63 @@
+namespace transfuse.h264.encode
+
+/// Frame `t` of a textured scene that pans, with a square moving across it and noise in one corner.
+fn moving_scene(f: VideoFormat, t: u64) -> transfuse.media.Picture {
+    let data: Vec<u8> = []
+    for plane in 0..3u64 {
+        let k = if plane == 0 { 1u64 } else { 2 }
+        for y in 0..f.height / k {
+            for x in 0..f.width / k {
+                let u = x * k + 3 * t
+                let v = y * k + t
+                let base = 60 + (u * v / 16) % 40 + (u / 8 + v / 8) % 2 * 50 + plane * 10
+                let inside = x * k >= 20 + 5 * t && x * k < 44 + 5 * t && y * k >= 16 && y * k < 40
+                let noise = if x * k > f.width - 24 && y * k > f.height - 24 { (x * 7919 + y * 104_729 + t * 31) % 97 } else { 0 }
+                data.push((if inside { 200 - u % 32 } else { base + noise }).to_u8())
+            }
+        }
+    }
+    frame_from(data, f)
+}
+
+priv fn same_motion(a: transfuse.h264.Motion, b: transfuse.h264.Motion) -> bool {
+    a.mvs[0] == b.mvs[0] && a.mvs[1] == b.mvs[1] && a.refs[0] == b.refs[0] && a.refs[1] == b.refs[1]
+        && a.pics[0] == b.pics[0] && a.pics[1] == b.pics[1]
+}
+
+/// Encodes `count` frames, checking what the encoder keeps against the decoder's own derivations.
+priv fn encode_and_check(o: EncodeOptions, count: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let e = Encoder.new(o)
+    let stream: Vec<u8> = []
+    let shown: Vec<transfuse.media.Picture> = []
+    for t in 0..count {
+        e.push<std.tasks.NoError>(moving_scene(o.format, t), mut stream) { p => shown.push(p.clone()) }
+        if e.target is .Some(target) {
+            let m = transfuse.h264.Motion.new()
+            m.reset(e.sps)
+            transfuse.h264.derive_motion(e.syntax, e.slices, e.sps, target.pic, e.pool, mut m)
+            assert same_motion(m, e.pool[target.slot.to_u64()].motion)
+        }
+    }
+    e.finish<std.tasks.NoError>() { p => shown.push(p.clone()) }
+    assert shown.len() == count
+
+    let at = 0u64
+    let decoded = try transfuse.h264.decode<std.tasks.NoError>(stream) { p =>
+        assert at < shown.len() && p.crop == shown[at].crop && p.samples == shown[at].samples
+        at += 1
+    }
+    assert decoded.is_ok()
+    assert at == count
+    stream
+}
+
+test "both decoders' view of an encoded stream is the encoder's own" {
+    provide { std.tasks.PoolTasks } {
+        // Not whole macroblocks, so cropping counts too.
+        let format = VideoFormat { width: 150, height: 86, rate: [25, 1] }
+        for qp in [4i32, 26, 44] {
+            let stream = encode_and_check(EncodeOptions { format, qp, max_key: 6 }, 8)
+            assert stream.len() > 100
+        }
+    }
+}

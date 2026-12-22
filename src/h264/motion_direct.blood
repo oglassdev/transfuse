@@ -1,7 +1,8 @@
 namespace transfuse.h264
 
 /// Motion that direct prediction gives the current macroblock, by list.
-priv struct Direct { refs: [[i32; 4]; 2], mvs: [[Mv; 16]; 2] }
+@derive(Copy)
+struct Direct { refs: [[i32; 4]; 2], mvs: [[Mv; 16]; 2] }
 
 /// How `colPic` is stored relative to the current picture (table 8-6).
 @derive(Copy, Eq)
@@ -70,7 +71,7 @@ priv fn no_slice() -> SliceMotion {
 
 /// `m` is the motion of the frame being decoded: a second field may refer to the first.
 @overflow(wrap)
-priv fn slice_motion(slice: Slice, set: MbSet, sps: Sps, target: RefPic, frames: [Frame], m: Motion) -> SliceMotion {
+fn slice_motion(slice: Slice, set: MbSet, sps: Sps, target: RefPic, frames: [Frame], m: Motion) -> SliceMotion {
     let s = no_slice()
     s.spatial = slice.header.direct_spatial
     let field_mbs = set is .TopMbs | .BottomMbs

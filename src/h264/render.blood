@@ -33,7 +33,7 @@ priv fn Work.new() -> Work {
     Work { job: 0, to: 0, frame: Frame.empty(), first_field: .None, lines: RowLines.new(), filtered: DeblockLines.new() }
 }
 
-priv fn Frame.empty() -> Frame {
+fn Frame.empty() -> Frame {
     let layout = transfuse.media.Layout.of(transfuse.media.Format { width: 0, height: 0, chroma: .Mono, luma_bits: 8, chroma_bits: 8 })
     Frame {
         picture: transfuse.media.Picture { layout, crop: transfuse.media.Crop { left: 0, top: 0, width: 0, height: 0 }, samples: [] },

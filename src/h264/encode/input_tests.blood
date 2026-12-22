@@ -1,0 +1,24 @@
+namespace transfuse.h264.encode
+
+test "input frames are read from a pipe-like file and padded to whole macroblocks" {
+    provide { std.sys.MemFs } {
+        let file = std.bytes.of_str("YUV4MPEG2 W18 H2 F30000:1001 Ip A1:1 C420jpeg\nFRAME\n")
+        for i in 0..36u64 { file.push(i.to_u8()) }
+        for i in 0..18u64 { file.push((100 + i).to_u8()) }
+        std.sys.Fs.write("in.y4m", file)?
+        let fd = std.sys.Fs.open("in.y4m", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let r = VideoReader.open(fd, .None)?
+        assert r.format == VideoFormat { width: 18, height: 2, rate: [30000, 1001] }
+        let .Some(p) = r.next(fd)? else { assert false; return }
+        assert r.next(fd)?.is_none()
+        let l = p.layout
+        assert l.format.width == 32 && l.format.height == 16
+        assert p.samples[l.planes[0].at + 17] == 17
+        assert p.samples[l.planes[0].at + 31] == 17
+        assert p.samples[l.planes[0].at + 15 * l.planes[0].stride + 20] == 35
+        assert p.samples[l.planes[1].at + 7 * l.planes[1].stride + 15] == 108
+        assert p.samples[l.planes[2].at] == 109
+        assert p.crop.width == 18 && p.crop.height == 2
+    }
+}

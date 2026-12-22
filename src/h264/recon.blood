@@ -40,7 +40,7 @@ pub struct RowLines {
 }
 
 /// Keeps the counters of neighbouring rows out of each other's cache lines.
-priv const PROGRESS_STEP: u64 = 16
+const PROGRESS_STEP: u64 = 16
 
 pub fn RowLines.new() -> RowLines { RowLines { samples: [], progress: [], words: 0 } }
 
@@ -60,7 +60,7 @@ priv fn clear(progress: [std.sync.Atomic<u64>]) {
 
 /// Waits until `need` macroblocks of a row are done: a short spin, then naps.
 @inline
-priv fn wait_for(progress: [std.sync.Atomic<u64>], row: u64, need: u64) {
+fn wait_for(progress: [std.sync.Atomic<u64>], row: u64, need: u64) {
     if progress[row * PROGRESS_STEP].load(.Acquire) >= need { return }
     wait_slow(progress, row, need)
 }

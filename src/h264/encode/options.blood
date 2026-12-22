@@ -1,0 +1,52 @@
+namespace transfuse.h264.encode
+
+@derive(Copy)
+pub struct EncodeOptions {
+    pub format: VideoFormat
+    /// QP of P pictures, 0 to 51.
+    pub qp: i32 = 26
+    /// Reference frames.
+    pub refs: u32 = 1
+    /// Pictures between IDR pictures, at most.
+    pub max_key: u64 = 250
+}
+
+/// The parameter sets of a stream.
+fn EncodeOptions.sets(o: EncodeOptions) -> (transfuse.h264.Sps, transfuse.h264.Pps) {
+    let f = o.format
+    let coded = coded_format(f.width, f.height)
+    let wide = coded.width / 16
+    let high = coded.height / 16
+    let sps = transfuse.h264.Sps {
+        id: 0, profile: 100, constraints: 0, level: level_of(wide, high, f.rate, o.refs), chroma: .C420, separate_planes: false,
+        luma_bits: 8, chroma_bits: 8, lossless: false, scaling: [], frame_num_bits: 8, poc_type: 0, poc_lsb_bits: 8,
+        delta_poc_always_zero: false, offset_non_ref: 0, offset_top_to_bottom: 0, poc_cycle: [], max_ref_frames: o.refs,
+        gaps_allowed: false, mbs_wide: wide, mbs_high: high, frame_mbs_only: true, mbaff: false, direct_8x8_inference: true,
+        crop: transfuse.media.Crop { left: 0, top: 0, width: f.width, height: f.height },
+        reorder_frames: .Some(0), max_dec_buffering: .Some(o.refs), frame_rate: .Some(f.rate),
+    }
+    let pps = transfuse.h264.Pps {
+        id: 0, sps_id: 0, cabac: true, bottom_poc: false, slice_groups: 1, num_ref: [o.refs, 1], weighted_pred: false,
+        weighted_bipred: 0, qp: 26, chroma_qp_offset: [0, 0], deblocking_control: true, constrained_intra: false,
+        redundant_pic_cnt: false, transform_8x8: true, scaling: [],
+    }
+    (move sps, move pps)
+}
+
+/// `level_idc`, `MaxMBPS`, `MaxFS` and `MaxDpbMbs` (table A-1).
+priv const LEVELS: [[u64; 4]; 17] = [
+    [10, 1485, 99, 396], [11, 3000, 396, 900], [12, 6000, 396, 2376], [13, 11880, 396, 2376], [20, 11880, 396, 2376],
+    [21, 19800, 792, 4752], [22, 20250, 1620, 8100], [30, 40500, 1620, 8100], [31, 108000, 3600, 18000],
+    [32, 216000, 5120, 20480], [40, 245760, 8192, 32768], [42, 522240, 8704, 34816], [50, 589824, 22080, 110400],
+    [51, 983040, 36864, 184320], [52, 2073600, 36864, 184320], [60, 4177920, 139264, 696320], [62, 16711680, 139264, 696320],
+]
+
+/// The lowest level for the picture size, speed and number of references, or the highest there is.
+priv fn level_of(wide: u64, high: u64, rate: [u32; 2], refs: u32) -> u32 {
+    let mbs = wide * high
+    let speed = (mbs * rate[0].to_u64() + rate[1].to_u64() - 1) / rate[1].to_u64()
+    for l in LEVELS {
+        if speed <= l[1] && mbs <= l[2] && mbs * refs.to_u64() <= l[3] && wide * wide <= 8 * l[2] && high * high <= 8 * l[2] { return l[0].to_u32() }
+    }
+    62
+}

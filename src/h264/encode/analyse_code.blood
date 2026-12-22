@@ -1,0 +1,89 @@
+namespace transfuse.h264.encode
+
+/// How much of a quantiser step rounds up, in 1/64.
+priv const KEEP_INTRA: i32 = 21
+priv const KEEP_INTER: i32 = 11
+
+/// The difference between the source and the prediction of a 16x16 or 8x8 plane, 16 to a row.
+@inline @overflow(wrap)
+priv fn residual(source: [i16], s: [i16], plane: u64, size: u64) -> [i16; 256] {
+    let r = [0i16; 256]
+    for y in 0..size {
+        let at = transfuse.h264.PLANE_AT[plane] + y * transfuse.h264.STRIDE
+        let a = source[at..at + size]
+        let b = s[at..at + size]
+        for x in 0..size { r[y * 16 + x] = a[x] - b[x] }
+    }
+    r
+}
+
+/// Codes the luma residual of an inter macroblock with 4x4 transforms.
+@overflow(wrap)
+fn Current.code_luma4(cur: Current, c: PictureContext, mut t: Trial) {
+    let r = residual(cur.source, t.s, 0, 16)
+    let q = c.quants.for4(3, cur.qp.to_u64(), KEEP_INTER)
+    for n in 0..16u64 {
+        let raster = transfuse.h264.Z_TO_RASTER[n].to_u64()
+        let d = forward4(r, (raster >> 2) * 64 + (raster & 3) * 4, 16)
+        if t.levels.put_block(q, d, n.to_u32(), transfuse.h264.ZIGZAG_4, 0, 15, false) {
+            t.mb.coded |= 1u16 << raster.to_u16()
+            t.mb.cbp |= 1u8 << (n >> 2).to_u8()
+        }
+    }
+}
+
+/// Codes the luma residual of an Intra 16x16 macroblock.
+@overflow(wrap)
+fn Current.code_luma16(cur: Current, c: PictureContext, mut t: Trial) {
+    let r = residual(cur.source, t.s, 0, 16)
+    let qp = cur.qp.to_u64()
+    let blocks = [[0i32; 16]; 16]
+    let dc = [0i32; 16]
+    for n in 0..16u64 {
+        let raster = transfuse.h264.Z_TO_RASTER[n].to_u64()
+        blocks[n] = forward4(r, (raster >> 2) * 64 + (raster & 3) * 4, 16)
+        dc[raster] = blocks[n][0]
+    }
+    if t.levels.put_block(c.quants.for_luma_dc(0, qp, KEEP_INTRA), forward_dc16(dc), transfuse.h264.DC_BLOCK, transfuse.h264.ZIGZAG_4, 0, 15, true) {
+        for v in t.levels.items[1..t.levels.len] { t.mb.coded |= 1u16 << transfuse.h264.position_of(v).to_u16() }
+    }
+    let q = c.quants.for4(0, qp, KEEP_INTRA)
+    for n in 0..16u64 {
+        if t.levels.put_block(q, blocks[n], n.to_u32(), transfuse.h264.ZIGZAG_4, 1, 15, false) {
+            t.mb.coded |= 1u16 << transfuse.h264.Z_TO_RASTER[n].to_u16()
+            t.mb.cbp |= 15
+        }
+    }
+}
+
+priv const CHROMA_DC_SCAN: [u8; 4] = [0, 1, 2, 3]
+
+/// Codes the residual of both chroma planes.
+@overflow(wrap)
+fn Current.code_chroma(cur: Current, c: PictureContext, mut t: Trial) {
+    let inter = t.mb.kind is .Inter
+    let keep = if inter { KEEP_INTER } else { KEEP_INTRA }
+    let blocks = [[0i32; 16]; 8]
+    let qp = [0u64; 3]
+    for p in 1..3u64 {
+        let r = residual(cur.source, t.s, p, 8)
+        qp[p] = transfuse.h264.chroma_qp(cur.qp, c.pps.chroma_qp_offset[p - 1], 8)
+        let dc = [0i32; 4]
+        for n in 0..4u64 {
+            let d = forward4(r, (n >> 1) * 64 + (n & 1) * 4, 16)
+            blocks[(p - 1) * 4 + n] = d
+            dc[n] = d[0]
+        }
+        let list = p + (if inter { 3 } else { 0 })
+        let block = (p * 32).to_u32() + transfuse.h264.DC_BLOCK
+        if t.levels.put_block(c.quants.for_chroma_dc(list, qp[p], keep), forward_dc4(dc), block, CHROMA_DC_SCAN, 0, 3, true) { t.mb.cbp |= 16 }
+    }
+    for p in 1..3u64 {
+        let q = c.quants.for4(p + (if inter { 3 } else { 0 }), qp[p], keep)
+        for n in 0..4u64 {
+            if t.levels.put_block(q, blocks[(p - 1) * 4 + n], (p * 32 + n).to_u32(), transfuse.h264.ZIGZAG_4, 1, 15, false) {
+                t.mb.cbp = (t.mb.cbp & 15) | 32
+            }
+        }
+    }
+}

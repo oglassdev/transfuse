@@ -1,0 +1,49 @@
+namespace transfuse.h264.encode
+
+/// What the macroblock row below needs to know of a macroblock.
+@derive(Copy)
+struct MbEdge {
+    border: MbBorder
+    /// Bottom samples before deblocking: 16 of luma, 8 of Cb, 8 of Cr.
+    samples: [i16; 32]
+    /// Of the bottom blocks, by list.
+    mvs: [[transfuse.h264.Mv; 4]; 2]
+    refs: [[i8; 2]; 2]
+}
+
+priv const STILL: transfuse.h264.Mv = transfuse.h264.Mv { x: 0, y: 0 }
+const NO_EDGE: MbEdge = MbEdge { border: MbBorder {}, samples: [128; 32], mvs: [[STILL; 4]; 2], refs: [[-1; 2]; 2] }
+
+/// How the rows of a picture hand edges down. Rows run on different threads; row `r` publishes its
+/// progress after its edges, so a lock is never contended.
+@derive(Copy)
+struct Wavefront {
+    edges: [std.sync.Mutex<MbEdge>]
+    progress: [std.sync.Atomic<u64>]
+    wide: u64
+}
+
+/// The edge of macroblock `x` of row `y`, once it is there.
+@inline
+fn Wavefront.take(w: Wavefront, x: u64, y: u64) -> MbEdge {
+    transfuse.h264.wait_for(w.progress, y, x + 1)
+    w.edges[y * w.wide + x].with { mut e => e }
+}
+
+@inline
+fn Wavefront.put(w: Wavefront, x: u64, y: u64, edge: MbEdge) {
+    w.edges[y * w.wide + x].with { mut e => e = edge }
+    w.progress[y * transfuse.h264.PROGRESS_STEP].store(x + 1, .Release)
+}
+
+/// The macroblocks around the current one in a row's `Motion`, which has three places after its own.
+priv const ABOVE_PLACES: u64 = 3
+
+/// Copies the bottom blocks of a macroblock above into place `at`.
+@inline @overflow(wrap)
+fn put_above(mut m: transfuse.h264.Motion, at: u64, e: MbEdge) {
+    for l in 0..2u64 {
+        for i in 0..4u64 { m.mvs[l][at * 16 + 12 + i] = e.mvs[l][i] }
+        for i in 0..2u64 { m.refs[l][at * 4 + 2 + i] = e.refs[l][i] }
+    }
+}

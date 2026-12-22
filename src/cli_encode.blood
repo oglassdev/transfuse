@@ -1,0 +1,46 @@
+namespace transfuse
+
+/// The options of the `encode` command as given.
+priv struct EncodeRequest { size: Option<str>, rate: Option<str>, qp: u64, recon: Option<str> }
+
+priv fn encode_file(file: str, output: str, r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
+    let input = std.sys.Fs.open(file, .Read)?
+    defer std.sys.Fs.close_quiet(move input)
+    let reader = transfuse.h264.encode.VideoReader.open(input, raw_format(r)?)?
+    let fd = if output == "-" { std.os.from_raw(1) } else { std.sys.Fs.open(output, .Truncate)? }
+    defer std.sys.Fs.close_quiet(move fd)
+    let shown = std.sys.Fs.open(r.recon ?? "/dev/null", .Truncate)?
+    defer std.sys.Fs.close_quiet(move shown)
+    let sink = Sink {
+        codec: .H264, format: .Yuv, raw: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), frames: 0, name: (r.recon ?? "").clone(),
+    }
+    let keep = !r.recon.is_none()
+
+    let encoder = transfuse.h264.encode.Encoder.new(transfuse.h264.encode.EncodeOptions { format: reader.format, qp: std.num.min(r.qp, 51).to_i32() })
+    let out: Vec<u8> = []
+    loop {
+        let .Some(picture) = reader.next(input)? else { break }
+        encoder.push<std.tasks.NoError>(picture, mut out) { p => if keep { sink.put_or_exit(p, shown) } }
+        std.sys.Fs.write_all(fd, out)?
+        out.clear()
+    }
+    encoder.finish<std.tasks.NoError>() { p => if keep { sink.put_or_exit(p, shown) } }
+}
+
+/// The format given for raw video, if any.
+priv fn raw_format(r: EncodeRequest) -> Option<transfuse.h264.encode.VideoFormat> fails { transfuse.media.Error } {
+    let .Some(size) = r.size else { return .None }
+    let .Some((width, height)) = pair_of(size, "x") else { fail .Unsupported { what: "--size that isn't WxH" } }
+    let given = r.rate ?? "25"
+    let .Some((num, den)) = pair_of(if given.contains("/") { given.clone() } else { "$given/1" }, "/") else { fail .Unsupported { what: "--rate" } }
+    .Some(transfuse.h264.encode.VideoFormat { width, height, rate: [num.to_u32(), den.to_u32()] })
+}
+
+priv fn pair_of(s: str, mark: str) -> Option<(u64, u64)> {
+    let parts = s.split(mark)
+    if parts.len() != 2 { return .None }
+    let a = try { std.num.parse_u64(parts[0])? } catch { std.Malformed { .. } | std.Overflow => return .None }
+    let b = try { std.num.parse_u64(parts[1])? } catch { std.Malformed { .. } | std.Overflow => return .None }
+    if a > 0xffff_ffff || b > 0xffff_ffff { return .None }
+    .Some((a, b))
+}

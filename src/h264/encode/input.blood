@@ -1,0 +1,158 @@
+namespace transfuse.h264.encode
+
+/// The size and speed of 8-bit 4:2:0 progressive input video.
+@derive(Copy, Eq)
+pub struct VideoFormat {
+    pub width: u64
+    pub height: u64
+    /// Frames per second, as a fraction.
+    pub rate: [u32; 2]
+}
+
+/// Reads YUV4MPEG2, or raw planar video, one frame at a time.
+pub struct VideoReader {
+    pub format: VideoFormat
+    /// Every frame starts with a `FRAME` line.
+    priv y4m: bool
+    /// Bytes read from the file; those before `at` are used up.
+    priv buffer: std.bytes.Bytes
+    priv at: u64
+}
+
+priv const READ_BYTES: u64 = 1 << 20
+
+/// Reads the header of a YUV4MPEG2 file. A file that doesn't start like one is raw video in the
+/// format `raw`.
+pub fn VideoReader.open(fd: std.os.Fd, raw: Option<VideoFormat>) -> VideoReader needs { std.sys.Fs } fails { std.sys.IoError, transfuse.media.Error } {
+    let r = VideoReader {
+        format: raw ?? VideoFormat { width: 0, height: 0, rate: [25, 1] }, y4m: false, buffer: std.bytes.Bytes.new(), at: 0,
+    }
+    let magic = std.bytes.of_str("YUV4MPEG2")
+    r.fill(fd, magic.len())?
+    if r.buffer.len() >= magic.len() && r.buffer.view_of()[0..magic.len()] == magic {
+        r.y4m = true
+        let line = r.take_line(fd)?
+        r.format = parse_y4m(line)?
+    } else if raw.is_none() {
+        fail .Unsupported { what: "raw video without its size and frame rate" }
+    }
+    let f = r.format
+    if f.width == 0 || f.height == 0 || f.width % 2 != 0 || f.height % 2 != 0 || f.width > 16384 || f.height > 16384 {
+        fail .Unsupported { what: "picture size" }
+    }
+    if f.rate[0] == 0 || f.rate[1] == 0 { fail .Unsupported { what: "frame rate" } }
+    r
+}
+
+/// Reads until `need` unused bytes are there or the file ends.
+priv fn VideoReader.fill(mut r: VideoReader, fd: std.os.Fd, need: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if r.buffer.len() - r.at >= need { return }
+    let rest = std.bytes.Bytes.with_capacity(need + READ_BYTES)
+    rest.push_bytes(r.buffer.view_of()[r.at..])
+    r.buffer = move rest
+    r.at = 0
+    while r.buffer.len() < need { if std.sys.Fs.read_some(fd, mut r.buffer)? == 0 { return } }
+}
+
+/// The header line up to its line feed.
+priv fn VideoReader.take_line(mut r: VideoReader, fd: std.os.Fd) -> str needs { std.sys.Fs } fails { std.sys.IoError, transfuse.media.Error } {
+    let need = 256u64
+    loop {
+        r.fill(fd, need)?
+        let data = r.buffer.view_of()[r.at..]
+        let end = std.bytes.find_byte(data, 0, data.len(), 10)
+        if end < data.len() {
+            let line = try { std.text.from_utf8_slice(data[0..end])? } catch { std.Malformed { .. } => fail .Malformed { what: "YUV4MPEG2 header" } }
+            r.at += end + 1
+            return line
+        }
+        if data.len() < need || need > 65536 { fail .Malformed { what: "YUV4MPEG2 header" } }
+        need *= 2
+    }
+}
+
+priv fn parse_y4m(line: str) -> VideoFormat fails { transfuse.media.Error } {
+    let f = VideoFormat { width: 0, height: 0, rate: [25, 1] }
+    for word in line.split(" ") {
+        if word.len() < 2 { continue }
+        let value = word[1..].clone()
+        match word.byte(0) {
+            87 => f.width = number(value)?,
+            72 => f.height = number(value)?,
+            70 => {
+                let parts = value.split(":")
+                if parts.len() != 2 { fail .Malformed { what: "YUV4MPEG2 frame rate" } }
+                f.rate = [number(parts[0])?.to_u32(), number(parts[1])?.to_u32()]
+                if f.rate[0] == 0 || f.rate[1] == 0 { f.rate = [25, 1] }
+            },
+            73 => if value != "p" && value != "?" { fail .Unsupported { what: "interlaced input" } },
+            67 => if !(value == "420" || value == "420jpeg" || value == "420mpeg2" || value == "420paldv") {
+                fail .Unsupported { what: "input that isn't 8-bit 4:2:0" }
+            },
+            _ => {},
+        }
+    }
+    f
+}
+
+priv fn number(s: str) -> u64 fails { transfuse.media.Error } {
+    let v = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => fail .Malformed { what: "number in YUV4MPEG2 header" },
+        std.Overflow => fail .Malformed { what: "number in YUV4MPEG2 header" },
+    }
+    if v > 0xffff_ffff { fail .Malformed { what: "number in YUV4MPEG2 header" } }
+    v
+}
+
+/// The next frame, extended to whole macroblocks by repeating its last column and row. `None` at the end
+/// of the file.
+pub fn VideoReader.next(mut r: VideoReader, fd: std.os.Fd) -> Option<transfuse.media.Picture> needs { std.sys.Fs } fails { std.sys.IoError, transfuse.media.Error } {
+    let f = r.format
+    if r.y4m {
+        r.fill(fd, 1)?
+        if r.buffer.len() == r.at { return .None }
+        let line = r.take_line(fd)?
+        if !line.starts_with("FRAME") { fail .Malformed { what: "YUV4MPEG2 frame header" } }
+    }
+    let bytes = f.width * f.height * 3 / 2
+    r.fill(fd, bytes)?
+    let have = r.buffer.len() - r.at
+    if have == 0 && !r.y4m { return .None }
+    if have < bytes { fail .Truncated { what: "video frame" } }
+    let p = frame_from(r.buffer.view_of()[r.at..r.at + bytes], f)
+    r.at += bytes
+    .Some(p)
+}
+
+/// The coded format of pictures of `width` by `height`.
+pub fn coded_format(width: u64, height: u64) -> transfuse.media.Format {
+    transfuse.media.Format {
+        width: (width + 15) / 16 * 16, height: (height + 15) / 16 * 16, chroma: .C420, luma_bits: 8, chroma_bits: 8,
+    }
+}
+
+/// A picture from planar samples, Y then Cb then Cr.
+pub fn frame_from(data: [u8], f: VideoFormat) -> transfuse.media.Picture {
+    let crop = transfuse.media.Crop { left: 0, top: 0, width: f.width, height: f.height }
+    let p = transfuse.media.Picture.new(coded_format(f.width, f.height), crop)
+    let from = 0u64
+    for i in 0..3u64 {
+        let plane = p.layout.planes[i]
+        let w = if i == 0 { f.width } else { f.width / 2 }
+        let h = if i == 0 { f.height } else { f.height / 2 }
+        for y in 0..plane.height {
+            let row = from + std.num.min(y, h - 1) * w
+            let at = plane.at + y * plane.stride
+            widen_row(data[row..row + w], mut p.samples.slice_mut(at, at + plane.width))
+        }
+        from += w * h
+    }
+    p
+}
+
+@overflow(wrap)
+priv fn widen_row(src: [u8], mut dst: [i16]) {
+    let w = src.len()
+    for x in 0..std.num.min(w, dst.len()) { dst[x] = src[x].to_i16() }
+    for x in w..dst.len() { dst[x] = src[w - 1].to_i16() }
+}

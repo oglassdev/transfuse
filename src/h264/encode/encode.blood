@@ -1,0 +1,157 @@
+namespace transfuse.h264.encode
+
+/// Encodes a video picture by picture. It plans references with the decoder's own picture buffer, so
+/// both sides always agree on them.
+pub struct Encoder {
+    options: EncodeOptions
+    sps: transfuse.h264.Sps
+    /// By id, as the decoder's phases expect.
+    pps: Vec<Option<transfuse.h264.Pps>>
+    scales: transfuse.h264.Scales
+    quants: Quants
+    dpb: transfuse.h264.Dpb
+    /// Reconstructed pictures by slot.
+    pool: Vec<transfuse.h264.Frame>
+    rows: Vec<RowJob>
+    /// The last coded picture.
+    syntax: transfuse.h264.PictureSyntax
+    slices: Vec<transfuse.h264.Slice>
+    target: Option<transfuse.h264.Target>
+    lines: transfuse.h264.DeblockLines
+    pushed: u64
+    frame_num: u32
+}
+
+pub fn Encoder.new(options: EncodeOptions) -> Encoder {
+    let (sps, pps) = options.sets()
+    let scales = transfuse.h264.Scales.build(transfuse.h264.resolve_scaling(sps, pps))
+    let quants = Quants.build(scales)
+    let rows = [RowJob.new() for _ in 0..sps.mbs_high]
+    Encoder {
+        options, sps: move sps, pps: [.Some(move pps)], scales: move scales, quants: move quants, dpb: transfuse.h264.Dpb.new(), pool: [],
+        rows: move rows, syntax: transfuse.h264.PictureSyntax.new(), slices: [], target: .None, lines: transfuse.h264.DeblockLines.new(), pushed: 0, frame_num: 0,
+    }
+}
+
+/// Encodes the next picture in display order, appending to `out`. `emit` gets every reconstructed
+/// picture that this lets a decoder output.
+pub fn Encoder.push<E>(
+    mut e: Encoder, source: transfuse.media.Picture, mut out: Vec<u8>, emit: |transfuse.media.Picture| -> () from {} fails E
+) needs { std.tasks.Tasks } fails E {
+    let place = e.pushed % e.options.max_key
+    let idr = place == 0
+    e.pushed += 1
+    let .Some(pps) = e.pps[0] else { return }
+    if idr {
+        e.frame_num = 0
+        out.push_bytes(write_sps(e.sps))
+        out.push_bytes(write_pps(pps))
+    }
+    let max = 1u32 << e.sps.frame_num_bits
+    let h = transfuse.h264.SliceHeader {
+        nal_ref_idc: 1, idr, first_mb: 0, kind: if idr { .I } else { .P }, pps_id: 0, frame_num: e.frame_num % max, structure: .Frame,
+        mbaff: false, idr_pic_id: ((e.pushed / e.options.max_key) % 2).to_u32(),
+        poc_lsb: ((2 * place) % (1u64 << e.sps.poc_lsb_bits.to_u64())).to_u32(), delta_poc_bottom: 0, delta_poc: [0, 0], redundant_pic_cnt: 0,
+        direct_spatial: true, num_ref: [if idr { 0 } else { std.num.min(e.options.refs, place.to_u32()) }, 0], ref_changes: [[], []],
+        weights: .None, no_output_of_prior_pics: false, long_term_idr: false, adaptive_marking: false, mmco: [], cabac_init_idc: 0,
+        qp: if idr { std.num.max(e.options.qp - 3, 0) } else { e.options.qp }, deblock_mode: 0, alpha_offset: 0, beta_offset: 0, data_pos: 0,
+    }
+    e.frame_num += 1
+    let actions: Vec<transfuse.h264.Action> = []
+    let target = e.dpb.begin(e.sps, h, mut actions)
+    e.act<E>(actions, emit)?
+    actions.clear()
+    let refs = e.dpb.slice_refs(e.sps, h, mut actions)
+    e.slices = [transfuse.h264.Slice { header: move h, refs: move refs }]
+    e.target = .Some(target)
+    e.code_picture(source, target)
+    let .Some(pps) = e.pps[0] else { return }
+    out.push_bytes(write_slice(e.syntax, e.sps, pps, e.slices[0].header))
+    e.dpb.finish(e.sps, e.slices[0].header, mut actions)
+    e.act<E>(actions, emit)?
+}
+
+/// Ends the stream: `emit` gets the reconstructed pictures that are left.
+pub fn Encoder.finish<E>(mut e: Encoder, emit: |transfuse.media.Picture| -> () from {} fails E) fails E {
+    let actions: Vec<transfuse.h264.Action> = []
+    e.dpb.flush(mut actions)
+    e.act<E>(actions, emit)?
+}
+
+/// References are never missing, so the only actions are outputs.
+priv fn Encoder.act<E>(e: Encoder, actions: [transfuse.h264.Action], emit: |transfuse.media.Picture| -> () from {} fails E) fails E {
+    for a in actions { if a is .Output { slot } { emit(e.pool[slot.to_u64()].picture)? } }
+}
+
+/// Analyses, reconstructs and deblocks the picture that `slices` starts into its slot, and leaves its
+/// syntax in `syntax`.
+priv fn Encoder.code_picture(mut e: Encoder, source: transfuse.media.Picture, target: transfuse.h264.Target) needs { std.tasks.Tasks } {
+    let slot = target.slot.to_u64()
+    while e.pool.len() <= slot { e.pool.push(transfuse.h264.Frame.empty()) }
+    let work = std.Vec.replace(mut e.pool, slot, transfuse.h264.Frame.empty()) ?? transfuse.h264.Frame.empty()
+    let layout = source.layout
+    if work.picture.layout != layout { work.picture = transfuse.media.Picture.new(layout.format, e.sps.crop) }
+    work.motion.reset(e.sps)
+
+    let .Some(pps) = e.pps[0] else { return }
+    let h = e.slices[0].header
+    let c = PictureContext {
+        sps: e.sps, pps, slice: e.slices[0], target: target.pic, frames: e.pool, source, scales: e.scales, quants: e.quants, lambdas: lambdas(),
+        params: CodeParams.of(e.sps, pps, h), shape: transfuse.h264.Shape.of(layout.format),
+        motion: transfuse.h264.slice_motion(e.slices[0], .All, e.sps, target.pic, e.pool, work.motion),
+        contexts: transfuse.h264.initial_contexts(h.kind, h.cabac_init_idc, h.qp), qp: h.qp, qp_offsets: [],
+    }
+    let wide = e.sps.mbs_wide
+    let edges = [std.sync.Mutex.new(NO_EDGE) for _ in 0..wide * e.sps.mbs_high]
+    let progress = std.Vec.zeroed_atomic_u64(e.sps.mbs_high * transfuse.h264.PROGRESS_STEP)
+    let front = Wavefront { edges, progress, wide }
+    std.tasks.par_for_chunks_mut(mut e.rows.slice_mut(0, e.sps.mbs_high), 1) { y, mut one =>
+        for job in mut one { analyse_row(c, front, y, mut job) }
+    }
+    for m in move edges { let _ = std.sync.Mutex.into_inner(move m) }
+
+    let qp = h.qp
+    e.gather(mut work, qp)
+    let edges_in = transfuse.h264.DeblockContext { layout, target: target.pic, pps: e.pps, slices: e.slices, syntax: e.syntax, motion: work.motion }
+    transfuse.h264.deblock_picture(edges_in, mut e.lines, mut work.picture.samples)
+    e.pool[slot] = move work
+}
+
+/// Joins the rows into one picture. A macroblock without residual takes the QP of the one before it in
+/// coding order, which only now is known.
+priv fn Encoder.gather(mut e: Encoder, mut work: transfuse.h264.Frame, first_qp: i32) {
+    let wide = e.sps.mbs_wide
+    e.syntax.mbs_wide = wide
+    e.syntax.mbs_high = e.sps.mbs_high
+    e.syntax.mbs.clear()
+    e.syntax.levels.clear()
+    e.syntax.mvds.clear()
+    let qp = first_qp.to_i8()
+    for y in 0..e.sps.mbs_high {
+        let row = e.rows[y]
+        let levels_at = e.syntax.levels.len().to_u32()
+        let mvds_at = e.syntax.mvds.len().to_u32()
+        e.syntax.levels.append_copy(row.levels)
+        e.syntax.mvds.append_copy(row.mvds)
+        for mb in row.mbs {
+            let m = mb
+            m.levels_at += levels_at
+            m.mvds_at += mvds_at
+            if m.cbp == 0 && !(m.kind is .I16x16) { m.qp = qp } else { qp = m.qp }
+            e.syntax.mbs.push(m)
+        }
+        let first = y * wide
+        for l in 0..2u64 {
+            copy_into(mut work.motion.mvs[l], first * 16, row.motion.mvs[l][0..wide * 16])
+            copy_into(mut work.motion.refs[l], first * 4, row.motion.refs[l][0..wide * 4])
+            copy_into(mut work.motion.pics[l], first * 4, row.motion.pics[l][0..wide * 4])
+        }
+        let row_len = 16 * work.picture.layout.row
+        copy_into(mut work.picture.samples, transfuse.media.LEAD_ROWS * work.picture.layout.row + y * row_len, row.samples)
+    }
+}
+
+priv fn copy_into<T: std.Copy>(mut to: Vec<T>, at: u64, from: [T]) {
+    let d = to.slice_mut(at, at + from.len())
+    for i in 0..from.len() { d[i] = from[i] }
+}

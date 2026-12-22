@@ -19,7 +19,7 @@ struct Sides {
     top_right: bool
 }
 
-priv const ALL_ROWS: u32 = 15
+const ALL_ROWS: u32 = 15
 
 /// Around the luma block at `(bx, by)` in blocks of `4 << log2` samples. `decoded` says whether the
 /// upper right block comes earlier when it is inside the macroblock.

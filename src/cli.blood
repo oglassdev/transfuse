@@ -4,7 +4,7 @@ namespace transfuse
 pub enum OutputFormat { Yuv, Framemd5, Null }
 
 @derive(cli.Command)
-@cli.Command(name: "transfuse", about: "Decodes raw H.264 and H.265 video", version: "0.1.0")
+@cli.Command(name: "transfuse", about: "Decodes raw H.264 and H.265 video, and encodes H.264", version: "0.1.0")
 pub enum Cli {
     @cli.Command(help: "Decode a raw H.264 or H.265 stream")
     Decode {
@@ -18,6 +18,23 @@ pub enum Cli {
         threads: Option<u64>,
         @cli.Command(help: "Fail at the first H.265 picture that differs from the hash its stream carries")
         verify: bool,
+    },
+    @cli.Command(help: "Encode a video to a raw H.264 stream")
+    Encode {
+        @cli.Command(positional: true, value_name: "FILE", help: "YUV4MPEG2 file, or raw 8-bit 4:2:0 video with --size and --rate")
+        file: str,
+        @cli.Command(short: "o", value_name: "OUT", help: "Output file, or - for standard output")
+        output: str,
+        @cli.Command(short: "s", value_name: "WxH", help: "Picture size of raw video")
+        size: Option<str>,
+        @cli.Command(short: "r", value_name: "FPS", help: "Frame rate of raw video, such as 25 or 30000/1001")
+        rate: Option<str>,
+        @cli.Command(short: "q", default: "26", value_name: "QP", help: "Quantiser of P pictures, 0 to 51")
+        qp: u64,
+        @cli.Command(value_name: "OUT", help: "Also write the pictures a decoder will show, as raw video")
+        recon: Option<str>,
+        @cli.Command(short: "t", value_name: "THREADS", help: "Threads to encode with (default: one per CPU)")
+        threads: Option<u64>,
     },
     @cli.Command(help: "Describe a raw H.264 or H.265 stream")
     Probe {
@@ -33,6 +50,10 @@ pub fn run(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys
             .Decode { file, output, format, threads, verify } => {
                 if threads is .Some(n) && rerun_with_threads(n)? is .Some(status) { return status }
                 decode_file(file, output, format, verify)?
+            },
+            .Encode { file, output, size, rate, qp, recon, threads } => {
+                if threads is .Some(n) && rerun_with_threads(n)? is .Some(status) { return status }
+                encode_file(file, output, EncodeRequest { size: size.clone(), rate: rate.clone(), qp, recon: recon.clone() })?
             },
             .Probe { file } => probe_file(file)?,
         }
@@ -66,7 +87,7 @@ priv fn rerun_with_threads(n: u64) -> Option<u8> needs { std.sys.Env, std.sys.Pr
 }
 
 /// Turns decoded pictures into output bytes, in buffers it reuses.
-priv struct Sink {
+struct Sink {
     codec: Codec
     format: OutputFormat
     raw: std.bytes.Bytes
@@ -76,7 +97,7 @@ priv struct Sink {
     name: str
 }
 
-priv fn Sink.put(mut s: Sink, p: transfuse.media.Picture, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn Sink.put(mut s: Sink, p: transfuse.media.Picture, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
     if s.format == OutputFormat.Null { return }
     s.raw.clear()
     p.write_raw(mut s.raw)
@@ -96,7 +117,7 @@ priv fn Sink.put(mut s: Sink, p: transfuse.media.Picture, fd: std.os.Fd) needs {
 
 /// Ends the program when the output can't be written: Blood 0.0.19 rejects a callback that fails
 /// inside a function that needs `Tasks`.
-priv fn Sink.put_or_exit(mut s: Sink, p: transfuse.media.Picture, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+fn Sink.put_or_exit(mut s: Sink, p: transfuse.media.Picture, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     try { s.put(p, fd)? } catch {
         std.sys.IoError { kind, .. } => {
             if !(kind is .BrokenPipe) { complain("${s.name}: ${kind.message()}") }

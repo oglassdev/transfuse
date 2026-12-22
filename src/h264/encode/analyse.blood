@@ -1,0 +1,242 @@
+namespace transfuse.h264.encode
+
+/// Everything that choosing the modes of a picture reads. All its rows share one.
+struct PictureContext {
+    sps: view transfuse.h264.Sps
+    pps: view transfuse.h264.Pps
+    slice: view transfuse.h264.Slice
+    target: transfuse.h264.RefPic
+    frames: [transfuse.h264.Frame]
+    source: view transfuse.media.Picture
+    scales: view transfuse.h264.Scales
+    quants: view Quants
+    lambdas: [Lambda; 52]
+    params: CodeParams
+    shape: transfuse.h264.Shape
+    motion: transfuse.h264.SliceMotion
+    /// Contexts at the start of the slice.
+    contexts: [u8; 1024]
+    qp: i32
+    /// Added to `qp` by macroblock address, or empty.
+    qp_offsets: [i8]
+}
+
+/// What a bit is worth at some QP.
+@derive(Copy)
+struct Lambda {
+    /// In squared error, times 256.
+    ssd: u64
+    /// In absolute error, times 256.
+    sad: u32
+}
+
+fn lambdas() -> [Lambda; 52] {
+    let out = [Lambda { ssd: 0, sad: 0 }; 52]
+    for qp in 0..52u64 {
+        let l = 0.85 * std.f64.exp2((qp.to_f64() - 12.0) / 3.0)
+        out[qp] = Lambda { ssd: (l * 256.0 + 0.5).to_u64(), sad: (std.f64.sqrt(l) * 256.0 + 0.5).to_u32() }
+    }
+    out
+}
+
+/// What analysing one macroblock row leaves. Rows keep their buffers from picture to picture.
+struct RowJob {
+    mbs: Vec<transfuse.h264.Mb>
+    levels: Vec<i32>
+    mvds: Vec<transfuse.h264.Mv>
+    /// By column; the macroblocks above the current one follow, for vector prediction.
+    motion: transfuse.h264.Motion
+    /// The reconstructed samples, a chunk of the picture's buffer.
+    samples: Vec<i16>
+}
+
+fn RowJob.new() -> RowJob { RowJob { mbs: [], levels: [], mvds: [], motion: transfuse.h264.Motion.new(), samples: [] } }
+
+/// One way to code the current macroblock.
+@derive(Copy)
+struct Trial {
+    mb: transfuse.h264.Mb
+    mvds: [transfuse.h264.Mv; 32]
+    mvd_count: u64
+    /// Vectors and `ref_idx`, whatever they were derived from.
+    motion: transfuse.h264.Direct
+    levels: Levels
+    /// Prediction, then reconstruction, with the neighbouring samples around it.
+    s: [i16; 1632]
+    right: MbBorder
+    bottom: MbBorder
+    run: QpRun
+    /// Squared error plus bits by `Lambda.ssd`, times 65536.
+    cost: u64
+}
+
+/// The macroblock being analysed.
+struct Current {
+    x: u64
+    y: u64
+    qp: i32
+    lambda: Lambda
+    /// Source samples, laid out like `Trial.s`.
+    source: [i16; 1632]
+    /// Neighbouring samples around an empty macroblock.
+    around: [i16; 1632]
+    sides: transfuse.h264.Sides
+    near: transfuse.h264.Around
+    left: MbBorder
+    top: MbBorder
+    run: QpRun
+    cost: FrozenCost
+}
+
+/// Chooses modes for macroblock row `y`, codes and reconstructs it.
+@overflow(wrap)
+fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
+    let wide = c.sps.mbs_wide
+    let layout = c.source.layout
+    let rows = transfuse.h264.RowGeometry.of(layout, .Frame, false)
+    job.mbs.clear()
+    job.levels.clear()
+    job.mvds.clear()
+    if job.samples.len() != rows.rows * layout.row { job.samples = [0i16 for _ in 0..rows.rows * layout.row] }
+    for l in 0..2u64 {
+        transfuse.h264.refill(mut job.motion.mvs[l], (wide + ABOVE_PLACES) * 16, STILL)
+        transfuse.h264.refill(mut job.motion.refs[l], (wide + ABOVE_PLACES) * 4, -1)
+        transfuse.h264.refill(mut job.motion.pics[l], (wide + ABOVE_PLACES) * 4, -1)
+    }
+
+    let cur = Current {
+        x: 0, y, qp: c.qp, lambda: c.lambdas[0], source: [0; 1632], around: [128; 1632], sides: transfuse.h264.NO_SIDES,
+        near: transfuse.h264.Around { a: transfuse.h264.NONE, b: transfuse.h264.NONE, c: transfuse.h264.NONE, d: transfuse.h264.NONE },
+        left: MbBorder {}, top: MbBorder {}, run: QpRun { qp: c.qp }, cost: FrozenCost { ctx: c.contexts, bits: 0 },
+    }
+    let above_left = NO_EDGE
+    let above = if y > 0 { front.take(0, y - 1) } else { NO_EDGE }
+    for x in 0..wide {
+        let above_right = if y > 0 && x + 1 < wide { front.take(x + 1, y - 1) } else { NO_EDGE }
+        cur.x = x
+        cur.enter(c, job, above_left, above, above_right, wide)
+        put_above(mut job.motion, wide, above)
+        put_above(mut job.motion, wide + 1, above_right)
+        put_above(mut job.motion, wide + 2, above_left)
+        let best = choose(c, mut cur, mut job.motion)
+        cur.commit(best, mut job, rows)
+        front.put(x, y, edge_of(best, job.motion, x))
+        above_left = above
+        above = above_right
+    }
+}
+
+/// Loads the samples and neighbours of the next macroblock.
+@overflow(wrap)
+fn Current.enter(mut cur: Current, c: PictureContext, job: RowJob, above_left: MbEdge, above: MbEdge, above_right: MbEdge, wide: u64) {
+    let x = cur.x
+    let layout = c.source.layout
+    let addr = cur.y * wide + x
+    cur.qp = std.num.clamp(c.qp + (if addr < c.qp_offsets.len() { c.qp_offsets[addr].to_i32() } else { 0 }), 0, 51)
+    cur.lambda = c.lambdas[cur.qp.to_u64()]
+    cur.top = above.border
+    let from = 0u64
+    for p in 0..3u64 {
+        let to = transfuse.h264.PLANE_AT[p]
+        let w = c.shape.width[p]
+        let plane = layout.planes[p]
+        let at = plane.at + cur.y * c.shape.height[p] * plane.stride + x * w
+        for r in 0..c.shape.height[p] {
+            transfuse.h264.put_row(mut cur.source, to + r * transfuse.h264.STRIDE, c.source.samples, at + r * plane.stride, w)
+        }
+        let line = to - transfuse.h264.STRIDE
+        cur.around[line - 1] = above_left.samples[from + w - 1]
+        for i in 0..w { cur.around[line + i] = above.samples[from + i] }
+        if p == 0 { for i in 0..8u64 { cur.around[line + 16 + i] = above_right.samples[i] } }
+        from += w
+    }
+    let up = above.border.available
+    cur.sides = transfuse.h264.Sides {
+        left: if x > 0 { transfuse.h264.ALL_ROWS } else { 0 },
+        corners: (if x > 0 { 14u32 } else { 0 }) | one_if(up && x > 0),
+        top: up, top_right: above_right.border.available,
+    }
+    let none = transfuse.h264.NONE
+    cur.near = transfuse.h264.Around {
+        a: if x > 0 { x - 1 } else { none }, b: if up { wide } else { none },
+        c: if above_right.border.available { wide + 1 } else { none }, d: if up && x > 0 { wide + 2 } else { none },
+    }
+}
+
+/// Stores the chosen macroblock and moves on.
+@overflow(wrap)
+fn Current.commit(mut cur: Current, best: Trial, mut job: RowJob, rows: transfuse.h264.RowGeometry) {
+    let mb = best.mb
+    mb.levels_at = job.levels.len().to_u32()
+    mb.levels_len = best.levels.len.to_u32()
+    mb.mvds_at = job.mvds.len().to_u32()
+    for v in best.levels.view_of() { job.levels.push(v) }
+    for v in best.mvds[0..best.mvd_count] { job.mvds.push(v) }
+    job.mbs.push(mb)
+    for p in 0..3u64 {
+        let w = if p == 0 { 16u64 } else { 8 }
+        let from = transfuse.h264.PLANE_AT[p]
+        for r in 0..w {
+            transfuse.h264.put_row(mut job.samples, rows.at[p] + r * rows.stride[p] + cur.x * w, best.s, from + r * transfuse.h264.STRIDE, w)
+            cur.around[from + r * transfuse.h264.STRIDE - 1] = best.s[from + r * transfuse.h264.STRIDE + w - 1]
+        }
+    }
+    cur.left = best.right
+    cur.run = best.run
+}
+
+@overflow(wrap)
+priv fn edge_of(best: Trial, m: transfuse.h264.Motion, at: u64) -> MbEdge {
+    let e = NO_EDGE
+    e.border = best.bottom
+    let to = 0u64
+    for p in 0..3u64 {
+        let w = if p == 0 { 16u64 } else { 8 }
+        let from = transfuse.h264.PLANE_AT[p] + (w - 1) * transfuse.h264.STRIDE
+        for i in 0..w { e.samples[to + i] = best.s[from + i] }
+        to += w
+    }
+    for l in 0..2u64 {
+        for i in 0..4u64 { e.mvs[l][i] = m.mvs[l][at * 16 + 12 + i] }
+        for i in 0..2u64 { e.refs[l][i] = m.refs[l][at * 4 + 2 + i] }
+    }
+    e
+}
+
+priv const NO_MOTION: transfuse.h264.Direct = transfuse.h264.Direct { refs: [[-1; 4]; 2], mvs: [[STILL; 16]; 2] }
+
+/// A trial of nothing yet.
+fn Current.trial(cur: Current, kind: transfuse.h264.MbKind) -> Trial {
+    Trial {
+        mb: transfuse.h264.Mb { kind, qp: cur.qp.to_i8() }, mvds: [STILL; 32], mvd_count: 0, motion: NO_MOTION, levels: NO_LEVELS, s: cur.around,
+        right: MbBorder {}, bottom: MbBorder {}, run: cur.run, cost: 0xffff_ffff_ffff_ffff,
+    }
+}
+
+/// Reconstructs a trial from its prediction and levels, and works out its cost.
+@overflow(wrap)
+fn Current.finish(mut cur: Current, c: PictureContext, mut t: Trial) {
+    t.mb.levels_len = t.levels.len.to_u32()
+    transfuse.h264.recon_mb(mut t.s, t.mb, t.levels.view_of(), c.scales, c.pps, c.shape, cur.sides)
+    let error = 0u64
+    for p in 0..3u64 { error += ssd(cur.source, t.s, transfuse.h264.PLANE_AT[p], c.shape.width[p], c.shape.height[p]) }
+    cur.cost.bits = 0
+    t.run = cur.run
+    let (right, bottom) = put_macroblock(mut cur.cost, c.params, cur.left, cur.top, t.mb, t.levels.view_of(), t.mvds, mut t.run)
+    t.right = right
+    t.bottom = bottom
+    t.cost = (error << 16) + cur.lambda.ssd * cur.cost.bits
+}
+
+/// The best way to code the macroblock. Leaves its motion in place `cur.x` of `m`.
+priv fn choose(c: PictureContext, mut cur: Current, mut m: transfuse.h264.Motion) -> Trial {
+    let best = cur.try_intra16(c)
+    if c.slice.header.kind is .P {
+        let whole = cur.try_whole(c, mut m)
+        if whole.cost < best.cost { best = whole }
+        let skip = cur.try_skip(c, mut m)
+        if skip.cost <= best.cost { best = skip }
+    }
+    transfuse.h264.store_direct(mut m, cur.x, best.motion, c.motion)
+    best
+}
