@@ -59,7 +59,7 @@ priv struct RowState {
     up: bool
     up_right: bool
     up_left: bool
-    tops: [[i16; 132]; 3]
+    tops: [[i16; 160]; 3]
     tops_loaded: bool
     t: TransformScratch
     /// The last luma residual, for cross-component prediction. `luma_n` is 0 when the block at
@@ -83,7 +83,7 @@ pub fn recon_row(ctx: ReconContext, row: u64, mut chunk: [i16]) {
         chunk_at: (transfuse.media.LEAD_ROWS + (row << ctx.sps.log2_ctb.to_u64())) * ctx.layout.row,
         row, col: 0, ctb: ctx.syntax.ctbs[row * wide],
         left: false, up: false, up_right: false, up_left: false,
-        tops: [[0; 132]; 3], tops_loaded: false,
+        tops: [[0; 160]; 3], tops_loaded: false,
         t: TransformScratch.new(), luma: [0; 1024], luma_x: 0, luma_y: 0, luma_n: 0,
     }
     for col in 0..wide {
@@ -182,7 +182,7 @@ priv fn load_tops(ctx: ReconContext, mut st: RowState) {
         let to = std.num.min(from + 2 * size, plane.width)
         let skip = if from == 0 { 0 } else { 1u64 }
         let at = (st.row - 1) * ctx.lines.row_words + ctx.lines.planes[i] + from / 4 - skip
-        unpack_line(ctx.lines.words, at, (to - from + 3) / 4 + skip, mut st.tops[i][SPARE - 4 * skip..132])
+        unpack_line(ctx.lines.words, at, (to - from + 3) / 4 + skip, mut st.tops[i][SPARE - 4 * skip..160])
     }
 }
 
@@ -380,20 +380,16 @@ priv fn predict_tb(ctx: ReconContext, mut st: RowState, tb: Tb, plane: u64, bits
     let right = std.num.min(right, (ctx.sps.width - std.num.min(x + w, ctx.sps.width)) >> sx)
 
     let line = [0i16; 160]
-    if left {
-        for k in 0..n + below { line[CORNER - 1 - k] = chunk[at + k * stride - 1] }
-    }
-    if cy == 0 {
-        if up || corner || right > 0 {
-            load_tops(ctx, mut st)
-            let from = SPARE + (cx >> sx) - 1
-            let count = 1 + n + right
-            for k in 0..count { line[CORNER + k] = st.tops[plane][from + k] }
-        }
-    } else {
+    if left { gather_left(chunk[at - 1..at + (n + below - 1) * stride], stride, n + below, mut line) }
+    if cy > 0 {
         let from = at - stride
         if corner { line[CORNER] = chunk[from - 1] }
-        for k in 0..n + right { line[CORNER + 1 + k] = chunk[from + k] }
+        copy_top(chunk[from..], n + right, mut line)
+    } else if up || corner || right > 0 {
+        load_tops(ctx, mut st)
+        let from = SPARE + (cx >> sx)
+        line[CORNER] = st.tops[plane][from - 1]
+        copy_top(st.tops[plane][from..160], n + right, mut line)
     }
 
     if ctx.pps.constrained_intra {
@@ -419,6 +415,31 @@ priv fn predict_tb(ctx: ReconContext, mut st: RowState, tb: Tb, plane: u64, bits
 @inline(always) @overflow(wrap)
 priv fn z_order(cx: u64, cy: u64) -> u32 {
     SPREAD[(cx >> 2) & 15].to_u32() | (SPREAD[(cy >> 2) & 15].to_u32() << 1)
+}
+
+/// Copies `count` samples (a multiple of 4) down the column at `src[0]` into the left part of `line`.
+@inline(always) @overflow(wrap)
+priv fn gather_left(src: [i16], stride: u64, count: u64, mut line: [i16; 160]) {
+    if count == 4 {
+        std.simd.i16x8.from_array([0, 0, 0, 0, src[3 * stride], src[2 * stride], src[stride], src[0]]).store_slice(mut line, CORNER - 8)
+        return
+    }
+    for k in 0..count / 8 {
+        let s = src[8 * k * stride..(8 * k + 7) * stride + 1]
+        std.simd.i16x8.from_array([
+            s[7 * stride], s[6 * stride], s[5 * stride], s[4 * stride], s[3 * stride], s[2 * stride], s[stride], s[0],
+        ]).store_slice(mut line, CORNER - 8 * (k + 1))
+    }
+    if count % 8 != 0 {
+        for k in count & 0xfff8..count { line[CORNER - 1 - k] = src[k * stride] }
+    }
+}
+
+/// Copies the row at `src` into the top part of `line`: `count` samples, rounded up to whole vectors.
+@inline(always) @overflow(wrap)
+priv fn copy_top(src: [i16], count: u64, mut line: [i16; 160]) {
+    if count <= 8 { std.simd.i16x8.load_slice(src, 0).store_slice(mut line, CORNER + 1) }
+    else { for k in 0..(count + 15) / 16 { std.simd.i16x16.load_slice(src, 16 * k).store_slice(mut line, CORNER + 1 + 16 * k) } }
 }
 
 /// Fills in unavailable neighbours (8.4.4.2.2). `below` and `right` count the available samples of

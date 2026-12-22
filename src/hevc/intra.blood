@@ -116,16 +116,17 @@ priv fn planar(p: [i16; 160], log2: u32, bits: u32, mut dst: [i16], at: u64, str
     let right = p[CORNER + 1 + n]
     let below = p[CORNER - 1 - n]
     let shift = std.simd.i32x8.splat((log2 + 1).to_i32())
-    let round = std.simd.i32x8.splat(size)
     for k in 0..n / 8 {
         let ramp = std.simd.i16x8.load_slice(RAMP, 8 * k)
-        // Weights of the left and right neighbours, and the top row paired with the one below.
+        // Weights of the left and right neighbours.
         let across = interleave(std.simd.i16x8.splat(size.to_i16()) - ramp, ramp)
-        let ends = interleave(std.simd.i16x8.load_slice(p, CORNER + 1 + 8 * k), std.simd.i16x8.splat(below))
+        let top = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(p, CORNER + 1 + 8 * k))
+        let step = std.simd.i32x8.splat(below.to_i32()) - top
+        let base = top * std.simd.i32x8.splat(size) + std.simd.i32x8.splat(size)
         for y in 0..n {
-            let down = splat_pair((n - 1 - y).to_i16(), (y + 1).to_i16())
-            let sum = std.simd.i16x16.madd(splat_pair(p[CORNER - 1 - y], right), across) + std.simd.i16x16.madd(ends, down)
-            narrow8((sum + round) >> shift).store_slice(mut dst, at + y * stride + 8 * k)
+            base = base + step
+            let ends = interleave(std.simd.i16x8.splat(p[CORNER - 1 - y]), std.simd.i16x8.splat(right))
+            narrow8((base + std.simd.i16x16.madd(ends, across)) >> shift).store_slice(mut dst, at + y * stride + 8 * k)
         }
     }
 }
@@ -207,8 +208,10 @@ priv fn angular(p: [i16; 160], b: IntraBlock, mut dst: [i16], at: u64, stride: u
     // `ref[x]` is at `32 + x`.
     let main = [0i16; 112]
     let used = if angle < 0 { n + 1 } else { 2 * n + 1 }
-    if vertical { for i in 0..used { main[32 + i] = p[CORNER + i] } }
-    else { for i in 0..used { main[32 + i] = p[CORNER - i] } }
+    for k in 0..(used + 15) / 16 {
+        if vertical { std.simd.i16x16.load_slice(p, CORNER + 16 * k).store_slice(mut main, 32 + 16 * k) }
+        else { reverse16(std.simd.i16x16.load_slice(p, CORNER - 15 - 16 * k)).store_slice(mut main, 32 + 16 * k) }
+    }
     let extend = -((n.to_i32() * angle) >> 5)
     if angle < 0 && extend > 1 {
         let inverse = INVERSE_ANGLES[mode - 11]
@@ -218,7 +221,7 @@ priv fn angular(p: [i16; 160], b: IntraBlock, mut dst: [i16], at: u64, stride: u
         }
     }
     // `(32 - f) * a + f * c + 16` fits 16 bits up to 10 bits per sample.
-    if n == 4 { angular4(main, angle, vertical, mut dst, at, stride) }
+    if n == 4 { angular4(main, angle, vertical, b.bits, mut dst, at, stride) }
     else if vertical {
         for y in 0..n {
             let (from, f) = step_of(angle, y)
@@ -252,6 +255,14 @@ priv fn angular(p: [i16; 160], b: IntraBlock, mut dst: [i16], at: u64, stride: u
     }
 }
 
+@inline(always)
+priv fn reverse16(v: simd<i16, 16>) -> simd<i16, 16> {
+    let a = v.to_array()
+    std.simd.i16x16.from_array([
+        a[15], a[14], a[13], a[12], a[11], a[10], a[9], a[8], a[7], a[6], a[5], a[4], a[3], a[2], a[1], a[0],
+    ])
+}
+
 /// Where line `i` of an angular block starts in the reference, and the weight of the sample after it.
 @inline(always) @overflow(wrap)
 priv fn step_of(angle: i32, i: u64) -> (u64, i32) {
@@ -265,8 +276,8 @@ priv fn blend16(main: [i16; 112], at: u64, f: i32, bits: u32) -> simd<i16, 16> {
     if f == 0 { return a }
     let c = std.simd.i16x16.load_slice(main, at + 1)
     if bits <= 10 {
-        return (a * std.simd.i16x16.splat((32 - f).to_i16()) + c * std.simd.i16x16.splat(f.to_i16()) + std.simd.i16x16.splat(16))
-            >> std.simd.i16x16.splat(5)
+        let five = std.simd.i16x16.splat(5)
+        return ((a << five) + (c - a) * std.simd.i16x16.splat(f.to_i16()) + std.simd.i16x16.splat(16)) >> five
     }
     let p = blend8(main, at, f, bits).to_array(); let q = blend8(main, at + 8, f, bits).to_array()
     std.simd.i16x16.from_array([
@@ -280,20 +291,39 @@ priv fn blend8(main: [i16; 112], at: u64, f: i32, bits: u32) -> simd<i16, 8> {
     if f == 0 { return a }
     let c = std.simd.i16x8.load_slice(main, at + 1)
     if bits <= 10 {
-        return (a * std.simd.i16x8.splat((32 - f).to_i16()) + c * std.simd.i16x8.splat(f.to_i16()) + std.simd.i16x8.splat(16))
-            >> std.simd.i16x8.splat(5)
+        let five = std.simd.i16x8.splat(5)
+        return ((a << five) + (c - a) * std.simd.i16x8.splat(f.to_i16()) + std.simd.i16x8.splat(16)) >> five
     }
-    let sum = std.simd.i16x16.madd(interleave(a, c), splat_pair((32 - f).to_i16(), f.to_i16()))
+    let sum = std.simd.i16x16.madd(interleave(a, c), interleave(std.simd.i16x8.splat((32 - f).to_i16()), std.simd.i16x8.splat(f.to_i16())))
     narrow8((sum + std.simd.i32x8.splat(16)) >> std.simd.i32x8.splat(5))
 }
 
 @inline(never) @overflow(wrap)
-priv fn angular4(main: [i16; 112], angle: i32, vertical: bool, mut dst: [i16], at: u64, stride: u64) {
+priv fn angular4(main: [i16; 112], angle: i32, vertical: bool, bits: u32, mut dst: [i16], at: u64, stride: u64) {
     let v = [0i16; 16]
-    for y in 0..4u64 {
-        let (from, f) = step_of(angle, y)
-        let r = main[from..from + 5]
-        for x in 0..4u64 { v[4 * y + x] = (((32 - f) * r[x].to_i32() + f * r[x + 1].to_i32() + 16) >> 5).to_i16() }
+    if bits <= 10 {
+        let (i0, f0) = step_of(angle, 0)
+        let (i1, f1) = step_of(angle, 1)
+        let (i2, f2) = step_of(angle, 2)
+        let (i3, f3) = step_of(angle, 3)
+        let r0 = main[i0..i0 + 5]; let r1 = main[i1..i1 + 5]; let r2 = main[i2..i2 + 5]; let r3 = main[i3..i3 + 5]
+        let a = std.simd.i16x16.from_array([
+            r0[0], r0[1], r0[2], r0[3], r1[0], r1[1], r1[2], r1[3], r2[0], r2[1], r2[2], r2[3], r3[0], r3[1], r3[2], r3[3],
+        ])
+        let c = std.simd.i16x16.from_array([
+            r0[1], r0[2], r0[3], r0[4], r1[1], r1[2], r1[3], r1[4], r2[1], r2[2], r2[3], r2[4], r3[1], r3[2], r3[3], r3[4],
+        ])
+        let g0 = f0.to_i16(); let g1 = f1.to_i16(); let g2 = f2.to_i16(); let g3 = f3.to_i16()
+        let f = std.simd.i16x16.from_array([g0, g0, g0, g0, g1, g1, g1, g1, g2, g2, g2, g2, g3, g3, g3, g3])
+        // `(32 - f) * a + f * c` with one multiplication.
+        let five = std.simd.i16x16.splat(5)
+        v = (((a << five) + (c - a) * f + std.simd.i16x16.splat(16)) >> five).to_array()
+    } else {
+        for y in 0..4u64 {
+            let (from, f) = step_of(angle, y)
+            let r = main[from..from + 5]
+            for x in 0..4u64 { v[4 * y + x] = (((32 - f) * r[x].to_i32() + f * r[x + 1].to_i32() + 16) >> 5).to_i16() }
+        }
     }
     if !vertical {
         v = [v[0], v[4], v[8], v[12], v[1], v[5], v[9], v[13], v[2], v[6], v[10], v[14], v[3], v[7], v[11], v[15]]

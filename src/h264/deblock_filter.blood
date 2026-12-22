@@ -323,9 +323,14 @@ priv fn load_two_pairs(s: [i16], at: u64) -> [i32; 4] {
 
 /// Stores the four samples packed in `v`.
 @inline(always) @overflow(wrap)
-priv fn store_four(v: u64, mut s: [i16], at: u64) {
-    let d = [v.to_i16(), (v >> 16).to_i16(), (v >> 32).to_i16(), (v >> 48).to_i16()]
-    let _ = std.slice.copy_from(mut s[at..at + 4], d)
+priv fn store_four(v: u64, mut s: [i16], at: u64) { set_four(v, mut s[at..at + 4]) }
+
+@inline(always) @overflow(wrap)
+priv fn set_four(v: u64, mut d: [i16]) {
+    d[0] = v.to_i16()
+    d[1] = (v >> 16).to_i16()
+    d[2] = (v >> 32).to_i16()
+    d[3] = (v >> 48).to_i16()
 }
 
 /// The four samples at `at`, packed. Reads eight.
