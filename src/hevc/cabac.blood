@@ -1,0 +1,153 @@
+namespace transfuse.hevc
+
+/// The adaptive state of entropy decoding: what wavefronts and dependent slice segments save and
+/// restore (9.3.2.4).
+@derive(Copy)
+pub struct Contexts {
+    /// One state per context, at the `CTX_*` offsets.
+    pub states: [u8; 256]
+    /// `StatCoeff`.
+    pub rice_stats: [u8; 4]
+}
+
+/// Initial states for `initType` and `SliceQpY` (9.3.2.2).
+@overflow(wrap)
+pub fn Contexts.new(init_type: u64, qp: i32) -> Contexts {
+    let c = Contexts { states: [0; 256], rice_stats: [0; 4] }
+    let q = std.num.clamp(qp, 0, 51)
+    let init = CTX_INIT[init_type]
+    for i in 0..init.len() {
+        let v = init[i].to_i32()
+        c.states[i] = transfuse.bits.initial_state((v >> 4) * 5 - 45, ((v & 15) << 3) - 16, q)
+    }
+    c
+}
+
+/// `initType` (9-7).
+pub fn init_type(kind: SliceKind, cabac_init: bool) -> u64 {
+    match kind {
+        .I => 0,
+        .P => if cabac_init { 2 } else { 1 },
+        .B => if cabac_init { 1 } else { 2 },
+    }
+}
+
+/// The arithmetic decoder with its contexts, for one slice segment.
+pub struct Entropy {
+    pub c: transfuse.bits.Cabac
+    pub ctx: Contexts
+    /// Set when a value was too large for any valid stream; the caller checks it once per block.
+    pub bad: bool
+}
+
+@inline(always)
+pub fn Entropy.bin(mut e: Entropy, at: u64) -> bool { e.c.bin(mut e.ctx.states[at & 255]) != 0 }
+
+@inline(always)
+pub fn Entropy.bypass(mut e: Entropy) -> bool { e.c.bypass() != 0 }
+
+/// Truncated unary bypass bins: at most `max` ones.
+@overflow(wrap)
+priv fn unary_bypass(mut e: Entropy, max: u32) -> u32 {
+    let n = 0u32
+    while n < max && e.bypass() { n += 1 }
+    n
+}
+
+/// `sao_offset_abs`.
+pub fn Entropy.sao_offset(mut e: Entropy, max: u32) -> u32 { unary_bypass(mut e, max) }
+
+/// `sao_type_idx_luma` or `sao_type_idx_chroma`.
+pub fn Entropy.sao_type(mut e: Entropy) -> u32 {
+    if !e.bin(CTX_SAO_TYPE) { return 0 }
+    if e.bypass() { 2 } else { 1 }
+}
+
+/// `part_mode` of a coding unit (table 9-45). `smallest` is whether it has the minimum size.
+pub fn Entropy.part_mode(mut e: Entropy, intra: bool, log2: u32, smallest: bool, amp: bool) -> PartMode {
+    if e.bin(CTX_PART_MODE) { return .P2Nx2N }
+    if intra { return .PNxN }
+    let horizontal = e.bin(CTX_PART_MODE + 1)
+    if smallest {
+        if horizontal { return .P2NxN }
+        if log2 == 3 || e.bin(CTX_PART_MODE + 2) { return .PNx2N }
+        return .PNxN
+    }
+    if !amp || e.bin(CTX_PART_MODE + 3) { return if horizontal { .P2NxN } else { .PNx2N } }
+    let second = e.bypass()
+    if horizontal { if second { .P2NxnD } else { .P2NxnU } } else { if second { .PnRx2N } else { .PnLx2N } }
+}
+
+/// `intra_chroma_pred_mode` (table 9-46).
+pub fn Entropy.chroma_mode(mut e: Entropy) -> u32 {
+    if e.bin(CTX_CHROMA_MODE) { e.c.bypass_bits(2) } else { 4 }
+}
+
+/// `merge_idx`, less than `max`.
+@overflow(wrap)
+pub fn Entropy.merge_idx(mut e: Entropy, max: u32) -> u32 {
+    if max <= 1 || !e.bin(CTX_MERGE_IDX) { return 0 }
+    1 + unary_bypass(mut e, max - 2)
+}
+
+/// `ref_idx_lX`, less than `count`.
+@overflow(wrap)
+pub fn Entropy.ref_idx(mut e: Entropy, count: u32) -> u32 {
+    if count <= 1 || !e.bin(CTX_REF_IDX) { return 0 }
+    if count == 2 || !e.bin(CTX_REF_IDX + 1) { return 1 }
+    2 + unary_bypass(mut e, count - 3)
+}
+
+/// `inter_pred_idc` (table 9-47) as a bit per list used.
+pub fn Entropy.inter_pred(mut e: Entropy, small: bool, depth: u64) -> u32 {
+    if !small && e.bin(CTX_INTER_PRED + depth) { return 3 }
+    if e.bin(CTX_INTER_PRED + 4) { 2 } else { 1 }
+}
+
+/// `mvd_coding()`. Components that don't fit 16 bits set `bad`.
+@overflow(wrap)
+pub fn Entropy.mvd(mut e: Entropy) -> Mv {
+    let more_x = e.bin(CTX_MVD_GREATER0)
+    let more_y = e.bin(CTX_MVD_GREATER0)
+    let far_x = more_x && e.bin(CTX_MVD_GREATER1)
+    let far_y = more_y && e.bin(CTX_MVD_GREATER1)
+    let x = mvd_component(mut e, more_x, far_x)
+    let y = mvd_component(mut e, more_y, far_y)
+    Mv { x, y }
+}
+
+@overflow(wrap)
+priv fn mvd_component(mut e: Entropy, nonzero: bool, far: bool) -> i16 {
+    if !nonzero { return 0 }
+    let abs = if far { e.c.exp_golomb(1).to_i32() + 2 } else { 1 }
+    let v = if e.bypass() { -abs } else { abs }
+    if v < -32768 || v > 32767 { e.bad = true; return 0 }
+    v.to_i16()
+}
+
+/// `CuQpDeltaVal` from `cu_qp_delta_abs` and its sign.
+@overflow(wrap)
+pub fn Entropy.qp_delta(mut e: Entropy) -> i32 {
+    if !e.bin(CTX_QP_DELTA) { return 0 }
+    let abs = 1i32
+    while abs < 5 && e.bin(CTX_QP_DELTA + 1) { abs += 1 }
+    if abs == 5 { abs += e.c.exp_golomb(0).to_i32() }
+    if e.bypass() { -abs } else { abs }
+}
+
+/// `cu_chroma_qp_offset_idx`, less than `count`.
+pub fn Entropy.qp_offset_idx(mut e: Entropy, count: u64) -> u64 {
+    let n = 0u64
+    while n + 1 < count && e.bin(CTX_QP_OFFSET_IDX) { n += 1 }
+    n
+}
+
+/// `ResScaleVal` from `cross_comp_pred( x0, y0, c )`.
+@overflow(wrap)
+pub fn Entropy.res_scale(mut e: Entropy, c: u64) -> i8 {
+    let n = 0u64
+    while n < 4 && e.bin(CTX_RES_SCALE + 4 * c + n) { n += 1 }
+    if n == 0 { return 0 }
+    let v = 1i32 << (n - 1).to_i32()
+    (if e.bin(CTX_RES_SCALE_SIGN + c) { -v } else { v }).to_i8()
+}

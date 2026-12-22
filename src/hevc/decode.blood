@@ -2,9 +2,147 @@ namespace transfuse.hevc
 
 /// Decodes an Annex B stream and hands every picture to `emit` in output order.
 pub fn decode<E>(data: [u8], emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
-    if data.is_empty() {
-        let f = transfuse.media.Format { width: 16, height: 16, chroma: .C420, luma_bits: 8, chroma_bits: 8 }
-        emit(transfuse.media.Picture.new(f, transfuse.media.Crop { left: 0, top: 0, width: 16, height: 16 }))?
+    decode_with<E>(data, Options { check_hashes: false }, emit)?
+}
+
+@derive(Copy, Eq)
+pub struct Options {
+    /// Compare every picture with its decoded picture hash SEI message, and fail at the first that differs.
+    pub check_hashes: bool
+}
+
+/// The most pictures whose entropy decoding overlaps.
+priv const MOST_AHEAD: u64 = 16
+
+pub fn decode_with<E>(data: [u8], options: Options, emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+    let planner = Planner.new(data)
+    let jobs: Vec<ParseJob> = [ParseJob.new() for _ in 0..std.num.clamp(std.tasks.Tasks.width(), 1, MOST_AHEAD)]
+    let pool = Pool.new()
+    let failure: Option<transfuse.media.Error> = .None
+    let ended = false
+    while !ended && failure is .None {
+        // Plan a run of pictures in decoding order, up to the first error.
+        let count = 0u64
+        while count < jobs.len() && !ended {
+            try {
+                if planner.next_picture()? is .Some(plan) {
+                    jobs[count].plan = .Some(move plan)
+                    count += 1
+                } else {
+                    ended = true
+                }
+            } catch { e => { failure = .Some(move e); break } }
+        }
+        // Entropy decoding needs nothing from other pictures.
+        std.tasks.par_for_chunks_mut(mut jobs[0..count], 1) { _, mut job => job[0].run(planner.parameters) }
+        for i in 0..count {
+            if jobs[i].failure is .Some(e) { fail e.clone() }
+            let .Some(plan) = jobs[i].plan else { break }
+            for a in plan.before { if pool.act(a, planner.parameters[plan.parameters]) is .Some(slot) { emit(pool.frames[slot].picture)? } }
+            pool.reconstruct(plan, planner.parameters[plan.parameters], jobs[i].syntax)
+            if options.check_hashes && plan.hash is .Some(h) {
+                if h.mismatch(pool.frames[plan.target.slot.to_u64()].picture) is .Some(plane) {
+                    fail .Malformed { what: "plane $plane of picture ${plan.target.poc} (NAL type ${plan.slices[0].header.nal_type}) doesn't match its hash" }
+                }
+            }
+            for a in plan.after { if pool.act(a, planner.parameters[plan.parameters]) is .Some(slot) { emit(pool.frames[slot].picture)? } }
+        }
+        planner.trim()
     }
-    fail .Unsupported { what: "decoding isn't implemented yet" }
+    if failure is .Some(e) { fail e.clone() }
+    let rest: Vec<Action> = []
+    planner.finish(mut rest)
+    for a in rest { if a is .Output { slot } { emit(pool.frames[slot.to_u64()].picture)? } }
+}
+
+/// Entropy decoding of one picture, with memory that later pictures reuse.
+priv struct ParseJob {
+    plan: Option<PicturePlan>
+    syntax: PictureSyntax
+    state: ParseState
+    failure: Option<transfuse.media.Error>
+}
+
+priv fn ParseJob.new() -> ParseJob {
+    ParseJob { plan: .None, syntax: PictureSyntax.new(), state: ParseState.new(), failure: .None }
+}
+
+priv fn ParseJob.run(mut j: ParseJob, parameters: [Parameters]) {
+    let .Some(plan) = j.plan else { return }
+    try { parse_picture(plan, parameters[plan.parameters], mut j.syntax, mut j.state)? } catch { e => j.failure = .Some(move e) }
+}
+
+priv fn parse_picture(plan: PicturePlan, par: Parameters, mut syntax: PictureSyntax, mut state: ParseState) fails { transfuse.media.Error } {
+    syntax.reset(par.sps, par.geometry)
+    state.reset(par.sps)
+    for s in plan.segments { parse_slice(mut syntax, mut state, s.payload, par.sps, par.pps, par.geometry, s.header, s.slice)? }
+    for c in syntax.ctbs { if c.slice == NO_SLICE { fail .Malformed { what: "a picture lacks some of its slices" } } }
+}
+
+/// The decoded pictures, and scratch memory for reconstruction.
+priv struct Pool {
+    frames: Vec<Frame>
+    lines: RowLines
+    /// Receives the output of sample adaptive offset, then trades places with the current picture.
+    spare: transfuse.media.Picture
+}
+
+priv fn no_picture() -> transfuse.media.Picture {
+    let format = transfuse.media.Format { width: 0, height: 0, chroma: .Mono, luma_bits: 8, chroma_bits: 8 }
+    transfuse.media.Picture.new(format, transfuse.media.Crop { left: 0, top: 0, width: 0, height: 0 })
+}
+
+priv fn Pool.new() -> Pool { Pool { frames: [], lines: RowLines.new(), spare: no_picture() } }
+
+priv fn fit(mut p: transfuse.media.Picture, sps: Sps) {
+    if p.layout.format != sps.format() { p = transfuse.media.Picture.new(sps.format(), sps.crop) }
+    p.crop = sps.crop
+}
+
+/// Takes the frame of `slot` out of the pool, sized for a picture of `sps`.
+priv fn Pool.take(mut p: Pool, slot: u64, sps: Sps) -> Frame {
+    while p.frames.len() <= slot { p.frames.push(Frame { poc: 0, picture: no_picture(), motion: Motion.new() }) }
+    let f = std.mem.replace(mut p.frames[slot], Frame { poc: 0, picture: no_picture(), motion: Motion.new() })
+    fit(mut f.picture, sps)
+    f.motion.reset(sps)
+    f
+}
+
+/// Runs a pool action. Returns the slot to output, if it is an output.
+priv fn Pool.act(mut p: Pool, a: Action, par: Parameters) -> Option<u64> {
+    match a {
+        .Output { slot } => .Some(slot.to_u64()),
+        .Grey { slot, poc } => {
+            let f = p.take(slot.to_u64(), par.sps)
+            f.poc = poc
+            f.picture.fill_grey()
+            p.frames[slot.to_u64()] = move f
+            .None
+        },
+    }
+}
+
+/// Motion, reconstruction and in-loop filters of one parsed picture.
+priv fn Pool.reconstruct(mut p: Pool, plan: PicturePlan, par: Parameters, syntax: PictureSyntax) needs { std.tasks.Tasks } {
+    let slot = plan.target.slot.to_u64()
+    let f = p.take(slot, par.sps)
+    f.poc = plan.target.poc
+    if !syntax.pus.is_empty() {
+        derive_motion(syntax, plan.slices, par.sps, par.pps, par.geometry, plan.target.poc, p.frames, mut f.motion)
+    }
+    let layout = f.picture.layout
+    p.lines.reset(layout, par.sps)
+    {
+        let ctx = ReconContext { sps: par.sps, pps: par.pps, slices: plan.slices, syntax, motion: f.motion, frames: p.frames, layout, lines: p.lines }
+        let first = transfuse.media.LEAD_ROWS * layout.row
+        std.tasks.par_for_chunks_mut(mut f.picture.samples[first..], layout.row << par.sps.log2_ctb) { row, mut chunk => recon_row(ctx, row, mut chunk) }
+    }
+    let filters = FilterContext { sps: par.sps, pps: par.pps, slices: plan.slices, syntax, motion: f.motion, layout }
+    deblock_picture(filters, mut f.picture.samples)
+    if needs_sao(filters) {
+        fit(mut p.spare, par.sps)
+        sao_picture(filters, f.picture.samples, mut p.spare.samples)
+        std.mem.swap(mut f.picture, mut p.spare)
+    }
+    p.frames[slot] = move f
 }

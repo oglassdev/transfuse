@@ -1,0 +1,142 @@
+namespace transfuse.conform
+
+pub struct Stream {
+    pub codec: transfuse.Codec
+    pub path: str
+    pub name: str
+}
+
+pub fn codec_name(c: transfuse.Codec) -> str {
+    match c { .H264 => "h264", .Hevc => "hevc" }
+}
+
+/// What FFmpeg makes of a stream.
+pub struct Reference {
+    pub frames: Vec<FrameSum>
+    pub width: u64
+    pub height: u64
+    pub pixels: Option<PixelLayout>
+    /// The first problem FFmpeg reported, or empty.
+    pub note: str
+    /// Whether its output can't serve as a reference.
+    pub broken: bool
+}
+
+/// The FFmpeg command line that decodes `s` without touching pixel format, size or frame count.
+pub fn ffmpeg_args(s: Stream) -> Vec<str> {
+    ["-hide_banner", "-nostdin", "-nostats", "-threads", "1", "-f", codec_name(s.codec), "-i", s.path.clone(),
+     "-map", "0:v:0", "-fps_mode", "passthrough", "-noautoscale"].to_vec()
+}
+
+/// FFmpeg's frame hashes for `s`, from `dir` when an earlier run left them there.
+pub fn load_reference(s: Stream, dir: str) -> Reference needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let base = "$dir/${codec_name(s.codec)}/${s.name}"
+    if !std.sys.Fs.exists("$base.framemd5")? {
+        let cmd = std.sys.command("ffmpeg")
+        cmd.args = ffmpeg_args(s)
+        cmd.args.push("-f"); cmd.args.push("framemd5"); cmd.args.push("-")
+        std.sys.timeout(mut cmd, 300_000_000_000)
+        let run = std.sys.Process.run_status(cmd)?
+        std.sys.Fs.write_atomic("$base.log", run.stderr)?
+        std.sys.Fs.write_atomic("$base.framemd5", run.stdout)?
+    }
+    let log = std.sys.Fs.read_text("$base.log") ?? ""
+    let listing = std.sys.Fs.read_text("$base.framemd5") ?? ""
+    let frames = parse_framemd5(listing)
+    let (width, height) = dimensions(listing)
+    let broken = frames.is_empty() || log.contains("corrupt decoded frame")
+    Reference { frames: move frames, width, height, pixels: output_pixels(log), note: first_problem(log), broken }
+}
+
+priv fn dimensions(listing: str) -> (u64, u64) {
+    for line in listing.lines() {
+        if !line.starts_with("#dimensions 0: ") { continue }
+        let sides = line.replace("#dimensions 0: ", "").split("x")
+        if sides.len() == 2 { return (sides[0].parse_u64() ?? 0, sides[1].parse_u64() ?? 0) }
+    }
+    (0, 0)
+}
+
+/// The pixel format in the log's description of the output stream.
+priv fn output_pixels(log: str) -> Option<PixelLayout> {
+    for line in log.lines() {
+        if !line.contains("Video: rawvideo") { continue }
+        for part in line.split(", ") {
+            let name = part.split("(")[0].trim()
+            if PixelLayout.parse(name) is .Some(p) { return .Some(p) }
+        }
+    }
+    .None
+}
+
+/// Messages that say nothing about the decoded output.
+priv const HARMLESS: [str; 6] = ["Increasing reorder buffer", "Unknown profile bitstream", "not enough frames to estimate rate", "not tested yet", "[out#", "[vist#"]
+
+priv fn first_problem(log: str) -> str {
+    for line in log.lines() {
+        if !line.starts_with("[") { continue }
+        let harmless = false
+        for h in HARMLESS { if line.contains(h) { harmless = true } }
+        if harmless { continue }
+        let parts = line.split("] ")
+        return parts[parts.len() - 1].split(". ")[0].replace("\t", " ")
+    }
+    ""
+}
+
+/// The profile and feature group of a stream, and the block grid its mismatches are reported in.
+pub struct Traits { pub group: str, pub grid: Option<Grid> }
+
+/// Reads the traits from the first sequence parameter set in the first part of the stream.
+pub fn traits_of(s: Stream, r: Reference) -> Traits needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(s.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    while head.len() < 1 << 18 && std.sys.Fs.read_at(fd, head.len(), 1 << 18, mut head)? > 0 {}
+    let nals = transfuse.bits.split_annexb(head)
+    match s.codec { .H264 => h264_traits(head, nals), .Hevc => hevc_traits(head, nals, r) }
+}
+
+priv fn h264_traits(data: [u8], nals: [transfuse.bits.NalSpan]) -> Traits {
+    for n in nals {
+        if (data[n.from] & 31) != 7 { continue }
+        let rbsp = transfuse.bits.unescape(data[n.from + 1..n.to])
+        let sps = transfuse.h264.parse_sps(rbsp.bytes) ?? continue
+        let structure = if sps.frame_mbs_only { "frame" } else if sps.mbaff { "mbaff" } else { "field" }
+        let grid = Grid { size: 16, left: sps.crop.left, top: sps.crop.top }
+        return Traits { group: "${h264_profile(sps.profile, sps.constraints)} $structure", grid: .Some(grid) }
+    }
+    Traits { group: "unknown", grid: .None }
+}
+
+/// Annex A profile names. `constraints` has `constraint_set0_flag` in bit 0.
+pub fn h264_profile(profile: u32, constraints: u32) -> str {
+    let intra = (constraints & 8) != 0
+    match profile {
+        66 => if (constraints & 2) != 0 { "Constrained Baseline" } else { "Baseline" },
+        77 => "Main",
+        88 => "Extended",
+        100 => "High",
+        110 => if intra { "High 10 Intra" } else { "High 10" },
+        122 => if intra { "High 4:2:2 Intra" } else { "High 4:2:2" },
+        244 => if intra { "High 4:4:4 Intra" } else { "High 4:4:4" },
+        44 => "CAVLC 4:4:4 Intra",
+        _ => "profile $profile",
+    }
+}
+
+priv fn hevc_traits(data: [u8], nals: [transfuse.bits.NalSpan], r: Reference) -> Traits {
+    let profile = 0u8
+    let layers = false
+    for n in nals {
+        if n.to - n.from < 4 { continue }
+        let kind = (data[n.from] >> 1) & 63
+        let layer = ((data[n.from] & 1) << 5) | (data[n.from + 1] >> 3)
+        if layer > 0 { layers = true } else if kind == 33 && profile == 0 { profile = data[n.from + 3] & 31 }
+    }
+    // Early streams leave `general_profile_idc` 0, and some range extension streams claim Main.
+    let plain = PixelLayout { chroma: .C420, bits: 8 }
+    let pixels = r.pixels ?? plain
+    let group = if layers { "MV-HEVC" } else if profile == 4 || !(pixels.chroma is .C420) || pixels.bits > 10 { "RExt" } else if profile == 3 { "Main Still Picture" } else if profile == 2 || pixels.bits > 8 { "Main 10" } else { "Main" }
+    Traits { group, grid: .None }
+}

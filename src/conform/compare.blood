@@ -1,0 +1,98 @@
+namespace transfuse.conform
+
+/// One frame of a `framemd5` listing.
+pub struct FrameSum { pub size: u64, pub hash: str }
+
+/// Reads the frame lines of a `framemd5` listing. Lines cut short by a crash are left out.
+pub fn parse_framemd5(text: str) -> Vec<FrameSum> {
+    let frames: Vec<FrameSum> = []
+    for line in text.lines() {
+        if line.starts_with("#") { continue }
+        let parts = line.split(",")
+        if parts.len() != 6 { continue }
+        let hash = parts[5].trim()
+        if hash.len() != 32 { continue }
+        frames.push(FrameSum { size: parts[4].trim().parse_u64() ?? 0, hash })
+    }
+    frames
+}
+
+/// How raw planar video of one FFmpeg pixel format is laid out.
+@derive(Copy, Eq)
+pub struct PixelLayout { pub chroma: transfuse.media.Chroma, pub bits: u32 }
+
+/// Reads names like `yuv420p`, `yuv422p10le`, `gray` and `gray12le`.
+pub fn PixelLayout.parse(name: str) -> Option<PixelLayout> {
+    let bits = if name.ends_with("10le") { 10u32 } else if name.ends_with("12le") { 12 } else if name.ends_with("14le") { 14 } else if name.ends_with("9le") { 9 } else { 8 }
+    let chroma: transfuse.media.Chroma = if name.starts_with("gray") { .Mono } else if name.starts_with("yuv420p") || name.starts_with("yuvj420p") { .C420 } else if name.starts_with("yuv422p") || name.starts_with("yuvj422p") { .C422 } else if name.starts_with("yuv444p") || name.starts_with("yuvj444p") || name.starts_with("gbrp") { .C444 } else { return .None }
+    .Some(PixelLayout { chroma, bits })
+}
+
+/// The first differing sample in raster order of blocks, with counts per plane.
+@derive(Copy, Eq)
+pub struct Difference {
+    pub plane: u64
+    /// In samples of that plane, inside the cropped picture.
+    pub x: u64
+    pub y: u64
+    /// Column and row of the macroblock or coding tree block, in the coded picture.
+    pub block: [u64; 2]
+    pub ours: u32
+    pub theirs: u32
+    pub count: [u64; 3]
+}
+
+/// Where the block grid lies: the block size and the cropped picture's offset, in luma samples.
+@derive(Copy, Eq)
+pub struct Grid { pub size: u64, pub left: u64, pub top: u64 }
+
+/// Compares two raw frames of `width` x `height` luma samples. `None` when they are equal or
+/// either isn't exactly one frame long.
+pub fn locate(ours: [u8], theirs: [u8], width: u64, height: u64, pixels: PixelLayout, grid: Grid) -> Option<Difference> {
+    let step = if pixels.bits > 8 { 2u64 } else { 1 }
+    let sx = pixels.chroma.shift_x()
+    let sy = pixels.chroma.shift_y()
+    let planes: u64 = if pixels.chroma is .Mono { 1 } else { 3 }
+    let chroma = ((width + (1 << sx) - 1) >> sx) * ((height + (1 << sy) - 1) >> sy)
+    let len = step * (width * height + (if planes == 3 { 2 * chroma } else { 0 }))
+    if ours.len() != len || theirs.len() != len { return .None }
+
+    let first: Option<Difference> = .None
+    let count: [u64; 3] = [0; 3]
+    let at = 0u64
+    for plane in 0..planes {
+        let shift_x = if plane == 0 { 0 } else { sx }
+        let shift_y = if plane == 0 { 0 } else { sy }
+        let w = (width + (1 << shift_x) - 1) >> shift_x
+        let h = (height + (1 << shift_y) - 1) >> shift_y
+        for y in 0..h {
+            let a = ours[at..at + w * step]
+            let b = theirs[at..at + w * step]
+            at += w * step
+            if a == b { continue }
+            for x in 0..w {
+                let p = sample(a, x, step)
+                let q = sample(b, x, step)
+                if p == q { continue }
+                count[plane] += 1
+                let block = [((x << shift_x) + grid.left) / grid.size, ((y << shift_y) + grid.top) / grid.size]
+                let earlier = if first is .Some(f) { block[1] < f.block[1] || (block[1] == f.block[1] && block[0] < f.block[0]) } else { true }
+                if earlier { first = .Some(Difference { plane, x, y, block, ours: p, theirs: q, count }) }
+            }
+        }
+    }
+    if first is .Some(f) { .Some(Difference { count, ..f }) } else { .None }
+}
+
+@inline(always)
+priv fn sample(row: [u8], x: u64, step: u64) -> u32 {
+    if step == 1 { row[x].to_u32() } else { row[2 * x].to_u32() | (row[2 * x + 1].to_u32() << 8) }
+}
+
+/// The index of the first frame that differs, or `None` when the shorter listing is a prefix of the other.
+pub fn first_mismatch(ours: [FrameSum], theirs: [FrameSum]) -> Option<u64> {
+    for i in 0..std.num.min(ours.len(), theirs.len()) {
+        if ours[i].hash != theirs[i].hash { return .Some(i) }
+    }
+    .None
+}

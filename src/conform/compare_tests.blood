@@ -1,0 +1,25 @@
+namespace transfuse.conform
+
+test "locate names the plane, sample and block of a changed 10-bit chroma sample" {
+    // 48x32 4:2:2: luma 1536 samples, each chroma plane 24x32.
+    let theirs: Vec<u8> = [0 for _ in 0..6144u64]
+    let ours = theirs.clone()
+    let at = 2 * (1536 + 768 + 20 * 24 + 9)
+    ours[at] = 0x34
+    ours[at + 1] = 0x02
+    let grid = Grid { size: 16, left: 4, top: 0 }
+    let pixels = PixelLayout.parse("yuv422p10le") ?? PixelLayout { chroma: .Mono, bits: 8 }
+    let .Some(d) = locate(ours, theirs, 48, 32, pixels, grid) else { assert false; return }
+    assert d == Difference { plane: 2, x: 9, y: 20, block: [1, 1], ours: 0x234, theirs: 0, count: [0, 0, 1] }
+    assert locate(theirs, theirs, 48, 32, pixels, grid) == .None
+}
+
+test "locate prefers the earliest block over the topmost sample" {
+    let theirs: Vec<u8> = [9 for _ in 0..32 * 16 * 3 / 2u64]
+    let ours = theirs.clone()
+    ours[20] = 1
+    ours[32 * 5 + 3] = 2
+    let pixels = PixelLayout { chroma: .C420, bits: 8 }
+    let .Some(d) = locate(ours, theirs, 32, 16, pixels, Grid { size: 16, left: 0, top: 0 }) else { assert false; return }
+    assert d == Difference { plane: 0, x: 3, y: 5, block: [0, 0], ours: 2, theirs: 9, count: [2, 0, 0] }
+}

@@ -5,6 +5,9 @@ export PATH := env("HOME") / ".blood/bin:" + env("PATH")
 # Remove once https://github.com/anomalyco/blood/issues/59 is fixed.
 dev_cpu := "BLOOD_CPU=generic"
 
+# Worktrees share the main checkout's streams and FFmpeg hashes.
+shared := `dirname "$(git rev-parse --path-format=absolute --git-common-dir)"`
+
 default:
     @just --list
 
@@ -18,10 +21,16 @@ lint:
 test *args:
     {{dev_cpu}} blood test {{args}}
 
-# Build the optimized program to out/transfuse
+# Build the optimized program to out/transfuse and the conformance runner to out/conform
 build:
     mkdir -p out
     blood build transfuse.main --release -o out/transfuse
+    blood build transfuse.conform.main --release -o out/conform
+
+# Compare out/transfuse with FFmpeg on every conformance stream, or those matching a filter,
+# e.g. `just conform cabac`, `just conform "hevc main 10"`. Run `just build` first.
+conform *args:
+    out/conform --corpus "{{shared}}/corpus" --reference "{{shared}}/out/ref" {{args}}
 
 # Download the official H.264 and HEVC conformance streams into corpus/
 corpus:

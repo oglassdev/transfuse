@@ -1,0 +1,289 @@
+namespace transfuse.hevc
+
+/// What `residual_coding()` needs to know about a transform block, after `transform_skip_flag` and
+/// `explicit_rdpcm_flag` are parsed.
+@derive(Copy)
+pub struct Block {
+    pub log2: u32
+    pub chroma: bool
+    /// `scanIdx`: 0 diagonal, 1 horizontal, 2 vertical.
+    pub scan: u64
+    /// Whether signs may be hidden (`signHidden` can be 1).
+    pub sign_hiding: bool
+    /// `transform_skip_context_enabled_flag` applies: one context for every `sig_coeff_flag`.
+    pub flat_context: bool
+    /// `sbType`, or `None` without `persistent_rice_adaptation_enabled_flag`.
+    pub rice_stat: Option<u64>
+    /// `cabac_bypass_alignment_enabled_flag`.
+    pub align: bool
+}
+
+/// `y << 2 | x` of each position in a 4x4 sub-block, at `scanIdx * 16 + n` (6.5.3 to 6.5.5).
+priv const SCAN4: [u8; 48] = [
+    0, 4, 1, 8, 5, 2, 12, 9, 6, 3, 13, 10, 7, 14, 11, 15,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+]
+
+/// Sub-block orders: `y << 3 | x` at `(log2 - 2) * 192 + scanIdx * 64 + i`.
+priv const SCAN_BLOCKS: [u8; 1024] = scan_blocks()
+/// The inverse: `i` at `(log2 - 2) * 192 + scanIdx * 64 + (y << 3 | x)`.
+priv const BLOCK_ORDER: [u8; 1024] = invert_blocks()
+/// `n` at `scanIdx * 16 + (y << 2 | x)`.
+priv const ORDER4: [u8; 64] = invert4()
+/// `y << log2 | x` at `(log2 - 2) * 48 + scanIdx * 16 + n`.
+priv const RASTER: [u8; 256] = raster()
+
+priv fn scan_blocks() -> [u8; 1024] {
+    let t = [0u8; 1024]
+    for k in 0..4u64 {
+        let size = 1i64 << k.to_i64()
+        let at = k * 192
+        let i = 0u64
+        let x = 0i64
+        let y = 0i64
+        while i < (size * size).to_u64() {
+            while y >= 0 {
+                if x < size && y < size { t[at + i] = (y * 8 + x).to_u8(); i += 1 }
+                y -= 1
+                x += 1
+            }
+            y = x
+            x = 0
+        }
+        for j in 0..(size * size).to_u64() {
+            let major = j >> k
+            let minor = j & (size.to_u64() - 1)
+            t[at + 64 + j] = (major * 8 + minor).to_u8()
+            t[at + 128 + j] = (minor * 8 + major).to_u8()
+        }
+    }
+    t
+}
+
+priv fn invert_blocks() -> [u8; 1024] {
+    let t = [0u8; 1024]
+    for k in 0..4u64 {
+        for s in 0..3u64 {
+            let at = k * 192 + s * 64
+            for i in 0..1u64 << (2 * k) { t[at + SCAN_BLOCKS[at + i].to_u64()] = i.to_u8() }
+        }
+    }
+    t
+}
+
+priv fn invert4() -> [u8; 64] {
+    let t = [0u8; 64]
+    for i in 0..48u64 { t[i / 16 * 16 + SCAN4[i].to_u64()] = (i % 16).to_u8() }
+    t
+}
+
+priv fn raster() -> [u8; 256] {
+    let t = [0u8; 256]
+    for k in 0..4u64 {
+        for i in 0..48u64 {
+            let p = SCAN4[i].to_u64()
+            t[k * 48 + i] = (((p >> 2) << (k + 2)) | (p & 3)).to_u8()
+        }
+    }
+    t
+}
+
+/// The position-dependent part of `sigCtx` (9.3.4.2.5) by scan position. Rows `prevCsbf * 3 + scanIdx`
+/// serve blocks of 8x8 and up, rows `12 + scanIdx` are `ctxIdxMap` for 4x4, and row 15 is for a flat context.
+priv const SIG_ROWS: [u8; 256] = sig_rows()
+
+priv fn sig_rows() -> [u8; 256] {
+    let map: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8]
+    let t = [0u8; 256]
+    for s in 0..3u64 {
+        for n in 0..16u64 {
+            let p = SCAN4[s * 16 + n].to_u64()
+            let x = p & 3
+            let y = p >> 2
+            let sum = x + y
+            t[s * 16 + n] = if sum == 0 { 2 } else if sum < 3 { 1 } else { 0 }
+            t[(3 + s) * 16 + n] = if y == 0 { 2 } else if y == 1 { 1 } else { 0 }
+            t[(6 + s) * 16 + n] = if x == 0 { 2 } else if x == 1 { 1 } else { 0 }
+            t[(9 + s) * 16 + n] = 2
+            t[(12 + s) * 16 + n] = map[p]
+        }
+    }
+    t
+}
+
+/// The position of the last significant coefficient from its prefix (7-74 to 7-77).
+@inline(always) @overflow(wrap)
+priv fn last_position(mut c: transfuse.bits.Cabac, prefix: u32) -> u64 {
+    if prefix < 4 { return prefix.to_u64() }
+    let bits = (prefix >> 1) - 1
+    (((2 + (prefix & 1)) << bits) + c.bypass_bits(bits)).to_u64()
+}
+
+@inline(always) @overflow(wrap)
+priv fn last_prefix(mut c: transfuse.bits.Cabac, mut states: [u8; 256], base: u64, shift: u32, max: u32) -> u32 {
+    let n = 0u32
+    while n < max && c.bin(mut states[(base + (n >> shift).to_u64()) & 255]) != 0 { n += 1 }
+    n
+}
+
+/// `coeff_abs_level_remaining` (9.3.3.11), or `TOO_LONG` for a prefix no valid stream has.
+@inline(always) @overflow(wrap)
+priv fn level_remaining(mut c: transfuse.bits.Cabac, rice: u32) -> u32 {
+    let prefix = 0u32
+    while prefix < 32 && c.bypass() != 0 { prefix += 1 }
+    if prefix < 4 { return (prefix << rice) + c.bypass_bits(rice) }
+    let more = prefix - 4
+    let bits = more + rice + 1
+    if bits > 30 { return TOO_LONG }
+    (((1u32 << more) + 1) << (rice + 1)) + c.bypass_bits(bits)
+}
+priv const TOO_LONG: u32 = 0xffff_ffff
+
+/// `residual_coding()` from `last_sig_coeff_x_prefix` on. Writes one `pack_level` entry per nonzero
+/// coefficient to `out`, which must have room for the whole block, and returns how many.
+@overflow(wrap)
+pub fn residual(mut e: Entropy, mut out: [i32], b: Block) -> u64 {
+    let log2 = b.log2
+    let size_row = (log2 - 2).to_u64()
+    let plane = if b.chroma { 1u64 } else { 0 }
+
+    let last_shift = if b.chroma { log2 - 2 } else { (log2 + 1) >> 2 }
+    let last_offset = if b.chroma { 15u64 } else { (3 * (log2 - 2) + ((log2 - 1) >> 2)).to_u64() }
+    let max = 2 * log2 - 1
+    let px = last_prefix(mut e.c, mut e.ctx.states, CTX_LAST_X + last_offset, last_shift, max)
+    let py = last_prefix(mut e.c, mut e.ctx.states, CTX_LAST_Y + last_offset, last_shift, max)
+    let last_x = last_position(mut e.c, px)
+    let last_y = last_position(mut e.c, py)
+    if b.scan == 2 { let t = last_x; last_x = last_y; last_y = t }
+
+    let order = (size_row * 192 + b.scan * 64)
+    let last_block = BLOCK_ORDER[(order + ((last_y >> 2) << 3) + (last_x >> 2)) & 1023].to_u64()
+    let start = ORDER4[(b.scan * 16 + ((last_y & 3) << 2) + (last_x & 3)) & 63].to_u64()
+
+    let sig_base = CTX_SIG + (if b.flat_context { 42 + plane } else { 27 * plane })
+    let sig_blocks = if b.flat_context || log2 == 2 { sig_base }
+        else if b.chroma { sig_base + (if log2 == 3 { 9 } else { 12 }) }
+        else { sig_base + (if log2 == 3 { if b.scan == 0 { 9 } else { 15 } } else { 21 }) }
+    let coded_base = CTX_CODED_SUB + 2 * plane
+    let g1_base = CTX_GREATER1 + 16 * plane
+    let g2_base = CTX_GREATER2 + 4 * plane
+
+    // Coded sub-blocks as a bit per `y << 3 | x`.
+    let coded = 0u64
+    let count = 0u64
+    let i = last_block
+    let after_greater1 = false
+    let pos = [0u8; 16]
+    let abs = [0u32; 16]
+    loop {
+        let xy = SCAN_BLOCKS[(order + i) & 1023].to_u64()
+        let xs = xy & 7
+        let ys = xy >> 3
+        let right = ((coded >> (8 * ys)) & 0xff) >> (xs + 1) & 1
+        let below = ((coded >> 8) >> xy) & 1
+        let n_sig = 0u64
+        let first = 16u64
+        let is_coded = true
+        let infer = false
+        if i == last_block {
+            pos[0] = start.to_u8()
+            n_sig = 1
+            first = start
+        } else if i > 0 {
+            is_coded = e.c.bin(mut e.ctx.states[(coded_base + (right | below)) & 255]) != 0
+            infer = true
+        }
+        if is_coded {
+            coded |= 1u64 << xy
+            let row = if b.flat_context { 240 }
+                else if log2 == 2 { (12 + b.scan) * 16 }
+                else { ((right + 2 * below) * 3 + b.scan) * 16 }
+            let base = if i > 0 && !b.chroma && !b.flat_context && log2 > 2 { sig_blocks + 3 } else { sig_blocks }
+            let n = first
+            while n > 1 {
+                n -= 1
+                let bin = e.c.bin(mut e.ctx.states[(base + SIG_ROWS[(row + n) & 255].to_u64()) & 255])
+                pos[n_sig & 15] = n.to_u8()
+                n_sig += bin.to_u64()
+            }
+            if first > 0 {
+                let sig = if infer && n_sig == 0 { true }
+                    else {
+                        let at = if i == 0 { sig_base } else { base + SIG_ROWS[row & 255].to_u64() }
+                        e.c.bin(mut e.ctx.states[at & 255]) != 0
+                    }
+                if sig { pos[n_sig & 15] = 0; n_sig += 1 }
+            }
+        }
+        if n_sig > 0 {
+            let set = (if i == 0 || b.chroma { 0u64 } else { 2 }) + (if after_greater1 { 1 } else { 0 })
+            let ctx1 = 1u64
+            let flags = std.num.min(n_sig, 8)
+            let first_g1 = 16u64
+            let escape = n_sig > 8
+            for k in 0..flags {
+                let g = e.c.bin(mut e.ctx.states[(g1_base + set * 4 + ctx1) & 255])
+                abs[k & 15] = 1 + g
+                if g != 0 {
+                    ctx1 = 0
+                    if first_g1 == 16 { first_g1 = k } else { escape = true }
+                } else if ctx1 > 0 && ctx1 < 3 { ctx1 += 1 }
+            }
+            after_greater1 = ctx1 == 0
+            if first_g1 < 16 {
+                let g = e.c.bin(mut e.ctx.states[(g2_base + set) & 255])
+                abs[first_g1 & 15] += g
+                if g != 0 { escape = true }
+            }
+            let hidden = b.sign_hiding && pos[0] - pos[(n_sig - 1) & 15] > 3
+            if b.align && escape { e.c.align_bypass() }
+            let n_signs = (if hidden { n_sig - 1 } else { n_sig }).to_u32()
+            // First coefficient in bit 15.
+            let signs = e.c.bypass_bits(n_signs) << (16 - n_signs)
+            if escape {
+                let rice = 0u32
+                let fresh = true
+                if b.rice_stat is .Some(s) { rice = (e.ctx.rice_stats[s & 3] >> 2).to_u32() }
+                for k in 0..n_sig {
+                    let most = if k >= 8 { abs[k & 15] = 1; 1u32 } else if k == first_g1 { 3 } else { 2 }
+                    if abs[k & 15] == most {
+                        let more = level_remaining(mut e.c, rice)
+                        if more == TOO_LONG { e.bad = true; more = 0 }
+                        if b.rice_stat is .Some(s) {
+                            if fresh { update_stat(mut e.ctx.rice_stats[s & 3], more) }
+                        }
+                        fresh = false
+                        let v = most + more
+                        abs[k & 15] = v
+                        if v > (3u32 << rice) && (rice < 4 || b.rice_stat is .Some(_)) { rice += 1 }
+                    }
+                }
+            }
+            let origin = (((ys << 2) << log2.to_u64()) | (xs << 2)).to_u32()
+            let raster_row = size_row * 48 + b.scan * 16
+            let sum = 0u32
+            for k in 0..n_sig {
+                let v = abs[k & 15]
+                sum += v
+                let negative = (signs >> (15 - k).to_u32()) & 1
+                if hidden && k == n_sig - 1 { negative = sum & 1 }
+                let level = if negative != 0 { -(std.num.min(v, 32768).to_i32()) } else { std.num.min(v, 32767).to_i32() }
+                let at = origin + RASTER[(raster_row + pos[k & 15].to_u64()) & 255].to_u32()
+                out[count + k] = pack_level(level, at)
+            }
+            count += n_sig
+        }
+        if i == 0 { break }
+        i -= 1
+    }
+    count
+}
+
+/// Adapts `StatCoeff` to a sub-block's first `coeff_abs_level_remaining` (9-23).
+@overflow(wrap)
+priv fn update_stat(mut stat: u8, more: u32) {
+    let k = (stat >> 2).to_u32()
+    if more >= (3u32 << k) { stat += 1 }
+    else if 2 * more < (1u32 << k) && stat > 0 { stat -= 1 }
+}

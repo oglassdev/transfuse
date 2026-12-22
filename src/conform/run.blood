@@ -1,0 +1,125 @@
+namespace transfuse.conform
+
+@derive(Copy, Eq)
+pub enum Status { Exact, Mismatch, Count, Error, Trap, Timeout, Unsupported, NoReference }
+
+pub fn Status.name(s: Status) -> str {
+    match s {
+        .Exact => "exact", .Mismatch => "mismatch", .Count => "count", .Error => "error",
+        .Trap => "trap", .Timeout => "timeout", .Unsupported => "unsupported", .NoReference => "noref",
+    }
+}
+
+/// Whether the decoder did something wrong, as opposed to refusing a stream or lacking a reference.
+pub fn Status.is_failure(s: Status) -> bool { !(s is .Exact | .Unsupported | .NoReference) }
+
+pub struct Outcome { pub group: str, pub status: Status, pub detail: str, pub note: str }
+
+pub struct Setup {
+    /// The decoder program, then arguments that go before `decode`.
+    pub decoder: Vec<str>
+    pub reference_dir: str
+    pub timeout_ns: u64
+}
+
+/// Decodes one stream with both programs and compares every frame. Never fails: a problem with
+/// the run itself becomes the outcome.
+pub fn check_stream(s: Stream, setup: Setup) -> Outcome needs { std.sys.Fs, std.sys.Process } {
+    let reference = try { load_reference(s, setup.reference_dir)? } catch {
+        std.sys.IoError { kind, path } => return Outcome { group: "unknown", status: .NoReference, detail: "$path: ${kind.message()}", note: "" },
+    }
+    let traits = traits_of(s, reference) ?? Traits { group: "unknown", grid: .None }
+    let (status, detail) = try { judge(s, setup, reference, traits)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => (Status.Timeout, "still running after ${setup.timeout_ns / 1_000_000_000} s"),
+        std.sys.IoError { kind, path } => (Status.Error, "$path: ${kind.message()}"),
+    }
+    Outcome { group: traits.group.clone(), status, detail, note: reference.note.clone() }
+}
+
+priv fn judge(s: Stream, setup: Setup, r: Reference, traits: Traits) -> (Status, str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(setup.decoder[0])
+    cmd.args = decoder_args(s, setup, "framemd5")
+    std.sys.timeout(mut cmd, setup.timeout_ns)
+    let run = std.sys.Process.run_status(cmd)?
+    let ours = parse_framemd5(run.stdout)
+    let message = last_line(run.stderr)
+
+    let exact = 0u64
+    for i in 0..std.num.min(ours.len(), r.frames.len()) { if ours[i].hash == r.frames[i].hash { exact += 1 } }
+    let progress = "$exact of ${r.frames.len()} frames exact"
+    match run.status {
+        .Code { code: 0 } => {},
+        .Code { code: 1 } => {
+            let status: Status = if message.contains("unsupported stream") { .Unsupported } else if r.broken { .NoReference } else { .Error }
+            return (status, if status is .Unsupported { message.replace("unsupported stream: ", "") } else { "$message; $progress" })
+        },
+        .Code { code } => return (.Trap, "exit $code: $message; $progress"),
+        .Signal { number } => return (.Trap, "signal $number: $message; $progress"),
+        .Unknown => return (.Trap, "$message; $progress"),
+    }
+    if r.broken { return (.NoReference, "FFmpeg can't decode it (${r.note}); we output ${ours.len()} frames") }
+    if first_mismatch(ours, r.frames) is .Some(i) {
+        let what = describe_mismatch(s, setup, r, traits, ours, i)?
+        return (.Mismatch, "frame $i: $what; $progress")
+    }
+    if ours.len() != r.frames.len() { return (.Count, "${ours.len()} frames instead of ${r.frames.len()}, the common ones exact") }
+    (.Exact, "${ours.len()} frames")
+}
+
+priv fn decoder_args(s: Stream, setup: Setup, format: str) -> Vec<str> {
+    let args = [a.clone() for a in setup.decoder[1..]]
+    for a in ["decode", s.path.clone(), "-o", "-", "-f", format.clone(), "-t", "1"] { args.push(a.clone()) }
+    args
+}
+
+priv fn last_line(text: str) -> str {
+    let lines = text.trim().lines()
+    if lines.is_empty() { "no message" } else { lines[lines.len() - 1].replace("transfuse: ", "").replace("\t", " ") }
+}
+
+/// Says what is wrong with our frame `i`, decoding the stream again with both programs up to it.
+priv fn describe_mismatch(s: Stream, setup: Setup, r: Reference, traits: Traits, ours: [FrameSum], i: u64) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    for j in 0..r.frames.len() {
+        if r.frames[j].hash == ours[i].hash { return "out of order, it is FFmpeg's frame $j" }
+    }
+    if ours[i].size != r.frames[i].size { return "${ours[i].size} bytes instead of ${r.frames[i].size}" }
+
+    let argv = [setup.decoder[0].clone()].to_vec()
+    argv.append_move(move decoder_args(s, setup, "yuv"))
+    let mine = read_frame(argv, ours, i, setup.timeout_ns)?
+    if std.enc.hex_str(std.crypto.md5(mine)) != ours[i].hash { return "decoding again gives a different frame" }
+    let ffmpeg = ["ffmpeg"].to_vec()
+    ffmpeg.append_move(move ffmpeg_args(s))
+    for a in ["-frames:v", "${i + 1}", "-f", "rawvideo", "-"] { ffmpeg.push(a.clone()) }
+    let theirs = read_frame(ffmpeg, r.frames, i, setup.timeout_ns)?
+
+    let .Some(pixels) = r.pixels else { return "differs" }
+    let unit = if s.codec is .H264 { "mb" } else { "ctb" }
+    let grid = traits.grid ?? Grid { size: 16, left: 0, top: 0 }
+    let .Some(d) = locate(mine, theirs, r.width, r.height, pixels, grid) else { return "differs, but not in a ${r.width}x${r.height} frame" }
+    let block = if traits.grid is .Some(_) { " $unit (${d.block[0]},${d.block[1]})" } else { "" }
+    let plane = ["Y", "Cb", "Cr"][d.plane]
+    "$plane (${d.x},${d.y})$block is ${d.ours}, not ${d.theirs}; wrong samples Y ${d.count[0]} Cb ${d.count[1]} Cr ${d.count[2]}"
+}
+
+/// Runs `argv`, which writes raw video, and keeps only frame `i`.
+priv fn read_frame(argv: [str], frames: [FrameSum], i: u64, timeout_ns: u64) -> Vec<u8> needs { std.sys.Process } fails { std.sys.IoError } {
+    let skip = 0u64
+    for f in frames[0..i] { skip += f.size }
+    let cmd = std.sys.RawCommand.new([std.bytes.Bytes.from_vec(std.bytes.of_str(a)) for a in argv])
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_stdout_raw(cmd, options)?
+    defer std.sys.ReadPipeChild.abort(move child)
+    let frame = std.bytes.Bytes.with_capacity(frames[i].size)
+    let chunk = std.bytes.Bytes.new()
+    while frame.len() < frames[i].size {
+        chunk.clear()
+        let n = child.read_within(mut chunk, timeout_ns)?
+        if n == 0 { break }
+        let from = std.num.min(skip, n)
+        skip -= from
+        let to = std.num.min(n, from + frames[i].size - frame.len())
+        frame.push_bytes(chunk.view_of()[from..to])
+    }
+    frame.into_vec()
+}

@@ -1,0 +1,190 @@
+namespace transfuse.hevc
+
+// Where each syntax element's contexts start in a slice's context array.
+/// sao_merge_left_flag and sao_merge_up_flag
+pub const CTX_SAO_MERGE: u64 = 0
+/// sao_type_idx_luma and sao_type_idx_chroma
+pub const CTX_SAO_TYPE: u64 = 1
+/// split_cu_flag
+pub const CTX_SPLIT_CU: u64 = 2
+/// cu_transquant_bypass_flag
+pub const CTX_BYPASS: u64 = 5
+/// cu_skip_flag
+pub const CTX_SKIP: u64 = 6
+/// pred_mode_flag
+pub const CTX_PRED_MODE: u64 = 9
+/// part_mode
+pub const CTX_PART_MODE: u64 = 10
+/// prev_intra_luma_pred_flag
+pub const CTX_PREV_INTRA: u64 = 14
+/// intra_chroma_pred_mode
+pub const CTX_CHROMA_MODE: u64 = 15
+/// rqt_root_cbf
+pub const CTX_ROOT_CBF: u64 = 16
+/// merge_flag
+pub const CTX_MERGE_FLAG: u64 = 17
+/// merge_idx
+pub const CTX_MERGE_IDX: u64 = 18
+/// inter_pred_idc
+pub const CTX_INTER_PRED: u64 = 19
+/// ref_idx_l0 and ref_idx_l1
+pub const CTX_REF_IDX: u64 = 24
+/// mvp_l0_flag and mvp_l1_flag
+pub const CTX_MVP: u64 = 26
+/// split_transform_flag
+pub const CTX_SPLIT_TU: u64 = 27
+/// cbf_luma
+pub const CTX_CBF_LUMA: u64 = 30
+/// cbf_cb and cbf_cr
+pub const CTX_CBF_CHROMA: u64 = 32
+/// abs_mvd_greater0_flag
+pub const CTX_MVD_GREATER0: u64 = 37
+/// abs_mvd_greater1_flag
+pub const CTX_MVD_GREATER1: u64 = 38
+/// cu_qp_delta_abs
+pub const CTX_QP_DELTA: u64 = 39
+/// cu_chroma_qp_offset_flag
+pub const CTX_QP_OFFSET: u64 = 41
+/// cu_chroma_qp_offset_idx
+pub const CTX_QP_OFFSET_IDX: u64 = 42
+/// log2_res_scale_abs_plus1
+pub const CTX_RES_SCALE: u64 = 43
+/// res_scale_sign_flag
+pub const CTX_RES_SCALE_SIGN: u64 = 51
+/// transform_skip_flag: luma, chroma
+pub const CTX_TRANSFORM_SKIP: u64 = 53
+/// explicit_rdpcm_flag: luma, chroma
+pub const CTX_RDPCM: u64 = 55
+/// explicit_rdpcm_dir_flag: luma, chroma
+pub const CTX_RDPCM_DIR: u64 = 57
+/// last_sig_coeff_x_prefix
+pub const CTX_LAST_X: u64 = 59
+/// last_sig_coeff_y_prefix
+pub const CTX_LAST_Y: u64 = 77
+/// coded_sub_block_flag
+pub const CTX_CODED_SUB: u64 = 95
+/// sig_coeff_flag; the last two are for transform_skip_context_enabled_flag: luma, chroma
+pub const CTX_SIG: u64 = 99
+/// coeff_abs_level_greater1_flag
+pub const CTX_GREATER1: u64 = 143
+/// coeff_abs_level_greater2_flag
+pub const CTX_GREATER2: u64 = 167
+
+/// `initValue` of every context (tables 9-5 to 9-37) by `initType`, in the order of the `CTX_*` offsets.
+/// Elements that I slices don't have hold 154.
+pub const CTX_INIT: [[u8; 173]; 3] = [
+    [
+        153,
+        200,
+        139, 141, 157,
+        154,
+        154, 154, 154,
+        154,
+        184, 154, 154, 154,
+        184,
+        63,
+        154,
+        154,
+        154,
+        154, 154, 154, 154, 154,
+        154, 154,
+        154,
+        153, 138, 138,
+        111, 141,
+        94, 138, 182, 154, 154,
+        154,
+        154,
+        154, 154,
+        154,
+        154,
+        154, 154, 154, 154, 154, 154, 154, 154,
+        154, 154,
+        139, 139,
+        154, 154,
+        154, 154,
+        110, 110, 124, 125, 140, 153, 125, 127, 140, 109, 111, 143, 127, 111, 79, 108, 123, 63,
+        110, 110, 124, 125, 140, 153, 125, 127, 140, 109, 111, 143, 127, 111, 79, 108, 123, 63,
+        91, 171, 134, 141,
+        111, 111, 125, 110, 110, 94, 124, 108, 124, 107, 125, 141, 179, 153, 125, 107, 125, 141, 179, 153, 125, 107,
+        125, 141, 179, 153, 125, 140, 139, 182, 182, 152, 136, 152, 136, 153, 136, 139, 111, 136, 139, 111, 141, 111,
+        140, 92, 137, 138, 140, 152, 138, 139, 153, 74, 149, 92, 139, 107, 122, 152, 140, 179, 166, 182, 140, 227,
+        122, 197,
+        138, 153, 136, 167, 152, 152,
+    ],
+    [
+        153,
+        185,
+        107, 139, 126,
+        154,
+        197, 185, 201,
+        149,
+        154, 139, 154, 154,
+        154,
+        152,
+        79,
+        110,
+        122,
+        95, 79, 63, 31, 31,
+        153, 153,
+        168,
+        124, 138, 94,
+        153, 111,
+        149, 107, 167, 154, 154,
+        140,
+        198,
+        154, 154,
+        154,
+        154,
+        154, 154, 154, 154, 154, 154, 154, 154,
+        154, 154,
+        139, 139,
+        139, 139,
+        139, 139,
+        125, 110, 94, 110, 95, 79, 125, 111, 110, 78, 110, 111, 111, 95, 94, 108, 123, 108,
+        125, 110, 94, 110, 95, 79, 125, 111, 110, 78, 110, 111, 111, 95, 94, 108, 123, 108,
+        121, 140, 61, 154,
+        155, 154, 139, 153, 139, 123, 123, 63, 153, 166, 183, 140, 136, 153, 154, 166, 183, 140, 136, 153, 154, 166,
+        183, 140, 136, 153, 154, 170, 153, 123, 123, 107, 121, 107, 121, 167, 151, 183, 140, 151, 183, 140, 140, 140,
+        154, 196, 196, 167, 154, 152, 167, 182, 182, 134, 149, 136, 153, 121, 136, 137, 169, 194, 166, 167, 154, 167,
+        137, 182,
+        107, 167, 91, 122, 107, 167,
+    ],
+    [
+        153,
+        160,
+        107, 139, 126,
+        154,
+        197, 185, 201,
+        134,
+        154, 139, 154, 154,
+        183,
+        152,
+        79,
+        154,
+        137,
+        95, 79, 63, 31, 31,
+        153, 153,
+        168,
+        224, 167, 122,
+        153, 111,
+        149, 92, 167, 154, 154,
+        169,
+        198,
+        154, 154,
+        154,
+        154,
+        154, 154, 154, 154, 154, 154, 154, 154,
+        154, 154,
+        139, 139,
+        139, 139,
+        139, 139,
+        125, 110, 124, 110, 95, 94, 125, 111, 111, 79, 125, 126, 111, 111, 79, 108, 123, 93,
+        125, 110, 124, 110, 95, 94, 125, 111, 111, 79, 125, 126, 111, 111, 79, 108, 123, 93,
+        121, 140, 61, 154,
+        170, 154, 139, 153, 139, 123, 123, 63, 124, 166, 183, 140, 136, 153, 154, 166, 183, 140, 136, 153, 154, 166,
+        183, 140, 136, 153, 154, 170, 153, 138, 138, 122, 121, 122, 121, 167, 151, 183, 140, 151, 183, 140, 140, 140,
+        154, 196, 167, 167, 154, 152, 167, 182, 182, 134, 149, 136, 153, 121, 136, 122, 169, 208, 166, 167, 154, 152,
+        167, 182,
+        107, 167, 91, 107, 107, 167,
+    ],
+]
