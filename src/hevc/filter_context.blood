@@ -1,0 +1,11 @@
+namespace transfuse.hevc
+
+/// What the in-loop filters read of one picture.
+pub struct FilterContext {
+    pub sps: view Sps
+    pub pps: view Pps
+    pub slices: [Slice]
+    pub syntax: view PictureSyntax
+    pub motion: view Motion
+    pub layout: transfuse.media.Layout
+}

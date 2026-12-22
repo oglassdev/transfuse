@@ -1,0 +1,200 @@
+/// Sample adaptive offset, H.265 clause 8.7.3.
+namespace transfuse.hevc
+
+/// Whether any block of the picture uses sample adaptive offset. When none does, the deblocked
+/// picture is the decoded picture and `sao_picture` can be skipped.
+pub fn needs_sao(ctx: FilterContext) -> bool {
+    if !ctx.sps.sao { return false }
+    for c in ctx.syntax.ctbs { for s in c.sao { if !(s is .Off) { return true } } }
+    false
+}
+
+/// Writes every sample of the picture to `dst`, from the deblocked picture `src`.
+pub fn sao_picture(ctx: FilterContext, src: [i16], mut dst: [i16]) needs { std.tasks.Tasks } {
+    let len = ctx.layout.row << ctx.sps.log2_ctb
+    let first = transfuse.media.LEAD_ROWS * ctx.layout.row
+    std.tasks.par_for_chunks_mut(mut dst[first..], len) { row, mut chunk => sao_row(ctx, row, src, mut chunk) }
+}
+
+/// Writes one CTB row. `chunk` starts at the row's first buffer row. It needs the next CTB row of
+/// `src` deblocked too.
+@overflow(wrap)
+pub fn sao_row(ctx: FilterContext, row: u64, src: [i16], mut chunk: [i16]) {
+    let sps = ctx.sps
+    if row >= sps.ctbs_high { return }
+    let l = ctx.layout
+    let first = (row << sps.log2_ctb) * l.row + transfuse.media.LEAD_ROWS * l.row
+    let restore = ctx.pps.transquant_bypass || (if sps.pcm is .Some(p) { p.loop_filter_disabled } else { false })
+    for c in 0..sps.ctbs_wide {
+        let ctb = ctx.syntax.ctbs[row * sps.ctbs_wide + c]
+        for i in 0..3u64 {
+            let plane = l.planes[i]
+            if plane.width == 0 { continue }
+            let w = (1u64 << sps.log2_ctb) >> (if i == 0 { 0 } else { l.format.chroma.shift_x() })
+            let h = (1u64 << sps.log2_ctb) >> (if i == 0 { 0 } else { l.format.chroma.shift_y() })
+            let x = c * w
+            let y = row * h
+            let b = SaoBlock {
+                at: plane.at + y * plane.stride + x, out: plane.at + y * plane.stride + x - first, stride: plane.stride,
+                w: std.num.min(w, plane.width - x), h: std.num.min(h, plane.height - y),
+                max: (1i16 << (if i == 0 { l.format.luma_bits } else { l.format.chroma_bits }).to_i16()) - 1,
+            }
+            match ctb.sao[i] {
+                .Off => copy_sao_block(src, mut chunk, b),
+                .Band { first: band, offsets } => {
+                    let bits = if i == 0 { l.format.luma_bits } else { l.format.chroma_bits }
+                    band_block(src, mut chunk, b, band, offsets, bits)
+                    if restore { restore_unfiltered(ctx, c, row, i, src, mut chunk, b) }
+                },
+                .Edge { class, offsets } => {
+                    edge_block(src, mut chunk, b, class, offsets, usable_neighbours(ctx, c, row))
+                    if restore { restore_unfiltered(ctx, c, row, i, src, mut chunk, b) }
+                },
+            }
+        }
+    }
+}
+
+/// One coding tree block of one plane: `at` in the source picture, `out` in the output chunk.
+/// Rows are written in whole vectors, up to 15 samples past `w`. The next block or the plane's
+/// padding takes the excess.
+@derive(Copy)
+priv struct SaoBlock { at: u64, out: u64, stride: u64, w: u64, h: u64, max: i16 }
+
+@overflow(wrap)
+priv fn copy_sao_block(src: [i16], mut out: [i16], b: SaoBlock) {
+    for y in 0..b.h {
+        let x = 0u64
+        while x < b.w {
+            std.simd.i16x16.store_slice(std.simd.i16x16.load_slice(src, b.at + y * b.stride + x), mut out, b.out + y * b.stride + x)
+            x += 16
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn band_block(src: [i16], mut out: [i16], b: SaoBlock, first: u8, offsets: [i16; 4], bits: u32) {
+    let shift = std.simd.i16x16.splat((bits - 5).to_i16())
+    let from = std.simd.i16x16.splat(first.to_i16())
+    let wrap = std.simd.i16x16.splat(31)
+    for y in 0..b.h {
+        let x = 0u64
+        while x < b.w {
+            let v = std.simd.i16x16.load_slice(src, b.at + y * b.stride + x)
+            let k = ((v >> shift) - from) & wrap
+            store_offset(v, pick_offset(k, 0, offsets[0]) | pick_offset(k, 1, offsets[1]) | pick_offset(k, 2, offsets[2]) | pick_offset(k, 3, offsets[3]), b.max, mut out, b.out + y * b.stride + x)
+            x += 16
+        }
+    }
+}
+
+/// Neighbouring blocks whose samples may take part, as bits of a 3x3 grid: `1 << (3 * (dy + 1) + dx + 1)`.
+@overflow(wrap)
+priv fn usable_neighbours(ctx: FilterContext, x: u64, y: u64) -> u32 {
+    let wide = ctx.sps.ctbs_wide
+    let ctbs = ctx.syntax.ctbs.view_of()
+    let cur = ctbs[y * wide + x]
+    let bits = 1u32 << 4
+    for dy in 0..3u64 {
+        for dx in 0..3u64 {
+            if x + dx == 0 || y + dy == 0 || x + dx > wide || y + dy > ctx.sps.ctbs_high { continue }
+            let other = ctbs[(y + dy - 1) * wide + x + dx - 1]
+            if other.tile != cur.tile && !ctx.pps.loop_filter_across_tiles { continue }
+            if other.slice != cur.slice {
+                // The slice that is decoded later decides.
+                let later = (if other.ts_addr > cur.ts_addr { other.slice } else { cur.slice }).to_u64()
+                if later >= ctx.slices.len() || !ctx.slices[later].header.loop_filter_across { continue }
+            }
+            bits = bits | (1u32 << (3 * dy + dx).to_u32())
+        }
+    }
+    bits
+}
+
+@overflow(wrap)
+priv fn edge_block(src: [i16], mut out: [i16], b: SaoBlock, class: u8, offsets: [i16; 4], usable: u32) {
+    // The first of the two opposite neighbours, table 8-13. The second mirrors it.
+    let (dx, dy) = match class { 0 => (0u32, 1u32), 1 => (1u32, 0u32), 2 => (0u32, 0u32), _ => (2u32, 0u32) }
+    let back = if dy == 1 { 1 } else { b.stride + 1 - dx.to_u64() }
+    for y in 0..b.h {
+        // Which row of the 3x3 grid each neighbour is in, for this row of samples.
+        let up = if y == 0 { dy } else { 1u32 }
+        let down = if y + 1 == b.h { 2 - dy } else { 1u32 }
+        let at = b.at + y * b.stride
+        let to = b.out + y * b.stride
+        let middle = is_usable(usable, up, 1) && is_usable(usable, down, 1)
+        if middle {
+            let x = 0u64
+            while x < b.w {
+                let v = std.simd.i16x16.load_slice(src, at + x)
+                let k = sign_lanes(v, std.simd.i16x16.load_slice(src, at + x - back)) + sign_lanes(v, std.simd.i16x16.load_slice(src, at + x + back))
+                store_offset(v, pick_offset(k, -2, offsets[0]) | pick_offset(k, -1, offsets[1]) | pick_offset(k, 1, offsets[2]) | pick_offset(k, 2, offsets[3]), b.max, mut out, to + x)
+                x += 16
+            }
+        } else {
+            copy_sao_block(src, mut out, SaoBlock { at, out: to, h: 1, ..b })
+        }
+        if dx == 1 { continue }
+        // The outer columns look into the blocks beside this one.
+        let ends: [u64; 2] = [0, b.w - 1]
+        for x in ends {
+            let left = if x == 0 { 0u32 } else { 1 }
+            let right = if x + 1 == b.w { 2u32 } else { 1 }
+            let ok = is_usable(usable, up, if dx == 0 { left } else { right }) && is_usable(usable, down, if dx == 0 { right } else { left })
+            if ok == middle { continue }
+            let v = src[at + x]
+            if !ok { out[to + x] = v; continue }
+            let k = sign_of(v, src[at + x - back]) + sign_of(v, src[at + x + back])
+            let offset = if k == -2 { offsets[0] } else if k == -1 { offsets[1] } else if k == 1 { offsets[2] } else if k == 2 { offsets[3] } else { 0 }
+            out[to + x] = std.num.clamp(v + offset, 0, b.max)
+        }
+    }
+}
+
+@inline(always)
+priv fn is_usable(usable: u32, dy: u32, dx: u32) -> bool { (usable >> (3 * dy + dx)) & 1 != 0 }
+
+@inline(always)
+priv fn sign_of(a: i16, b: i16) -> i32 { if a > b { 1 } else if a < b { -1 } else { 0 } }
+
+@inline(always) @overflow(wrap)
+priv fn sign_lanes(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let zero = std.simd.i16x16.splat(0)
+    let minus = std.simd.i16x16.splat(-1)
+    std.simd.i16x16.select(a < b, minus, zero) - std.simd.i16x16.select(a > b, minus, zero)
+}
+
+/// `offset` in the lanes where `k` is `value`, else 0.
+@inline(always)
+priv fn pick_offset(k: simd<i16, 16>, value: i16, offset: i16) -> simd<i16, 16> {
+    std.simd.i16x16.select(k == std.simd.i16x16.splat(value), std.simd.i16x16.splat(offset), std.simd.i16x16.splat(0))
+}
+
+@inline(always) @overflow(wrap)
+priv fn store_offset(v: simd<i16, 16>, offset: simd<i16, 16>, max: i16, mut out: [i16], at: u64) {
+    let r = std.simd.i16x16.min(std.simd.i16x16.max(v + offset, std.simd.i16x16.splat(0)), std.simd.i16x16.splat(max))
+    std.simd.i16x16.store_slice(r, mut out, at)
+}
+
+/// Puts back the samples of coding units that skip the in-loop filters.
+@overflow(wrap)
+priv fn restore_unfiltered(ctx: FilterContext, cx: u64, cy: u64, plane: u64, src: [i16], mut out: [i16], b: SaoBlock) {
+    let wide = ctx.syntax.units_wide
+    let units = 1u64 << (ctx.sps.log2_ctb - 2)
+    let sx = if plane == 0 { 0 } else { ctx.layout.format.chroma.shift_x() }
+    let sy = if plane == 0 { 0 } else { ctx.layout.format.chroma.shift_y() }
+    // Coding units are at least two units wide and high.
+    let v = 0u64
+    while v < units && cy * units + v < ctx.syntax.units_high {
+        let u = 0u64
+        while u < units && cx * units + u < wide {
+            if (ctx.syntax.units[(cy * units + v) * wide + cx * units + u] & UNIT_NO_FILTER) != 0 {
+                for y in (4 * v) >> sy..(4 * v + 8) >> sy {
+                    for x in (4 * u) >> sx..(4 * u + 8) >> sx { out[b.out + y * b.stride + x] = src[b.at + y * b.stride + x] }
+                }
+            }
+            u += 2
+        }
+        v += 2
+    }
+}
