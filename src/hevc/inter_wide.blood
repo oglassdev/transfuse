@@ -29,7 +29,7 @@ priv fn wide_predict(r: Reference, b: PlaneBlock, mut out: [i32]) {
     let taps = if b.chroma { 4u64 } else { 8 }
     let before = if b.chroma { 1i32 } else { 3 }
     let mid = [0i32; 4544]
-    let row = [0i16; 72]
+    let row = [0i16; 80]
     for y in 0..b.h + taps - 1 {
         transfuse.mc.pad_block(r.samples, r.plane, r.x - before, r.y - before + y.to_i32(), b.w + taps - 1, 1, mut row)
         for x in 0..b.w {

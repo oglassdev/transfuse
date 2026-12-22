@@ -55,6 +55,14 @@ pub fn zip_high(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
     std.simd.i16x16.from_array([x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7], x[12], y[12], x[13], y[13], x[14], y[14], x[15], y[15]])
 }
 
+/// Interleaves lanes 0..8.
+@inline(always)
+pub fn zip_half(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3], x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7]])
+}
+
 /// Clamps sums made from `zip_low` and `zip_high` to `0..=max` and puts them back in order.
 @inline(always) @overflow(wrap)
 pub fn clip_pack(low: simd<i32, 8>, high: simd<i32, 8>, max: i16) -> simd<i16, 16> {
@@ -77,6 +85,14 @@ pub fn pack(low: simd<i32, 8>, high: simd<i32, 8>) -> simd<i16, 16> {
         cut(x[0]), cut(x[1]), cut(x[2]), cut(x[3]), cut(y[0]), cut(y[1]), cut(y[2]), cut(y[3]),
         cut(x[4]), cut(x[5]), cut(x[6]), cut(x[7]), cut(y[4]), cut(y[5]), cut(y[6]), cut(y[7]),
     ])
+}
+
+/// Moves sums made from `zip_half` to lanes 0..8, and leaves copies in the rest. They must fit 16 bits.
+@inline(always)
+pub fn pack_half(v: simd<i32, 8>) -> simd<i16, 16> {
+    // Narrowing within 128-bit halves first takes fewer instructions than all at once.
+    let x = pack(v, v).to_array()
+    std.simd.i16x16.from_array([x[0], x[1], x[2], x[3], x[8], x[9], x[10], x[11], x[4], x[5], x[6], x[7], x[12], x[13], x[14], x[15]])
 }
 
 /// Joins the sums of the even and the odd columns. They must fit 16 bits.

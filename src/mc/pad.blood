@@ -4,20 +4,33 @@ namespace transfuse.mc
 pub const PAD_STRIDE: u64 = 40
 
 /// Copies `w` by `h` samples from `(x, y)`, each coordinate clamped into the plane, for blocks that
-/// reach outside the picture. The plane isn't empty.
+/// reach outside the picture. The plane isn't empty. Rows of `out` have room for `w` rounded up to 16.
 @overflow(wrap)
 pub fn pad_block(src: [i16], p: transfuse.media.Plane, x: i32, y: i32, w: u64, h: u64, mut out: [i16]) {
     let bottom = p.height.to_i32() - 1
     let wide = p.width.to_i32()
     // Columns left of the picture, and columns before its right edge.
-    let left = std.num.clamp(-x, 0, w.to_i32()).to_u64()
-    let inside = std.num.clamp(wide - x, left.to_i32(), w.to_i32()).to_u64()
-    let first = std.num.clamp(x, 0, wide - 1).to_u64()
+    let left = bound(-x, 0, w.to_i32()).to_u64()
+    let inside = bound(wide - x, left.to_i32(), w.to_i32()).to_u64()
+    let first = bound(x, 0, wide - 1).to_u64()
+    if left == 0 && inside == w {
+        for j in 0..h {
+            let row = p.at + bound(y + j.to_i32(), 0, bottom).to_u64() * p.stride + first
+            let to = j * PAD_STRIDE
+            let i = 0u64
+            while i < w { std.simd.i16x16.store_slice(load16(src, row + i), mut out, to + i); i += 16 }
+        }
+        return
+    }
     for j in 0..h {
-        let row = p.at + std.num.clamp(y + j.to_i32(), 0, bottom).to_u64() * p.stride
+        let row = p.at + bound(y + j.to_i32(), 0, bottom).to_u64() * p.stride
         pad_row(src[row..row + p.width], first, left, inside, mut out[j * PAD_STRIDE..j * PAD_STRIDE + w])
     }
 }
+
+/// Plain clamping, as `std.num.clamp` checks its limits each time.
+@inline(always)
+priv fn bound(v: i32, low: i32, high: i32) -> i32 { if v < low { low } else if v > high { high } else { v } }
 
 @inline @overflow(wrap)
 priv fn pad_row(s: [i16], first: u64, left: u64, inside: u64, mut d: [i16]) {

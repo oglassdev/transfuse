@@ -89,7 +89,8 @@ pub fn SearchEffort.of(level: u32) -> SearchEffort {
 @derive(Copy, Eq)
 pub struct Found { pub mv: transfuse.h264.Mv, pub cost: u32, pub error: u32 }
 
-/// Bits of one component of `mvd` with CABAC, in 1/256, by size: about `2 log2(d + 1) + 1.7`.
+/// Bits of one component of `mvd` with CABAC, in 1/256, by size: about `2 log2(d + 1) + 1.7`. The last 64
+/// entries are what `d / 64` adds for sizes over 191.
 priv const MVD_BITS: [u16; 256] = [
     205, 947, 1247, 1459, 1624, 1759, 1873, 1971, 2058, 2136, 2206, 2271, 2330, 2385, 2436, 2483,
     2528, 2570, 2610, 2648, 2684, 2718, 2751, 2783, 2813, 2842, 2870, 2897, 2922, 2948, 2972, 2995,
@@ -103,19 +104,18 @@ priv const MVD_BITS: [u16; 256] = [
     4111, 4116, 4121, 4126, 4131, 4136, 4141, 4146, 4151, 4156, 4161, 4165, 4170, 4175, 4179, 4184,
     4189, 4193, 4198, 4202, 4207, 4211, 4216, 4220, 4224, 4229, 4233, 4237, 4242, 4246, 4250, 4254,
     4259, 4263, 4267, 4271, 4275, 4279, 4283, 4287, 4291, 4295, 4299, 4303, 4307, 4311, 4315, 4319,
-    4323, 4326, 4330, 4334, 4338, 4341, 4345, 4349, 4353, 4356, 4360, 4363, 4367, 4371, 4374, 4378,
-    4381, 4385, 4388, 4392, 4395, 4399, 4402, 4406, 4409, 4413, 4416, 4419, 4423, 4426, 4429, 4433,
-    4436, 4439, 4442, 4446, 4449, 4452, 4455, 4458, 4462, 4465, 4468, 4471, 4474, 4477, 4480, 4484,
-    4487, 4490, 4493, 4496, 4499, 4502, 4505, 4508, 4511, 4514, 4517, 4520, 4522, 4525, 4528, 4531,
+    0, 0, 0, 117, 302, 450, 573, 678, 770, 852, 926, 993, 1055, 1112, 1164, 1213,
+    1260, 1303, 1344, 1383, 1420, 1455, 1489, 1521, 1551, 1581, 1609, 1637, 1663, 1689, 1713, 1737,
+    1760, 1782, 1804, 1825, 1846, 1866, 1885, 1904, 1922, 1940, 1958, 1975, 1992, 2008, 2024, 2040,
+    2056, 2071, 2085, 2100, 2114, 2128, 2142, 2155, 2168, 2181, 2194, 2207, 2219, 2231, 2243, 2255,
 ]
 
 @inline(always) @overflow(wrap)
 priv fn mvd_bits(d: i32) -> u32 {
     let n = std.num.max(d, -d).to_u32()
-    // Eight times the size takes 6 bits more.
-    if n < 256 { MVD_BITS[(n & 255).to_u64()].to_u32() }
-    else if n < 2048 { MVD_BITS[((n >> 3) & 255).to_u64()].to_u32() + 1536 }
-    else { MVD_BITS[(std.num.min(n >> 6, 255) & 255).to_u64()].to_u32() + 3072 }
+    let near = std.num.min(n, 191)
+    let far = 192 + std.num.min(n >> 6, 63)
+    MVD_BITS[near.to_u64()].to_u32() + MVD_BITS[far.to_u64()].to_u32()
 }
 
 /// Cost of the vector `(x, y)`.
@@ -257,9 +257,13 @@ priv fn Hunt.square(mut t: Hunt, src: [i16], r: RefPlanes) {
 priv const RING_X: [i32; 4] = [4, 4, 2, 0]
 priv const RING_Y: [i32; 4] = [1, 2, 3, 4]
 
-/// The unsymmetrical cross, small square and widening rings of the UMHexagonS method, then a hexagon.
+/// A hexagon, then unless that matched well the unsymmetrical cross, small square and widening rings of the
+/// UMHexagonS method, and a hexagon again.
 @overflow(wrap)
 priv fn Hunt.multi_hexagon(mut t: Hunt, src: [i16], r: RefPlanes, reach: i32) {
+    t.hexagon(src, r, reach)
+    // An error worth a bit per two samples leaves little to gain.
+    if (t.cost << 9) < (t.w * t.h).to_u32() * t.goal.lambda { return }
     let (x, y) = (t.x, t.y)
     let d = 1i32
     while d < reach {

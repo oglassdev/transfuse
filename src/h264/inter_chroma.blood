@@ -1,42 +1,52 @@
 namespace transfuse.h264
 
-/// Writes the prediction of a `w` by `h` chroma block at eighth-sample position `(x, y)` of a plane
-/// to `dst[to..]`, or averages it with what is there if `mix` (8.4.2.2.2).
-@overflow(wrap)
-priv fn chroma_block(src: [i16], p: transfuse.media.Plane, x: i32, y: i32, w: u64, h: u64, bits: u32, mut dst: [i16], to: u64, mix: bool) {
-    let fx = (x & 7).to_i16()
-    let fy = (y & 7).to_i16()
-    if transfuse.mc.is_inside(p, x >> 3, y >> 3, w + (if fx == 0 { 0 } else { 1 }), h + (if fy == 0 { 0 } else { 1 })) {
+/// What the chroma kernels need to know about a block, the same for Cb and Cr. The position is in
+/// eighths of a sample.
+@derive(Copy)
+priv struct ChromaJob { stride: u64, fx: i16, fy: i16, h: u64, mix: bool }
+
+/// Writes the predictions of a `w` by `h` Cb and Cr block at eighth-sample position `(x, y)` to
+/// `dst[to_cb..]` and `dst[to_cr..]`, or averages them with what is there if `mix` (8.4.2.2.2).
+@inline(always) @overflow(wrap)
+priv fn chroma_blocks(pic: transfuse.media.Picture, s: Structure, x: i32, y: i32, w: u64, h: u64, mut dst: [i16], to_cb: u64, to_cr: u64, mix: bool) {
+    let p = field_plane(pic.layout.planes[1], s)
+    let j = ChromaJob { stride: p.stride, fx: (x & 7).to_i16(), fy: (y & 7).to_i16(), h, mix }
+    let bits = pic.layout.format.chroma_bits
+    if transfuse.mc.is_inside(p, x >> 3, y >> 3, w + (if j.fx == 0 { 0 } else { 1 }), h + (if j.fy == 0 { 0 } else { 1 })) {
         let at = p.at + (y >> 3).to_u64() * p.stride + (x >> 3).to_u64()
-        return chroma_run(src, at, p.stride, fx, fy, w, h, bits, mut dst, to, mix)
+        // Both planes have the same shape.
+        let cr = at + pic.layout.planes[2].at - pic.layout.planes[1].at
+        if bits <= 10 { return chroma_pair(pic.samples, pic.samples, at, cr, j, w, mut dst, to_cb, to_cr) }
+        chroma_wide(pic.samples, at, j, w, mut dst, to_cb)
+        return chroma_wide(pic.samples, cr, j, w, mut dst, to_cr)
     }
-    chroma_padded(src, p, x, y, w, h, bits, mut dst, to, mix)
+    chroma_padded(pic, s, x >> 3, y >> 3, j, w, mut dst, to_cb, to_cr)
 }
 
-@cold @overflow(wrap)
-priv fn chroma_padded(src: [i16], p: transfuse.media.Plane, x: i32, y: i32, w: u64, h: u64, bits: u32, mut dst: [i16], to: u64, mix: bool) {
+@inline(never) @overflow(wrap)
+priv fn chroma_padded(pic: transfuse.media.Picture, s: Structure, x: i32, y: i32, j: ChromaJob, w: u64, mut dst: [i16], to_cb: u64, to_cr: u64) {
+    let p = field_plane(pic.layout.planes[1], s)
     if p.width == 0 || p.height == 0 { return }
-    let pad = [0i16; 880]
-    transfuse.mc.pad_block(src, p, x >> 3, y >> 3, w + 1, h + 1, mut pad)
-    chroma_run(pad, 0, transfuse.mc.PAD_STRIDE, (x & 7).to_i16(), (y & 7).to_i16(), w, h, bits, mut dst, to, mix)
-}
-
-@inline(always)
-priv fn chroma_run(src: [i16], at: u64, stride: u64, fx: i16, fy: i16, w: u64, h: u64, bits: u32, mut dst: [i16], to: u64, mix: bool) {
-    if bits <= 10 { chroma_fast(src, at, stride, fx, fy, w, h, mut dst, to, mix) }
-    else { chroma_wide(src, at, stride, fx.to_i32(), fy.to_i32(), w, h, mut dst, to, mix) }
+    let cb = [0i16; 880]
+    let cr = [0i16; 880]
+    transfuse.mc.pad_block(pic.samples, p, x, y, w + 1, j.h + 1, mut cb)
+    transfuse.mc.pad_block(pic.samples, field_plane(pic.layout.planes[2], s), x, y, w + 1, j.h + 1, mut cr)
+    let k = ChromaJob { stride: transfuse.mc.PAD_STRIDE, ..j }
+    if pic.layout.format.chroma_bits <= 10 { return chroma_pair(cb, cr, 0, 0, k, w, mut dst, to_cb, to_cr) }
+    chroma_wide(cb, 0, k, w, mut dst, to_cb)
+    chroma_wide(cr, 0, k, w, mut dst, to_cr)
 }
 
 /// Up to 14 bits (8-270).
 @overflow(wrap)
-priv fn chroma_wide(src: [i16], at: u64, stride: u64, fx: i32, fy: i32, w: u64, h: u64, mut dst: [i16], to: u64, mix: bool) {
+priv fn chroma_wide(src: [i16], at: u64, j: ChromaJob, w: u64, mut dst: [i16], to: u64) {
     // Without a fraction the next row or column may not exist, and its weight is 0.
-    let right = if fx == 0 { 0u64 } else { 1 }
-    let below = if fy == 0 { 0 } else { stride }
-    for y in 0..h {
-        let row = at + y * stride
+    let right = if j.fx == 0 { 0u64 } else { 1 }
+    let below = if j.fy == 0 { 0 } else { j.stride }
+    for y in 0..j.h {
+        let row = at + y * j.stride
         let d = to + y * PRED_STRIDE
-        chroma_row(src[row..row + w + right], src[row + below..row + below + w + right], right, fx, fy, mix, mut dst[d..d + w])
+        chroma_row(src[row..row + w + right], src[row + below..row + below + w + right], right, j.fx.to_i32(), j.fy.to_i32(), j.mix, mut dst[d..d + w])
     }
 }
 

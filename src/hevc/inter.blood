@@ -4,7 +4,7 @@ namespace transfuse.hevc
 @derive(Copy)
 priv struct Source { slot: u64, idx: u64, mv: Mv }
 
-/// One plane of a prediction unit. `x`, `y` are the block's place in the plane.
+/// A prediction unit in luma, or in one chroma plane. `x`, `y` are the block's place in the plane.
 @derive(Copy)
 priv struct PlaneBlock {
     p: u64
@@ -24,6 +24,17 @@ priv struct PlaneBlock {
 @derive(Copy)
 priv struct Weights { w0: i32, w1: i32, log2: i32, offset: i32 }
 
+/// What the steps of one unit share.
+priv struct UnitJob {
+    frames: [Frame]
+    layout: view transfuse.media.Layout
+    pu: Pu
+    header: view SliceHeader
+    /// Weighting is explicit.
+    weighted: bool
+    chunk_at: u64
+}
+
 /// Writes the prediction of `pu` into every plane (8.5.3.3). `chunk[0]` is buffer index `chunk_at`.
 ///
 /// May also overwrite up to 14 samples to the right of the block, so blocks to the right in the same
@@ -37,16 +48,24 @@ pub fn predict_pu(
     let s0 = source(slice.refs.lists[0], unit.refs[0], unit.mvs[0])
     let s1 = source(slice.refs.lists[1], unit.refs[1], unit.mvs[1])
     let weighted = if slice.header.kind is .P { pps.weighted_pred } else { pps.weighted_bipred }
+    let j = UnitJob { frames, header: slice.header, weighted, layout, pu, chunk_at }
     if s0 is .Some(a) {
         if s1 is .Some(b) {
             // Averaging a prediction with itself gives the prediction.
             if weighted || a.slot != b.slot || a.mv != b.mv {
-                return predict_two(frames, slice.header, sps, weighted, layout, pu, a, b, mut chunk, chunk_at)
+                if pu.h <= 16 {
+                    let mid = [0i16; 368]
+                    let kept = [0i16; 256]
+                    return predict_two(j, a, b, mut mid, mut kept, mut chunk)
+                }
+                let mid = [0i16; 1136]
+                let kept = [0i16; 1024]
+                return predict_two(j, a, b, mut mid, mut kept, mut chunk)
             }
         }
-        return predict_one(frames, slice.header, sps, weighted, layout, pu, a, 0, mut chunk, chunk_at)
+        return predict_single(j, a, 0, mut chunk)
     }
-    if s1 is .Some(b) { predict_one(frames, slice.header, sps, weighted, layout, pu, b, 1, mut chunk, chunk_at) }
+    if s1 is .Some(b) { predict_single(j, b, 1, mut chunk) }
 }
 
 /// `.None` when the list isn't used.
@@ -56,61 +75,98 @@ priv fn source(list: [RefPic], idx: i8, mv: Mv) -> Option<Source> {
     .Some(Source { slot: list[idx.to_u64()].slot.to_u64(), idx: idx.to_u64(), mv })
 }
 
+/// The unit in plane `p`, 0 or 1.
 @inline(always) @overflow(wrap)
-priv fn plane_block(layout: transfuse.media.Layout, pu: Pu, p: u64, chunk_at: u64) -> PlaneBlock {
-    let f = layout.format
+priv fn UnitJob.block(j: UnitJob, p: u64) -> PlaneBlock {
+    let f = j.layout.format
     let sx = if p == 0 { 0 } else { f.chroma.shift_x() }
     let sy = if p == 0 { 0 } else { f.chroma.shift_y() }
-    let x = pu.x.to_u64() >> sx
-    let y = pu.y.to_u64() >> sy
-    let plane = layout.planes[p]
+    let x = j.pu.x.to_u64() >> sx
+    let y = j.pu.y.to_u64() >> sy
+    let plane = j.layout.planes[p]
     PlaneBlock {
-        p, x: x.to_i32(), y: y.to_i32(), w: pu.w.to_u64() >> sx, h: pu.h.to_u64() >> sy,
+        p, x: x.to_i32(), y: y.to_i32(), w: j.pu.w.to_u64() >> sx, h: j.pu.h.to_u64() >> sy,
         bits: if p == 0 { f.luma_bits } else { f.chroma_bits }, chroma: p != 0,
-        to: plane.at + y * plane.stride + x - chunk_at, row: plane.stride,
+        to: plane.at + y * plane.stride + x - j.chunk_at, row: plane.stride,
     }
+}
+
+/// The same block in Cr, given the one in Cb.
+@inline(always) @overflow(wrap)
+priv fn UnitJob.next_block(j: UnitJob, b: PlaneBlock) -> PlaneBlock {
+    PlaneBlock { p: 2, to: b.to + j.layout.planes[2].at - j.layout.planes[1].at, ..b }
+}
+
+/// Finds room for the filters' first pass, which only vectors with two fractions need.
+@inline(always) @overflow(wrap)
+priv fn predict_single(j: UnitJob, s: Source, list: u64, mut chunk: [i16]) {
+    // Chroma vectors have up to three fractional bits.
+    if (s.mv.x & 7) == 0 || (s.mv.y & 7) == 0 { let mid = [0i16; 1]; return predict_one(j, s, list, mut mid, mut chunk) }
+    if j.pu.h <= 16 { let mid = [0i16; 368]; return predict_one(j, s, list, mut mid, mut chunk) }
+    let mid = [0i16; 1136]
+    predict_one(j, s, list, mut mid, mut chunk)
+}
+
+@inline(never) @overflow(wrap)
+priv fn predict_one(j: UnitJob, s: Source, list: u64, mut mid: [i16], mut chunk: [i16]) {
+    let luma = j.block(0)
+    let r = Reference.of(j.frames[s.slot], j.layout, luma, s.mv)
+    one_plane(j, r, luma, s, list, mut mid, mut chunk)
+    if j.layout.format.chroma is .Mono { return }
+    let cb = j.block(1)
+    let q = Reference.of(j.frames[s.slot], j.layout, cb, s.mv)
+    one_plane(j, q, cb, s, list, mut mid, mut chunk)
+    one_plane(j, q.next(j.frames[s.slot]), j.next_block(cb), s, list, mut mid, mut chunk)
 }
 
 @inline(always)
-priv fn plane_count(f: transfuse.media.Format) -> u64 { if f.chroma is .Mono { 1 } else { 3 } }
-
-@overflow(wrap)
-priv fn predict_one(
-    frames: [Frame], h: SliceHeader, sps: Sps, weighted: bool, layout: transfuse.media.Layout, pu: Pu, s: Source, list: u64,
-    mut chunk: [i16], chunk_at: u64,
-) {
-    for p in 0..plane_count(layout.format) {
-        let b = plane_block(layout, pu, p, chunk_at)
-        let k: Option<Weights> = .None
-        if weighted {
-            if h.weights is .Some(t) { if s.idx < t.lists[list].len() { k = weights_one(t, t.lists[list][s.idx], b) } }
-        }
-        let r = Reference.of(frames[s.slot], sps, b, s.mv)
-        if b.bits > 12 { wide_block(r, r, b, k, false, mut chunk) }
-        else if k is .Some(e) { blend_block(r, r, b, e, false, mut chunk) }
-        else { single_block(r, b, mut chunk) }
-    }
+priv fn one_plane(j: UnitJob, r: Reference, b: PlaneBlock, s: Source, list: u64, mut mid: [i16], mut chunk: [i16]) {
+    if j.weighted || b.bits > 12 { return one_plane_slow(j, r, b, s, list, mut mid, mut chunk) }
+    single_block(r, b, mut mid, mut chunk)
 }
 
-@overflow(wrap)
-priv fn predict_two(
-    frames: [Frame], h: SliceHeader, sps: Sps, weighted: bool, layout: transfuse.media.Layout, pu: Pu, s0: Source, s1: Source,
-    mut chunk: [i16], chunk_at: u64,
-) {
-    for p in 0..plane_count(layout.format) {
-        let b = plane_block(layout, pu, p, chunk_at)
-        let k: Option<Weights> = .None
-        if weighted {
-            if h.weights is .Some(t) {
-                if s0.idx < t.lists[0].len() && s1.idx < t.lists[1].len() { k = weights_two(t, t.lists[0][s0.idx], t.lists[1][s1.idx], b) }
-            }
-        }
-        let r0 = Reference.of(frames[s0.slot], sps, b, s0.mv)
-        let r1 = Reference.of(frames[s1.slot], sps, b, s1.mv)
-        if b.bits > 12 { wide_block(r0, r1, b, k, true, mut chunk) }
-        else if k is .Some(e) { blend_block(r0, r1, b, e, true, mut chunk) }
-        else { double_block(r0, r1, b, mut chunk) }
+@inline(never)
+priv fn one_plane_slow(j: UnitJob, r: Reference, b: PlaneBlock, s: Source, list: u64, mut mid: [i16], mut chunk: [i16]) {
+    let k: Option<Weights> = .None
+    if j.weighted {
+        if j.header.weights is .Some(t) { if s.idx < t.lists[list].len() { k = weights_one(t, t.lists[list][s.idx], b) } }
     }
+    if b.bits > 12 { wide_block(r, r, b, k, false, mut chunk) }
+    else if k is .Some(e) { blend_block(r, r, b, e, false, mut chunk) }
+    else { single_block(r, b, mut mid, mut chunk) }
+}
+
+@inline(never) @overflow(wrap)
+priv fn predict_two(j: UnitJob, s0: Source, s1: Source, mut mid: [i16], mut kept: [i16], mut chunk: [i16]) {
+    let luma = j.block(0)
+    let r0 = Reference.of(j.frames[s0.slot], j.layout, luma, s0.mv)
+    let r1 = Reference.of(j.frames[s1.slot], j.layout, luma, s1.mv)
+    two_plane(j, r0, r1, luma, s0, s1, mut mid, mut kept, mut chunk)
+    if j.layout.format.chroma is .Mono { return }
+    let cb = j.block(1)
+    let q0 = Reference.of(j.frames[s0.slot], j.layout, cb, s0.mv)
+    let q1 = Reference.of(j.frames[s1.slot], j.layout, cb, s1.mv)
+    two_plane(j, q0, q1, cb, s0, s1, mut mid, mut kept, mut chunk)
+    two_plane(j, q0.next(j.frames[s0.slot]), q1.next(j.frames[s1.slot]), j.next_block(cb), s0, s1, mut mid, mut kept, mut chunk)
+}
+
+@inline(always)
+priv fn two_plane(j: UnitJob, r0: Reference, r1: Reference, b: PlaneBlock, s0: Source, s1: Source, mut mid: [i16], mut kept: [i16], mut chunk: [i16]) {
+    if j.weighted || b.bits > 12 { return two_plane_slow(j, r0, r1, b, s0, s1, mut mid, mut kept, mut chunk) }
+    double_block(r0, r1, b, mut mid, mut kept, mut chunk)
+}
+
+@inline(never)
+priv fn two_plane_slow(j: UnitJob, r0: Reference, r1: Reference, b: PlaneBlock, s0: Source, s1: Source, mut mid: [i16], mut kept: [i16], mut chunk: [i16]) {
+    let k: Option<Weights> = .None
+    if j.weighted {
+        if j.header.weights is .Some(t) {
+            if s0.idx < t.lists[0].len() && s1.idx < t.lists[1].len() { k = weights_two(t, t.lists[0][s0.idx], t.lists[1][s1.idx], b) }
+        }
+    }
+    if b.bits > 12 { wide_block(r0, r1, b, k, true, mut chunk) }
+    else if k is .Some(e) { blend_block(r0, r1, b, e, true, mut chunk) }
+    else { double_block(r0, r1, b, mut mid, mut kept, mut chunk) }
 }
 
 /// (8-265) to (8-274), or `.None` where the default process gives the same samples.
@@ -139,18 +195,42 @@ priv fn first_shift(bits: u32) -> i32 { if bits > 12 { 4 } else { bits.to_i32() 
 
 /// Where a block's prediction comes from: whole and fractional position in a plane.
 @derive(Copy)
-priv struct Reference { samples: [i16], plane: transfuse.media.Plane, x: i32, y: i32, fx: u64, fy: u64 }
+priv struct Reference {
+    samples: [i16]
+    plane: transfuse.media.Plane
+    x: i32
+    y: i32
+    fx: u64
+    fy: u64
+    /// The filters stay inside the picture, and `at` is the index of the first whole sample.
+    inside: bool
+    at: u64
+}
 
 /// (8-214) to (8-221), with chroma vectors in eighths of a chroma sample (8-210, 8-211).
 @inline(always) @overflow(wrap)
-priv fn Reference.of(f: Frame, sps: Sps, b: PlaneBlock, mv: Mv) -> Reference {
+priv fn Reference.of(f: Frame, layout: transfuse.media.Layout, b: PlaneBlock, mv: Mv) -> Reference {
     let plane = f.picture.layout.planes[b.p]
-    let mx = mv.x.to_i32()
-    let my = mv.y.to_i32()
-    if !b.chroma {
-        return Reference { samples: f.picture.samples, plane, x: b.x + (mx >> 2), y: b.y + (my >> 2), fx: (mx & 3).to_u64(), fy: (my & 3).to_u64() }
+    // In eighths of a sample, for luma as well.
+    let mx = mv.x.to_i32() * (if b.chroma && !(layout.format.chroma is .C444) { 1 } else { 2 })
+    let my = mv.y.to_i32() * (if b.chroma && layout.format.chroma is .C420 { 1 } else { 2 })
+    let x = b.x + (mx >> 3)
+    let y = b.y + (my >> 3)
+    let before = if b.chroma { 1i32 } else { 3 }
+    let extra = if b.chroma { 3u64 } else { 7 }
+    let left = if (mx & 7) == 0 { 0i32 } else { before }
+    let above = if (my & 7) == 0 { 0i32 } else { before }
+    let inside = transfuse.mc.is_inside(plane, x - left, y - above, b.w + (if left == 0 { 0 } else { extra }), b.h + (if above == 0 { 0 } else { extra }))
+    let scale = if b.chroma { 0u64 } else { 1 }
+    Reference {
+        samples: f.picture.samples, plane, x, y, fx: (mx & 7).to_u64() >> scale, fy: (my & 7).to_u64() >> scale,
+        inside, at: if inside { plane.at + y.to_u64() * plane.stride + x.to_u64() } else { 0 },
     }
-    let cx = if sps.chroma is .C444 { mx * 2 } else { mx }
-    let cy = if sps.chroma is .C420 { my } else { my * 2 }
-    Reference { samples: f.picture.samples, plane, x: b.x + (cx >> 3), y: b.y + (cy >> 3), fx: (cx & 7).to_u64(), fy: (cy & 7).to_u64() }
+}
+
+/// The same place in Cr, given the one in Cb.
+@inline(always) @overflow(wrap)
+priv fn Reference.next(r: Reference, f: Frame) -> Reference {
+    let cr = f.picture.layout.planes[2]
+    Reference { plane: cr, at: r.at + cr.at - r.plane.at, ..r }
 }
