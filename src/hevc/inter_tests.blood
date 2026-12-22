@@ -1,0 +1,226 @@
+namespace transfuse.hevc
+
+const MC_LUMA: [[i32; 8]; 4] = [
+    [0, 0, 0, 64, 0, 0, 0, 0], [-1, 4, -10, 58, 17, -5, 1, 0], [-1, 4, -11, 40, 40, -11, 4, -1], [0, 1, -5, 17, 58, -10, 4, -1],
+]
+const MC_CHROMA: [[i32; 8]; 8] = [
+    [0, 0, 0, 0, 0, 0, 0, 0], [-2, 58, 10, -2, 0, 0, 0, 0], [-4, 54, 16, -2, 0, 0, 0, 0], [-6, 46, 28, -4, 0, 0, 0, 0],
+    [-4, 36, 36, -4, 0, 0, 0, 0], [-4, 28, 46, -6, 0, 0, 0, 0], [-2, 16, 54, -4, 0, 0, 0, 0], [-2, 10, 58, -2, 0, 0, 0, 0],
+]
+
+/// A sample with its coordinates clamped into the plane (8-222, 8-239).
+@overflow(wrap)
+priv fn mc_ref(f: Frame, p: u64, x: i32, y: i32) -> i32 {
+    let plane = f.picture.layout.planes[p]
+    let cx = std.num.clamp(x, 0, plane.width.to_i32() - 1).to_u64()
+    let cy = std.num.clamp(y, 0, plane.height.to_i32() - 1).to_u64()
+    f.picture.samples[plane.at + cy * plane.stride + cx].to_i32()
+}
+
+/// `predSampleLX` at whole position `(x, y)` and a fraction in quarters (luma) or eighths (chroma).
+priv fn mc_predict(f: Frame, p: u64, bits: i32, x: i32, y: i32, fx: u64, fy: u64) -> i32 {
+    let taps = if p == 0 { 8u64 } else { 4 }
+    let back = if p == 0 { 3i32 } else { 1 }
+    let kx = if p == 0 { MC_LUMA[fx] } else { MC_CHROMA[fx] }
+    let ky = if p == 0 { MC_LUMA[fy] } else { MC_CHROMA[fy] }
+    let shift1 = std.num.min(4, bits - 8)
+    let shift3 = std.num.max(2, 14 - bits)
+    if fx == 0 && fy == 0 { return mc_ref(f, p, x, y) << shift3 }
+    let sum = 0i32
+    if fy == 0 {
+        for n in 0..taps { sum += kx[n] * mc_ref(f, p, x - back + n.to_i32(), y) }
+        return sum >> shift1
+    }
+    if fx == 0 {
+        for n in 0..taps { sum += ky[n] * mc_ref(f, p, x, y - back + n.to_i32()) }
+        return sum >> shift1
+    }
+    for m in 0..taps {
+        let row = 0i32
+        for n in 0..taps { row += kx[n] * mc_ref(f, p, x - back + n.to_i32(), y - back + m.to_i32()) }
+        sum += ky[m] * (row >> shift1)
+    }
+    sum >> 6
+}
+
+/// Noise, or for odd seeds a pattern that drives both filters to their limits.
+priv fn mc_noise(f: transfuse.media.Format, seed: u64) -> Frame {
+    let r = std.rand.seeded(seed)
+    let pic = transfuse.media.Picture.new(f, transfuse.media.Crop { left: 0, top: 0, width: f.width, height: f.height })
+    let luma = [false, true, false, true, true, false, true, false]
+    let chroma = [false, true, true, false, false, true, true, false]
+    for p in 0..3u64 {
+        let plane = pic.layout.planes[p]
+        let max = (1u64 << (if p == 0 { f.luma_bits } else { f.chroma_bits }).to_u64()) - 1
+        let high = if p == 0 { luma } else { chroma }
+        for y in 0..plane.height {
+            for x in 0..plane.width {
+                let pick = r.below(4)
+                let v = if pick == 0 { 0 } else if pick == 1 { max } else { r.below(max + 1) }
+                if seed % 2 == 1 && r.below(300) != 0 { v = if high[x % 8] == high[y % 8] { max } else { 0 } }
+                pic.samples[plane.at + y * plane.stride + x] = v.to_i16()
+            }
+        }
+    }
+    Frame { poc: 0, picture: move pic, motion: Motion.new() }
+}
+
+priv struct McScene {
+    sps: Sps
+    pps: Pps
+    slice: Slice
+    frames: Vec<Frame>
+    motion: Motion
+    layout: transfuse.media.Layout
+}
+
+priv const MC_WIDTH: u64 = 96
+priv const MC_HEIGHT: u64 = 128
+
+priv fn mc_scene(chroma: transfuse.media.Chroma, bits: u32, kind: SliceKind, seed: u64) -> McScene {
+    let f = transfuse.media.Format { width: MC_WIDTH, height: MC_HEIGHT, chroma, luma_bits: bits, chroma_bits: bits }
+    let sps = Sps { chroma, width: MC_WIDTH, height: MC_HEIGHT, luma_bits: bits, chroma_bits: bits, log2_ctb: 6, ctbs_wide: 2, ctbs_high: 2, ..scene_sps() }
+    McScene {
+        sps: move sps, pps: scene_pps(),
+        slice: Slice { header: scene_header(kind, [2, 2]), refs: SliceRefs { lists: [[short(0, 1), short(1, 2)], [short(1, 2), short(0, 1)]] } },
+        frames: [mc_noise(f, seed * 2), mc_noise(f, seed * 2 + 1)],
+        motion: Motion { units: Vec.filled(MC_WIDTH * MC_HEIGHT / 16, NO_MOTION), units_wide: MC_WIDTH / 4 },
+        layout: transfuse.media.Layout.of(f),
+    }
+}
+
+/// `pbSamples` of plane `p` at the plane's sample `(x, y)`, from 8.5.3.3.
+priv fn mc_sample(c: McScene, u: MotionUnit, p: u64, x: i32, y: i32) -> i32 {
+    let f = c.layout.format
+    let bits = (if p == 0 { f.luma_bits } else { f.chroma_bits }).to_i32()
+    let max = (1i32 << bits) - 1
+    let pred = [0i32; 2]
+    for l in 0..2u64 {
+        if u.refs[l] < 0 { continue }
+        let frame = c.slice.refs.lists[l][u.refs[l].to_u64()].slot.to_u64()
+        let vx = u.mvs[l].x.to_i32()
+        let vy = u.mvs[l].y.to_i32()
+        if p == 0 { pred[l] = mc_predict(c.frames[frame], p, bits, x + (vx >> 2), y + (vy >> 2), (vx & 3).to_u64(), (vy & 3).to_u64()); continue }
+        if f.chroma is .C444 { vx = vx * 2 }
+        if !(f.chroma is .C420) { vy = vy * 2 }
+        pred[l] = mc_predict(c.frames[frame], p, bits, x + (vx >> 3), y + (vy >> 3), (vx & 7).to_u64(), (vy & 7).to_u64())
+    }
+    let both = u.refs[0] >= 0 && u.refs[1] >= 0
+    let one = if u.refs[0] >= 0 { 0u64 } else { 1 }
+    let shift1 = std.num.max(2, 14 - bits)
+    let weighted = if c.slice.header.kind is .P { c.pps.weighted_pred } else { c.pps.weighted_bipred }
+    if !weighted {
+        if both { return std.num.clamp((pred[0] + pred[1] + (1i32 << shift1)) >> (shift1 + 1), 0, max) }
+        return std.num.clamp((pred[one] + (1i32 << (shift1 - 1))) >> shift1, 0, max)
+    }
+    let .Some(t) = c.slice.header.weights else { return -1 }
+    let log2 = (if p == 0 { t.luma_denom } else { t.chroma_denom }).to_i32() + shift1
+    if both {
+        let a = t.lists[0][u.refs[0].to_u64()]
+        let b = t.lists[1][u.refs[1].to_u64()]
+        return std.num.clamp((pred[0] * a.w[p] + pred[1] * b.w[p] + ((a.o[p] + b.o[p] + 1) << log2)) >> (log2 + 1), 0, max)
+    }
+    let e = t.lists[one][u.refs[one].to_u64()]
+    std.num.clamp(((pred[one] * e.w[p] + (1i32 << (log2 - 1))) >> log2) + e.o[p], 0, max)
+}
+
+/// Predicts a unit into the chunk of its CTB row. Checks each sample, and that nothing else was
+/// written but the columns `predict_pu` may overwrite to the right.
+priv fn mc_matches(mut c: McScene, pu: Pu, u: MotionUnit) -> bool {
+    c.motion.units[(pu.y / 4).to_u64() * c.motion.units_wide + (pu.x / 4).to_u64()] = u
+    let ctb = pu.y.to_u64() / 64
+    let from = (transfuse.media.LEAD_ROWS + ctb * 64) * c.layout.row
+    let chunk: Vec<i16> = Vec.filled(64 * c.layout.row, -7i16)
+    predict_pu(c.frames, c.slice, c.sps, c.pps, c.motion, c.layout, pu, mut chunk, from)
+    let f = c.layout.format
+    for p in 0..(if f.chroma is .Mono { 1u64 } else { 3 }) {
+        let sx = if p == 0 { 0u64 } else { f.chroma.shift_x() }
+        let sy = if p == 0 { 0u64 } else { f.chroma.shift_y() }
+        let plane = c.layout.planes[p]
+        let w = pu.w.to_u64() >> sx
+        for y in 0..pu.h.to_u64() >> sy {
+            let at = plane.at + ((pu.y.to_u64() >> sy) + y) * plane.stride + (pu.x.to_u64() >> sx) - from
+            for x in 0..w {
+                let want = mc_sample(c, u, p, ((pu.x.to_u64() >> sx) + x).to_i32(), ((pu.y.to_u64() >> sy) + y).to_i32())
+                let got = chunk[at + x].to_i32()
+                if got != want {
+                    dbg("plane $p ($x, $y): $got, not $want")
+                    return false
+                }
+                chunk[at + x] = -7
+            }
+            for x in w..(w + 15) / 16 * 16 { chunk[at + x] = -7 }
+        }
+    }
+    for v in chunk { if v != -7 { return false } }
+    true
+}
+
+priv fn mc_pu(x: u64, y: u64, w: u64, h: u64) -> Pu {
+    Pu {
+        x: x.to_u16(), y: y.to_u16(), w: w.to_u8(), h: h.to_u8(), cu_x: x.to_u16(), cu_y: y.to_u16(), cu_log2: 6, mode: .P2Nx2N, part: 0,
+        merge: false, merge_idx: 0, refs: [0, -1], mvds: [mv(0, 0); 2], mvp: [0; 2],
+    }
+}
+
+priv const MC_SIZES: [[u64; 2]; 24] = [
+    [8, 4], [4, 8], [8, 8], [16, 4], [16, 12], [4, 16], [12, 16], [16, 8], [8, 16], [16, 16], [32, 8], [32, 24],
+    [8, 32], [24, 32], [32, 16], [16, 32], [32, 32], [64, 16], [64, 48], [16, 64], [48, 64], [64, 32], [32, 64], [64, 64],
+]
+
+test "every fractional position and block size matches the specification" {
+    let chromas: [transfuse.media.Chroma; 4] = [.C420, .C422, .C444, .Mono]
+    let depths: [u32; 5] = [8, 10, 9, 12, 14]
+    let n = 0u64
+    for bits in depths {
+        for chroma in chromas {
+            let c = mc_scene(chroma, bits, .P, bits.to_u64() * 4 + 1)
+            for pos in 0..64u64 {
+                // Shapes, places and reference pictures rotate independently of the fraction.
+                let size = MC_SIZES[(n * 7 + pos / 24) % 24]
+                n += 1
+                let x = (n % ((MC_WIDTH - size[0]) / 4 + 1)) * 4
+                let y = (n % 2) * 64 + (n * 3 % ((64 - size[1]) / 4 + 1)) * 4
+                let v = mv(((pos % 8).to_i32() + (n % 23).to_i32() * 8 - 88).to_i16(), ((pos / 8).to_i32() + (n % 19).to_i32() * 8 - 72).to_i16())
+                let u = MotionUnit { mvs: [v, mv(0, 0)], pocs: [0; 2], refs: [(n % 2).to_i8(), -1], long: 0 }
+                assert mc_matches(mut c, mc_pu(x, y, size[0], size[1]), u)
+            }
+        }
+    }
+}
+
+test "random units, lists and weights match the specification" (seed: u64) {
+    let r = std.rand.seeded(seed + 5)
+    let chromas: [transfuse.media.Chroma; 4] = [.C420, .C420, .C422, .C444]
+    let depths: [u32; 6] = [8, 8, 10, 10, 12, 14]
+    for round in 0..10u64 {
+        let bits = depths[r.below(6)]
+        let kind: SliceKind = if r.below(4) == 0 { .P } else { .B }
+        let c = mc_scene(chromas[r.below(4)], bits, kind, seed * 10 + round)
+        c.pps.weighted_pred = r.below(2) == 0
+        c.pps.weighted_bipred = r.below(2) == 0
+        // Offsets reach the full range that high_precision_offsets_enabled_flag allows.
+        let half = 1i32 << (bits.to_i32() - 1)
+        let t = WeightTable { luma_denom: r.below(8).to_u32(), chroma_denom: r.below(8).to_u32(), lists: [[], []] }
+        for l in 0..2u64 {
+            for _ in 0..2u64 {
+                let e = Weight { w: [1i32 << t.luma_denom.to_i32(), 1i32 << t.chroma_denom.to_i32(), 1i32 << t.chroma_denom.to_i32()], o: [0; 3] }
+                for p in 0..3u64 { if r.below(3) != 0 { e.w[p] += r.range_i32(-128, 127); e.o[p] = r.range_i32(-half, half - 1) } }
+                t.lists[l].push(e)
+            }
+        }
+        c.slice.header.weights = .Some(move t)
+        for _ in 0..12u64 {
+            let size = MC_SIZES[r.below(if r.below(6) == 0 { 24 } else { 12 })]
+            let x = r.below((MC_WIDTH - size[0]) / 4 + 1) * 4
+            let y = r.below(2) * 64 + r.below((64 - size[1]) / 4 + 1) * 4
+            let reach = if r.below(8) == 0 { 32767i32 } else { 300 }
+            let mvs = [mv(0, 0); 2]
+            for l in 0..2u64 { mvs[l] = mv(r.range_i32(-reach - 1, reach).to_i16(), r.range_i32(-reach - 1, reach).to_i16()) }
+            let lists = if kind is .P { 0 } else { r.below(4) }
+            let refs = [if lists == 1 { -1i8 } else { r.below(2).to_i8() }, if lists == 0 { -1i8 } else { r.below(2).to_i8() }]
+            if r.below(8) == 0 { mvs[1] = mvs[0] }
+            assert mc_matches(mut c, mc_pu(x, y, size[0], size[1]), MotionUnit { mvs, pocs: [0; 2], refs, long: 0 })
+        }
+    }
+}

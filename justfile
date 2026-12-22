@@ -22,9 +22,17 @@ test *args:
     {{dev_cpu}} blood test {{args}}
 
 # Build the optimized program to out/transfuse and the conformance runner to out/conform
-build:
+[parallel]
+build: build-transfuse build-conform
+
+[private]
+build-transfuse:
     mkdir -p out
     blood build transfuse.main --release -o out/transfuse
+
+[private]
+build-conform:
+    mkdir -p out
     blood build transfuse.conform.main --release -o out/conform
 
 # Compare out/transfuse with FFmpeg on every conformance stream, or those matching a filter,

@@ -67,3 +67,28 @@ pub fn clip_pack(low: simd<i32, 8>, high: simd<i32, 8>, max: i16) -> simd<i16, 1
         x[4].to_i16(), x[5].to_i16(), x[6].to_i16(), x[7].to_i16(), y[4].to_i16(), y[5].to_i16(), y[6].to_i16(), y[7].to_i16(),
     ])
 }
+
+/// Puts sums made from `zip_low` and `zip_high` back in order. They must fit 16 bits.
+@inline(always)
+pub fn pack(low: simd<i32, 8>, high: simd<i32, 8>) -> simd<i16, 16> {
+    let x = low.to_array()
+    let y = high.to_array()
+    std.simd.i16x16.from_array([
+        cut(x[0]), cut(x[1]), cut(x[2]), cut(x[3]), cut(y[0]), cut(y[1]), cut(y[2]), cut(y[3]),
+        cut(x[4]), cut(x[5]), cut(x[6]), cut(x[7]), cut(y[4]), cut(y[5]), cut(y[6]), cut(y[7]),
+    ])
+}
+
+/// Joins the sums of the even and the odd columns. They must fit 16 bits.
+@inline(always)
+pub fn weave(even: simd<i32, 8>, odd: simd<i32, 8>) -> simd<i16, 16> {
+    let x = even.to_array()
+    let y = odd.to_array()
+    std.simd.i16x16.from_array([
+        cut(x[0]), cut(y[0]), cut(x[1]), cut(y[1]), cut(x[2]), cut(y[2]), cut(x[3]), cut(y[3]),
+        cut(x[4]), cut(y[4]), cut(x[5]), cut(y[5]), cut(x[6]), cut(y[6]), cut(x[7]), cut(y[7]),
+    ])
+}
+
+@inline(always) @overflow(wrap)
+priv fn cut(v: i32) -> i16 { v.to_i16() }

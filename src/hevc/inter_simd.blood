@@ -1,0 +1,351 @@
+// Interpolation and weighting in 16-sample wide strips, for up to 12 bits. Predictions are kept less
+// `BIAS`, so that every value the filters can produce fits 16 bits: they range from -16879 to 33247.
+namespace transfuse.hevc
+
+priv const BIAS: i32 = 8192
+
+/// 8.5.3.3.3.2. The rows for 1/4 and 3/4 mirror each other.
+pub const LUMA_TAPS: [[i16; 8]; 4] = [
+    [0, 0, 0, 64, 0, 0, 0, 0],
+    [-1, 4, -10, 58, 17, -5, 1, 0],
+    [-1, 4, -11, 40, 40, -11, 4, -1],
+    [0, 1, -5, 17, 58, -10, 4, -1],
+]
+
+/// 8.5.3.3.3.3.
+pub const CHROMA_TAPS: [[i16; 4]; 8] = [
+    [0, 64, 0, 0], [-2, 58, 10, -2], [-4, 54, 16, -2], [-6, 46, 28, -4],
+    [-4, 36, 36, -4], [-4, 28, 46, -6], [-2, 16, 54, -4], [-2, 10, 58, -2],
+]
+
+/// What a strip kernel does with each vector of predictions.
+@derive(Copy, Eq)
+priv enum Sink {
+    /// Keeps them, in rows of 16.
+    Keep,
+    /// Rounds them to samples.
+    Single,
+    /// Rounds their average with the kept predictions of the other list.
+    Double,
+}
+
+/// Source and destination of one strip.
+@derive(Copy)
+priv struct Strip {
+    at: u64
+    stride: u64
+    fx: u64
+    fy: u64
+    h: u64
+    bits: u32
+    chroma: bool
+    to: u64
+    row: u64
+}
+
+/// Views of the source one tap apart and equally long, so a row needs one bounds check for all taps.
+/// Four-tap filters use the first four.
+@derive(Copy)
+priv struct Taps { a: [i16], b: [i16], c: [i16], d: [i16], e: [i16], f: [i16], g: [i16], h: [i16] }
+
+@inline(always) @overflow(wrap)
+priv fn Taps.at(src: [i16], at: u64, step: u64, stride: u64, rows: u64, four: bool) -> Taps {
+    let len = (rows - 1) * stride + 16
+    let a = src[at..at + len]
+    let b = src[at + step..at + step + len]
+    let c = src[at + 2 * step..at + 2 * step + len]
+    let d = src[at + 3 * step..at + 3 * step + len]
+    if four { return Taps { a, b, c, d, e: d, f: d, g: d, h: d } }
+    Taps {
+        a, b, c, d, e: src[at + 4 * step..at + 4 * step + len], f: src[at + 5 * step..at + 5 * step + len],
+        g: src[at + 6 * step..at + 6 * step + len], h: src[at + 7 * step..at + 7 * step + len],
+    }
+}
+
+@inline(always)
+priv fn load(s: [i16], at: u64) -> simd<i16, 16> { transfuse.mc.load16(s, at) }
+
+@inline(always)
+priv fn splat(v: i16) -> simd<i16, 16> { transfuse.mc.splat16(v) }
+
+/// The filter's factors, one per vector.
+@derive(Copy)
+priv struct Factors { a: simd<i16, 16>, b: simd<i16, 16>, c: simd<i16, 16>, d: simd<i16, 16>, e: simd<i16, 16>, f: simd<i16, 16>, g: simd<i16, 16>, h: simd<i16, 16> }
+
+@inline(always)
+priv fn Factors.of(frac: u64, four: bool) -> Factors {
+    if four {
+        let t = CHROMA_TAPS[frac & 7]
+        let z = splat(0)
+        return Factors { a: splat(t[0]), b: splat(t[1]), c: splat(t[2]), d: splat(t[3]), e: z, f: z, g: z, h: z }
+    }
+    let t = LUMA_TAPS[frac & 3]
+    Factors { a: splat(t[0]), b: splat(t[1]), c: splat(t[2]), d: splat(t[3]), e: splat(t[4]), f: splat(t[5]), g: splat(t[6]), h: splat(t[7]) }
+}
+
+/// The filter's factors in pairs for `madd`.
+@derive(Copy)
+priv struct FactorPairs { ab: simd<i16, 16>, cd: simd<i16, 16>, ef: simd<i16, 16>, gh: simd<i16, 16> }
+
+@inline(always)
+priv fn FactorPairs.of(frac: u64, four: bool) -> FactorPairs {
+    if four {
+        let t = CHROMA_TAPS[frac & 7]
+        let cd = transfuse.mc.pairs(t[2], t[3])
+        return FactorPairs { ab: transfuse.mc.pairs(t[0], t[1]), cd, ef: cd, gh: cd }
+    }
+    let t = LUMA_TAPS[frac & 3]
+    FactorPairs { ab: transfuse.mc.pairs(t[0], t[1]), cd: transfuse.mc.pairs(t[2], t[3]), ef: transfuse.mc.pairs(t[4], t[5]), gh: transfuse.mc.pairs(t[6], t[7]) }
+}
+
+/// Filters 8-bit samples, whose sums fit 16 bits and have no shift.
+@inline(always) @overflow(wrap)
+priv fn Taps.short_sum(t: Taps, i: u64, k: Factors, four: bool) -> simd<i16, 16> {
+    let v = load(t.a, i) * k.a + load(t.b, i) * k.b + load(t.c, i) * k.c + load(t.d, i) * k.d - splat(8192)
+    if four { return v }
+    v + load(t.e, i) * k.e + load(t.f, i) * k.f + load(t.g, i) * k.g + load(t.h, i) * k.h
+}
+
+/// `(sum + round) >> shift` for any 16-bit input.
+@inline(always) @overflow(wrap)
+priv fn Taps.long_sum(t: Taps, i: u64, k: FactorPairs, round: simd<i32, 8>, shift: simd<i32, 8>, four: bool) -> simd<i16, 16> {
+    let a = load(t.a, i)
+    let b = load(t.b, i)
+    let c = load(t.c, i)
+    let d = load(t.d, i)
+    let low = round + std.simd.i16x16.madd(transfuse.mc.zip_low(a, b), k.ab) + std.simd.i16x16.madd(transfuse.mc.zip_low(c, d), k.cd)
+    let high = round + std.simd.i16x16.madd(transfuse.mc.zip_high(a, b), k.ab) + std.simd.i16x16.madd(transfuse.mc.zip_high(c, d), k.cd)
+    if !four {
+        let e = load(t.e, i)
+        let f = load(t.f, i)
+        let g = load(t.g, i)
+        let h = load(t.h, i)
+        low = low + std.simd.i16x16.madd(transfuse.mc.zip_low(e, f), k.ef) + std.simd.i16x16.madd(transfuse.mc.zip_low(g, h), k.gh)
+        high = high + std.simd.i16x16.madd(transfuse.mc.zip_high(e, f), k.ef) + std.simd.i16x16.madd(transfuse.mc.zip_high(g, h), k.gh)
+    }
+    transfuse.mc.pack(low >> shift, high >> shift)
+}
+
+/// `long_sum` for taps one sample apart: each load already holds the pairs of every other column.
+@inline(always) @overflow(wrap)
+priv fn Taps.across_sum(t: Taps, i: u64, k: FactorPairs, round: simd<i32, 8>, shift: simd<i32, 8>, four: bool) -> simd<i16, 16> {
+    let even = round + std.simd.i16x16.madd(load(t.a, i), k.ab) + std.simd.i16x16.madd(load(t.c, i), k.cd)
+    let odd = round + std.simd.i16x16.madd(load(t.b, i), k.ab) + std.simd.i16x16.madd(load(t.d, i), k.cd)
+    if !four {
+        even = even + std.simd.i16x16.madd(load(t.e, i), k.ef) + std.simd.i16x16.madd(load(t.g, i), k.gh)
+        odd = odd + std.simd.i16x16.madd(load(t.f, i), k.ef) + std.simd.i16x16.madd(load(t.h, i), k.gh)
+    }
+    transfuse.mc.weave(even >> shift, odd >> shift)
+}
+
+/// How `Sink` rounds: (8-262) and (8-264) with the bias taken back out.
+@derive(Copy)
+priv struct Rounding { one: i16, one_shift: i16, two: i16, two_shift: i16, max: i16 }
+
+@inline(always) @overflow(wrap)
+priv fn Rounding.of(bits: u32) -> Rounding {
+    let shift = out_shift(bits)
+    Rounding {
+        one: (BIAS + (1i32 << (shift - 1))).to_i16(), one_shift: shift.to_i16(),
+        two: (2 * BIAS + (1i32 << shift)).to_i16(), two_shift: (shift + 1).to_i16(),
+        max: ((1i32 << bits.to_i32()) - 1).to_i16(),
+    }
+}
+
+/// Finishes row `y` of a strip. Sums saturate only where the sample clips to the same limit anyway.
+@inline(always) @overflow(wrap)
+priv fn finish(v: simd<i16, 16>, sink: Sink, r: Rounding, kept: [i16], y: u64, mut out: [i16], at: u64) {
+    let x = v
+    if sink is .Single {
+        x = transfuse.mc.clamp16(std.simd.i16x16.sat_add(v, splat(r.one)) >> splat(r.one_shift), 0, r.max)
+    }
+    if sink is .Double {
+        let sum = std.simd.i16x16.sat_add(v, load(kept, y * 16))
+        x = transfuse.mc.clamp16(std.simd.i16x16.sat_add(sum, splat(r.two)) >> splat(r.two_shift), 0, r.max)
+    }
+    std.simd.i16x16.store_slice(x, mut out, at)
+}
+
+/// Interpolates one strip of up to 16 columns into `out`. `mid` has room for 16 by `h + 7` samples.
+priv fn strip_run(src: [i16], s: Strip, sink: Sink, kept: [i16], mut mid: [i16], mut out: [i16]) {
+    if s.chroma {
+        match sink {
+            .Keep => strip_kernel(src, s, .Keep, true, kept, mut mid, mut out),
+            .Single => strip_kernel(src, s, .Single, true, kept, mut mid, mut out),
+            .Double => strip_kernel(src, s, .Double, true, kept, mut mid, mut out),
+        }
+    } else {
+        match sink {
+            .Keep => strip_kernel(src, s, .Keep, false, kept, mut mid, mut out),
+            .Single => strip_kernel(src, s, .Single, false, kept, mut mid, mut out),
+            .Double => strip_kernel(src, s, .Double, false, kept, mut mid, mut out),
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn strip_kernel(src: [i16], s: Strip, sink: Sink, four: bool, kept: [i16], mut mid: [i16], mut out: [i16]) {
+    let r = Rounding.of(s.bits)
+    let before = if four { 1u64 } else { 3 }
+    let first = first_shift(s.bits)
+    let bias = std.simd.i32x8.splat(-(BIAS << first))
+    let shift = std.simd.i32x8.splat(first)
+    if s.fx == 0 && s.fy == 0 {
+        let whole = src[s.at..s.at + (s.h - 1) * s.stride + 16]
+        for y in 0..s.h {
+            let v = load(whole, y * s.stride)
+            if sink is .Single { std.simd.i16x16.store_slice(v, mut out, s.to + y * s.row); continue }
+            finish((v << splat(r.one_shift)) - splat(8192), sink, r, kept, y, mut out, s.to + y * s.row)
+        }
+        return
+    }
+    if s.fy == 0 {
+        let t = Taps.at(src, s.at - before, 1, s.stride, s.h, four)
+        if s.bits == 8 {
+            let k = Factors.of(s.fx, four)
+            for y in 0..s.h { finish(t.short_sum(y * s.stride, k, four), sink, r, kept, y, mut out, s.to + y * s.row) }
+        } else {
+            let k = FactorPairs.of(s.fx, four)
+            for y in 0..s.h { finish(t.across_sum(y * s.stride, k, bias, shift, four), sink, r, kept, y, mut out, s.to + y * s.row) }
+        }
+        return
+    }
+    if s.fx == 0 {
+        let t = Taps.at(src, s.at - before * s.stride, s.stride, s.stride, s.h, four)
+        if s.bits == 8 {
+            let k = Factors.of(s.fy, four)
+            for y in 0..s.h { finish(t.short_sum(y * s.stride, k, four), sink, r, kept, y, mut out, s.to + y * s.row) }
+        } else {
+            let k = FactorPairs.of(s.fy, four)
+            for y in 0..s.h { finish(t.long_sum(y * s.stride, k, bias, shift, four), sink, r, kept, y, mut out, s.to + y * s.row) }
+        }
+        return
+    }
+    let rows = s.h + (if four { 3 } else { 7 })
+    across_rows(src, s, s.at - before * s.stride - before, rows, four, mut mid)
+    let t = Taps.at(mid, 0, 16, 16, s.h, four)
+    let k = FactorPairs.of(s.fy, four)
+    // The factors add up to 64, so the bias passes through the second filter unchanged.
+    let zero = std.simd.i32x8.splat(0)
+    let six = std.simd.i32x8.splat(6)
+    for y in 0..s.h { finish(t.long_sum(y * 16, k, zero, six, four), sink, r, kept, y, mut out, s.to + y * s.row) }
+}
+
+/// The first pass where both fractions are set: `rows` rows from `at` into `mid`.
+@inline(always) @overflow(wrap)
+priv fn across_rows(src: [i16], s: Strip, at: u64, rows: u64, four: bool, mut mid: [i16]) {
+    let t = Taps.at(src, at, 1, s.stride, rows, four)
+    if s.bits == 8 {
+        let k = Factors.of(s.fx, four)
+        for y in 0..rows { std.simd.i16x16.store_slice(t.short_sum(y * s.stride, k, four), mut mid, y * 16) }
+    } else {
+        let k = FactorPairs.of(s.fx, four)
+        let first = first_shift(s.bits)
+        let bias = std.simd.i32x8.splat(-(BIAS << first))
+        let shift = std.simd.i32x8.splat(first)
+        for y in 0..rows { std.simd.i16x16.store_slice(t.across_sum(y * s.stride, k, bias, shift, four), mut mid, y * 16) }
+    }
+}
+
+/// Runs a strip whose first column is `x` columns into `b`, through a padded copy if its filter
+/// reaches outside the picture.
+@inline(always) @overflow(wrap)
+priv fn strip(r: Reference, b: PlaneBlock, x: u64, to: u64, row: u64, sink: Sink, kept: [i16], mut mid: [i16], mut out: [i16]) {
+    let w = std.num.min(b.w - x, 16)
+    let s = Strip { at: 0, stride: r.plane.stride, fx: r.fx, fy: r.fy, h: b.h, bits: b.bits, chroma: b.chroma, to, row }
+    let px = r.x + x.to_i32()
+    let before = if b.chroma { 1i32 } else { 3 }
+    let extra = if b.chroma { 3u64 } else { 7 }
+    let bx = if r.fx == 0 { 0i32 } else { before }
+    let by = if r.fy == 0 { 0i32 } else { before }
+    if transfuse.mc.is_inside(r.plane, px - bx, r.y - by, w + (if bx == 0 { 0 } else { extra }), b.h + (if by == 0 { 0 } else { extra })) {
+        s.at = r.plane.at + r.y.to_u64() * r.plane.stride + px.to_u64()
+        return strip_run(r.samples, s, sink, kept, mut mid, mut out)
+    }
+    if b.h <= 16 { strip_padded_small(r, s, px, w, sink, kept, mut mid, mut out) } else { strip_padded(r, s, px, w, sink, kept, mut mid, mut out) }
+}
+
+@inline(never) @overflow(wrap)
+priv fn strip_padded_small(r: Reference, s: Strip, x: i32, w: u64, sink: Sink, kept: [i16], mut mid: [i16], mut out: [i16]) {
+    if r.plane.width == 0 || r.plane.height == 0 { return }
+    let pad = [0i16; 960]
+    transfuse.mc.pad_block(r.samples, r.plane, x - 3, r.y - 3, w + 7, s.h + 7, mut pad)
+    strip_run(pad, Strip { at: 3 * transfuse.mc.PAD_STRIDE + 3, stride: transfuse.mc.PAD_STRIDE, ..s }, sink, kept, mut mid, mut out)
+}
+
+@inline(never) @overflow(wrap)
+priv fn strip_padded(r: Reference, s: Strip, x: i32, w: u64, sink: Sink, kept: [i16], mut mid: [i16], mut out: [i16]) {
+    if r.plane.width == 0 || r.plane.height == 0 { return }
+    let pad = [0i16; 2880]
+    transfuse.mc.pad_block(r.samples, r.plane, x - 3, r.y - 3, w + 7, s.h + 7, mut pad)
+    strip_run(pad, Strip { at: 3 * transfuse.mc.PAD_STRIDE + 3, stride: transfuse.mc.PAD_STRIDE, ..s }, sink, kept, mut mid, mut out)
+}
+
+/// Predicts a block from one reference (8-262).
+@overflow(wrap)
+priv fn single_block(r: Reference, b: PlaneBlock, mut out: [i16]) {
+    if r.fx == 0 || r.fy == 0 { let none = [0i16; 1]; return single_strips(r, b, mut none, mut out) }
+    if b.h <= 16 { let mid = [0i16; 368]; single_strips(r, b, mut mid, mut out) }
+    else { let mid = [0i16; 1136]; single_strips(r, b, mut mid, mut out) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn single_strips(r: Reference, b: PlaneBlock, mut mid: [i16], mut out: [i16]) {
+    let x = 0u64
+    while x < b.w { strip(r, b, x, b.to + x, b.row, .Single, [], mut mid, mut out); x += 16 }
+}
+
+/// Averages the predictions of two references (8-264).
+@overflow(wrap)
+priv fn double_block(r0: Reference, r1: Reference, b: PlaneBlock, mut out: [i16]) {
+    if b.h <= 16 {
+        let mid = [0i16; 368]
+        let kept = [0i16; 256]
+        double_strips(r0, r1, b, mut mid, mut kept, mut out)
+    } else {
+        let mid = [0i16; 1136]
+        let kept = [0i16; 1024]
+        double_strips(r0, r1, b, mut mid, mut kept, mut out)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn double_strips(r0: Reference, r1: Reference, b: PlaneBlock, mut mid: [i16], mut kept: [i16], mut out: [i16]) {
+    let x = 0u64
+    while x < b.w {
+        strip(r0, b, x, 0, 16, .Keep, [], mut mid, mut kept)
+        strip(r1, b, x, b.to + x, b.row, .Double, kept, mut mid, mut out)
+        x += 16
+    }
+}
+
+/// Explicit weighting of one prediction, or two if `both` (8-275 to 8-277).
+@overflow(wrap)
+priv fn blend_block(r0: Reference, r1: Reference, b: PlaneBlock, k: Weights, both: bool, mut out: [i16]) {
+    let mid = [0i16; 1136]
+    let first = [0i16; 1024]
+    let second = [0i16; 1024]
+    let x = 0u64
+    while x < b.w {
+        strip(r0, b, x, 0, 16, .Keep, [], mut mid, mut first)
+        if both { strip(r1, b, x, 0, 16, .Keep, [], mut mid, mut second) }
+        blend_strip(first, second, b, k, both, b.to + x, mut out)
+        x += 16
+    }
+}
+
+@overflow(wrap)
+priv fn blend_strip(first: [i16], second: [i16], b: PlaneBlock, k: Weights, both: bool, to: u64, mut out: [i16]) {
+    let weights = transfuse.mc.pairs(k.w0.to_i16(), k.w1.to_i16())
+    let half = if both { 0 } else { 1i32 << (k.log2 - 1) }
+    let round = std.simd.i32x8.splat(BIAS * (k.w0 + k.w1) + half + (k.offset << k.log2))
+    let shift = std.simd.i32x8.splat(if both { k.log2 + 1 } else { k.log2 })
+    let max = ((1i32 << b.bits.to_i32()) - 1).to_i16()
+    for y in 0..b.h {
+        let v0 = load(first, y * 16)
+        let v1 = load(second, y * 16)
+        let low = (std.simd.i16x16.madd(transfuse.mc.zip_low(v0, v1), weights) + round) >> shift
+        let high = (std.simd.i16x16.madd(transfuse.mc.zip_high(v0, v1), weights) + round) >> shift
+        std.simd.i16x16.store_slice(transfuse.mc.clip_pack(low, high, max), mut out, to + y * b.row)
+    }
+}

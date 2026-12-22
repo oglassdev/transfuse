@@ -99,7 +99,7 @@ pub fn recon_row(ctx: ReconContext, row: u64, mut chunk: [i16]) {
         st.up_left = row > 0 && col > 0 && precedes(ctx.syntax.ctbs[addr - wide - 1], ctb)
         if ctb.slice != NO_SLICE {
             for i in ctb.pus_at.to_u64()..(ctb.pus_at + ctb.pus_len).to_u64() {
-                predict_pu_pending(ctx, ctx.syntax.pus[i], mut chunk, st.chunk_at)
+                predict_pu(ctx.frames, ctx.slices[ctb.slice.to_u64()], ctx.sps, ctx.pps, ctx.motion, ctx.layout, ctx.syntax.pus[i], mut chunk, st.chunk_at)
             }
             for i in ctb.tbs_at.to_u64()..(ctb.tbs_at + ctb.tbs_len).to_u64() {
                 recon_tb(ctx, mut st, ctx.syntax.tbs[i], mut chunk)
@@ -107,11 +107,6 @@ pub fn recon_row(ctx: ReconContext, row: u64, mut chunk: [i16]) {
         }
         store_line(ctx, st, chunk)
     }
-}
-
-/// Stands in for `predict_pu` of `inter.blood`.
-priv fn predict_pu_pending(ctx: ReconContext, pu: Pu, mut chunk: [i16], chunk_at: u64) {
-    let _ = (ctx.slices.len(), pu.x, chunk.len(), chunk_at)
 }
 
 /// Whether CTB `n` is available to the later CTB `c`: decoded before it, in the same slice and tile.
