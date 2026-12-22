@@ -135,6 +135,9 @@ test "residuals match the matrix equations" {
             }
             let want = direct_residual(levels, log2, kind, .None, dst, rotate, s)
             checked += 1
+            if kind is .Transform && !dst && flat_residual(levels, log2, s) is .Some(v) {
+                for i in 0..n * n { if v.to_i64() != std.num.clamp(want[i], -32768, 32767) { wrong += 1 } }
+            }
             for i in 0..n * n { if t.residual[i].to_i64() != std.num.clamp(want[i], -32768, 32767) { wrong += 1 } }
         }
     }

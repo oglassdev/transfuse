@@ -208,12 +208,18 @@ priv fn recon_tb(ctx: ReconContext, mut st: RowState, tb: Tb, mut chunk: [i16]) 
     if intra { predict_tb(ctx, mut st, tb, i, bits, mut chunk, at, plane.stride) }
 
     let rotate = intra && log2 == 2 && ctx.sps.transform_skip_rotation
+    let dst = intra && i == 0 && log2 == 2
     let coded = !(tb.residual is .None) && levels.len() > 0
     if coded {
+        if tb.residual is .Transform && !dst && !ctx.pps.cross_component
+            && flat_residual(levels, log2, scaling(ctx, tb, i, bits, false, intra)) is .Some(v) {
+            add_flat(v, n, (1i32 << bits.to_i32()) - 1, mut chunk, at, plane.stride)
+            return
+        }
         match tb.residual {
             .Bypass => st.t.bypass(levels, log2, rotate)
             .Skip => st.t.skip(levels, log2, rotate, scaling(ctx, tb, i, bits, log2 > 2, intra))
-            _ => st.t.transform(levels, log2, intra && i == 0 && log2 == 2, scaling(ctx, tb, i, bits, false, intra))
+            _ => st.t.transform(levels, log2, dst, scaling(ctx, tb, i, bits, false, intra))
         }
         if !(tb.rdpcm is .None) { st.t.accumulate(log2, tb.rdpcm) }
     }
@@ -256,10 +262,75 @@ priv fn add_cross(luma: [i16; 1024], scale: i32, luma_bits: i32, chroma_bits: i3
 /// Picture construction (8.6.7).
 @overflow(wrap)
 priv fn add_residual(residual: [i16; 1024], n: u64, high: i32, mut chunk: [i16], at: u64, stride: u64) {
-    for y in 0..n {
-        let r = residual[y * n..(y + 1) * n]
-        let to = at + y * stride
-        for x in 0..n { chunk[to + x] = std.num.clamp(chunk[to + x].to_i32() + r[x].to_i32(), 0, high).to_i16() }
+    if n == 4 {
+        let block = chunk[at..at + 3 * stride + 4]
+        let sum = clip16(std.simd.i16x16.sat_add(load4x4(block, stride), std.simd.i16x16.load_slice(residual, 0)), high)
+        store4x4(sum, mut chunk[at..at + 3 * stride + 4], stride)
+    } else if n == 8 {
+        let zero = std.simd.i16x8.splat(0)
+        let top = std.simd.i16x8.splat(high.to_i16())
+        for y in 0..8u64 {
+            let to = at + y * stride
+            let v = std.simd.i16x8.sat_add(std.simd.i16x8.load_slice(chunk, to), std.simd.i16x8.load_slice(residual, y * 8))
+            std.simd.i16x8.min(std.simd.i16x8.max(v, zero), top).store_slice(mut chunk, to)
+        }
+    } else {
+        for y in 0..n {
+            for k in 0..n / 16 {
+                let to = at + y * stride + 16 * k
+                let v = std.simd.i16x16.sat_add(std.simd.i16x16.load_slice(chunk, to), std.simd.i16x16.load_slice(residual, y * n + 16 * k))
+                clip16(v, high).store_slice(mut chunk, to)
+            }
+        }
+    }
+}
+
+/// The same with one residual value for the whole block.
+@overflow(wrap)
+priv fn add_flat(residual: i16, n: u64, high: i32, mut chunk: [i16], at: u64, stride: u64) {
+    if n == 4 {
+        let block = chunk[at..at + 3 * stride + 4]
+        let sum = clip16(std.simd.i16x16.sat_add(load4x4(block, stride), std.simd.i16x16.splat(residual)), high)
+        store4x4(sum, mut chunk[at..at + 3 * stride + 4], stride)
+    } else if n == 8 {
+        let zero = std.simd.i16x8.splat(0)
+        let top = std.simd.i16x8.splat(high.to_i16())
+        for y in 0..8u64 {
+            let to = at + y * stride
+            let v = std.simd.i16x8.sat_add(std.simd.i16x8.load_slice(chunk, to), std.simd.i16x8.splat(residual))
+            std.simd.i16x8.min(std.simd.i16x8.max(v, zero), top).store_slice(mut chunk, to)
+        }
+    } else {
+        for y in 0..n {
+            for k in 0..n / 16 {
+                let to = at + y * stride + 16 * k
+                let v = std.simd.i16x16.sat_add(std.simd.i16x16.load_slice(chunk, to), std.simd.i16x16.splat(residual))
+                clip16(v, high).store_slice(mut chunk, to)
+            }
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn clip16(v: simd<i16, 16>, high: i32) -> simd<i16, 16> {
+    std.simd.i16x16.min(std.simd.i16x16.max(v, std.simd.i16x16.splat(0)), std.simd.i16x16.splat(high.to_i16()))
+}
+
+/// The four rows of a 4x4 block in one vector.
+@inline(always) @overflow(wrap)
+priv fn load4x4(b: [i16], stride: u64) -> simd<i16, 16> {
+    let p = b[0..4]; let q = b[stride..stride + 4]; let r = b[2 * stride..2 * stride + 4]; let s = b[3 * stride..3 * stride + 4]
+    std.simd.i16x16.from_array([
+        p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3], r[0], r[1], r[2], r[3], s[0], s[1], s[2], s[3],
+    ])
+}
+
+@inline(always) @overflow(wrap)
+priv fn store4x4(v: simd<i16, 16>, mut b: [i16], stride: u64) {
+    let a = v.to_array()
+    for y in 0..4u64 {
+        let to = y * stride
+        for x in 0..4u64 { b[to + x] = a[4 * y + x] }
     }
 }
 

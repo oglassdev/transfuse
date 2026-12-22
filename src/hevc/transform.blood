@@ -118,51 +118,76 @@ priv fn scale(level: i32, factor: i64, shift: i64) -> i32 {
 @inline(always) @overflow(wrap)
 priv fn factor_at(factors: [u8], at: u64) -> i64 { if at < factors.len() { factors[at].to_i64() } else { 16 } }
 
+/// The residual of a block whose only coefficient is the DC one, which is the same everywhere; `.None` for
+/// other blocks.
+@inline @overflow(wrap)
+pub fn flat_residual(levels: [i32], log2: u32, s: Scaling) -> Option<i16> {
+    if levels.len() != 1 || position_of(levels[0]) != 0 { return .None }
+    let out_shift = 20 - s.bits.to_i32()
+    let c = scale(level_of(levels[0]), s.multiplier() * factor_at(s.factors, 0), s.shift(log2))
+    let g = saturate((64 * c + 64) >> 7).to_i32()
+    .Some(saturate((64 * g + (1 << (out_shift - 1))) >> out_shift))
+}
+
 /// Residual of a block of packed coefficients with the DCT, or the DST when `dst` is set (8.6.2, 8.6.4).
 @overflow(wrap)
 pub fn TransformScratch.transform(mut t: TransformScratch, levels: [i32], log2: u32, dst: bool, s: Scaling) {
     let n = 1u64 << log2
+    let last = n * n - 1
     let shift = s.shift(log2)
     let mul = s.multiplier()
     let out_shift = 20 - s.bits.to_i32()
-    if levels.len() == 1 && position_of(levels[0]) == 0 && !dst {
-        let c = scale(level_of(levels[0]), mul * factor_at(s.factors, 0), shift)
-        let g = saturate((64 * c + 64) >> 7).to_i32()
-        let r = saturate((64 * g + (1 << (out_shift - 1))) >> out_shift)
-        std.slice.fill(mut t.residual[0..n * n], r)
-        return
-    }
-    // From 16x16 up, even columns are stored in the left half and odd ones in the right half, so
-    // the row pass finds its pairs side by side.
-    let split = log2 >= 4
-    let max_x = 0u64
-    let max_y = 0u64
-    for c in levels {
-        let at = position_of(c)
-        let x = at & (n - 1)
-        let y = (at >> log2) & (n - 1)
-        max_x = std.num.max(max_x, x)
-        max_y = std.num.max(max_y, y)
-        let px = if split { (x >> 1) + (x & 1) * (n >> 1) } else { x }
-        t.coefs[y * n + px] = scale(level_of(c), mul * factor_at(s.factors, at), shift).to_i16()
-    }
-    if log2 == 2 {
-        block4(t.coefs, if dst { DST } else { EVEN8 }, out_shift, mut t.residual)
-    } else if log2 == 3 {
-        columns(t.coefs, 8, 0, max_y, mut t.mid)
-        rows8(t.mid, max_x, out_shift, mut t.residual)
-    } else {
-        let half = n >> 1
-        let evens = max_x / 2 + 1
-        let odds = (max_x + 1) / 2
-        for col in 0..half / 8 {
-            if col * 8 < evens { column_group(t.coefs, log2, col * 8, max_y, mut t.mid) }
-            if col * 8 < odds { column_group(t.coefs, log2, half + col * 8, max_y, mut t.mid) }
+    // All coefficients lie in the first `rows` rows and `cols` columns, both powers of two from 4 up.
+    let any = 3u64
+    for c in levels { any |= position_of(c) }
+    let cols = 2u64 << (63 - ((any & (n - 1)) | 3).leading_zeros())
+    let rows = 2u64 << (63 - (((any & last) >> log2) | 3).leading_zeros())
+    // From 16x16 up, even columns are stored in the left half of those and odd ones in the right
+    // half, so the row pass finds its pairs side by side.
+    let cols = if log2 >= 4 { std.num.max(cols, 8) } else { cols }
+    let half = if log2 >= 4 { cols >> 1 } else { 0 }
+    if s.factors.len() == 0 && s.qp < 54 {
+        // `level * multiplier` fits 32 bits, and the flat factor 16 cancels against the shift.
+        let mul = mul.to_i32()
+        let shift = (shift - 4).to_i32()
+        let round = 1 << (shift - 1)
+        for c in levels {
+            let v = std.num.clamp((level_of(c) * mul + round) >> shift, -32768, 32767)
+            t.coefs[place(position_of(c) & last, log2, half)] = v.to_i16()
         }
-        if log2 == 4 { rows16(t.mid, (evens + 1) / 2, (odds + 1) / 2, out_shift, mut t.residual) }
-        else { rows32(t.mid, (evens + 1) / 2, (odds + 1) / 2, out_shift, mut t.residual) }
+    } else {
+        for c in levels {
+            let at = position_of(c) & last
+            t.coefs[place(at, log2, half)] = scale(level_of(c), mul * factor_at(s.factors, at), shift).to_i16()
+        }
     }
-    std.slice.fill(mut t.coefs[0..(max_y + 1) * n], 0)
+    match log2 {
+        2 => block4(t.coefs, if dst { DST } else { EVEN8 }, out_shift, mut t.residual)
+        3 => {
+            if rows == 4 { columns(t.coefs, 8, 4, 0, mut t.mid) } else { columns(t.coefs, 8, 8, 0, mut t.mid) }
+            if cols == 4 { rows8(t.mid, 2, out_shift, mut t.residual) } else { rows8(t.mid, 4, out_shift, mut t.residual) }
+        }
+        4 => {
+            for g in 0..cols / 8 { columns16(t.coefs, rows, g * 8, mut t.mid) }
+            if cols == 8 { rows16(t.mid, 2, out_shift, mut t.residual) } else { rows16(t.mid, 4, out_shift, mut t.residual) }
+        }
+        _ => {
+            for g in 0..cols / 8 { columns32(t.coefs, rows, g * 8, mut t.mid) }
+            if cols == 8 { rows32(t.mid, 2, out_shift, mut t.residual) }
+            else if cols == 16 { rows32(t.mid, 4, out_shift, mut t.residual) }
+            else { rows32(t.mid, 8, out_shift, mut t.residual) }
+        }
+    }
+    std.slice.fill(mut t.coefs[0..rows * n], 0)
+}
+
+/// Where the coefficient at raster position `at` goes in `coefs`: `half` is the start of the odd
+/// columns, or 0 to keep them in order.
+@inline(always) @overflow(wrap)
+priv fn place(at: u64, log2: u32, half: u64) -> u64 {
+    if half == 0 { return at & 63 }
+    let x = at & ((1u64 << log2) - 1)
+    ((at - x) + (x >> 1) + (x & 1) * half) & 1023
 }
 
 /// Residual of a `transform_skip_flag` block. `rotate` is `rotateCoeffs`.
@@ -222,6 +247,7 @@ priv fn splat_pair(a: i16, b: i16) -> simd<i16, 16> {
     std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b])
 }
 
+/// `(v + 2^(shift - 1)) >> shift`, saturated to 16 bits.
 @inline(always) @overflow(wrap)
 priv fn round8(v: simd<i32, 8>, shift: i32) -> simd<i32, 8> {
     let r = (v + std.simd.i32x8.splat(1 << (shift - 1))) >> std.simd.i32x8.splat(shift)
@@ -237,28 +263,116 @@ priv fn narrow8(v: simd<i32, 8>) -> simd<i16, 8> {
     ])
 }
 
-/// Both passes of a 4x4 transform. `m` pairs the matrix rows 0, 1 and 2, 3.
-@inline(never) @overflow(wrap)
-priv fn block4(c: [i16; 1024], m: [i16; 16], shift: i32, mut out: [i16; 1024]) {
-    let mid = [0i16; 16]
-    for i in 0..4u64 {
-        for x in 0..4u64 {
-            let v = c[x].to_i32() * m[2 * i].to_i32() + c[4 + x].to_i32() * m[2 * i + 1].to_i32()
-                + c[8 + x].to_i32() * m[8 + 2 * i].to_i32() + c[12 + x].to_i32() * m[9 + 2 * i].to_i32()
-            mid[4 * i + x] = saturate((v + 64) >> 7)
-        }
-    }
-    let round = 1 << (shift - 1)
-    for y in 0..4u64 {
-        for i in 0..4u64 {
-            let v = mid[4 * y].to_i32() * m[2 * i].to_i32() + mid[4 * y + 1].to_i32() * m[2 * i + 1].to_i32()
-                + mid[4 * y + 2].to_i32() * m[8 + 2 * i].to_i32() + mid[4 * y + 3].to_i32() * m[9 + 2 * i].to_i32()
-            out[4 * y + i] = saturate((v + round) >> shift)
-        }
-    }
+/// Both halves in one vector. The values must already fit 16 bits.
+@inline(always)
+priv fn narrow16(v: simd<i32, 8>, w: simd<i32, 8>) -> simd<i16, 16> {
+    let a = v.to_array(); let b = w.to_array()
+    std.simd.i16x16.from_array([
+        a[0].to_i16(), a[1].to_i16(), a[2].to_i16(), a[3].to_i16(),
+        a[4].to_i16(), a[5].to_i16(), a[6].to_i16(), a[7].to_i16(),
+        b[0].to_i16(), b[1].to_i16(), b[2].to_i16(), b[3].to_i16(),
+        b[4].to_i16(), b[5].to_i16(), b[6].to_i16(), b[7].to_i16(),
+    ])
 }
 
-/// `sum(row pair p of c * pair p of m)` for output `k` of an `outs`-wide table.
+/// Both passes of a 4x4 transform, two rows per vector. `m` pairs the matrix rows 0, 1 and 2, 3.
+@inline(never) @overflow(wrap)
+priv fn block4(c: [i16; 1024], m: [i16; 16], shift: i32, mut out: [i16; 1024]) {
+    // Input rows 0, 1 and 2, 3 interleaved, twice.
+    let p = std.simd.i16x16.from_array([
+        c[0], c[4], c[1], c[5], c[2], c[6], c[3], c[7], c[0], c[4], c[1], c[5], c[2], c[6], c[3], c[7],
+    ])
+    let q = std.simd.i16x16.from_array([
+        c[8], c[12], c[9], c[13], c[10], c[14], c[11], c[15], c[8], c[12], c[9], c[13], c[10], c[14], c[11], c[15],
+    ])
+    let a = std.simd.i16x16.madd(p, two_pairs(m[0], m[1], m[2], m[3])) + std.simd.i16x16.madd(q, two_pairs(m[8], m[9], m[10], m[11]))
+    let b = std.simd.i16x16.madd(p, two_pairs(m[4], m[5], m[6], m[7])) + std.simd.i16x16.madd(q, two_pairs(m[12], m[13], m[14], m[15]))
+    let g = narrow16(round8(a, 7), round8(b, 7)).to_array()
+    let even = std.simd.i16x16.from_array([
+        m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7],
+    ])
+    let odd = std.simd.i16x16.from_array([
+        m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15], m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15],
+    ])
+    let a = std.simd.i16x16.madd(two_pairs(g[0], g[1], g[4], g[5]), even) + std.simd.i16x16.madd(two_pairs(g[2], g[3], g[6], g[7]), odd)
+    let b = std.simd.i16x16.madd(two_pairs(g[8], g[9], g[12], g[13]), even) + std.simd.i16x16.madd(two_pairs(g[10], g[11], g[14], g[15]), odd)
+    narrow16(round8(a, shift), round8(b, shift)).store_slice(mut out, 0)
+}
+
+@inline(always)
+priv fn two_pairs(a: i16, b: i16, c: i16, d: i16) -> simd<i16, 16> {
+    std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, c, d, c, d, c, d, c, d])
+}
+
+@inline(never)
+priv fn columns16(c: [i16; 1024], rows: u64, col: u64, mut mid: [i16; 1024]) {
+    if rows == 4 { columns(c, 16, 4, col, mut mid) }
+    else if rows == 8 { columns(c, 16, 8, col, mut mid) }
+    else { columns(c, 16, 16, col, mut mid) }
+}
+
+@inline(never)
+priv fn columns32(c: [i16; 1024], rows: u64, col: u64, mut mid: [i16; 1024]) {
+    if rows == 4 { columns(c, 32, 4, col, mut mid) }
+    else if rows == 8 { columns(c, 32, 8, col, mut mid) }
+    else if rows == 16 { columns(c, 32, 16, col, mut mid) }
+    else { columns(c, 32, 32, col, mut mid) }
+}
+
+/// The vertical pass over eight columns from `col`, of an `n`-point transform whose input is zero
+/// from row `rows` on. Called with constants for `n` and `rows`, so the loops unroll.
+@inline(always) @overflow(wrap)
+priv fn columns(c: [i16; 1024], n: u64, rows: u64, col: u64, mut mid: [i16; 1024]) {
+    let e = [std.simd.i32x8.splat(0); 32]
+    let step = n / 8
+    let even = odd_rows(c, n, rows, col, 0, 2 * step, 2)
+    let odd = odd_rows(c, n, rows, col, step, 2 * step, 2)
+    for k in 0..4u64 {
+        let a = dot(even, EVEN8, 4, k, active(0, 2 * step, 2, rows))
+        let b = dot(odd, ODD8, 4, k, active(step, 2 * step, 2, rows))
+        e[k] = a + b
+        e[7 - k] = a - b
+    }
+    if n >= 16 {
+        let half = n / 16
+        let odd = odd_rows(c, n, rows, col, half, 2 * half, 4)
+        for k in 0..8u64 {
+            let a = e[k]
+            let b = dot(odd, ODD16, 8, k, active(half, 2 * half, 4, rows))
+            e[k] = a + b
+            e[15 - k] = a - b
+        }
+    }
+    if n == 32 {
+        let odd = odd_rows(c, n, rows, col, 1, 2, 8)
+        for k in 0..16u64 {
+            let a = e[k]
+            let b = dot(odd, ODD32, 16, k, active(1, 2, 8, rows))
+            e[k] = a + b
+            e[31 - k] = a - b
+        }
+    }
+    for i in 0..n { narrow8(round8(e[i], 7)).store_slice(mut mid, i * n + col) }
+}
+
+/// How many of `pairs` row pairs start above row `rows`. Pair `p` is `first + 2 * p * gap` and the row `gap` below.
+@inline(always) @overflow(wrap)
+priv fn active(first: u64, gap: u64, pairs: u64, rows: u64) -> u64 {
+    if rows <= first { 0 } else { std.num.min(pairs, (rows - 1 - first) / (2 * gap) + 1) }
+}
+
+/// Those row pairs, interleaved.
+@inline(always) @overflow(wrap)
+priv fn odd_rows(c: [i16; 1024], n: u64, rows: u64, col: u64, first: u64, gap: u64, pairs: u64) -> [simd<i16, 16>; 8] {
+    let v = [std.simd.i16x16.splat(0); 8]
+    for p in 0..active(first, gap, pairs, rows) {
+        let y = first + 2 * p * gap
+        v[p] = interleave(std.simd.i16x8.load_slice(c, y * n + col), std.simd.i16x8.load_slice(c, (y + gap) * n + col))
+    }
+    v
+}
+
+/// `sum(row pair p of c * pair p of m)` for output `k` of a table with `outs` columns.
 @inline(always) @overflow(wrap)
 priv fn dot(c: [simd<i16, 16>; 8], m: [i16], outs: u64, k: u64, pairs: u64) -> simd<i32, 8> {
     let v = std.simd.i32x8.splat(0)
@@ -269,73 +383,12 @@ priv fn dot(c: [simd<i16, 16>; 8], m: [i16], outs: u64, k: u64, pairs: u64) -> s
     v
 }
 
-@inline(never)
-priv fn column_group(c: [i16; 1024], log2: u32, col: u64, max_y: u64, mut mid: [i16; 1024]) {
-    if log2 == 4 { columns(c, 16, col, max_y, mut mid) } else { columns(c, 32, col, max_y, mut mid) }
-}
-
-/// The vertical pass over eight columns from `col`, skipping row pairs below `max_y`.
+/// `sum(pair p of c * matrix pairs p)` for eight outputs.
 @inline(always) @overflow(wrap)
-priv fn columns(c: [i16; 1024], n: u64, col: u64, max_y: u64, mut mid: [i16; 1024]) {
-    let e = [std.simd.i32x8.splat(0); 32]
-    let step = n / 8
-    // Rows `first + p * 2 * gap` and `gap` further, for the pairs that have coefficients.
-    let q = even_odd(c, n, col, 0, 2 * step, 2, max_y)
-    let r = even_odd(c, n, col, step, 2 * step, 2, max_y)
-    let qn = active(0, 2 * step, 2, max_y)
-    let rn = active(step, 2 * step, 2, max_y)
-    for k in 0..4u64 {
-        let a = dot(q, EVEN8, 4, k, qn)
-        let b = dot(r, ODD8, 4, k, rn)
-        e[k] = a + b
-        e[7 - k] = a - b
-    }
-    if n >= 16 {
-        let half = n / 16
-        let s = even_odd(c, n, col, half, 2 * half, 4, max_y)
-        let sn = active(half, 2 * half, 4, max_y)
-        for k in 0..8u64 {
-            let b = dot(s, ODD16, 8, k, sn)
-            let a = e[k]
-            e[k] = a + b
-            e[15 - k] = a - b
-        }
-    }
-    if n == 32 {
-        let s = even_odd(c, n, col, 1, 2, 8, max_y)
-        let sn = active(1, 2, 8, max_y)
-        for k in 0..16u64 {
-            let b = dot(s, ODD32, 16, k, sn)
-            let a = e[k]
-            e[k] = a + b
-            e[31 - k] = a - b
-        }
-    }
-    for i in 0..n { narrow8(round8(e[i], 7)).store_slice(mut mid, i * n + col) }
-}
-
-/// How many of `pairs` row pairs starting at `first` reach a row with coefficients.
-@inline(always) @overflow(wrap)
-priv fn active(first: u64, gap: u64, pairs: u64, max_y: u64) -> u64 {
-    if max_y < first { 0 } else { std.num.min(pairs, (max_y - first) / (2 * gap) + 1) }
-}
-
-@inline(always) @overflow(wrap)
-priv fn even_odd(c: [i16; 1024], n: u64, col: u64, first: u64, gap: u64, pairs: u64, max_y: u64) -> [simd<i16, 16>; 8] {
-    let v = [std.simd.i16x16.splat(0); 8]
-    for p in 0..active(first, gap, pairs, max_y) {
-        let y = first + 2 * p * gap
-        v[p] = interleave(std.simd.i16x8.load_slice(c, y * n + col), std.simd.i16x8.load_slice(c, (y + gap) * n + col))
-    }
-    v
-}
-
-/// `sum(pair p of the row at c * matrix pairs p)` for eight outputs.
-@inline(always) @overflow(wrap)
-priv fn row_dot(c: [i16; 1024], at: u64, m: [i16], from: u64, step: u64, pairs: u64) -> simd<i32, 8> {
+priv fn row_dot(c: [i16], m: [i16], from: u64, step: u64, pairs: u64) -> simd<i32, 8> {
     let v = std.simd.i32x8.splat(0)
     for p in 0..pairs {
-        v = v + std.simd.i16x16.madd(splat_pair(c[at + 2 * p], c[at + 2 * p + 1]), std.simd.i16x16.load_slice(m, from + p * step))
+        v = v + std.simd.i16x16.madd(splat_pair(c[2 * p], c[2 * p + 1]), std.simd.i16x16.load_slice(m, from + p * step))
     }
     v
 }
@@ -346,31 +399,34 @@ priv fn reverse8(v: simd<i32, 8>) -> simd<i32, 8> {
     std.simd.i32x8.from_array([a[7], a[6], a[5], a[4], a[3], a[2], a[1], a[0]])
 }
 
-@inline(never) @overflow(wrap)
-priv fn rows8(mid: [i16; 1024], max_x: u64, shift: i32, mut out: [i16; 1024]) {
+// The horizontal passes. The first `4 * pairs` columns may be nonzero, `2 * pairs` for 8 points.
+
+@inline(always) @overflow(wrap)
+priv fn rows8(mid: [i16; 1024], pairs: u64, shift: i32, mut out: [i16; 1024]) {
     for y in 0..8u64 {
-        narrow8(round8(row_dot(mid, y * 8, EVEN16, 0, 16, max_x / 2 + 1), shift)).store_slice(mut out, y * 8)
+        narrow8(round8(row_dot(mid[y * 8..y * 8 + 8], EVEN16, 0, 16, pairs), shift)).store_slice(mut out, y * 8)
     }
 }
 
-@inline(never) @overflow(wrap)
-priv fn rows16(mid: [i16; 1024], evens: u64, odds: u64, shift: i32, mut out: [i16; 1024]) {
+@inline(always) @overflow(wrap)
+priv fn rows16(mid: [i16; 1024], pairs: u64, shift: i32, mut out: [i16; 1024]) {
     for y in 0..16u64 {
-        let a = row_dot(mid, y * 16, EVEN16, 0, 16, evens)
-        let b = row_dot(mid, y * 16 + 8, ODD16, 0, 16, odds)
-        narrow8(round8(a + b, shift)).store_slice(mut out, y * 16)
-        narrow8(reverse8(round8(a - b, shift))).store_slice(mut out, y * 16 + 8)
+        let c = mid[y * 16..y * 16 + 16]
+        let a = row_dot(c[0..2 * pairs], EVEN16, 0, 16, pairs)
+        let b = row_dot(c[2 * pairs..4 * pairs], ODD16, 0, 16, pairs)
+        narrow16(round8(a + b, shift), reverse8(round8(a - b, shift))).store_slice(mut out, y * 16)
     }
 }
 
-@inline(never) @overflow(wrap)
-priv fn rows32(mid: [i16; 1024], evens: u64, odds: u64, shift: i32, mut out: [i16; 1024]) {
+@inline(always) @overflow(wrap)
+priv fn rows32(mid: [i16; 1024], pairs: u64, shift: i32, mut out: [i16; 1024]) {
     for y in 0..32u64 {
-        for h in 0..2u64 {
-            let a = row_dot(mid, y * 32, EVEN32, h * 16, 32, evens)
-            let b = row_dot(mid, y * 32 + 16, ODD32, h * 16, 32, odds)
-            narrow8(round8(a + b, shift)).store_slice(mut out, y * 32 + h * 8)
-            narrow8(reverse8(round8(a - b, shift))).store_slice(mut out, y * 32 + 24 - h * 8)
-        }
+        let c = mid[y * 32..y * 32 + 32]
+        let a = row_dot(c[0..2 * pairs], EVEN32, 0, 32, pairs)
+        let b = row_dot(c[2 * pairs..4 * pairs], ODD32, 0, 32, pairs)
+        let d = row_dot(c[0..2 * pairs], EVEN32, 16, 32, pairs)
+        let e = row_dot(c[2 * pairs..4 * pairs], ODD32, 16, 32, pairs)
+        narrow16(round8(a + b, shift), round8(d + e, shift)).store_slice(mut out, y * 32)
+        narrow16(reverse8(round8(d - e, shift)), reverse8(round8(a - b, shift))).store_slice(mut out, y * 32 + 16)
     }
 }
