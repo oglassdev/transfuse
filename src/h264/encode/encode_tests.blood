@@ -19,27 +19,15 @@ fn moving_scene(f: VideoFormat, t: u64) -> transfuse.media.Picture {
     frame_from(data, f)
 }
 
-priv fn same_motion(a: transfuse.h264.Motion, b: transfuse.h264.Motion) -> bool {
-    a.mvs[0] == b.mvs[0] && a.mvs[1] == b.mvs[1] && a.refs[0] == b.refs[0] && a.refs[1] == b.refs[1]
-        && a.pics[0] == b.pics[0] && a.pics[1] == b.pics[1]
-}
-
-/// Encodes `count` frames, checking what the encoder keeps against the decoder's own derivations.
-priv fn encode_and_check(o: EncodeOptions, count: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+/// Encodes the pictures, checks that a decoder shows what the encoder kept, in order, and returns the
+/// stream.
+priv fn encode_and_check(o: EncodeOptions, pictures: [transfuse.media.Picture]) -> Vec<u8> needs { std.tasks.Tasks } {
     let e = Encoder.new(o)
     let stream: Vec<u8> = []
     let shown: Vec<transfuse.media.Picture> = []
-    for t in 0..count {
-        e.push<std.tasks.NoError>(moving_scene(o.format, t), mut stream) { p => shown.push(p.clone()) }
-        if e.target is .Some(target) {
-            let m = transfuse.h264.Motion.new()
-            m.reset(e.sps)
-            transfuse.h264.derive_motion(e.syntax, e.slices, e.sps, target.pic, e.pool, mut m)
-            assert same_motion(m, e.pool[target.slot.to_u64()].motion)
-        }
-    }
-    e.finish<std.tasks.NoError>() { p => shown.push(p.clone()) }
-    assert shown.len() == count
+    for p in pictures { e.push<std.tasks.NoError>(p.clone(), mut stream) { q => shown.push(q.clone()) } }
+    e.finish<std.tasks.NoError>(mut stream) { q => shown.push(q.clone()) }
+    assert shown.len() == pictures.len()
 
     let at = 0u64
     let decoded = try transfuse.h264.decode<std.tasks.NoError>(stream) { p =>
@@ -47,21 +35,60 @@ priv fn encode_and_check(o: EncodeOptions, count: u64) -> Vec<u8> needs { std.ta
         at += 1
     }
     assert decoded.is_ok()
-    assert at == count
+    assert at == pictures.len()
     stream
 }
 
-test "both decoders' view of an encoded stream is the encoder's own" {
+/// Not whole macroblocks, so cropping counts too.
+priv const FORMAT: VideoFormat = VideoFormat { width: 150, height: 86, rate: [25, 1] }
+priv fn moving_scenes(count: u64) -> Vec<transfuse.media.Picture> { [moving_scene(FORMAT, t) for t in 0..count] }
+
+test "a decoder shows exactly what the encoder reconstructed" {
     provide { std.tasks.PoolTasks } {
-        // Not whole macroblocks, so cropping counts too.
-        let format = VideoFormat { width: 150, height: 86, rate: [25, 1] }
+        let pictures = moving_scenes(8)
         for qp in [4i32, 26, 44] {
-            let stream = encode_and_check(EncodeOptions { format, qp, max_key: 6, refs: 3 }, 8)
+            let stream = encode_and_check(EncodeOptions { format: FORMAT, rate: .Constant { qp }, max_key: 6 }, pictures)
             assert stream.len() > 100
         }
         for effort in [0u32, 1, 5] {
-            let stream = encode_and_check(EncodeOptions { format, effort, refs: 1 + effort }, 5)
+            let stream = encode_and_check(EncodeOptions { format: FORMAT, effort, refs: 1 + effort }, pictures[0..5])
             assert stream.len() > 100
         }
+        // Reordered pictures, some of them references and some coded together.
+        for refs in [2u32, 4] {
+            let stream = encode_and_check(EncodeOptions { format: FORMAT, refs, max_b: 5, max_key: 20 }, moving_scenes(24))
+            assert stream.len() > 100
+        }
+    }
+}
+
+test "fading pictures are predicted with weights that decoders apply the same way" {
+    provide { std.tasks.PoolTasks } {
+        let fading: Vec<transfuse.media.Picture> = []
+        for t in 0..10i32 {
+            let p = moving_scene(FORMAT, 0)
+            for i in 0..3u64 {
+                let plane = p.layout.planes[i]
+                for y in 0..plane.height { for x in 0..plane.width { p.samples[plane.at + y * plane.stride + x] = (p.samples[plane.at + y * plane.stride + x].to_i32() * (20 - t) / 20 + t).to_i16() } }
+            }
+            fading.push(p)
+        }
+        let still = [fading[0].clone() for _ in 0..10u64]
+        let o = EncodeOptions { format: FORMAT, rate: .Constant { qp: 24 }, refs: 2 }
+        // Without weights, the change in brightness would cost far more than the first picture.
+        assert encode_and_check(o, fading).len() < 2 * encode_and_check(o, still).len()
+    }
+}
+
+priv fn coded_size(rate: RateMode, pictures: [transfuse.media.Picture]) -> u64 needs { std.tasks.Tasks } {
+    encode_and_check(EncodeOptions { format: FORMAT, rate, effort: 1 }, pictures).len()
+}
+
+test "a target bitrate is met and quality costs bits" {
+    provide { std.tasks.PoolTasks } {
+        let pictures = moving_scenes(75)
+        assert coded_size(.Crf { crf: 20.0 }, pictures) > coded_size(.Crf { crf: 30.0 }, pictures)
+        let bits = 8 * coded_size(.Bitrate { bits_per_second: 200_000.0 }, pictures)
+        assert bits > 450_000 && bits < 750_000
     }
 }

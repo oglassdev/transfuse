@@ -1,7 +1,18 @@
 namespace transfuse
 
 /// The options of the `encode` command as given.
-priv struct EncodeRequest { size: Option<str>, rate: Option<str>, qp: u64, recon: Option<str>, refs: u64, effort: u64 }
+priv struct EncodeRequest {
+    size: Option<str>
+    rate: Option<str>
+    qp: Option<u64>
+    crf: Option<f64>
+    bitrate: Option<u64>
+    tune: transfuse.h264.encode.Tune
+    refs: u64
+    b_frames: u64
+    effort: u64
+    recon: Option<str>
+}
 
 priv fn encode_file(file: str, output: str, r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
     let input = std.sys.Fs.open(file, .Read)?
@@ -16,16 +27,28 @@ priv fn encode_file(file: str, output: str, r: EncodeRequest) needs { std.sys.Fs
     }
     let keep = !r.recon.is_none()
 
-    let encoder = transfuse.h264.encode.Encoder.new(transfuse.h264.encode.EncodeOptions { format: reader.format, qp: std.num.min(r.qp, 51).to_i32(), refs: std.num.clamp(r.refs, 1, 16).to_u32(), effort: std.num.min(r.effort, 5).to_u32() })
+    let encoder = transfuse.h264.encode.Encoder.new(transfuse.h264.encode.EncodeOptions {
+        format: reader.format, rate: rate_mode(r)?, tune: r.tune, refs: std.num.clamp(r.refs, 1, 16).to_u32(), max_b: std.num.min(r.b_frames, 16),
+        effort: std.num.min(r.effort, 5).to_u32(),
+    })
     let out: Vec<u8> = []
     loop {
         let .Some(picture) = reader.next(input)? else { break }
-        encoder.push<std.tasks.NoError>(picture, mut out) { p => if keep { sink.put_or_exit(p, shown) } }
+        encoder.push<std.tasks.NoError>(move picture, mut out) { p => if keep { sink.put_or_exit(p, shown) } }
         std.sys.Fs.write_all(fd, out)?
         out.clear()
     }
-    encoder.finish<std.tasks.NoError>() { p => if keep { sink.put_or_exit(p, shown) } }
+    encoder.finish<std.tasks.NoError>(mut out) { p => if keep { sink.put_or_exit(p, shown) } }
+    std.sys.Fs.write_all(fd, out)?
 }
+
+priv fn rate_mode(r: EncodeRequest) -> transfuse.h264.encode.RateMode fails { transfuse.media.Error } {
+    if one_if(r.qp.is_none()) + one_if(r.crf.is_none()) + one_if(r.bitrate.is_none()) < 2 { fail .Unsupported { what: "more than one of --qp, --crf and --bitrate" } }
+    if r.qp is .Some(qp) { return .Constant { qp: std.num.min(qp, 51).to_i32() } }
+    if r.bitrate is .Some(kilobits) { return .Bitrate { bits_per_second: std.num.max(kilobits, 1).to_f64() * 1000.0 } }
+    .Crf { crf: std.f64.clamp(r.crf ?? 23.0, 0.0, 51.0) }
+}
+priv fn one_if(b: bool) -> u32 { if b { 1 } else { 0 } }
 
 /// The format given for raw video, if any.
 priv fn raw_format(r: EncodeRequest) -> Option<transfuse.h264.encode.VideoFormat> fails { transfuse.media.Error } {

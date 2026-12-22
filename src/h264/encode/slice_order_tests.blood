@@ -1,0 +1,48 @@
+namespace transfuse.h264.encode
+
+/// Codes the plans of `count` pictures with the decoder's picture buffer, checking its reference lists.
+/// Returns how many slices needed list changes and how many a marking operation.
+priv fn follow(o: LookaheadOptions, count: u64) -> (u64, u64) needs { std.tasks.Tasks } {
+    let pictures = [flat_picture(8) { x, y => texture(x + 2 * t, y, if t < 29 { 1 } else { 2 }) } for t in 0..count.to_i32()]
+    let format = VideoFormat { width: WIDE * 16, height: HIGH * 16, rate: [25, 1] }
+    let (sps, _) = EncodeOptions { format, refs: o.refs.to_u32(), max_b: o.max_b }.sets()
+    let order = SliceOrder.new(sps.max_ref_frames)
+    let dpb = transfuse.h264.Dpb.new()
+    let actions: Vec<transfuse.h264.Action> = []
+    // Display number by slot.
+    let held: Vec<u64> = [0 for _ in 0..32u64]
+    let shown: Vec<u64> = []
+    let changed = 0u64
+    let marked = 0u64
+    for p in plan_all(o, pictures) {
+        let h = order.header(sps, p, 1)
+        let target = dpb.begin(sps, h, mut actions)
+        for a in actions { if a is .Output { slot } { shown.push(held[slot.to_u64()]) } }
+        actions.clear()
+        held[target.slot.to_u64()] = p.frame
+        let refs = dpb.slice_refs(sps, h, mut actions)
+        assert actions.is_empty()
+        for l in 0..2u64 { assert [held[r.slot.to_u64()] for r in refs.lists[l]] == p.refs[l] }
+        dpb.finish(sps, h, mut actions)
+        for a in actions { if a is .Output { slot } { shown.push(held[slot.to_u64()]) } }
+        actions.clear()
+        if !h.ref_changes[0].is_empty() { changed += 1 }
+        if h.adaptive_marking { marked += 1 }
+    }
+    dpb.flush(mut actions)
+    for a in actions { if a is .Output { slot } { shown.push(held[slot.to_u64()]) } }
+    assert shown == [i for i in 0..count]
+    (changed, marked)
+}
+
+test "a decoder builds the planned reference lists and shows pictures in order" {
+    provide { std.tasks.PoolTasks } {
+        for refs in [1u64, 2, 3, 5] {
+            // Forward prediction only is what a decoder expects anyway.
+            assert follow(LookaheadOptions { max_b: 0, refs, max_key: 17, ..standard() }, 40) == (0, 0)
+            for levels in [0u64, 1, 2] { let _ = follow(LookaheadOptions { max_b: 7, pyramid: levels, adaptive_b: false, refs, ..standard() }, 40) }
+        }
+        let (changed, marked) = follow(LookaheadOptions { max_b: 3, adaptive_b: false, refs: 4, ..standard() }, 40)
+        assert changed > 0 && marked > 0
+    }
+}

@@ -1,16 +1,40 @@
 namespace transfuse.h264.encode
 
+/// The measure of quality to optimise for.
+@derive(cli.Value, Copy, Eq)
+pub enum Tune {
+    /// Squared error.
+    Psnr,
+    /// Structural similarity, which is closer to what people see.
+    Ssim,
+}
+
 @derive(Copy)
 pub struct EncodeOptions {
     pub format: VideoFormat
-    /// QP of P pictures, 0 to 51.
-    pub qp: i32 = 26
+    pub rate: RateMode = .Crf { crf: 23.0 }
+    pub tune: Tune = .Ssim
     /// Reference frames.
-    pub refs: u32 = 1
+    pub refs: u32 = 3
+    /// Longest run of B pictures.
+    pub max_b: u64 = 0
     /// Pictures between IDR pictures, at most.
     pub max_key: u64 = 250
     /// From 0, the fastest, to 5, the smallest files.
     pub effort: u32 = 3
+}
+
+/// Levels of B pictures that others refer to.
+priv const PYRAMID: u64 = 1
+
+fn EncodeOptions.planning(o: EncodeOptions) -> LookaheadOptions {
+    let f = o.format
+    let coded = coded_format(f.width, f.height)
+    LookaheadOptions {
+        mbs_wide: coded.width / 16, mbs_high: coded.height / 16, frame_rate: f.rate[0].to_f64() / f.rate[1].to_f64(), rate: o.rate,
+        max_b: o.max_b, pyramid: PYRAMID, refs: o.refs.to_u64(), max_key: o.max_key, min_key: std.num.max(o.max_key / 10, 1),
+        texture: match o.tune { .Psnr => 0.0, .Ssim => 1.0 },
+    }
 }
 
 /// The parameter sets of a stream.
@@ -19,13 +43,14 @@ fn EncodeOptions.sets(o: EncodeOptions) -> (transfuse.h264.Sps, transfuse.h264.P
     let coded = coded_format(f.width, f.height)
     let wide = coded.width / 16
     let high = coded.height / 16
+    let reordered = if o.max_b == 0 || o.refs < 2 { 0 } else { std.num.min(o.refs - 1, (PYRAMID + 1).to_u32()) }
     let sps = transfuse.h264.Sps {
         id: 0, profile: 100, constraints: 0, level: level_of(wide, high, f.rate, o.refs), chroma: .C420, separate_planes: false,
         luma_bits: 8, chroma_bits: 8, lossless: false, scaling: [], frame_num_bits: 8, poc_type: 0, poc_lsb_bits: 8,
         delta_poc_always_zero: false, offset_non_ref: 0, offset_top_to_bottom: 0, poc_cycle: [], max_ref_frames: o.refs,
         gaps_allowed: false, mbs_wide: wide, mbs_high: high, frame_mbs_only: true, mbaff: false, direct_8x8_inference: true,
         crop: transfuse.media.Crop { left: 0, top: 0, width: f.width, height: f.height },
-        reorder_frames: .Some(0), max_dec_buffering: .Some(o.refs), frame_rate: .Some(f.rate),
+        reorder_frames: .Some(reordered), max_dec_buffering: .Some(o.refs), frame_rate: .Some(f.rate),
     }
     let pps = transfuse.h264.Pps {
         id: 0, sps_id: 0, cabac: true, bottom_poc: false, slice_groups: 1, num_ref: [o.refs, 1], weighted_pred: false,

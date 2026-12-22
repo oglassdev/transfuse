@@ -4,76 +4,68 @@ namespace transfuse.h264.encode
 /// both sides always agree on them.
 pub struct Encoder {
     options: EncodeOptions
+    setup: Setup
+    lookahead: Lookahead
+    order: SliceOrder
+    dpb: transfuse.h264.Dpb
+    /// Source pictures without a plan, by display number.
+    sources: Vec<Source>
+    pushed: u64
+    /// Reconstructed pictures by slot.
+    pool: Vec<transfuse.h264.Frame>
+    /// `WEIGHTED` places for references of the current picture with weights applied, then one per slot.
+    planes: Vec<RefPlanes>
+    /// The first `begun` are planned and don't depend on each other.
+    jobs: Vec<PictureJob>
+    begun: u64
+}
+
+/// What all pictures share.
+struct Setup {
     sps: transfuse.h264.Sps
-    /// By id, as the decoder's phases expect.
+    /// By id, as the decoder's phases expect: without and with weighted prediction.
     pps: Vec<Option<transfuse.h264.Pps>>
     scales: transfuse.h264.Scales
     quants: Quants
-    dpb: transfuse.h264.Dpb
-    /// Reconstructed pictures by slot.
-    pool: Vec<transfuse.h264.Frame>
-    planes: Vec<RefPlanes>
-    rows: Vec<RowJob>
-    /// The last coded picture.
-    syntax: transfuse.h264.PictureSyntax
-    slices: Vec<transfuse.h264.Slice>
-    target: Option<transfuse.h264.Target>
-    lines: transfuse.h264.DeblockLines
-    pushed: u64
-    frame_num: u32
+    effort: Effort
 }
+
+priv struct Source { frame: u64, picture: transfuse.media.Picture }
+
+priv const WEIGHTED: u64 = 16
+
+/// Most pictures coded at the same time.
+priv const AT_ONCE: u64 = 8
 
 pub fn Encoder.new(options: EncodeOptions) -> Encoder {
     let (sps, pps) = options.sets()
     let scales = transfuse.h264.Scales.build(transfuse.h264.resolve_scaling(sps, pps))
     let quants = Quants.build(scales)
-    let rows = [RowJob.new() for _ in 0..sps.mbs_high]
+    let weighted = transfuse.h264.Pps { id: 1, weighted_pred: true, ..pps.clone() }
+    let none = transfuse.media.Format { width: 0, height: 0, ..coded_format(0, 0) }
     Encoder {
-        options, sps: move sps, pps: [.Some(move pps)], scales: move scales, quants: move quants, dpb: transfuse.h264.Dpb.new(), pool: [], planes: [],
-        rows: move rows, syntax: transfuse.h264.PictureSyntax.new(), slices: [], target: .None, lines: transfuse.h264.DeblockLines.new(), pushed: 0, frame_num: 0,
+        options, lookahead: Lookahead.new(options.planning()), order: SliceOrder.new(sps.max_ref_frames),
+        setup: Setup { sps: move sps, pps: [.Some(move pps), .Some(move weighted)], scales: move scales, quants: move quants, effort: Effort.of(options.effort) },
+        dpb: transfuse.h264.Dpb.new(), sources: [], pushed: 0, pool: [], planes: [RefPlanes.new(none) for _ in 0..WEIGHTED], jobs: [], begun: 0,
     }
 }
 
-/// Encodes the next picture in display order, appending to `out`. `emit` gets every reconstructed
-/// picture that this lets a decoder output.
+/// Takes the next picture in display order and appends what can be coded now to `out`. `emit` gets every
+/// reconstructed picture that this lets a decoder output.
 pub fn Encoder.push<E>(
-    mut e: Encoder, source: transfuse.media.Picture, mut out: Vec<u8>, emit: |transfuse.media.Picture| -> () from {} fails E
+    mut e: Encoder, move source: transfuse.media.Picture, mut out: Vec<u8>, emit: |transfuse.media.Picture| -> () from {} fails E
 ) needs { std.tasks.Tasks } fails E {
-    let place = e.pushed % e.options.max_key
-    let idr = place == 0
+    e.lookahead.push(source)
+    e.sources.push(Source { frame: e.pushed, picture: move source })
     e.pushed += 1
-    let .Some(pps) = e.pps[0] else { return }
-    if idr {
-        e.frame_num = 0
-        out.push_bytes(write_sps(e.sps))
-        out.push_bytes(write_pps(pps))
-    }
-    let max = 1u32 << e.sps.frame_num_bits
-    let h = transfuse.h264.SliceHeader {
-        nal_ref_idc: 1, idr, first_mb: 0, kind: if idr { .I } else { .P }, pps_id: 0, frame_num: e.frame_num % max, structure: .Frame,
-        mbaff: false, idr_pic_id: ((e.pushed / e.options.max_key) % 2).to_u32(),
-        poc_lsb: ((2 * place) % (1u64 << e.sps.poc_lsb_bits.to_u64())).to_u32(), delta_poc_bottom: 0, delta_poc: [0, 0], redundant_pic_cnt: 0,
-        direct_spatial: true, num_ref: [if idr { 0 } else { std.num.min(e.options.refs, place.to_u32()) }, 0], ref_changes: [[], []],
-        weights: .None, no_output_of_prior_pics: false, long_term_idr: false, adaptive_marking: false, mmco: [], cabac_init_idc: 0,
-        qp: if idr { std.num.max(e.options.qp - 3, 0) } else { e.options.qp }, deblock_mode: 0, alpha_offset: 0, beta_offset: 0, data_pos: 0,
-    }
-    e.frame_num += 1
-    let actions: Vec<transfuse.h264.Action> = []
-    let target = e.dpb.begin(e.sps, h, mut actions)
-    e.act<E>(actions, emit)?
-    actions.clear()
-    let refs = e.dpb.slice_refs(e.sps, h, mut actions)
-    e.slices = [transfuse.h264.Slice { header: move h, refs: move refs }]
-    e.target = .Some(target)
-    e.code_picture(source, target)
-    let .Some(pps) = e.pps[0] else { return }
-    out.push_bytes(write_slice(e.syntax, e.sps, pps, e.slices[0].header))
-    e.dpb.finish(e.sps, e.slices[0].header, mut actions)
-    e.act<E>(actions, emit)?
+    e.advance<E>(mut out, emit)?
 }
 
-/// Ends the stream: `emit` gets the reconstructed pictures that are left.
-pub fn Encoder.finish<E>(mut e: Encoder, emit: |transfuse.media.Picture| -> () from {} fails E) fails E {
+/// Codes all pictures that are left and ends the stream.
+pub fn Encoder.finish<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails E {
+    e.lookahead.finish()
+    e.advance<E>(mut out, emit)?
+    e.code_begun<E>(mut out, emit)?
     let actions: Vec<transfuse.h264.Action> = []
     e.dpb.flush(mut actions)
     e.act<E>(actions, emit)?
@@ -84,84 +76,97 @@ priv fn Encoder.act<E>(e: Encoder, actions: [transfuse.h264.Action], emit: |tran
     for a in actions { if a is .Output { slot } { emit(e.pool[slot.to_u64()].picture)? } }
 }
 
-/// Analyses, reconstructs and deblocks the picture that `slices` starts into its slot, and leaves its
-/// syntax in `syntax`.
-priv fn Encoder.code_picture(mut e: Encoder, source: transfuse.media.Picture, target: transfuse.h264.Target) needs { std.tasks.Tasks } {
-    let slot = target.slot.to_u64()
-    while e.pool.len() <= slot {
-        e.pool.push(transfuse.h264.Frame.empty())
-        e.planes.push(RefPlanes.new(source.layout.format))
-    }
-    let work = std.Vec.replace(mut e.pool, slot, transfuse.h264.Frame.empty()) ?? transfuse.h264.Frame.empty()
-    let layout = source.layout
-    if work.picture.layout != layout { work.picture = transfuse.media.Picture.new(layout.format, e.sps.crop) }
-    work.motion.reset(e.sps)
-
-    let .Some(pps) = e.pps[0] else { return }
-    let h = e.slices[0].header
-    let contexts = transfuse.h264.initial_contexts(h.kind, h.cabac_init_idc, h.qp)
-    let plane_of = [[0u64; 16]; 2]
-    for l in 0..2u64 { for r in 0..std.num.min(e.slices[0].refs.lists[l].len(), 16) { plane_of[l][r] = e.slices[0].refs.lists[l][r].slot.to_u64() } }
-    let c = PictureContext {
-        sps: e.sps, pps, slice: e.slices[0], target: target.pic, frames: e.pool, planes: e.planes, plane_of, hints: [[], []], source, scales: e.scales, quants: e.quants, lambdas: lambdas(), effort: Effort.of(e.options.effort),
-        params: CodeParams.of(e.sps, pps, h), shape: transfuse.h264.Shape.of(layout.format),
-        motion: transfuse.h264.slice_motion(e.slices[0], .All, e.sps, target.pic, e.pool, work.motion),
-        contexts, qp: h.qp, qp_offsets: [],
-    }
-    let wide = e.sps.mbs_wide
-    let edges = [std.sync.Mutex.new(NO_EDGE) for _ in 0..wide * e.sps.mbs_high]
-    let progress = std.Vec.zeroed_atomic_u64(e.sps.mbs_high * transfuse.h264.PROGRESS_STEP)
-    let starts = [std.sync.Mutex.new(contexts) for _ in 0..e.sps.mbs_high]
-    let front = Wavefront { edges, contexts: starts, progress, wide }
-    std.tasks.par_for_chunks_mut(mut e.rows.slice_mut(0, e.sps.mbs_high), 1) { y, mut one =>
-        for job in mut one { analyse_row(c, front, y, mut job) }
-    }
-    for m in move starts { let _ = std.sync.Mutex.into_inner(move m) }
-    for m in move edges { let _ = std.sync.Mutex.into_inner(move m) }
-
-    let qp = h.qp
-    e.gather(mut work, qp)
-    let edges_in = transfuse.h264.DeblockContext { layout, target: target.pic, pps: e.pps, slices: e.slices, syntax: e.syntax, motion: work.motion }
-    transfuse.h264.deblock_picture(edges_in, mut e.lines, mut work.picture.samples)
-    if e.slices[0].header.nal_ref_idc != 0 { e.planes[slot].build(work.picture) }
-    e.pool[slot] = move work
-}
-
-/// Joins the rows into one picture. A macroblock without residual takes the QP of the one before it in
-/// coding order, which only now is known.
-priv fn Encoder.gather(mut e: Encoder, mut work: transfuse.h264.Frame, first_qp: i32) {
-    let wide = e.sps.mbs_wide
-    e.syntax.mbs_wide = wide
-    e.syntax.mbs_high = e.sps.mbs_high
-    e.syntax.mbs.clear()
-    e.syntax.levels.clear()
-    e.syntax.mvds.clear()
-    let qp = first_qp.to_i8()
-    for y in 0..e.sps.mbs_high {
-        let row = e.rows[y]
-        let levels_at = e.syntax.levels.len().to_u32()
-        let mvds_at = e.syntax.mvds.len().to_u32()
-        e.syntax.levels.append_copy(row.levels)
-        e.syntax.mvds.append_copy(row.mvds)
-        for mb in row.mbs {
-            let m = mb
-            m.levels_at += levels_at
-            m.mvds_at += mvds_at
-            if m.cbp == 0 && !(m.kind is .I16x16) { m.qp = qp } else { qp = m.qp }
-            e.syntax.mbs.push(m)
-        }
-        let first = y * wide
-        for l in 0..2u64 {
-            copy_into(mut work.motion.mvs[l], first * 16, row.motion.mvs[l][0..wide * 16])
-            copy_into(mut work.motion.refs[l], first * 4, row.motion.refs[l][0..wide * 4])
-            copy_into(mut work.motion.pics[l], first * 4, row.motion.pics[l][0..wide * 4])
-        }
-        let row_len = 16 * work.picture.layout.row
-        copy_into(mut work.picture.samples, transfuse.media.LEAD_ROWS * work.picture.layout.row + y * row_len, row.samples)
+/// Codes every picture that has a plan, except that the last ones may wait for others to be coded with.
+priv fn Encoder.advance<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails E {
+    while e.lookahead.next() is .Some(plan) {
+        let reference = plan.reference
+        if reference || e.begun == AT_ONCE { e.code_begun<E>(mut out, emit)? }
+        e.begin(move plan)
+        if reference { e.code_begun<E>(mut out, emit)? }
     }
 }
 
-priv fn copy_into<T: std.Copy>(mut to: Vec<T>, at: u64, from: [T]) {
-    let d = to.slice_mut(at, at + from.len())
-    for i in 0..from.len() { d[i] = from[i] }
+/// Settles everything about a picture that depends on the ones coded before it.
+priv fn Encoder.begin(mut e: Encoder, move plan: Plan) {
+    let at = e.sources.find_index { s => s.frame == plan.frame } ?? return
+    let Source { picture: source, .. } = e.sources.try_remove(at) ?? return
+    let header = e.order.header(e.setup.sps, plan, 1)
+    let before: Vec<transfuse.h264.Action> = []
+    let after: Vec<transfuse.h264.Action> = []
+    let target = e.dpb.begin(e.setup.sps, header, mut before)
+    let refs = e.dpb.slice_refs(e.setup.sps, header, mut before)
+    e.dpb.finish(e.setup.sps, header, mut after)
+    if e.jobs.len() == e.begun { e.jobs.push(PictureJob.new(e.setup.sps.mbs_high, source, target)) } else { e.jobs[e.begun].source = move source }
+    let slice = transfuse.h264.Slice { header: move header, refs: move refs }
+    e.jobs[e.begun].plan(move slice, target, move plan, move before, move after)
+    e.begun += 1
+}
+
+/// Codes the pictures begun and adds them to the stream.
+priv fn Encoder.code_begun<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails E {
+    let count = e.begun
+    e.begun = 0
+    if count == 1 { e.apply_weights() }
+    e.code_together(count)
+    for i in 0..count {
+        if e.jobs[i].slices[0].header.idr {
+            out.push_bytes(write_sps(e.setup.sps))
+            for pps in e.setup.pps { if pps is .Some(p) { out.push_bytes(write_pps(p)) } }
+        }
+        out.push_bytes(e.jobs[i].stream)
+        e.lookahead.report(8 * e.jobs[i].stream.len())
+        e.act<E>(e.jobs[i].before, emit)?
+        e.keep(i)
+        e.act<E>(e.jobs[i].after, emit)?
+    }
+}
+
+/// Codes the first `count` jobs at the same time.
+priv fn Encoder.code_together(mut e: Encoder, count: u64) needs { std.tasks.Tasks } {
+    let setup = e.setup
+    let pool = e.pool.view_of()
+    let planes = e.planes.view_of()
+    std.tasks.par_for_chunks_mut(mut e.jobs.slice_mut(0, count), 1) { _, mut one => for job in mut one { job.code(setup, pool, planes) } }
+}
+
+/// Moves the picture of job `i` to its slot and prepares it for being referred to.
+priv fn Encoder.keep(mut e: Encoder, i: u64) needs { std.tasks.Tasks } {
+    let slot = e.jobs[i].target.slot.to_u64()
+    while e.pool.len() <= slot { e.pool.push(transfuse.h264.Frame.empty()) }
+    std.mem.swap(mut e.pool[slot], mut e.jobs[i].work)
+    if e.jobs[i].slices[0].header.nal_ref_idc == 0 { return }
+    while e.planes.len() <= WEIGHTED + slot { e.planes.push(RefPlanes.new(e.pool[slot].picture.layout.format)) }
+    e.planes[WEIGHTED + slot].build(e.pool[slot].picture)
+}
+
+/// Prepares weighted copies of the references of the only picture begun.
+priv fn Encoder.apply_weights(mut e: Encoder) needs { std.tasks.Tasks } {
+    let slice = e.jobs[0].slices[0]
+    let .Some(table) = slice.header.weights else { return }
+    for r in 0..std.num.min(slice.refs.lists[0].len(), WEIGHTED) {
+        let weight = table.lists[0][r]
+        if weight.w == [64, 64, 64] && weight.o == [0, 0, 0] { continue }
+        let picture = e.pool[slice.refs.lists[0][r].slot.to_u64()].picture
+        if e.planes[r].width == 0 { e.planes[r] = RefPlanes.new(picture.layout.format) }
+        e.planes[r].build(weigh(picture, weight))
+        e.jobs[0].plane_of[0][r] = r
+    }
+}
+
+/// The picture as explicit weighted prediction (8-274) sees it, with a denominator of 64.
+@overflow(wrap)
+priv fn weigh(p: transfuse.media.Picture, weight: transfuse.h264.Weight) -> transfuse.media.Picture {
+    let out = p.clone()
+    for i in 0..3u64 {
+        let plane = p.layout.planes[i]
+        for y in 0..plane.height {
+            let at = plane.at + y * plane.stride
+            weigh_row(mut out.samples.slice_mut(at, at + plane.width), weight.w[i], weight.o[i])
+        }
+    }
+    out
+}
+@overflow(wrap)
+priv fn weigh_row(mut row: [i16], w: i32, o: i32) {
+    for v in mut row { v = std.num.clamp((v.to_i32() * w + 32 >> 6) + o, 0, 255).to_i16() }
 }

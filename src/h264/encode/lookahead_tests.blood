@@ -2,7 +2,7 @@ namespace transfuse.h264.encode
 
 /// Smooth random texture: bilinear between lattice points 8 samples apart. `seed` picks the scene.
 @overflow(wrap)
-priv fn texture(x: i32, y: i32, seed: u32) -> i32 {
+fn texture(x: i32, y: i32, seed: u32) -> i32 {
     let (cx, cy) = (x >> 3, y >> 3)
     let (fx, fy) = (x & 7, y & 7)
     let top = lattice(cx, cy, seed) * (8 - fx) + lattice(cx + 1, cy, seed) * fx
@@ -16,11 +16,11 @@ priv fn lattice(x: i32, y: i32, seed: u32) -> i32 {
     ((h ^ (h >> 13)) % 160).to_i32()
 }
 
-priv const WIDE: u64 = 10
-priv const HIGH: u64 = 8
+const WIDE: u64 = 10
+const HIGH: u64 = 8
 
 /// A 4:2:0 picture from luma values and flat chroma.
-priv fn picture(bits: u32, value: |i32, i32| -> i32 from {}) -> transfuse.media.Picture {
+fn flat_picture(bits: u32, value: |i32, i32| -> i32 from {}) -> transfuse.media.Picture {
     let f = transfuse.media.Format { width: WIDE * 16, height: HIGH * 16, chroma: .C420, luma_bits: bits, chroma_bits: bits }
     let p = transfuse.media.Picture.new(f, transfuse.media.Crop { left: 0, top: 0, width: f.width, height: f.height })
     p.fill_grey()
@@ -33,12 +33,12 @@ priv fn picture(bits: u32, value: |i32, i32| -> i32 from {}) -> transfuse.media.
     p
 }
 
-priv fn options(rate: RateMode) -> LookaheadOptions {
+fn planning(rate: RateMode) -> LookaheadOptions {
     LookaheadOptions { mbs_wide: WIDE, mbs_high: HIGH, frame_rate: 25.0, rate, window: 12, min_key: 4 }
 }
-priv fn standard() -> LookaheadOptions { options(.Crf { crf: 23.0 }) }
+fn standard() -> LookaheadOptions { planning(.Crf { crf: 23.0 }) }
 
-priv fn plan_all(o: LookaheadOptions, pictures: Vec<transfuse.media.Picture>) -> Vec<Plan> needs { std.tasks.Tasks } {
+fn plan_all(o: LookaheadOptions, pictures: Vec<transfuse.media.Picture>) -> Vec<Plan> needs { std.tasks.Tasks } {
     let la = Lookahead.new(o)
     let out: Vec<Plan> = []
     for p in pictures {
@@ -56,7 +56,7 @@ priv fn count(plans: Vec<Plan>, kind: transfuse.h264.SliceKind) -> u64 { plans.c
 
 /// Two panning scenes of 13 and 12 pictures.
 priv fn two_scenes() -> Vec<transfuse.media.Picture> {
-    [picture(8) { x, y => texture(x + 2 * t, y, if t < 13 { 1 } else { 2 }) } for t in 0..25i32]
+    [flat_picture(8) { x, y => texture(x + 2 * t, y, if t < 13 { 1 } else { 2 }) } for t in 0..25i32]
 }
 
 test "a cut starts a new sequence and nothing predicts across it" {
@@ -84,7 +84,7 @@ test "a cut soon after an IDR picture is only an I picture" {
 
 test "a flash is not a cut" {
     provide { std.tasks.PoolTasks } {
-        let pictures = [picture(8) { x, y => texture(x, y, 1) + (if t == 9 { 140 } else { 0 }) } for t in 0..20i32]
+        let pictures = [flat_picture(8) { x, y => texture(x, y, 1) + (if t == 9 { 140 } else { 0 }) } for t in 0..20i32]
         let plans = plan_all(standard(), pictures)
         assert count(plans, .I) == 1
         for p in plans {
@@ -97,7 +97,7 @@ test "motion estimates follow a pan" {
     provide { std.tasks.PoolTasks } {
         // Also far beyond what a local search can reach.
         for speed in [6i32, 34] {
-            let pictures = [picture(8) { x, y => texture(x + speed * t, y - 4 * t, 1) } for t in 0..8i32]
+            let pictures = [flat_picture(8) { x, y => texture(x + speed * t, y - 4 * t, 1) } for t in 0..8i32]
             let plans = plan_all(standard(), pictures)
             for p in plans {
                 if !(p.kind is .P) { continue }
@@ -115,7 +115,7 @@ test "motion estimates follow a pan" {
 
 test "still pictures get the longest runs, and quality where all others copy from" {
     provide { std.tasks.PoolTasks } {
-        let plans = plan_all(standard(), [picture(8) { x, y => texture(x, y, 1) } for _ in 0..21])
+        let plans = plan_all(standard(), [flat_picture(8) { x, y => texture(x, y, 1) } for _ in 0..21])
         assert count(plans, .B) == 15
         assert plans[1].frame == 4 && plans[2].frame == 2 && plans[2].reference
         assert !plans[3].reference
@@ -131,7 +131,7 @@ test "still pictures get the longest runs, and quality where all others copy fro
 
 test "a fade gets weights and no key pictures" {
     provide { std.tasks.PoolTasks } {
-        let pictures = [picture(8) { x, y => texture(x, y, 1) * (32 - 2 * t) / 32 } for t in 0..14i32]
+        let pictures = [flat_picture(8) { x, y => texture(x, y, 1) * (32 - 2 * t) / 32 } for t in 0..14i32]
         let plans = plan_all(LookaheadOptions { max_b: 0, ..standard() }, pictures)
         assert count(plans, .I) == 1
         // From 20/32 to 18/32 of the brightness: 0.9 of 64 is 57.6.
@@ -144,14 +144,14 @@ test "a fade gets weights and no key pictures" {
         // The second reference is one step brighter: 18/22 of 64 is 52.4.
         assert t.lists[0][1].w[0] == 52 || t.lists[0][1].w[0] == 53
 
-        let pan = [picture(8) { x, y => texture(x + 2 * t, y, 1) } for t in 0..8i32]
+        let pan = [flat_picture(8) { x, y => texture(x + 2 * t, y, 1) } for t in 0..8i32]
         assert plan_all(standard(), pan).all { p => p.weights is .None }
     }
 }
 
 test "busy macroblocks give up quality to flat ones" {
     provide { std.tasks.PoolTasks } {
-        let half = [picture(8) { x, y => if x < 80 { 128 + (x + y & 1) } else { texture(4 * x, 4 * y, 1) } } for _ in 0..2]
+        let half = [flat_picture(8) { x, y => if x < 80 { 128 + (x + y & 1) } else { texture(4 * x, 4 * y, 1) } } for _ in 0..2]
         let plan = plan_all(LookaheadOptions { tree: 0.0, ..standard() }, half)[0]
         assert plan.qp_offsets[0] <= -2
         assert plan.qp_offsets[WIDE - 2] >= 1
@@ -160,7 +160,7 @@ test "busy macroblocks give up quality to flat ones" {
 
 test "constant QP keeps the usual distance between picture types" {
     provide { std.tasks.PoolTasks } {
-        let plans = plan_all(options(.Constant { qp: 30 }), [picture(8) { x, y => texture(x, y, 1) } for _ in 0..9])
+        let plans = plan_all(planning(.Constant { qp: 30 }), [flat_picture(8) { x, y => texture(x, y, 1) } for _ in 0..9])
         for p in plans {
             assert p.qp_offsets.is_empty()
             assert p.qp == (match p.kind { .I => 27, .P => 30, .B => if p.reference { 31 } else { 32 } })
@@ -170,7 +170,7 @@ test "constant QP keeps the usual distance between picture types" {
 
 test "decisions don't depend on threads, timing or bit depth" {
     let pictures = two_scenes()
-    let deep = [picture(10) { x, y => texture(x + 2 * t, y, if t < 13 { 1 } else { 2 }) } for t in 0..25i32]
+    let deep = [flat_picture(10) { x, y => texture(x + 2 * t, y, if t < 13 { 1 } else { 2 }) } for t in 0..25i32]
     provide { std.tasks.PoolTasks } {
         let a = plan_all(standard(), pictures)
         let b = plan_all(standard(), deep)
@@ -220,7 +220,7 @@ priv fn check_references(plans: Vec<Plan>, refs: u64) needs { std.test.Asserts }
 
 test "every reference is still stored when it is used" {
     provide { std.tasks.PoolTasks } {
-        let still = [picture(8) { x, y => texture(x, y, 1) } for _ in 0..40]
+        let still = [flat_picture(8) { x, y => texture(x, y, 1) } for _ in 0..40]
         for refs in 1..6u64 {
             let o = LookaheadOptions { refs, max_b: 7, pyramid: 3, max_key: 27, ..standard() }
             let plans = plan_all(o, still)

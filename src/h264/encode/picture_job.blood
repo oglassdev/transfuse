@@ -1,0 +1,118 @@
+namespace transfuse.h264.encode
+
+/// One picture on its way through the encoder. Buffers stay for the next picture.
+struct PictureJob {
+    source: transfuse.media.Picture
+    /// The only slice.
+    slices: Vec<transfuse.h264.Slice>
+    target: transfuse.h264.Target
+    qp_offsets: Vec<i8>
+    hints: [Vec<transfuse.h264.Mv>; 2]
+    /// See `PictureContext`.
+    plane_of: [[u64; 16]; 2]
+    /// What the decoder's picture buffer does before and after this picture.
+    before: Vec<transfuse.h264.Action>
+    after: Vec<transfuse.h264.Action>
+    /// The reconstruction.
+    work: transfuse.h264.Frame
+    rows: Vec<RowJob>
+    syntax: transfuse.h264.PictureSyntax
+    lines: transfuse.h264.DeblockLines
+    /// The coded slice.
+    stream: Vec<u8>
+}
+
+fn PictureJob.new(rows: u64, move source: transfuse.media.Picture, target: transfuse.h264.Target) -> PictureJob {
+    PictureJob {
+        source: move source, slices: [], target, qp_offsets: [], hints: [[], []], plane_of: [[0; 16]; 2], before: [], after: [],
+        work: transfuse.h264.Frame.empty(), rows: [RowJob.new() for _ in 0..rows], syntax: transfuse.h264.PictureSyntax.new(),
+        lines: transfuse.h264.DeblockLines.new(), stream: [],
+    }
+}
+
+fn PictureJob.plan(
+    mut j: PictureJob, move slice: transfuse.h264.Slice, target: transfuse.h264.Target, move plan: Plan,
+    move before: Vec<transfuse.h264.Action>, move after: Vec<transfuse.h264.Action>
+) {
+    for l in 0..2u64 {
+        for r in 0..std.num.min(slice.refs.lists[l].len(), 16) { j.plane_of[l][r] = WEIGHTED + slice.refs.lists[l][r].slot.to_u64() }
+    }
+    j.slices.clear()
+    j.slices.push(move slice)
+    j.target = target
+    j.qp_offsets = move plan.qp_offsets
+    j.hints = move plan.hints
+    j.before = move before
+    j.after = move after
+}
+
+/// Analyses, reconstructs and deblocks the picture into `work` and writes its slice to `stream`.
+fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.h264.Frame], planes: [RefPlanes]) needs { std.tasks.Tasks } {
+    let layout = j.source.layout
+    if j.work.picture.layout != layout { j.work.picture = transfuse.media.Picture.new(layout.format, s.sps.crop) }
+    j.work.motion.reset(s.sps)
+
+    let h = j.slices[0].header
+    let .Some(pps) = s.pps[h.pps_id.to_u64()] else { return }
+    let contexts = transfuse.h264.initial_contexts(h.kind, h.cabac_init_idc, h.qp)
+    let target = j.target.pic
+    let c = PictureContext {
+        sps: s.sps, pps, slice: j.slices[0], target, frames: pool, planes, plane_of: j.plane_of, hints: [j.hints[0], j.hints[1]],
+        source: j.source, scales: s.scales, quants: s.quants, lambdas: lambdas(), effort: s.effort,
+        params: CodeParams.of(s.sps, pps, h), shape: transfuse.h264.Shape.of(layout.format),
+        motion: transfuse.h264.slice_motion(j.slices[0], .All, s.sps, target, pool, j.work.motion),
+        contexts, qp: h.qp, qp_offsets: j.qp_offsets,
+    }
+    let wide = s.sps.mbs_wide
+    let high = s.sps.mbs_high
+    let edges = [std.sync.Mutex.new(NO_EDGE) for _ in 0..wide * high]
+    let progress = std.Vec.zeroed_atomic_u64(high * transfuse.h264.PROGRESS_STEP)
+    let starts = [std.sync.Mutex.new(contexts) for _ in 0..high]
+    let front = Wavefront { edges, contexts: starts, progress, wide }
+    std.tasks.par_for_chunks_mut(mut j.rows, 1) { y, mut one => for job in mut one { analyse_row(c, front, y, mut job) } }
+    for m in move starts { let _ = std.sync.Mutex.into_inner(move m) }
+    for m in move edges { let _ = std.sync.Mutex.into_inner(move m) }
+
+    j.gather(wide, high)
+    let edges_in = transfuse.h264.DeblockContext { layout, target, pps: s.pps, slices: j.slices, syntax: j.syntax, motion: j.work.motion }
+    transfuse.h264.deblock_picture(edges_in, mut j.lines, mut j.work.picture.samples)
+    j.stream = write_slice(j.syntax, s.sps, pps, j.slices[0].header)
+}
+
+/// Joins the rows into one picture. A macroblock without residual takes the QP of the one before it in
+/// coding order, which only now is known.
+priv fn PictureJob.gather(mut j: PictureJob, wide: u64, high: u64) {
+    j.syntax.mbs_wide = wide
+    j.syntax.mbs_high = high
+    j.syntax.mbs.clear()
+    j.syntax.levels.clear()
+    j.syntax.mvds.clear()
+    let qp = j.slices[0].header.qp.to_i8()
+    for y in 0..high {
+        let row = j.rows[y]
+        let levels_at = j.syntax.levels.len().to_u32()
+        let mvds_at = j.syntax.mvds.len().to_u32()
+        j.syntax.levels.append_copy(row.levels)
+        j.syntax.mvds.append_copy(row.mvds)
+        for mb in row.mbs {
+            let m = mb
+            m.levels_at += levels_at
+            m.mvds_at += mvds_at
+            if m.cbp == 0 && !(m.kind is .I16x16) { m.qp = qp } else { qp = m.qp }
+            j.syntax.mbs.push(m)
+        }
+        let first = y * wide
+        for l in 0..2u64 {
+            copy_into(mut j.work.motion.mvs[l], first * 16, row.motion.mvs[l][0..wide * 16])
+            copy_into(mut j.work.motion.refs[l], first * 4, row.motion.refs[l][0..wide * 4])
+            copy_into(mut j.work.motion.pics[l], first * 4, row.motion.pics[l][0..wide * 4])
+        }
+        let row_len = 16 * j.work.picture.layout.row
+        copy_into(mut j.work.picture.samples, transfuse.media.LEAD_ROWS * j.work.picture.layout.row + y * row_len, row.samples)
+    }
+}
+
+priv fn copy_into<T: std.Copy>(mut to: Vec<T>, at: u64, from: [T]) {
+    let d = to.slice_mut(at, at + from.len())
+    for i in 0..from.len() { d[i] = from[i] }
+}
