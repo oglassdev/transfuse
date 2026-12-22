@@ -1,127 +1,137 @@
 namespace transfuse.bits
 
 /// The arithmetic decoding engine that H.264 (9.3.3.2) and H.265 (9.3.4.3) share. A context is one
-/// `u8` holding `pStateIdx * 2 + valMps`.
-///
-/// `value` keeps `codIOffset` shifted left by `extra`, the number of bits read ahead of the spec's
-/// 9-bit register. Reads past the end see zeros and never fail, so callers check `overrun` once
-/// per macroblock or coding unit.
+/// `u8` holding `pStateIdx * 2 + valMps`. Reads past the end see zeros and never fail, so callers
+/// check `overrun` once per macroblock or coding unit.
 @derive(Copy)
 pub struct Cabac {
     pub data: [u8]
+    pub core: Core
+}
+
+/// The engine's registers. A hot loop copies them out of `Cabac.core` into a local, tops them up with
+/// `refill` and stores them back, which keeps them in machine registers.
+///
+/// `value` and `range` hold `codIOffset` and `codIRange` in their top nine bits. `value` has the next
+/// `extra` bits of the stream below them. A context bin uses up to 6 of them (7 for a terminating bin), a bypass bin 1.
+@derive(Copy)
+pub struct Core {
     /// Next byte to load.
     priv next: u64
     priv value: u64
-    priv range: u32
-    priv extra: u32
+    priv range: u64
+    priv extra: u64
 }
 
-/// `rangeTabLPS`, H.264 table 9-44 and H.265 table 9-52, as `[pStateIdx * 4 + qRangeIdx]`.
-priv const RANGE_LPS: [u8; 256] = [
-    128, 176, 208, 240, 128, 167, 197, 227, 128, 158, 187, 216, 123, 150, 178, 205,
-    116, 142, 169, 195, 111, 135, 160, 185, 105, 128, 152, 175, 100, 122, 144, 166,
-    95, 116, 137, 158, 90, 110, 130, 150, 85, 104, 123, 142, 81, 99, 117, 135,
-    77, 94, 111, 128, 73, 89, 105, 122, 69, 85, 100, 116, 66, 80, 95, 110,
-    62, 76, 90, 104, 59, 72, 86, 99, 56, 69, 81, 94, 53, 65, 77, 89,
-    51, 62, 73, 85, 48, 59, 69, 80, 46, 56, 66, 76, 43, 53, 63, 72,
-    41, 50, 59, 69, 39, 48, 56, 65, 37, 45, 54, 62, 35, 43, 51, 59,
-    33, 41, 48, 56, 32, 39, 46, 53, 30, 37, 43, 50, 29, 35, 41, 48,
-    27, 33, 39, 45, 26, 31, 37, 43, 24, 30, 35, 41, 23, 28, 33, 39,
-    22, 27, 32, 37, 21, 26, 30, 35, 20, 24, 29, 33, 19, 23, 27, 31,
-    18, 22, 26, 30, 17, 21, 25, 28, 16, 20, 23, 27, 15, 19, 22, 25,
-    14, 18, 21, 24, 14, 17, 20, 23, 13, 16, 19, 22, 12, 15, 18, 21,
-    12, 14, 17, 20, 11, 14, 16, 19, 11, 13, 15, 18, 10, 12, 15, 17,
-    10, 12, 14, 16, 9, 11, 13, 15, 9, 11, 12, 14, 8, 10, 12, 14,
-    8, 9, 11, 13, 7, 9, 11, 12, 7, 9, 10, 12, 7, 8, 10, 11,
-    6, 8, 9, 11, 6, 7, 9, 10, 6, 7, 8, 9, 2, 2, 2, 2,
-]
-
-/// The next state after decoding `bin`, as `[state * 2 + bin]`, from H.264 table 9-45 and H.265 table 9-53.
-priv const NEXT: [u8; 256] = [
-    2, 1, 0, 3, 4, 0, 1, 5, 6, 2, 3, 7, 8, 4, 5, 9,
-    10, 4, 5, 11, 12, 8, 9, 13, 14, 8, 9, 15, 16, 10, 11, 17,
-    18, 12, 13, 19, 20, 14, 15, 21, 22, 16, 17, 23, 24, 18, 19, 25,
-    26, 18, 19, 27, 28, 22, 23, 29, 30, 22, 23, 31, 32, 24, 25, 33,
-    34, 26, 27, 35, 36, 26, 27, 37, 38, 30, 31, 39, 40, 30, 31, 41,
-    42, 32, 33, 43, 44, 32, 33, 45, 46, 36, 37, 47, 48, 36, 37, 49,
-    50, 38, 39, 51, 52, 38, 39, 53, 54, 42, 43, 55, 56, 42, 43, 57,
-    58, 44, 45, 59, 60, 44, 45, 61, 62, 46, 47, 63, 64, 48, 49, 65,
-    66, 48, 49, 67, 68, 50, 51, 69, 70, 52, 53, 71, 72, 52, 53, 73,
-    74, 54, 55, 75, 76, 54, 55, 77, 78, 56, 57, 79, 80, 58, 59, 81,
-    82, 58, 59, 83, 84, 60, 61, 85, 86, 60, 61, 87, 88, 60, 61, 89,
-    90, 62, 63, 91, 92, 64, 65, 93, 94, 64, 65, 95, 96, 66, 67, 97,
-    98, 66, 67, 99, 100, 66, 67, 101, 102, 68, 69, 103, 104, 68, 69, 105,
-    106, 70, 71, 107, 108, 70, 71, 109, 110, 70, 71, 111, 112, 72, 73, 113,
-    114, 72, 73, 115, 116, 72, 73, 117, 118, 74, 75, 119, 120, 74, 75, 121,
-    122, 74, 75, 123, 124, 76, 77, 125, 124, 76, 77, 125, 126, 126, 127, 127,
+/// By context: the next context after the most probable symbol in the low byte and after the least
+/// probable one in the second (H.264 table 9-45, H.265 table 9-53), then `rangeTabLPS` for qRangeIdx
+/// `i` as the byte at bit `55 - 8 * i`, lined up with `Core.range` once shifted by `8 * i` (H.264
+/// table 9-44, H.265 table 9-52).
+priv const STATES: [u64; 128] = [
+    0x4058687800000102, 0x4058687800000003, 0x4053e2f180000004, 0x4053e2f180000105, 0x404f5dec00000206,
+    0x404f5dec00000307, 0x3dcb596680000408, 0x3dcb596680000509, 0x3a4754e18000040a, 0x3a4754e18000050b,
+    0x37c3d05c8000080c, 0x37c3d05c8000090d, 0x34c04c578000080e, 0x34c04c578000090f, 0x323d485300000a10,
+    0x323d485300000b11, 0x2fba44cf00000c12, 0x2fba44cf00000d13, 0x2d37414b00000e14, 0x2d37414b00000f15,
+    0x2ab43dc700001016, 0x2ab43dc700001117, 0x28b1bac380001218, 0x28b1bac380001319, 0x26af37c00000121a,
+    0x26af37c00000131b, 0x24acb4bd0000161c, 0x24acb4bd0000171d, 0x22aab23a0000161e, 0x22aab23a0000171f,
+    0x21282fb700001820, 0x21282fb700001921, 0x1f262d3400001a22, 0x1f262d3400001b23, 0x1da42b3180001a24,
+    0x1da42b3180001b25, 0x1c22a8af00001e26, 0x1c22a8af00001f27, 0x1aa0a6ac80001e28, 0x1aa0a6ac80001f29,
+    0x199f24aa8000202a, 0x199f24aa8000212b, 0x181da2a80000202c, 0x181da2a80000212d, 0x171c21260000242e,
+    0x171c21260000252f, 0x159a9fa400002430, 0x159a9fa400002531, 0x14991da280002632, 0x14991da280002733,
+    0x13981c2080002634, 0x13981c2080002735, 0x12969b1f00002a36, 0x12969b1f00002b37, 0x1195999d80002a38,
+    0x1195999d80002b39, 0x1094981c00002c3a, 0x1094981c00002d3b, 0x1013971a80002c3c, 0x1013971a80002d3d,
+    0x0f12959900002e3e, 0x0f12959900002f3f, 0x0e91949800003040, 0x0e91949800003141, 0x0d90939680003042,
+    0x0d90939680003143, 0x0d0f929580003244, 0x0d0f929580003345, 0x0c0f119480003446, 0x0c0f119480003547,
+    0x0b8e109380003448, 0x0b8e109380003549, 0x0b0d90128000364a, 0x0b0d90128000374b, 0x0a8d0f118000364c,
+    0x0a8d0f118000374d, 0x0a0c0e908000384e, 0x0a0c0e908000394f, 0x098b8d8f80003a50, 0x098b8d8f80003b51,
+    0x090b0d0f00003a52, 0x090b0d0f00003b53, 0x088a8c8e00003c54, 0x088a8c8e00003d55, 0x080a0b8d80003c56,
+    0x080a0b8d80003d57, 0x07898b0c80003c58, 0x07898b0c80003d59, 0x07090a8c00003e5a, 0x07090a8c00003f5b,
+    0x07088a0b8000405c, 0x07088a0b8000415d, 0x0688098b0000405e, 0x0688098b0000415f, 0x0607890a80004260,
+    0x0607890a80004361, 0x0607088a00004262, 0x0607088a00004363, 0x0587080980004264, 0x0587080980004365,
+    0x0586878900004466, 0x0586878900004567, 0x0506078880004468, 0x0506078880004569, 0x050607080000466a,
+    0x050607080000476b, 0x048586878000466c, 0x048586878000476d, 0x048586070000466e, 0x048586070000476f,
+    0x0405060700004870, 0x0405060700004971, 0x0404858680004872, 0x0404858680004973, 0x0384858600004874,
+    0x0384858600004975, 0x0384850600004a76, 0x0384850600004b77, 0x0384050580004a78, 0x0384050580004b79,
+    0x0304048580004a7a, 0x0304048580004b7b, 0x0303848500004c7c, 0x0303848500004d7d, 0x0303840480004c7c,
+    0x0303840480004d7d, 0x0101010100007e7e, 0x0101010100007f7f,
 ]
 
 /// Starts decoding at byte `at` (9.3.1.2 / 9.3.2.5).
-@overflow(wrap)
-pub fn Cabac.start(data: [u8], at: u64) -> Cabac {
-    let c = Cabac { data, next: at, value: 0, range: 510, extra: 0 }
-    c.restart(at)
-    c
-}
+pub fn Cabac.start(data: [u8], at: u64) -> Cabac { Cabac { data, core: Core.start(data, at) } }
 
 /// Starts again at byte `at` of the same data, as after PCM samples.
+pub fn Cabac.restart(mut c: Cabac, at: u64) { c.core = Core.start(c.data, at) }
+
+/// One in the last place of `codIRange`.
+priv const UNIT: u64 = 1 << 55
+
 @overflow(wrap)
-pub fn Cabac.restart(mut c: Cabac, at: u64) {
-    c.next = at
-    c.value = 0
-    c.range = 510
-    for _ in 0..5u64 { c.value = (c.value << 8) | c.byte_at(c.next); c.next += 1 }
-    c.extra = 31
+priv fn Core.start(data: [u8], at: u64) -> Core {
+    let value = 0u64
+    for i in 0..8u64 { value = (value << 8) | byte_at(data, at + i) }
+    Core { next: at + 8, value, range: 510 * UNIT, extra: 55 }
 }
 
 @inline(always) @overflow(wrap)
-priv fn Cabac.byte_at(c: Cabac, at: u64) -> u64 { if at < c.data.len() { c.data[at].to_u64() } else { 0 } }
+priv fn byte_at(data: [u8], at: u64) -> u64 { if at < data.len() { data[at].to_u64() } else { 0 } }
 
-/// Tops the read-ahead up to more than 24 bits.
+/// Tops the read-ahead up to at least 24 bits.
 @inline(always) @overflow(wrap)
-priv fn Cabac.refill(mut c: Cabac) {
+pub fn Core.refill(mut c: Core, data: [u8]) {
     if c.extra < 24 {
         let next = c.next
-        let w = if next + 4 <= c.data.len() { std.bytes.load_u32_be(c.data, next).to_u64() } else { c.tail32() }
-        c.value = (c.value << 32) | w
+        let w = if next + 4 <= data.len() { std.bytes.load_u32_be(data, next).to_u64() } else { tail32(data, next) }
+        c.value |= w << (23 - c.extra)
         c.next = next + 4
         c.extra += 32
     }
 }
 
 @cold @overflow(wrap)
-priv fn Cabac.tail32(c: Cabac) -> u64 {
-    (c.byte_at(c.next) << 24) | (c.byte_at(c.next + 1) << 16) | (c.byte_at(c.next + 2) << 8) | c.byte_at(c.next + 3)
+priv fn tail32(data: [u8], at: u64) -> u64 {
+    (byte_at(data, at) << 24) | (byte_at(data, at + 1) << 16) | (byte_at(data, at + 2) << 8) | byte_at(data, at + 3)
+}
+
+/// `DecodeDecision` with context `state`, from bits a `refill` has left.
+@inline(always) @overflow(wrap)
+pub fn Core.bin(mut c: Core, mut state: u8) -> u32 {
+    let s = state
+    let row = STATES[(s & 127).to_u64()]
+    let lps = (row << ((c.range >> 58) & 24)) & (255 * UNIT)
+    let mps_range = c.range - lps
+    let is_lps = c.value >= mps_range
+    let value = if is_lps { c.value - mps_range } else { c.value }
+    let r = if is_lps { lps } else { mps_range }
+    state = (if is_lps { row >> 8 } else { row }).to_u8()
+    let shift = r.leading_zeros()
+    c.range = r << shift
+    c.value = value << shift
+    c.extra -= shift
+    (s.to_u32() & 1) ^ (if is_lps { 1 } else { 0 })
+}
+
+/// `DecodeBypass`, from bits a `refill` has left.
+@inline(always) @overflow(wrap)
+pub fn Core.bypass(mut c: Core) -> u32 {
+    let half = c.range >> 1
+    let one = c.value >= half
+    c.value = (if one { c.value - half } else { c.value }) << 1
+    c.extra -= 1
+    if one { 1 } else { 0 }
 }
 
 /// `DecodeDecision` with context `state`.
-@inline(always) @overflow(wrap)
+@inline(always)
 pub fn Cabac.bin(mut c: Cabac, mut state: u8) -> u32 {
-    c.refill()
-    let s = state.to_u32()
-    let lps = RANGE_LPS[(((s >> 1) << 2) | ((c.range >> 6) & 3)).to_u64() & 255].to_u32()
-    let mps_range = c.range - lps
-    let edge = mps_range.to_u64() << c.extra
-    let is_lps = c.value >= edge
-    c.value = if is_lps { c.value - edge } else { c.value }
-    let r = if is_lps { lps } else { mps_range }
-    let bin = (s & 1) ^ (if is_lps { 1 } else { 0 })
-    state = NEXT[((s << 1) | bin).to_u64() & 255]
-    let shift = r.leading_zeros() - 23
-    c.range = r << shift
-    c.extra -= shift
-    bin
+    c.core.refill(c.data)
+    c.core.bin(mut state)
 }
 
 /// `DecodeBypass`.
-@inline(always) @overflow(wrap)
+@inline(always)
 pub fn Cabac.bypass(mut c: Cabac) -> u32 {
-    c.refill()
-    c.extra -= 1
-    let edge = c.range.to_u64() << c.extra
-    let one = c.value >= edge
-    c.value = if one { c.value - edge } else { c.value }
-    if one { 1 } else { 0 }
+    c.core.refill(c.data)
+    c.core.bypass()
 }
 
 /// `n` bypass bins as one number, the first bin most significant. `n` is at most 32.
@@ -134,30 +144,38 @@ pub fn Cabac.bypass_bits(mut c: Cabac, n: u32) -> u32 {
 
 /// The k-th order Exp-Golomb code in bypass bins (H.264 9.3.2.3, H.265 9.3.3.5), cut off below 2^22.
 @inline(never) @overflow(wrap)
-pub fn Cabac.exp_golomb(mut c: Cabac, k: u32) -> u32 {
-    let base = 0u32
+pub fn Core.exp_golomb(mut c: Core, data: [u8], k: u32) -> u32 {
+    let v = 0u32
     let k = k
-    while k < 21 && c.bypass() != 0 { base += 1 << k; k += 1 }
-    base + c.bypass_bits(k)
+    c.refill(data)
+    // At most 21 bits here and 21 below, so each half needs one refill.
+    while k < 21 && c.bypass() != 0 { v += 1 << k; k += 1 }
+    c.refill(data)
+    let rest = 0u32
+    for _ in 0..k { rest = (rest << 1) | c.bypass() }
+    v + rest
 }
+
+pub fn Cabac.exp_golomb(mut c: Cabac, k: u32) -> u32 { c.core.exp_golomb(c.data, k) }
 
 /// `DecodeTerminate`. After a 1, `bit_pos` is where unarithmetic data resumes.
 @inline @overflow(wrap)
 pub fn Cabac.terminate(mut c: Cabac) -> bool {
-    c.refill()
-    c.range -= 2
-    let edge = c.range.to_u64() << c.extra
-    if c.value >= edge { return true }
-    let shift = c.range.leading_zeros() - 23
-    c.range = c.range << shift
-    c.extra -= shift
+    c.core.refill(c.data)
+    let range = c.core.range - 2 * UNIT
+    c.core.range = range
+    if c.core.value >= range { return true }
+    let shift = range.leading_zeros()
+    c.core.range = range << shift
+    c.core.value = c.core.value << shift
+    c.core.extra -= shift
     false
 }
 
 /// The bit just after the spec's 9-bit register. After `terminate` returns true this follows the
 /// stop bit; round it up to a byte for PCM samples or the next substream.
 @overflow(wrap)
-pub fn Cabac.bit_pos(c: Cabac) -> u64 { c.next * 8 - c.extra.to_u64() }
+pub fn Cabac.bit_pos(c: Cabac) -> u64 { c.core.next * 8 - c.core.extra }
 
 /// Whether decoding has consumed bits past the end of the data.
 @inline @overflow(wrap)
@@ -165,7 +183,7 @@ pub fn Cabac.overrun(c: Cabac) -> bool { c.bit_pos() > c.data.len() * 8 + 8 }
 
 /// Sets the range to 256 before aligned bypass bins (H.265 9.3.4.3.6).
 @inline
-pub fn Cabac.align_bypass(mut c: Cabac) { c.range = 256 }
+pub fn Cabac.align_bypass(mut c: Cabac) { c.core.range = 256 * UNIT }
 
 /// The initial state from table values `m`, `n` and the clipped slice QP (H.264 9.3.1.1).
 /// H.265 derives `m` and `n` from its `initValue` first.

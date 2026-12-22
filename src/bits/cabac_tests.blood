@@ -38,10 +38,11 @@ fn CabacEncoder.renorm(mut e: CabacEncoder) {
 
 pub fn CabacEncoder.bin(mut e: CabacEncoder, mut state: u8, bin: u32) {
     let s = state.to_u32()
-    let lps = RANGE_LPS[((s >> 1) * 4 + ((e.range >> 6) & 3)).to_u64()].to_u32()
+    let row = STATES[s.to_u64()]
+    let lps = ((row >> (55 - ((e.range >> 6) & 3) * 8).to_u64()) & 255).to_u32()
     e.range -= lps
     if bin != (s & 1) { e.low += e.range; e.range = lps }
-    state = NEXT[(s * 2 + bin).to_u64()]
+    state = ((row >> (if bin == (s & 1) { 0u64 } else { 8u64 })) & 255).to_u8()
     e.renorm()
 }
 
