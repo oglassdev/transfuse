@@ -217,7 +217,7 @@ pub fn parse_slice(
     st.slice = NO_SLICE
     st.substreams.clear()
 
-    let wide = g.ctbs_wide
+    let wide = sps.ctbs_wide
     let log2_ctb = k.log2_ctb.to_u64()
     loop {
         let rs = g.ts_to_rs[ts].to_u64()

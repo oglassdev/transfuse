@@ -222,28 +222,36 @@ priv fn luma_edges(mut buf: [i16], at: u64, stride: u64, bs: Strengths, transfor
 /// The top edge when the rows over it are in `below`.
 @inline(never) @overflow(wrap)
 priv fn luma_top(mut buf: [i16], at: u64, stride: u64, whole: bool, l: SampleLimits, below: [std.sync.Atomic<u64>], above: u64) {
+    let own = below[above..above + 16]
     let t = [0i16; 128]
-    for i in 0..16u64 { store_four(below[above + i].load(.Relaxed), mut t, 4 * i) }
-    for i in 0..4u64 { std.simd.i16x16.store_slice(load_row(buf, at + i * stride), mut t, 64 + 16 * i) }
+    for i in 0..4u64 {
+        std.simd.i16x16.store_slice(unpack_words(own, 4 * i), mut t, 16 * i)
+        std.simd.i16x16.store_slice(load_row(buf, at + i * stride), mut t, 64 + 16 * i)
+    }
     luma_horizontal(mut t, 64, 16, whole, l)
-    for i in 4..16u64 { below[above + i].store(four_samples(t, 4 * i), .Relaxed) }
-    for i in 0..3u64 { std.simd.i16x16.store_slice(load_row(t, 64 + 16 * i), mut buf, at + i * stride) }
+    for i in (if whole { 1u64 } else { 2 })..4 {
+        let b = [0u8; 32]
+        std.simd.i16x16.store(load_row(t, 16 * i), mut b, 0)
+        for w in 0..4u64 { own[4 * i + w].store(std.bytes.load_u64_le(b, 8 * w), .Relaxed) }
+    }
+    let changed = if whole { 3u64 } else { 2 }
+    for i in 0..changed { std.simd.i16x16.store_slice(load_row(t, 64 + 16 * i), mut buf[at + i * stride..at + i * stride + 16], 0) }
 }
 
 @inline(always) @overflow(wrap)
 priv fn luma_horizontal(mut buf: [i16], at: u64, stride: u64, whole: bool, l: SampleLimits) {
-    let stride = stride & 0xffff
-    let first = (at - 4 * stride) & 0xffff_ffff
+    let step = stride & 0xffff
+    let first = (at - 4 * step) & 0xffff_ffff
     let s = EdgeSamples { p: [all16(0); 4], q: [all16(0); 4] }
     for i in 0..4u64 {
-        s.p[i] = load_row(buf, first + (3 - i) * stride)
-        s.q[i] = load_row(buf, first + (4 + i) * stride)
+        s.p[i] = load_row(buf, first + (3 - i) * step)
+        s.q[i] = load_row(buf, first + (4 + i) * step)
     }
     if whole { filter_strong(mut s, l) } else { filter_normal(mut s, l) }
     let rows = if whole { 3u64 } else { 2 }
     for i in 0..rows {
-        let above = first + (3 - i) * stride
-        let below = first + (4 + i) * stride
+        let above = first + (3 - i) * step
+        let below = first + (4 + i) * step
         std.simd.i16x16.store_slice(s.p[i], mut buf[above..above + 16], 0)
         std.simd.i16x16.store_slice(s.q[i], mut buf[below..below + 16], 0)
     }
@@ -302,8 +310,8 @@ priv fn of_pairs(v: simd<i32, 8>) -> simd<i16, 16> {
 /// Four samples from each of four places. Reads eight, so `s` needs a few samples of slack at its end.
 @inline(always)
 priv fn load_fours(s: [i16], a: u64, b: u64, c: u64, d: u64) -> simd<i16, 16> {
-    let a = load_two_pairs(s, a); let b = load_two_pairs(s, b); let c = load_two_pairs(s, c); let d = load_two_pairs(s, d)
-    of_pairs(std.simd.i32x8.from_array([a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1]]))
+    let e = load_two_pairs(s, a); let f = load_two_pairs(s, b); let g = load_two_pairs(s, c); let h = load_two_pairs(s, d)
+    of_pairs(std.simd.i32x8.from_array([e[0], e[1], f[0], f[1], g[0], g[1], h[0], h[1]]))
 }
 
 @inline(always)
@@ -331,14 +339,13 @@ priv fn four_samples(s: [i16], at: u64) -> u64 {
 /// Four columns of eight rows from `a`, then eight from `b`.
 @inline(always) @overflow(wrap)
 priv fn load_columns(s: [i16], a: u64, b: u64, stride: u64) -> [simd<i16, 16>; 4] {
-    let a = a & 0xffff_ffff
-    let b = b & 0xffff_ffff
-    let stride = stride & 0xffff
+    let top = a & 0xffff_ffff
+    let low = b & 0xffff_ffff
+    let step = stride & 0xffff
     let r = [all16(0); 4]
-    let low = 4 * stride
     for i in 0..4u64 {
-        let y = i * stride
-        r[i] = load_fours(s, a + y, a + y + low, b + y, b + y + low)
+        let y = i * step
+        r[i] = load_fours(s, top + y, top + y + 4 * step, low + y, low + y + 4 * step)
     }
     let x0 = zip16_low(r[0], r[1]); let x1 = zip16_high(r[0], r[1])
     let y0 = zip16_low(r[2], r[3]); let y1 = zip16_high(r[2], r[3])
@@ -349,20 +356,20 @@ priv fn load_columns(s: [i16], a: u64, b: u64, stride: u64) -> [simd<i16, 16>; 4
 
 @inline(always) @overflow(wrap)
 priv fn store_columns(v: [simd<i16, 16>; 4], mut s: [i16], a: u64, b: u64, stride: u64) {
-    let a = a & 0xffff_ffff
-    let b = b & 0xffff_ffff
-    let stride = stride & 0xffff
+    let top = a & 0xffff_ffff
+    let low = b & 0xffff_ffff
+    let step = stride & 0xffff
     let x0 = zip16_low(v[0], v[1]); let x1 = zip16_high(v[0], v[1])
     let y0 = zip16_low(v[2], v[3]); let y1 = zip16_high(v[2], v[3])
     let r = [zip32_low(x0, y0), zip32_high(x0, y0), zip32_low(x1, y1), zip32_high(x1, y1)]
     for i in 0..4u64 {
-        let y = 2 * i * stride
+        let y = 2 * i * step
         let t = [0u8; 32]
         std.simd.i16x16.store(r[i], mut t, 0)
-        store_four(std.bytes.load_u64_le(t, 0), mut s, a + y)
-        store_four(std.bytes.load_u64_le(t, 8), mut s, a + y + stride)
-        store_four(std.bytes.load_u64_le(t, 16), mut s, b + y)
-        store_four(std.bytes.load_u64_le(t, 24), mut s, b + y + stride)
+        store_four(std.bytes.load_u64_le(t, 0), mut s, top + y)
+        store_four(std.bytes.load_u64_le(t, 8), mut s, top + y + step)
+        store_four(std.bytes.load_u64_le(t, 16), mut s, low + y)
+        store_four(std.bytes.load_u64_le(t, 24), mut s, low + y + step)
     }
 }
 
@@ -414,6 +421,14 @@ priv fn chroma_edges(mut buf: [i16], cb: u64, cr: u64, stride: u64, bs: Strength
             chroma_horizontal(mut buf, cb + 4 * e * stride, cr + 4 * e * stride, stride, strength, l, bits)
         }
     }
+}
+
+/// Sixteen samples from the four words at `at`.
+@inline(always) @overflow(wrap)
+priv fn unpack_words(words: [std.sync.Atomic<u64>], at: u64) -> simd<i16, 16> {
+    let t = [0u8; 32]
+    for w in 0..4u64 { std.bytes.store_u64_le_slice(mut t, 8 * w, words[at + w].load(.Relaxed)) }
+    std.simd.i16x16.load(t, 0)
 }
 
 /// The top edge when the rows over it are in `below`: two of Cb, then two of Cr.

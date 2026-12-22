@@ -7,6 +7,40 @@ pub const STRIDE: u64 = 32
 @derive(Copy)
 struct Edges { left: bool, top: bool, top_left: bool, top_right: bool }
 
+/// Which neighbouring samples a whole macroblock may use. Beside a pair of the other kind in an MBAFF
+/// frame, some rows can have a left neighbour while others don't.
+@derive(Copy)
+struct Sides {
+    /// Bit `i` is for the four luma rows from `4 * i`, or as large a part of chroma.
+    left: u32
+    /// Bit `i` is for the left sample in the row above those.
+    corners: u32
+    top: bool
+    top_right: bool
+}
+
+priv const ALL_ROWS: u32 = 15
+
+/// Around the luma block at `(bx, by)` in blocks of `4 << log2` samples. `decoded` says whether the
+/// upper right block comes earlier when it is inside the macroblock.
+@inline(always) @overflow(wrap)
+fn Sides.block(m: Sides, bx: u64, by: u64, log2: u32, decoded: bool) -> Edges {
+    let row = by.to_u32() << log2
+    let rows = (if log2 == 0 { 1u32 } else { 3 }) << row
+    Edges {
+        left: bx > 0 || (m.left & rows) == rows,
+        top: by > 0 || m.top,
+        top_left: if bx > 0 { by > 0 || m.top } else { ((m.corners >> row) & 1) != 0 },
+        top_right: if by > 0 { decoded } else if bx < (3u64 >> log2) { m.top } else { m.top_right },
+    }
+}
+
+/// Around the macroblock.
+@inline(always)
+fn Sides.whole(m: Sides) -> Edges {
+    Edges { left: m.left == ALL_ROWS, top: m.top, top_left: (m.corners & 1) != 0, top_right: m.top_right }
+}
+
 /// The reference samples around an `n` by `n` block as one line: up the left side, the corner, then
 /// along the top. Entry 0 repeats the first sample and the last sample is repeated once, so sample
 /// `(-1, y)` is at `n - y`, the corner at `n + 1` and `(x, -1)` at `n + 2 + x`.
@@ -230,14 +264,16 @@ fn predict16(mut s: [i16], at: u64, mode: u8, near: Edges, bits: u32) {
 
 /// Chroma prediction for 4:2:0 and 4:2:2 (8.3.4): 8 samples wide, `h` high.
 @inline(never) @overflow(wrap)
-fn predict_chroma(mut s: [i16], at: u64, h: u64, mode: u8, near: Edges, bits: u32) {
+fn predict_chroma(mut s: [i16], at: u64, h: u64, mode: u8, near: Sides, bits: u32) {
     match mode {
         0 => {
             for i in 0..h / 2 {
                 let (bx, by) = (4 * (i % 2), 4 * (i / 2))
                 // Blocks on the top edge right of the corner prefer the top, those down the left side the left.
-                let use_top = near.top && !(bx == 0 && by > 0 && near.left)
-                let use_left = near.left && !(bx > 0 && by == 0 && near.top)
+                let rows = if h == 8 { 3u32 << (by / 2).to_u32() } else { 1u32 << (by / 4).to_u32() }
+                let has_left = (near.left & rows) == rows
+                let use_top = near.top && !(bx == 0 && by > 0 && has_left)
+                let use_left = has_left && !(bx > 0 && by == 0 && near.top)
                 let left = sum_left(s, at + by * STRIDE, 4)
                 let top = sum_top(s, at + bx, 4)
                 let v = match (use_left, use_top) {

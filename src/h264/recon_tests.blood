@@ -1,9 +1,9 @@
 namespace transfuse.h264
 
-priv fn test_slice() -> Slice {
+priv fn test_slice(mbaff: bool) -> Slice {
     Slice {
         header: SliceHeader {
-            nal_ref_idc: 1, idr: true, first_mb: 0, kind: .I, pps_id: 0, frame_num: 0, structure: .Frame, mbaff: false,
+            nal_ref_idc: 1, idr: true, first_mb: 0, kind: .I, pps_id: 0, frame_num: 0, structure: .Frame, mbaff,
             idr_pic_id: 0, poc_lsb: 0, delta_poc_bottom: 0, delta_poc: [0, 0], redundant_pic_cnt: 0, direct_spatial: false,
             num_ref: [0, 0], ref_changes: [[], []], weights: .None, no_output_of_prior_pics: false, long_term_idr: false,
             adaptive_marking: false, mmco: [], cabac_init_idc: 0, qp: 26, deblock_mode: 0, alpha_offset: 0, beta_offset: 0, data_pos: 0,
@@ -12,10 +12,10 @@ priv fn test_slice() -> Slice {
     }
 }
 
-priv fn test_pps() -> Pps {
+priv fn test_pps(constrained_intra: bool) -> Pps {
     Pps {
         id: 0, sps_id: 0, cabac: false, bottom_poc: false, slice_groups: 1, num_ref: [1, 1], weighted_pred: false, weighted_bipred: 0,
-        qp: 26, chroma_qp_offset: [2, -3], deblocking_control: false, constrained_intra: false, redundant_pic_cnt: false,
+        qp: 26, chroma_qp_offset: [2, -3], deblocking_control: false, constrained_intra, redundant_pic_cnt: false,
         transform_8x8: true, scaling: [],
     }
 }
@@ -69,20 +69,20 @@ priv fn random_syntax(f: transfuse.media.Format, slice_mbs: u64, reach: u64, mut
 }
 
 /// Reconstructs with rows on many threads, or in order on this one.
-priv fn reconstruct(p: PictureSyntax, f: transfuse.media.Format, structure: Structure, slices: [Slice], fill: i16, parallel: bool) -> Vec<i16> needs { std.tasks.Tasks } {
+priv fn reconstruct(p: PictureSyntax, f: transfuse.media.Format, structure: Structure, slices: [Slice], fill: i16, parallel: bool, only_intra: bool = false) -> Vec<i16> needs { std.tasks.Tasks } {
     let layout = transfuse.media.Layout.of(f)
     let samples = [fill for _ in 0..layout.len]
     let motion = Motion { fields: false, mvs: [[], []], refs: [[], []], pics: [[], []], field: [] }
     let lines = RowLines.new()
     lines.reset(p.mbs_wide, p.mbs_high, f.chroma)
-    let pps: Vec<Option<Pps>> = [.Some(test_pps())]
+    let pps: Vec<Option<Pps>> = [.Some(test_pps(only_intra))]
     let scales: Vec<Option<Scales>> = [.Some(Scales.build(sloped_lists()))]
     let frames: Vec<Frame> = []
     let target = RefPic { slot: 0, structure, id: 0, long_term: false, poc: 0, field_poc: [0, 0] }
     let ctx = ReconContext { layout, pps, scales, slices, syntax: p, motion, frames, target, lines }
     if parallel { recon_picture(ctx, mut samples); return samples }
-    let chunk = RowGeometry.of(layout, structure).rows * layout.row
-    for r in 0..p.mbs_high {
+    let chunk = RowGeometry.of(layout, structure, ctx.is_mbaff()).rows * layout.row
+    for r in 0..(if ctx.is_mbaff() { p.mbs_high / 2 } else { p.mbs_high }) {
         let at = transfuse.media.LEAD_ROWS * layout.row + r * chunk
         recon_row(ctx, r, mut samples.slice_mut(at, at + chunk))
     }
@@ -91,7 +91,7 @@ priv fn reconstruct(p: PictureSyntax, f: transfuse.media.Format, structure: Stru
 
 test "rows on many threads give the same picture as one thread" {
     let noise = Noise { state: 0xfeed }
-    let slices: Vec<Slice> = [test_slice() for _ in 0..8u64]
+    let slices: Vec<Slice> = [test_slice(false) for _ in 0..8u64]
     let formats: [transfuse.media.Chroma; 4] = [.Mono, .C420, .C422, .C444]
     for i in 0..4u64 {
         let f = transfuse.media.Format { width: 144, height: 256, chroma: formats[i], luma_bits: 8, chroma_bits: 8 }
@@ -111,7 +111,7 @@ test "rows on many threads give the same picture as one thread" {
 
 test "two fields interleave into the picture the frame rows would give" {
     let noise = Noise { state: 0xbeef }
-    let slices: Vec<Slice> = [test_slice() for _ in 0..8u64]
+    let slices: Vec<Slice> = [test_slice(false) for _ in 0..8u64]
     let field = transfuse.media.Format { width: 64, height: 32, chroma: .C420, luma_bits: 8, chroma_bits: 8 }
     let frame = transfuse.media.Format { height: 64, ..field }
     let p = random_syntax(field, 8, 40, mut noise)
@@ -134,11 +134,136 @@ test "uncovered macroblocks are grey and a lone DC block shows through" {
     let p = PictureSyntax { mbs_wide: 2, mbs_high: 1, mbs: [Mb {}, Mb { kind: .I16x16, luma16_mode: 2, qp: 24, levels_len: 2 }], levels: [], mvds: [] }
     p.levels.push(block_header(DC_BLOCK, 1))
     p.levels.push(pack_level(5, 0))
-    let slices: Vec<Slice> = [test_slice()]
+    let slices: Vec<Slice> = [test_slice(false)]
     let s = provide { std.tasks.PoolTasks } { reconstruct(p, f, .Frame, slices, 0, false) }
     let l = transfuse.media.Layout.of(f)
     // LevelScale is 6 * 10 at (0, 0), so the DC value is (5 * 60 + 2) >> 2 = 75 and each sample gains (75 + 32) >> 6 = 1.
     assert s[l.planes[0].at] == 128 && s[l.planes[0].at + 15] == 128
     assert s[l.planes[0].at + 16] == 129 && s[l.planes[0].at + 15 * l.row + 31] == 129
     assert s[l.planes[1].at + 8] == 128
+}
+
+/// Whether `a` and `b` hold the same picture.
+priv fn same_planes(a: [i16], b: [i16], f: transfuse.media.Format) -> bool {
+    let l = transfuse.media.Layout.of(f)
+    for i in 0..3u64 {
+        for y in 0..l.planes[i].height {
+            let at = l.planes[i].at + y * l.planes[i].stride
+            for x in at..at + l.planes[i].width { if a[x] != b[x] { return false } }
+        }
+    }
+    true
+}
+
+test "an MBAFF frame of frame pairs matches the plain frame" {
+    let noise = Noise { state: 0xaffe }
+    let formats: [transfuse.media.Chroma; 3] = [.C420, .C422, .C444]
+    for i in 0..3u64 {
+        let f = transfuse.media.Format { width: 80, height: 128, chroma: formats[i], luma_bits: 8, chroma_bits: 8 }
+        let p = random_syntax(f, 1000, 40, mut noise)
+        for a in 0..p.mbs.len() {
+            // The upper right of a pair's bottom macroblock counts as missing, so avoid what depends on it.
+            for b in 0..16u64 { if p.mbs[a].modes[b] == 3 || p.mbs[a].modes[b] == 7 { p.mbs[a].modes[b] = 1 } }
+            if a < p.mbs_wide || a % p.mbs_wide == 0 { p.mbs[a].modes = [2; 16]; p.mbs[a].luma16_mode = 2; p.mbs[a].chroma_mode = 0 }
+            if p.mbs[a].transform8 { for b in [2u64, 3, 6, 7] { p.mbs[a].modes[b] = 8 } }
+        }
+        let pairs = p.clone()
+        for y in 0..p.mbs_high { for x in 0..p.mbs_wide {
+            pairs.mbs[((y >> 1) * p.mbs_wide + x) * 2 + (y & 1)] = p.mbs[y * p.mbs_wide + x]
+        } }
+        let plain: Vec<Slice> = [test_slice(false)]
+        let mbaff: Vec<Slice> = [test_slice(true)]
+        provide { std.tasks.PoolTasks } {
+            let want = reconstruct(p, f, .Frame, plain, 7, false)
+            assert same_planes(reconstruct(pairs, f, .Frame, mbaff, 7, false), want, f)
+            assert same_planes(reconstruct(pairs, f, .Frame, mbaff, 7, true), want, f)
+        }
+    }
+}
+
+test "an MBAFF frame of field pairs matches two field pictures" {
+    let noise = Noise { state: 0xf1e1d }
+    let half = transfuse.media.Format { width: 80, height: 64, chroma: .C420, luma_bits: 8, chroma_bits: 8 }
+    let f = transfuse.media.Format { height: 128, ..half }
+    let top = random_syntax(half, 1000, 40, mut noise)
+    let bottom = random_syntax(half, 1000, 40, mut noise)
+    let pairs = PictureSyntax { mbs_wide: 5, mbs_high: 8, mbs: [], levels: top.levels.clone(), mvds: [] }
+    pairs.levels.append_copy(bottom.levels)
+    for a in 0..top.mbs.len() {
+        let t = top.mbs[a]
+        let b = bottom.mbs[a]
+        t.field = true
+        b.field = true
+        b.levels_at += top.levels.len().to_u32()
+        pairs.mbs.push(t)
+        pairs.mbs.push(b)
+    }
+    let plain: Vec<Slice> = [test_slice(false)]
+    let mbaff: Vec<Slice> = [test_slice(true)]
+    provide { std.tasks.PoolTasks } {
+        let got = reconstruct(pairs, f, .Frame, mbaff, -1, true)
+        let want = reconstruct(top, f, .Top, plain, -1, false)
+        let odd = reconstruct(bottom, f, .Bottom, plain, -1, false)
+        for i in 0..want.len() { if want[i] == -1 { want[i] = odd[i] } }
+        assert same_planes(got, want, f)
+    }
+}
+
+/// A PCM macroblock whose rows hold `first`, `first + step` and so on, in every plane.
+priv fn push_pcm(mut p: PictureSyntax, field: bool, first: u64, step: u64) {
+    p.mbs.push(Mb { kind: .Pcm, field, levels_at: p.levels.len().to_u32(), levels_len: 384 })
+    for y in 0..16u64 { for _ in 0..16u64 { p.levels.push((first + y * step).to_i32()) } }
+    for _ in 0..2u64 { for y in 0..8u64 { for _ in 0..8u64 { p.levels.push((first + y * step).to_i32()) } } }
+}
+
+test "pairs of different kinds predict from the lines beside and above them" {
+    let f = transfuse.media.Format { width: 32, height: 64, chroma: .C420, luma_bits: 8, chroma_bits: 8 }
+    let l = transfuse.media.Layout.of(f)
+    let slices: Vec<Slice> = [test_slice(true)]
+    for field in [false, true] {
+        // Every line of the PCM pairs holds its own number; the pairs that predict are of the other kind.
+        let p = PictureSyntax { mbs_wide: 2, mbs_high: 4, mbs: [], levels: [], mvds: [] }
+        for _ in 0..3u64 {
+            if field { push_pcm(mut p, false, 0, 1); push_pcm(mut p, false, 16, 1) } else { push_pcm(mut p, true, 0, 2); push_pcm(mut p, true, 1, 2) }
+        }
+        for mode in 0..2u64 {
+            let q = p.clone()
+            for _ in 0..2u64 { q.mbs.push(Mb { kind: .I16x16, field, luma16_mode: mode.to_u8(), chroma_mode: (2 - mode).to_u8() }) }
+            provide { std.tasks.PoolTasks } {
+                let s = reconstruct(q, f, .Frame, slices, 0, false)
+                for y in 0..32u64 {
+                    let v = s[l.planes[0].at + (32 + y) * l.planes[0].stride + 16].to_u64()
+                    // Down from line 30 or 31 of the pair above, or across from the same line.
+                    assert v == (if mode == 1 { y } else if field { 30 + y % 2 } else { 31 })
+                }
+            }
+        }
+    }
+}
+
+test "constrained intra prediction looks at each row's macroblock in a mixed pair" {
+    let f = transfuse.media.Format { width: 32, height: 32, chroma: .C420, luma_bits: 8, chroma_bits: 8 }
+    let l = transfuse.media.Layout.of(f)
+    let slices: Vec<Slice> = [test_slice(true)]
+    for field in [false, true] {
+        // On the left an intra macroblock of 50s, then one that must not be used.
+        let p = PictureSyntax { mbs_wide: 2, mbs_high: 2, mbs: [], levels: [], mvds: [] }
+        push_pcm(mut p, !field, 50, 0)
+        p.mbs.push(Mb { kind: .Missing, field: !field })
+        for _ in 0..2u64 { p.mbs.push(Mb { kind: .I4x4, field }) }
+        let n = PairNeighbours.of(p.mbs, 2, 2, field, .Some(0))
+        p.mbs[1].kind = .Inter
+        let sides = pair_sides(p.mbs, n, true)
+        // A field macroblock's upper half lies beside the upper frame macroblock; a frame macroblock's
+        // rows alternate between both fields.
+        assert sides.left == (if field { 3u32 } else { 0 })
+        assert pair_sides(p.mbs, n, false).left == 15
+        p.mbs[1].kind = .Missing
+        provide { std.tasks.PoolTasks } {
+            let s = reconstruct(p, f, .Frame, slices, 0, false, true)
+            assert s[l.planes[0].at + 16] == (if field { 50i16 } else { 128 })
+            assert s[l.planes[1].at + 8] == (if field { 50i16 } else { 128 })
+            assert s[l.planes[1].at + 14 * l.planes[1].stride + 8] == 128
+        }
+    }
 }

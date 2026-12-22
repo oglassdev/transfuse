@@ -1,24 +1,12 @@
 namespace transfuse.hevc
 
-/// How coding tree blocks and transform blocks are ordered in a picture (6.5), for one SPS and PPS pair.
+/// How coding tree blocks are ordered in a picture (6.5.1), for one SPS and PPS pair.
 pub struct Geometry {
     /// `CtbAddrRsToTs` and `CtbAddrTsToRs`.
     pub rs_to_ts: Vec<u32>
     pub ts_to_rs: Vec<u32>
     /// `TileId` by address in tile scan.
     pub tile_id: Vec<u32>
-    /// By CTB column: the first column of its tile.
-    pub tile_left: Vec<u32>
-    /// `MinTbAddrZs[x][y]` at `y * min_tbs_wide + x`.
-    pub min_tb_ts: Vec<u32>
-    pub min_tbs_wide: u64
-    pub ctbs_wide: u64
-    pub ctbs_high: u64
-    /// Picture size in luma samples.
-    pub width: i32
-    pub height: i32
-    pub log2_ctb: u32
-    pub log2_min_tb: u32
 }
 
 /// `pps` must have gone through `resolve_tiles` with `sps`.
@@ -28,13 +16,11 @@ pub fn Geometry.of(sps: Sps, pps: Pps) -> Geometry {
     let rs_to_ts: Vec<u32> = [0u32 for _ in 0..wide * high]
     let ts_to_rs: Vec<u32> = [0u32 for _ in 0..wide * high]
     let tile_id: Vec<u32> = [0u32 for _ in 0..wide * high]
-    let tile_left: Vec<u32> = [0u32 for _ in 0..wide]
     let ts = 0u64
     for row in 0..pps.tile_rows.to_u64() {
         for column in 0..pps.tile_columns.to_u64() {
             let left = pps.column_bounds[column]
             let right = pps.column_bounds[column + 1]
-            for x in left..right { tile_left[x.to_u64()] = left }
             for y in pps.row_bounds[row]..pps.row_bounds[row + 1] {
                 for x in left..right {
                     let rs = y.to_u64() * wide + x.to_u64()
@@ -46,37 +32,5 @@ pub fn Geometry.of(sps: Sps, pps: Pps) -> Geometry {
             }
         }
     }
-
-    let depth = (sps.log2_ctb - sps.log2_min_tb).to_u64()
-    let min_tbs_wide = wide << depth
-    let min_tb_ts: Vec<u32> = []
-    for y in 0..high << depth {
-        for x in 0..min_tbs_wide {
-            let at = rs_to_ts[(y >> depth) * wide + (x >> depth)].to_u64()
-            for i in 0..depth {
-                let bit = depth - 1 - i
-                at = (at << 2) | (((y >> bit) & 1) << 1) | ((x >> bit) & 1)
-            }
-            min_tb_ts.push(at.to_u32())
-        }
-    }
-    Geometry {
-        rs_to_ts, ts_to_rs, tile_id, tile_left, min_tb_ts, min_tbs_wide, ctbs_wide: wide, ctbs_high: high,
-        width: sps.width.to_i32(), height: sps.height.to_i32(), log2_ctb: sps.log2_ctb, log2_min_tb: sps.log2_min_tb,
-    }
-}
-
-/// Whether the block covering luma sample `(xn, yn)` is available to the block at `(xc, yc)`: inside
-/// the picture, decoded no later, and in the same slice and tile (6.4.1). `(xc, yc)` must lie in the picture.
-@inline @overflow(wrap)
-pub fn Geometry.available(g: Geometry, ctbs: [Ctb], xc: i32, yc: i32, xn: i32, yn: i32) -> bool {
-    if xn < 0 || yn < 0 || xn >= g.width || yn >= g.height { return false }
-    let min = g.log2_min_tb.to_i32()
-    let here = g.min_tb_ts[(yc >> min).to_u64() * g.min_tbs_wide + (xc >> min).to_u64()]
-    let there = g.min_tb_ts[(yn >> min).to_u64() * g.min_tbs_wide + (xn >> min).to_u64()]
-    if there > here { return false }
-    let ctb = g.log2_ctb.to_i32()
-    let a = (yc >> ctb).to_u64() * g.ctbs_wide + (xc >> ctb).to_u64()
-    let b = (yn >> ctb).to_u64() * g.ctbs_wide + (xn >> ctb).to_u64()
-    a == b || (ctbs[a].slice == ctbs[b].slice && g.tile_id[g.rs_to_ts[a].to_u64()] == g.tile_id[g.rs_to_ts[b].to_u64()])
+    Geometry { rs_to_ts, ts_to_rs, tile_id }
 }

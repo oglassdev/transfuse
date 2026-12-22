@@ -25,7 +25,7 @@ priv fn tiled() -> Geometry fails { transfuse.media.Error } {
     Geometry.of(sps, pps)
 }
 
-test "tile scan and availability across tiles" {
+test "tile scan of uneven tiles" {
     let g = tiled()?
     // First tile: 2x1, second: 4x1, third: 2x3, fourth: 4x3.
     assert g.ts_to_rs[2] == 2
@@ -33,13 +33,4 @@ test "tile scan and availability across tiles" {
     assert g.ts_to_rs[8] == 12
     assert g.rs_to_ts[8] == 12
     assert g.tile_id[12] == 3
-    assert g.tile_left[5] == 2
-    let ctbs: Vec<Ctb> = [Ctb { slice: 0 } for _ in 0..24]
-    // Left neighbour in another tile, then in the same tile.
-    assert !g.available(ctbs, 32, 16, 31, 16)
-    assert g.available(ctbs, 48, 16, 47, 16)
-    // Within one CTB: below-left of the second 8x8 block is decoded later.
-    assert !g.available(ctbs, 8, 0, 7, 8)
-    assert g.available(ctbs, 0, 8, 8, 7)
-    assert !g.available(ctbs, 0, 0, -1, 0)
 }

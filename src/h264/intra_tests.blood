@@ -136,25 +136,26 @@ test "DC prediction uses the sides that are available" {
 test "chroma DC picks a side for each 4x4 block" {
     let at = 2 * STRIDE + 4
     let s = framed(at)
-    predict_chroma(mut s, at, 16, 0, Edges { left: true, top: true, top_left: true, top_right: true }, 8)
+    predict_chroma(mut s, at, 16, 0, Sides { left: 15, corners: 15, top: true, top_right: true }, 8)
     assert s[at] == 15 && s[at + 4] == 20
     assert s[at + 4 * STRIDE] == 10 && s[at + 4 * STRIDE + 4] == 15
     assert s[at + 12 * STRIDE] == 10 && s[at + 12 * STRIDE + 4] == 15
     let t = framed(at)
-    predict_chroma(mut t, at, 8, 0, Edges { left: false, top: true, top_left: false, top_right: true }, 8)
+    predict_chroma(mut t, at, 8, 0, Sides { left: 0, corners: 0, top: true, top_right: true }, 8)
     assert t[at] == 20 && t[at + 4] == 20 && t[at + 4 * STRIDE] == 20 && t[at + 4 * STRIDE + 4] == 20
 }
 
 test "plane prediction continues a ramp" {
     let at = 2 * STRIDE + 4
     let near = Edges { left: true, top: true, top_left: true, top_right: true }
+    let all = Sides { left: 15, corners: 15, top: true, top_right: true }
     for size in 0..3u64 {
         let s = [0i16; 1632]
         for x in 0..17u64 { s[at - STRIDE - 1 + x] = (3 + 2 * x).to_i16() }
         for y in 0..17u64 { s[at - STRIDE - 1 + y * STRIDE] = (3 + 5 * y).to_i16() }
         let w = if size == 0 { 16u64 } else { 8 }
         let h = if size == 1 { 8u64 } else { 16 }
-        if size == 0 { predict16(mut s, at, 3, near, 8) } else { predict_chroma(mut s, at, h, 3, near, 8) }
+        if size == 0 { predict16(mut s, at, 3, near, 8) } else { predict_chroma(mut s, at, h, 3, all, 8) }
         for y in 0..h { for x in 0..w { assert s[at + y * STRIDE + x].to_u64() == 3 + 2 * (x + 1) + 5 * (y + 1) } }
     }
 }

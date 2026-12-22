@@ -10,8 +10,6 @@ pub struct Parameters {
     priv versions: [u64; 2]
 }
 
-pub fn Parameters.format(p: Parameters) -> transfuse.media.Format { p.sps.format() }
-
 /// One slice segment NAL unit, ready for entropy decoding.
 pub struct Segment {
     pub payload: Vec<u8>

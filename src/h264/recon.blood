@@ -15,8 +15,8 @@ pub struct RowGeometry {
 }
 
 /// A field is the same buffer with twice the stride, so its chunks cover twice the rows and hold the
-/// other field's lines too.
-pub fn RowGeometry.of(l: transfuse.media.Layout, structure: Structure) -> RowGeometry {
+/// other field's lines too. In an MBAFF frame a row is one of macroblock pairs.
+pub fn RowGeometry.of(l: transfuse.media.Layout, structure: Structure, mbaff: bool) -> RowGeometry {
     let base = transfuse.media.LEAD_ROWS * l.row
     let g = RowGeometry { rows: 16, at: [0; 3], stride: [0; 3] }
     for p in 0..3u64 {
@@ -24,16 +24,17 @@ pub fn RowGeometry.of(l: transfuse.media.Layout, structure: Structure) -> RowGeo
         g.at[p] = l.planes[p].at - base + (if structure is .Bottom { step } else { 0 })
         g.stride[p] = if structure is .Frame { step } else { 2 * step }
     }
-    if !(structure is .Frame) { g.rows = 32 }
+    if mbaff || !(structure is .Frame) { g.rows = 32 }
     g
 }
 
 /// The unfiltered bottom samples each macroblock row leaves for the row below, and how far each row
 /// has come. Rows may run on different threads, so both are atomics.
 pub struct RowLines {
-    /// Four samples to a word, `words` words to a macroblock: luma, then Cb, then Cr.
+    /// Four samples to a word, `words` words to a macroblock: luma, then Cb, then Cr. An MBAFF pair
+    /// leaves its last two lines, one after the other.
     priv samples: Vec<std.sync.Atomic<u64>>
-    /// Finished macroblocks of row `r`, at `r * PROGRESS_STEP`.
+    /// Finished macroblocks or pairs of row `r`, at `r * PROGRESS_STEP`.
     priv progress: Vec<std.sync.Atomic<u64>>
     priv words: u64
 }
@@ -88,20 +89,28 @@ pub struct ReconContext {
     pub lines: view RowLines
 }
 
+fn ReconContext.is_mbaff(ctx: ReconContext) -> bool { ctx.slices.len() > 0 && ctx.slices[0].header.mbaff }
+
 /// Predicts and reconstructs every macroblock of a frame or field, before deblocking.
 pub fn recon_picture(ctx: ReconContext, mut samples: [i16]) needs { std.tasks.Tasks } {
-    let chunk = RowGeometry.of(ctx.layout, ctx.target.structure).rows * ctx.layout.row
+    let mbaff = ctx.is_mbaff()
+    let chunk = RowGeometry.of(ctx.layout, ctx.target.structure, mbaff).rows * ctx.layout.row
     let from = transfuse.media.LEAD_ROWS * ctx.layout.row
-    std.tasks.par_for_chunks_mut(mut samples[from..from + ctx.syntax.mbs_high * chunk], chunk) { row, mut c =>
+    let rows = if mbaff { ctx.syntax.mbs_high / 2 } else { ctx.syntax.mbs_high }
+    std.tasks.par_for_chunks_mut(mut samples[from..from + rows * chunk], chunk) { row, mut c =>
         recon_row(ctx, row, mut c)
     }
 }
 
-/// Reconstructs macroblock row `row`. `chunk` starts at buffer row `LEAD_ROWS + row * RowGeometry.rows`.
+/// Reconstructs row `row` of macroblocks or, in an MBAFF frame, of pairs. `chunk` starts at buffer row `LEAD_ROWS + row * RowGeometry.rows`.
 /// Waits for the row above where intra prediction needs it, so rows must start in order.
-@overflow(wrap)
 pub fn recon_row(ctx: ReconContext, row: u64, mut chunk: [i16]) {
-    let g = RowGeometry.of(ctx.layout, ctx.target.structure)
+    if ctx.is_mbaff() { recon_pairs(ctx, row, mut chunk) } else { recon_macroblocks(ctx, row, mut chunk) }
+}
+
+@overflow(wrap)
+priv fn recon_macroblocks(ctx: ReconContext, row: u64, mut chunk: [i16]) {
+    let g = RowGeometry.of(ctx.layout, ctx.target.structure, false)
     let f = ctx.layout.format
     let shape = Shape.of(f)
     let wide = ctx.syntax.mbs_wide
@@ -123,19 +132,21 @@ pub fn recon_row(ctx: ReconContext, row: u64, mut chunk: [i16]) {
         } else {
             let id = ctx.slices[slice].header.pps_id.to_u64()
             if id < ctx.pps.len() && id < ctx.scales.len() && ctx.pps[id] is .Some(p) && ctx.scales[id] is .Some(sc) {
-                let near = Edges { left: false, top: false, top_left: false, top_right: false }
+                let near = NO_SIDES
                 if mb.kind is .Inter {
                     predict_inter(ctx.frames, ctx.slices[slice], p, ctx.motion, ctx.target, mb, motion_from + x, x, row, mut s, PLANE_AT)
                 } else if !(mb.kind is .Pcm) {
                     let only_intra = p.constrained_intra
-                    near.left = x > 0 && usable(mbs[x - 1], mb.slice, only_intra)
+                    let left = x > 0 && usable(mbs[x - 1], mb.slice, only_intra)
+                    let corner = row > 0 && x > 0 && usable(above[x - 1], mb.slice, only_intra)
+                    near.left = if left { ALL_ROWS } else { 0 }
+                    near.corners = (near.left & 14) | (if corner { 1 } else { 0 })
                     if row > 0 {
                         near.top = usable(above[x], mb.slice, only_intra)
-                        near.top_left = x > 0 && usable(above[x - 1], mb.slice, only_intra)
                         near.top_right = x + 1 < wide && usable(above[x + 1], mb.slice, only_intra)
                     }
                     shift_left(mut s, shape)
-                    if near.top || near.top_left || near.top_right {
+                    if near.top || corner || near.top_right {
                         wait_for(progress, row - 1, std.num.min(x + 2, wide))
                         load_above(mut s, shape, lines, ((row - 1) * wide + x) * words, words, x > 0, x + 1 < wide)
                     }
@@ -149,10 +160,123 @@ pub fn recon_row(ctx: ReconContext, row: u64, mut chunk: [i16]) {
             let to = g.at[p] + x * w
             for y in 0..shape.height[p] { put_row(mut chunk, to + y * g.stride[p], s, from + y * STRIDE, w) }
         }
-        store_below(s, shape, lines, (first + x) * words)
+        for p in 0..shape.planes {
+            store_line(s, PLANE_AT[p] + (shape.height[p] - 1) * STRIDE, shape.width[p], lines, (first + x) * words + word_of(p, shape))
+        }
         progress[row * PROGRESS_STEP].store(x + 1, .Release)
     }
 }
+
+/// Reconstructs a row of macroblock pairs. Neighbouring samples always lie next to the macroblock's
+/// own lines in the picture, whatever kinds the pairs are, so they come from the chunk; only the
+/// lines above the pair come from the row above.
+@overflow(wrap)
+priv fn recon_pairs(ctx: ReconContext, row: u64, mut chunk: [i16]) {
+    let g = RowGeometry.of(ctx.layout, ctx.target.structure, true)
+    let shape = Shape.of(ctx.layout.format)
+    let wide = ctx.syntax.mbs_wide
+    let mbs: [Mb] = ctx.syntax.mbs
+    let lines: [std.sync.Atomic<u64>] = ctx.lines.samples
+    let progress: [std.sync.Atomic<u64>] = ctx.lines.progress
+    let words = ctx.lines.words
+    let s = [0i16; 1632]
+    grey(mut s, shape)
+    for x in 0..wide {
+        let pair = row * wide + x
+        let field = mbs[pair * 2].field
+        for bottom in 0..2u64 {
+            let addr = pair * 2 + bottom
+            let mb = mbs[addr]
+            let slice = mb.slice.to_u64()
+            let place = PairLines { g, x, bottom, field }
+            let done = false
+            if !(mb.kind is .Missing) && slice < ctx.slices.len() {
+                let id = ctx.slices[slice].header.pps_id.to_u64()
+                if id < ctx.pps.len() && id < ctx.scales.len() && ctx.pps[id] is .Some(p) && ctx.scales[id] is .Some(sc) {
+                    let near = NO_SIDES
+                    if mb.kind is .Inter {
+                        predict_inter(ctx.frames, ctx.slices[slice], p, ctx.motion, ctx.target, mb, addr, x, row * 2 + bottom, mut s, PLANE_AT)
+                    } else if !(mb.kind is .Pcm) {
+                        near = pair_sides(mbs, PairNeighbours.of(mbs, wide, addr, field, .Some(mb.slice)), p.constrained_intra)
+                        if x > 0 { place.load_left(mut s, shape, chunk) }
+                        if bottom == 1 && !field {
+                            place.load_middle(mut s, shape, chunk)
+                        } else if near.top || near.top_right || (near.corners & 1) != 0 {
+                            wait_for(progress, row - 1, std.num.min(x + 2, wide))
+                            let line = if field && bottom == 0 { 0u64 } else { 1 }
+                            load_above(mut s, shape, lines, ((pair - wide) * 2 + line) * words, 2 * words, x > 0, x + 1 < wide)
+                        }
+                    }
+                    recon_mb(mut s, mb, ctx.syntax.levels, sc, p, shape, near)
+                    done = true
+                }
+            }
+            if !done { grey(mut s, shape) }
+            for p in 0..shape.planes {
+                let w = shape.width[p]
+                for y in 0..shape.height[p] { put_row(mut chunk, place.sample(shape, p, y), s, PLANE_AT[p] + y * STRIDE, w) }
+            }
+        }
+        for p in 0..shape.planes {
+            for line in 0..2u64 {
+                let from = g.at[p] + (2 * shape.height[p] - 2 + line) * g.stride[p] + x * shape.width[p]
+                store_line(chunk, from, shape.width[p], lines, (pair * 2 + line) * words + word_of(p, shape))
+            }
+        }
+        progress[row * PROGRESS_STEP].store(x + 1, .Release)
+    }
+}
+
+/// The lines of the chunk that a macroblock of an MBAFF pair covers.
+@derive(Copy)
+struct PairLines { g: RowGeometry, x: u64, bottom: u64, field: bool }
+
+/// Where the first sample of row `y` is.
+@inline(always) @overflow(wrap)
+priv fn PairLines.sample(l: PairLines, shape: Shape, p: u64, y: u64) -> u64 {
+    let line = if l.field { 2 * y + l.bottom } else { y + l.bottom * shape.height[p] }
+    l.g.at[p] + line * l.g.stride[p] + l.x * shape.width[p]
+}
+
+@overflow(wrap)
+priv fn PairLines.load_left(l: PairLines, mut s: [i16], shape: Shape, chunk: [i16]) {
+    for p in 0..shape.planes {
+        for y in 0..shape.height[p] { s[PLANE_AT[p] + y * STRIDE - 1] = chunk[l.sample(shape, p, y) - 1] }
+    }
+}
+
+/// Loads the line above the bottom frame macroblock of a pair, and the corner.
+@overflow(wrap)
+priv fn PairLines.load_middle(l: PairLines, mut s: [i16], shape: Shape, chunk: [i16]) {
+    for p in 0..shape.planes {
+        let from = l.sample(shape, p, 0) - l.g.stride[p]
+        let to = PLANE_AT[p] - STRIDE
+        put_row(mut s, to, chunk, from, shape.width[p])
+        if l.x > 0 { s[to - 1] = chunk[from - 1] }
+    }
+}
+
+/// What a macroblock of an MBAFF frame may use for intra prediction (6.4.12.2).
+@overflow(wrap)
+priv fn pair_sides(mbs: [Mb], n: PairNeighbours, only_intra: bool) -> Sides {
+    let near = NO_SIDES
+    near.top = usable_at(mbs, n.at(0, -1, 16, 16), only_intra)
+    near.top_right = usable_at(mbs, n.at(16, -1, 16, 16), only_intra)
+    for i in 0..4i32 {
+        // Neighbouring rows of a frame macroblock can belong to the two fields of the pair to the left.
+        let left = usable_at(mbs, n.at(-1, 4 * i, 16, 16), only_intra) && usable_at(mbs, n.at(-1, 4 * i + 1, 16, 16), only_intra)
+        if left { near.left |= 1u32 << i.to_u32() }
+        if usable_at(mbs, n.at(-1, 4 * i - 1, 16, 16), only_intra) { near.corners |= 1u32 << i.to_u32() }
+    }
+    near
+}
+
+@inline
+priv fn usable_at(mbs: [Mb], r: MbRow, only_intra: bool) -> bool {
+    r.mb != NO_MB && (!only_intra || mbs[r.mb].kind.is_intra())
+}
+
+priv const NO_SIDES: Sides = Sides { left: 0, corners: 0, top: false, top_right: false }
 
 /// The size of a macroblock in each plane, and the largest sample value.
 @derive(Copy)
@@ -210,7 +334,8 @@ priv fn unpack(mut s: [i16], at: u64, lines: [std.sync.Atomic<u64>], from: u64) 
     std.simd.i16x8.store_slice(std.simd.i16x8.load(b, 0), mut s, at)
 }
 
-/// Loads the samples above a macroblock whose upper neighbour's lines are at `at`. Also takes the
+/// Loads the samples above a macroblock whose upper neighbour's line is at `at`, with the next
+/// macroblock's `words` further. Also takes the
 /// corner sample and, for planes with 4x4 or 8x8 prediction, eight samples above and to the right.
 @inline(always) @overflow(wrap)
 priv fn load_above(mut s: [i16], shape: Shape, lines: [std.sync.Atomic<u64>], at: u64, words: u64, corner: bool, right: bool) {
@@ -228,19 +353,18 @@ priv fn load_above(mut s: [i16], shape: Shape, lines: [std.sync.Atomic<u64>], at
     }
 }
 
-/// Publishes a macroblock's bottom samples for the row below.
+/// Where a plane's words start among a macroblock's in `RowLines`.
 @inline(always) @overflow(wrap)
-priv fn store_below(s: [i16], shape: Shape, lines: [std.sync.Atomic<u64>], at: u64) {
-    let to = at
-    for p in 0..shape.planes {
-        let from = PLANE_AT[p] + (shape.height[p] - 1) * STRIDE
-        for i in 0..shape.width[p] / 8 {
-            let b = [0u8; 16]
-            std.simd.i16x8.store(std.simd.i16x8.load_slice(s, from + 8 * i), mut b, 0)
-            lines[to + 2 * i].store(std.bytes.load_u64_le(b, 0), .Relaxed)
-            lines[to + 2 * i + 1].store(std.bytes.load_u64_le(b, 8), .Relaxed)
-        }
-        to += shape.width[p] / 4
+priv fn word_of(p: u64, shape: Shape) -> u64 { if p == 0 { 0 } else { 4 + (p - 1) * (shape.width[1] / 4) } }
+
+/// Publishes the `w` samples at `from` for the row below.
+@inline(always) @overflow(wrap)
+priv fn store_line(s: [i16], from: u64, w: u64, lines: [std.sync.Atomic<u64>], to: u64) {
+    for i in 0..w / 8 {
+        let b = [0u8; 16]
+        std.simd.i16x8.store(std.simd.i16x8.load_slice(s, from + 8 * i), mut b, 0)
+        lines[to + 2 * i].store(std.bytes.load_u64_le(b, 0), .Relaxed)
+        lines[to + 2 * i + 1].store(std.bytes.load_u64_le(b, 8), .Relaxed)
     }
 }
 
@@ -274,7 +398,7 @@ priv fn Blocks.coeffs(b: Blocks, levels: [i32], plane: u64, n: u64) -> [i32] fro
 
 /// Adds the residual to an inter prediction, or predicts and adds block by block.
 @overflow(wrap)
-priv fn recon_mb(mut s: [i16], mb: Mb, all: [i32], scales: Scales, pps: Pps, shape: Shape, near: Edges) {
+priv fn recon_mb(mut s: [i16], mb: Mb, all: [i32], scales: Scales, pps: Pps, shape: Shape, near: Sides) {
     let from = std.num.min(mb.levels_at.to_u64(), all.len())
     let levels = all[from..std.num.min(from + mb.levels_len.to_u64(), all.len())]
     if mb.kind is .Pcm { store_pcm(mut s, levels, shape); return }
@@ -310,14 +434,14 @@ priv const NO_TOP_RIGHT: u32 = 0b1010_1000_1000_1000
 
 /// A luma plane, or a 4:4:4 chroma plane coded like one.
 @overflow(wrap)
-priv fn recon_luma(mut s: [i16], mb: Mb, b: Blocks, levels: [i32], scales: Scales, qp: u64, p: u64, shape: Shape, near: Edges) {
+priv fn recon_luma(mut s: [i16], mb: Mb, b: Blocks, levels: [i32], scales: Scales, qp: u64, p: u64, shape: Shape, near: Sides) {
     let at = PLANE_AT[p]
     let max = shape.max[p]
     let bits = shape.bits[p]
     let inter = mb.kind is .Inter
     let list4 = p + (if inter { 3 } else { 0 })
     if mb.kind is .I16x16 {
-        predict16(mut s, at, mb.luma16_mode, near, bits)
+        predict16(mut s, at, mb.luma16_mode, near.whole(), bits)
         if b.mask[p] == 0 { return }
         let dc = [0i32; 16]
         if b.has(p, 16) { for c in b.coeffs(levels, p, 16) { dc[position_of(c) & 15] = level_of(c) } }
@@ -347,7 +471,7 @@ priv fn recon_luma(mut s: [i16], mb: Mb, b: Blocks, levels: [i32], scales: Scale
             let o = at + by * 8 * STRIDE + bx * 8
             let mode = mb.modes[by * 8 + bx * 2]
             if !inter {
-                predict8(mut s, o, mode, near.inside(bx, by, 1, i != 3), bits)
+                predict8(mut s, o, mode, near.block(bx, by, 1, i != 3), bits)
             }
             if b.has(p, 4 * i) {
                 let c = b.coeffs(levels, p, 4 * i)
@@ -372,7 +496,7 @@ priv fn recon_luma(mut s: [i16], mb: Mb, b: Blocks, levels: [i32], scales: Scale
         let raster = Z_TO_RASTER[n].to_u64()
         let (bx, by) = (raster & 3, raster >> 2)
         let o = at + by * 4 * STRIDE + bx * 4
-        if !inter { predict4(mut s, o, mb.modes[raster], near.inside(bx, by, 3, ((NO_TOP_RIGHT >> n.to_u32()) & 1) == 0), bits) }
+        if !inter { predict4(mut s, o, mb.modes[raster], near.block(bx, by, 0, ((NO_TOP_RIGHT >> n.to_u32()) & 1) == 0), bits) }
         if b.has(p, n) {
             let c = b.coeffs(levels, p, n)
             if mb.bypass {
@@ -385,18 +509,6 @@ priv fn recon_luma(mut s: [i16], mb: Mb, b: Blocks, levels: [i32], scales: Scale
                 add4(mut s, o, q.block4(c, 0), max)
             }
         }
-    }
-}
-
-/// Availability around the block at `(bx, by)`, where `last` is the last block column. `decoded` says
-/// whether the upper right block comes earlier when it is inside the macroblock.
-@inline(always)
-priv fn Edges.inside(m: Edges, bx: u64, by: u64, last: u64, decoded: bool) -> Edges {
-    Edges {
-        left: bx > 0 || m.left,
-        top: by > 0 || m.top,
-        top_left: if by == 0 { if bx == 0 { m.top_left } else { m.top } } else { bx > 0 || m.left },
-        top_right: if by > 0 { decoded } else if bx < last { m.top } else { m.top_right },
     }
 }
 
@@ -427,7 +539,7 @@ priv fn bypass_mode(mode: u8, vertical: u8, horizontal: u8) -> Bypass {
 
 /// A 4:2:0 or 4:2:2 chroma plane (8.5.4).
 @overflow(wrap)
-priv fn recon_chroma(mut s: [i16], mb: Mb, b: Blocks, levels: [i32], scales: Scales, qp: u64, p: u64, shape: Shape, near: Edges) {
+priv fn recon_chroma(mut s: [i16], mb: Mb, b: Blocks, levels: [i32], scales: Scales, qp: u64, p: u64, shape: Shape, near: Sides) {
     let at = PLANE_AT[p]
     let h = shape.height[p]
     let inter = mb.kind is .Inter

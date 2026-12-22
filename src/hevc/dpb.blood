@@ -91,7 +91,7 @@ priv fn Dpb.take_slot(mut d: Dpb, e: Entry) -> u16 {
     (d.entries.len() - 1).to_u16()
 }
 
-/// Marks and returns the reference picture whose order count matches `poc` under `mask`.
+/// The slot of the reference picture whose order count matches `poc` under `mask`.
 priv fn Dpb.find(d: Dpb, poc: i32, mask: i32, any: bool) -> Option<u64> {
     for i in 0..d.entries.len() {
         let e = d.entries[i]
@@ -155,7 +155,7 @@ pub fn Dpb.begin(mut d: Dpb, sps: Sps, h: SliceHeader, mut out: Vec<Action>) -> 
     let missing: Vec<[u64; 2]> = []
     // Only a restart may change the format. Dropping references of another one keeps bad streams safe.
     if restart || d.format != .Some(sps.format()) {
-        for i in 0..d.entries.len() { d.entries[i].marking = .Unused }
+        for e in mut d.entries { e.marking = .Unused }
         d.format = .Some(sps.format())
     }
     d.apply_set(h, poc, period - 1, mut missing)
@@ -166,7 +166,7 @@ pub fn Dpb.begin(mut d: Dpb, sps: Sps, h: SliceHeader, mut out: Vec<Action>) -> 
     }
     if restart && d.started {
         if h.nal_type == 21 || h.no_output_of_prior_pics {
-            for i in 0..d.entries.len() { d.entries[i].waiting = false }
+            for e in mut d.entries { e.waiting = false }
         }
         while d.bump(mut out) { }
     } else {

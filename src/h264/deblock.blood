@@ -101,7 +101,7 @@ pub fn deblock_picture(c: DeblockContext, mut lines: DeblockLines, mut samples: 
     if samples.len() < c.layout.len || !has_work(c, g) { return }
     let rules = rules_of(c)
     lines.reset(g)
-    let rows = RowGeometry.of(c.layout, c.target.structure)
+    let rows = RowGeometry.of(c.layout, c.target.structure, false)
     let chunk = rows.rows * c.layout.row
     let from = transfuse.media.LEAD_ROWS * c.layout.row
     let to = from + g.high * chunk
@@ -158,50 +158,78 @@ priv fn filter_row(c: DeblockContext, g: FilterGrid, rules: [FilterRule], y: u64
     for x in 0..g.wide {
         filter_mb(c, g, rules, x, y, mut part, rows.at, below, progress, words)
         if y + 1 == g.high { continue }
-        keep_bottom(g, part, rows, x, below, (y * g.wide + x) * words)
+        keep_bottom(g, part, rows, x, below, (y * g.wide + x) * words, words)
         progress[y * PROGRESS_STEP].store(x + 1, .Release)
     }
 }
 
-/// Rows of each plane that the row below reads.
-@inline(always)
-priv fn bottom_rows(g: FilterGrid, plane: u64) -> u64 { if plane == 0 || g.chroma is .C444 { 4 } else { 2 } }
-
 /// Hands on the bottom samples that macroblock `x` finished: up to four columns before its right
-/// edge, which the next macroblock still changes. `at` is the macroblock's first word.
+/// edge, which the next macroblock still changes. `at` is the macroblock's first word. Planes
+/// filtered like luma keep four rows of four words, others two rows of two.
 @inline @overflow(wrap)
-priv fn keep_bottom(g: FilterGrid, part: [i16], rows: RowGeometry, x: u64, below: [std.sync.Atomic<u64>], at: u64) {
-    let planes = if g.chroma is .Mono { 1u64 } else { 3 }
-    let mb_words = if g.chroma is .Mono { 16u64 } else if g.chroma is .C444 { 48 } else { 24 }
-    let to = at
-    for p in 0..planes {
-        let n = bottom_rows(g, p)
-        let high = if p == 0 { 16u64 } else { 16u64 >> g.chroma.shift_y() }
-        let across = if n == 4 { 4u64 } else { 2 }
-        for i in 0..n {
-            let from = rows.at[p] + (high - n + i) * rows.stride[p] + x * across * 4
-            if x > 0 { below[to + across - 1 - mb_words].store(four_samples(part, from - 4), .Relaxed) }
-            for w in 0..across - 1 { below[to + w].store(four_samples(part, from + 4 * w), .Relaxed) }
-            if x + 1 == g.wide { below[to + across - 1].store(four_samples(part, from + 4 * across - 4), .Relaxed) }
-            to += across
+priv fn keep_bottom(g: FilterGrid, part: [i16], rows: RowGeometry, x: u64, below: [std.sync.Atomic<u64>], at: u64, words: u64) {
+    let last = x + 1 == g.wide
+    let own = below[at..at + words]
+    let before = if x > 0 { below[at - words..at] } else { own }
+    if words == 24 {
+        keep_luma(part, rows.at[0] + 12 * rows.stride[0] + 16 * x, rows.stride[0], own, before, 0, x > 0, last)
+        let low = (16u64 >> g.chroma.shift_y()) - 2
+        for p in 1..3u64 {
+            for i in 0..2u64 {
+                let from = rows.at[p] + (low + i) * rows.stride[p] + 8 * x
+                let to = 12 + 4 * p + 2 * i
+                if x > 0 { before[to + 1].store(four_samples(part, from - 4), .Relaxed) }
+                own[to].store(four_samples(part, from), .Relaxed)
+                if last { own[to + 1].store(four_samples(part, from + 4), .Relaxed) }
+            }
+        }
+        return
+    }
+    for p in 0..words / 16 {
+        keep_luma(part, rows.at[p] + 12 * rows.stride[p] + 16 * x, rows.stride[p], own, before, 16 * p, x > 0, last)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn keep_luma(part: [i16], from: u64, stride: u64, own: [std.sync.Atomic<u64>], before: [std.sync.Atomic<u64>], to: u64, inside: bool, last: bool) {
+    for i in 0..4u64 {
+        let row = from + i * stride
+        let word = to + 4 * i
+        let t = [0u8; 32]
+        if inside {
+            std.simd.i16x16.store(load_row(part, row - 4), mut t, 0)
+            before[word + 3].store(std.bytes.load_u64_le(t, 0), .Relaxed)
+            own[word].store(std.bytes.load_u64_le(t, 8), .Relaxed)
+            own[word + 1].store(std.bytes.load_u64_le(t, 16), .Relaxed)
+            own[word + 2].store(std.bytes.load_u64_le(t, 24), .Relaxed)
+        }
+        if !inside || last {
+            std.simd.i16x16.store(load_row(part, row), mut t, 0)
+            for w in 0..4u64 { own[word + w].store(std.bytes.load_u64_le(t, 8 * w), .Relaxed) }
         }
     }
 }
 
-/// Puts the bottom samples of row `y` back into the picture.
+/// Puts the bottom samples of row `y` back into the picture, but for the first of a plane's rows,
+/// which the row below only reads.
 @overflow(wrap)
 priv fn restore_bottom(g: FilterGrid, mut part: [i16], rows: RowGeometry, below: [std.sync.Atomic<u64>], y: u64, words: u64) {
-    let planes = if g.chroma is .Mono { 1u64 } else { 3 }
     for x in 0..g.wide {
-        let from = (y * g.wide + x) * words
-        for p in 0..planes {
-            let n = bottom_rows(g, p)
-            let high = if p == 0 { 16u64 } else { 16u64 >> g.chroma.shift_y() }
-            let across = if n == 4 { 4u64 } else { 2 }
-            for i in 0..n {
-                let to = rows.at[p] + (high - n + i) * rows.stride[p] + x * across * 4
-                for w in 0..across { store_four(below[from + w].load(.Relaxed), mut part, to + 4 * w) }
-                from += across
+        let at = (y * g.wide + x) * words
+        let own = below[at..at + words]
+        for p in 0..(if words == 48 { 3u64 } else { 1 }) {
+            for i in 1..4u64 {
+                let from = 16 * p + 4 * i
+                let to = rows.at[p] + (12 + i) * rows.stride[p] + 16 * x
+                std.simd.i16x16.store_slice(unpack_words(own, from), mut part[to..to + 16], 0)
+            }
+        }
+        if words == 24 {
+            let row = (16u64 >> g.chroma.shift_y()) - 1
+            for p in 1..3u64 {
+                let to = rows.at[p] + row * rows.stride[p] + 8 * x
+                store_four(own[14 + 4 * p].load(.Relaxed), mut part, to)
+                store_four(own[15 + 4 * p].load(.Relaxed), mut part, to + 4)
             }
         }
     }
@@ -418,21 +446,21 @@ priv fn swapped(a: [i32; 2]) -> [i32; 2] { [a[1], a[0]] }
 @inline(never) @overflow(wrap)
 priv fn moved_blocks(m: Motion, g: FilterGrid, addr: u64, left: u64, up: u64) -> MovedBlocks {
     let own = g.first_mb + addr
-    let left = g.first_mb + left
-    let up = g.first_mb + up
+    let beside = g.first_mb + left
+    let over = g.first_mb + up
     let p0: [i32] = m.pics[0]
     let p1: [i32] = m.pics[1]
     let o0 = p0[own * 4..own * 4 + 4]
     let o1 = p1[own * 4..own * 4 + 4]
     let q = [[o0[0], o1[0]], [o0[1], o1[1]], [o0[2], o1[2]], [o0[3], o1[3]]]
-    let l = [[p0[left * 4 + 1], p1[left * 4 + 1]], [p0[left * 4 + 3], p1[left * 4 + 3]]]
-    let u = [[p0[up * 4 + 2], p1[up * 4 + 2]], [p0[up * 4 + 3], p1[up * 4 + 3]]]
+    let l = [[p0[beside * 4 + 1], p1[beside * 4 + 1]], [p0[beside * 4 + 3], p1[beside * 4 + 3]]]
+    let u = [[p0[over * 4 + 2], p1[over * 4 + 2]], [p0[over * 4 + 3], p1[over * 4 + 3]]]
     let most_y = vertical_limit(g) - 1
     let most = std.simd.i16x16.from_array([3, most_y, 3, most_y, 3, most_y, 3, most_y, 3, most_y, 3, most_y, 3, most_y, 3, most_y])
 
     let mine0 = load_mvs(m.mvs[0], own)
-    let left0 = mine0.lefts(load_mvs(m.mvs[0], left))
-    let up0 = mine0.aboves(load_mvs(m.mvs[0], up))
+    let left0 = mine0.lefts(load_mvs(m.mvs[0], beside))
+    let up0 = mine0.aboves(load_mvs(m.mvs[0], over))
     let out = MovedBlocks {
         v: unlike(q[0], l[0], 0x0011) | unlike(q[1], q[0], 0x0044) | unlike(q[2], l[1], 0x1100) | unlike(q[3], q[2], 0x4400),
         h: unlike(q[0], u[0], 0x0003) | unlike(q[1], u[1], 0x000c) | unlike(q[2], q[0], 0x0300) | unlike(q[3], q[1], 0x0c00),
@@ -444,8 +472,8 @@ priv fn moved_blocks(m: Motion, g: FilterGrid, addr: u64, left: u64, up: u64) ->
         return out
     }
     let mine1 = load_mvs(m.mvs[1], own)
-    let left1 = mine1.lefts(load_mvs(m.mvs[1], left))
-    let up1 = mine1.aboves(load_mvs(m.mvs[1], up))
+    let left1 = mine1.lefts(load_mvs(m.mvs[1], beside))
+    let up1 = mine1.aboves(load_mvs(m.mvs[1], over))
     out.v = out.v | far_blocks(mine0, left0, mine1, left1, most)
     out.h = out.h | far_blocks(mine0, up0, mine1, up1, most)
     if (out.v | out.h) == 0 { return out }
