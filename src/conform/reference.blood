@@ -104,39 +104,28 @@ priv fn h264_traits(data: [u8], nals: [transfuse.bits.NalSpan]) -> Traits {
         let sps = transfuse.h264.parse_sps(rbsp.bytes) ?? continue
         let structure = if sps.frame_mbs_only { "frame" } else if sps.mbaff { "mbaff" } else { "field" }
         let grid = Grid { size: 16, left: sps.crop.left, top: sps.crop.top }
-        return Traits { group: "${h264_profile(sps.profile, sps.constraints)} $structure", grid: .Some(grid) }
+        return Traits { group: "${transfuse.h264_profile(sps.profile, sps.constraints)} $structure", grid: .Some(grid) }
     }
     Traits { group: "unknown", grid: .None }
 }
 
-/// Annex A profile names. `constraints` has `constraint_set0_flag` in bit 0.
-pub fn h264_profile(profile: u32, constraints: u32) -> str {
-    let intra = (constraints & 8) != 0
-    match profile {
-        66 => if (constraints & 2) != 0 { "Constrained Baseline" } else { "Baseline" },
-        77 => "Main",
-        88 => "Extended",
-        100 => "High",
-        110 => if intra { "High 10 Intra" } else { "High 10" },
-        122 => if intra { "High 4:2:2 Intra" } else { "High 4:2:2" },
-        244 => if intra { "High 4:4:4 Intra" } else { "High 4:4:4" },
-        44 => "CAVLC 4:4:4 Intra",
-        _ => "profile $profile",
-    }
-}
-
 priv fn hevc_traits(data: [u8], nals: [transfuse.bits.NalSpan], r: Reference) -> Traits {
-    let profile = 0u8
+    let profile = 0u32
     let layers = false
+    let grid: Option<Grid> = .None
     for n in nals {
         if n.to - n.from < 4 { continue }
         let kind = (data[n.from] >> 1) & 63
         let layer = ((data[n.from] & 1) << 5) | (data[n.from + 1] >> 3)
-        if layer > 0 { layers = true } else if kind == 33 && profile == 0 { profile = data[n.from + 3] & 31 }
+        if layer > 0 { layers = true } else if kind == 33 && grid is .None {
+            let sps = transfuse.hevc.parse_sps(transfuse.bits.unescape(data[n.from + 2..n.to]).bytes) ?? continue
+            profile = sps.profile
+            grid = .Some(Grid { size: 1u64 << sps.log2_ctb, left: sps.crop.left, top: sps.crop.top })
+        }
     }
     // Early streams leave `general_profile_idc` 0, and some range extension streams claim Main.
     let plain = PixelLayout { chroma: .C420, bits: 8 }
     let pixels = r.pixels ?? plain
     let group = if layers { "MV-HEVC" } else if profile == 4 || !(pixels.chroma is .C420) || pixels.bits > 10 { "RExt" } else if profile == 3 { "Main Still Picture" } else if profile == 2 || pixels.bits > 8 { "Main 10" } else { "Main" }
-    Traits { group, grid: .None }
+    Traits { group, grid }
 }

@@ -29,8 +29,9 @@ build:
 
 # Compare out/transfuse with FFmpeg on every conformance stream, or those matching a filter,
 # e.g. `just conform cabac`, `just conform "hevc main 10"`. Run `just build` first.
-conform *args:
-    out/conform --corpus "{{shared}}/corpus" --reference "{{shared}}/out/ref" {{args}}
+[positional-arguments]
+@conform *args:
+    out/conform --corpus "{{shared}}/corpus" --reference "{{shared}}/out/ref" "$@"
 
 # Download the official H.264 and HEVC conformance streams into corpus/
 corpus:

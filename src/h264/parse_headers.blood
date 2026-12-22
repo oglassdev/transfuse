@@ -131,7 +131,8 @@ pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
 
     let reorder_frames: Option<u32> = .None
     let max_dec_buffering: Option<u32> = .None
-    if r.flag()? && skip_vui(mut r)? {
+    let frame_rate: Option<[u32; 2]> = .None
+    if r.flag()? && skip_vui(mut r, mut frame_rate)? {
         reorder_frames = .Some(r.ue()?)
         max_dec_buffering = .Some(r.ue()?)
     }
@@ -140,7 +141,7 @@ pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
         id, profile, constraints, level, chroma, separate_planes, luma_bits, chroma_bits, lossless, scaling, frame_num_bits,
         poc_type, poc_lsb_bits, delta_poc_always_zero, offset_non_ref, offset_top_to_bottom, poc_cycle, max_ref_frames,
         gaps_allowed, mbs_wide: wide.to_u64(), mbs_high: high.to_u64(), frame_mbs_only, mbaff, direct_8x8_inference, crop,
-        reorder_frames, max_dec_buffering,
+        reorder_frames, max_dec_buffering, frame_rate,
     }
 }
 
@@ -150,8 +151,9 @@ priv fn has_chroma_format(profile: u32) -> bool {
     high || profile == 83 || profile == 86 || profile == 118 || profile == 128 || profile == 134 || profile == 135 || profile == 138 || profile == 139
 }
 
-/// Skips `vui_parameters` (E.1.1) up to `max_num_reorder_frames`. Returns whether that is present.
-priv fn skip_vui(mut r: transfuse.bits.Reader) -> bool fails { transfuse.media.Error } {
+/// Skips `vui_parameters` (E.1.1) up to `max_num_reorder_frames`, except for the frame rate. Returns
+/// whether that element is present.
+priv fn skip_vui(mut r: transfuse.bits.Reader, mut frame_rate: Option<[u32; 2]>) -> bool fails { transfuse.media.Error } {
     if r.flag()? && r.u(8)? == 255 { r.u(32)? }
     if r.flag()? { r.flag()? }
     if r.flag()? {
@@ -159,7 +161,13 @@ priv fn skip_vui(mut r: transfuse.bits.Reader) -> bool fails { transfuse.media.E
         if r.flag()? { r.u(24)? }
     }
     if r.flag()? { r.ue()?; r.ue()? }
-    if r.flag()? { r.u(32)?; r.u(32)?; r.flag()? }
+    if r.flag()? {
+        // A tick is one field.
+        let field_ticks = r.u(32)?
+        let scale = r.u(32)?
+        if field_ticks > 0 && scale > 0 && field_ticks < 1 << 31 { frame_rate = .Some([scale, 2 * field_ticks]) }
+        r.flag()?
+    }
     let nal_hrd = r.flag()?
     if nal_hrd { skip_hrd(mut r)? }
     let vcl_hrd = r.flag()?

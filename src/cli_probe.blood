@@ -2,6 +2,120 @@ namespace transfuse
 
 priv fn probe_file(file: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, transfuse.media.Error } {
     let data = std.sys.Fs.read(file)?
-    let _ = detect(data)?
-    fail .Unsupported { what: "probing isn't implemented yet" }
+    std.sys.Stdio.write_out(describe(data)?)?
+}
+
+/// Describes the stream as `name: value` lines, from its first valid sequence parameter set.
+pub fn describe(data: [u8]) -> str fails { transfuse.media.Error } {
+    let nals = transfuse.bits.split_annexb(data)
+    let codec = detect_codec(data, nals) ?? fail .Malformed { what: "no H.264 or H.265 parameter sets" }
+    match codec { .H264 => describe_h264(data, nals)?, .Hevc => describe_hevc(data, nals)? }
+}
+
+priv fn describe_h264(data: [u8], nals: [transfuse.bits.NalSpan]) -> str fails { transfuse.media.Error } {
+    let sps: Option<transfuse.h264.Sps> = .None
+    let counts: [u64; 64] = [0; 64]
+    for n in nals {
+        let kind = data[n.from] & 31
+        counts[kind.to_u64()] += 1
+        if kind == 7 && sps is .None { sps = .Some(transfuse.h264.parse_sps(transfuse.bits.unescape(data[n.from + 1..n.to]).bytes)?) }
+    }
+    let .Some(s) = sps else { fail .Malformed { what: "missing sequence parameter set" } }
+    // Level 1b shares a number with level 1.1 in the older profiles (A.3.1).
+    let is_1b = s.level == 9 || (s.level == 11 && (s.constraints & 8) != 0 && s.profile < 100)
+    let level = if is_1b { "1b" } else { "${s.level / 10}.${s.level % 10}" }
+    let scan = if s.frame_mbs_only { "progressive" } else if s.mbaff { "interlaced, MBAFF" } else { "interlaced" }
+    let format = transfuse.media.Format { width: 16 * s.mbs_wide, height: 16 * s.mbs_high, chroma: s.chroma, luma_bits: s.luma_bits, chroma_bits: s.chroma_bits }
+    "codec: H.264\nprofile: ${h264_profile(s.profile, s.constraints)}\nlevel: $level\nscan: $scan\n${format_lines(format, s.crop, s.frame_rate)}${count_line(counts, .H264)}"
+}
+
+priv fn describe_hevc(data: [u8], nals: [transfuse.bits.NalSpan]) -> str fails { transfuse.media.Error } {
+    let sps: Option<transfuse.hevc.Sps> = .None
+    let counts: [u64; 64] = [0; 64]
+    let layers = 1u8
+    for n in nals {
+        if n.to - n.from < 2 { continue }
+        let kind = (data[n.from] >> 1) & 63
+        let layer = ((data[n.from] & 1) << 5) | (data[n.from + 1] >> 3)
+        layers = std.num.max(layers, layer + 1)
+        counts[kind.to_u64()] += 1
+        if kind == 33 && layer == 0 && sps is .None { sps = .Some(transfuse.hevc.parse_sps(transfuse.bits.unescape(data[n.from + 2..n.to]).bytes)?) }
+    }
+    let .Some(s) = sps else { fail .Malformed { what: "missing sequence parameter set" } }
+    let format = transfuse.media.Format { width: s.width, height: s.height, chroma: s.chroma, luma_bits: s.luma_bits, chroma_bits: s.chroma_bits }
+    "codec: H.265\nprofile: ${hevc_profile(s.profile)}\nlevel: ${s.level / 30}.${s.level % 30 / 3}\nlayers: $layers\n${format_lines(format, s.crop, s.frame_rate)}${count_line(counts, .Hevc)}"
+}
+
+priv fn format_lines(f: transfuse.media.Format, crop: transfuse.media.Crop, rate: Option<[u32; 2]>) -> str {
+    let chroma = match f.chroma { .Mono => "monochrome", .C420 => "4:2:0", .C422 => "4:2:2", .C444 => "4:4:4" }
+    let bits = if f.luma_bits == f.chroma_bits || f.chroma is .Mono { "${f.luma_bits}" } else { "${f.luma_bits} luma, ${f.chroma_bits} chroma" }
+    let fps = if rate is .Some(r) {
+        let milli = (r[0].to_u64() * 1000 + r[1].to_u64() / 2) / r[1].to_u64()
+        if milli % 1000 == 0 { "${milli / 1000}" } else { "${milli / 1000}.${milli / 100 % 10}${milli / 10 % 10}${milli % 10}" }
+    } else { "unknown" }
+    "coded size: ${f.width}x${f.height}\nshown size: ${crop.width}x${crop.height}\nchroma: $chroma\nbit depth: $bits\nframe rate: $fps\n"
+}
+
+/// `NAL units: 303 (SPS 1, PPS 2, IDR slice 1, slice 299)`
+priv fn count_line(counts: [u64; 64], codec: Codec) -> str {
+    let total = 0u64
+    let parts: Vec<str> = []
+    for kind in 0..64u64 {
+        if counts[kind] == 0 { continue }
+        total += counts[kind]
+        let name = match codec { .H264 => h264_nal_name(kind), .Hevc => hevc_nal_name(kind) }
+        parts.push("$name ${counts[kind]}")
+    }
+    "NAL units: $total (${std.text.join(parts, ", ")})\n"
+}
+
+/// Annex A profile names. `constraints` has `constraint_set0_flag` in bit 0.
+pub fn h264_profile(profile: u32, constraints: u32) -> str {
+    let intra = (constraints & 8) != 0
+    match profile {
+        66 => if (constraints & 2) != 0 { "Constrained Baseline" } else { "Baseline" },
+        77 => "Main",
+        88 => "Extended",
+        100 => "High",
+        110 => if intra { "High 10 Intra" } else { "High 10" },
+        122 => if intra { "High 4:2:2 Intra" } else { "High 4:2:2" },
+        244 => if intra { "High 4:4:4 Intra" } else { "High 4:4:4" },
+        44 => "CAVLC 4:4:4 Intra",
+        0 => "unspecified",
+        _ => "$profile",
+    }
+}
+
+priv fn hevc_profile(profile: u32) -> str {
+    match profile {
+        1 => "Main",
+        2 => "Main 10",
+        3 => "Main Still Picture",
+        4 => "Range extensions",
+        5 => "High throughput",
+        9 => "Screen content coding",
+        0 => "unspecified",
+        _ => "$profile",
+    }
+}
+
+/// Table 7-1 of H.264.
+priv fn h264_nal_name(kind: u64) -> str {
+    match kind {
+        1 => "slice", 2 => "partition A", 3 => "partition B", 4 => "partition C", 5 => "IDR slice", 6 => "SEI",
+        7 => "SPS", 8 => "PPS", 9 => "delimiter", 10 => "end of sequence", 11 => "end of stream", 12 => "filler",
+        _ => "type $kind",
+    }
+}
+
+/// Table 7-1 of H.265.
+priv fn hevc_nal_name(kind: u64) -> str {
+    match kind {
+        0 => "TRAIL_N", 1 => "TRAIL_R", 2 => "TSA_N", 3 => "TSA_R", 4 => "STSA_N", 5 => "STSA_R",
+        6 => "RADL_N", 7 => "RADL_R", 8 => "RASL_N", 9 => "RASL_R",
+        16 => "BLA_W_LP", 17 => "BLA_W_RADL", 18 => "BLA_N_LP", 19 => "IDR_W_RADL", 20 => "IDR_N_LP", 21 => "CRA",
+        32 => "VPS", 33 => "SPS", 34 => "PPS", 35 => "delimiter", 36 => "end of sequence", 37 => "end of stream",
+        38 => "filler", 39 => "prefix SEI", 40 => "suffix SEI",
+        _ => "type $kind",
+    }
 }

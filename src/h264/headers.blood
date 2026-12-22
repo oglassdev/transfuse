@@ -51,6 +51,8 @@ pub struct Sps {
     /// From the VUI bitstream restriction, if present.
     pub reorder_frames: Option<u32>
     pub max_dec_buffering: Option<u32>
+    /// Frames per second from the VUI timing, as a fraction, if present.
+    pub frame_rate: Option<[u32; 2]> = .None
 }
 
 pub struct Pps {

@@ -68,6 +68,8 @@ pub struct Sps {
     /// Picture size in coding tree blocks.
     pub ctbs_wide: u64
     pub ctbs_high: u64
+    /// Frames per second from the VUI timing, as a fraction, if present.
+    pub frame_rate: Option<[u32; 2]> = .None
 }
 
 pub fn Sps.format(s: Sps) -> transfuse.media.Format {
