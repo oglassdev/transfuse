@@ -1,7 +1,7 @@
 namespace transfuse
 
 @derive(cli.Value, Copy, Eq)
-pub enum OutputFormat { Yuv, Framemd5 }
+pub enum OutputFormat { Yuv, Framemd5, Null }
 
 @derive(cli.Command)
 @cli.Command(name: "transfuse", about: "Decodes raw H.264 and H.265 video", version: "0.1.0")
@@ -10,9 +10,9 @@ pub enum Cli {
     Decode {
         @cli.Command(positional: true, value_name: "FILE", help: "Annex B stream; the codec is detected from its content")
         file: str,
-        @cli.Command(short: "o", value_name: "OUT", help: "Output file, or - for standard output; only --verify works without one")
+        @cli.Command(short: "o", value_name: "OUT", help: "Output file, or - for standard output; --verify and -f null work without one")
         output: Option<str>,
-        @cli.Command(short: "f", default: "yuv", help: "Raw planar video, or FFmpeg's framemd5 listing")
+        @cli.Command(short: "f", default: "yuv", help: "Raw planar video, FFmpeg's framemd5 listing, or nothing, to measure speed")
         format: OutputFormat,
         @cli.Command(short: "t", value_name: "THREADS", help: "Threads to decode with (default: one per CPU)")
         threads: Option<u64>,
@@ -77,10 +77,12 @@ priv struct Sink {
 }
 
 priv fn Sink.put(mut s: Sink, p: transfuse.media.Picture, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.format == OutputFormat.Null { return }
     s.raw.clear()
     p.write_raw(mut s.raw)
     if s.codec is .H264 { pad_mono(p, mut s.raw) }
     match s.format {
+        .Null => (),
         .Yuv => std.sys.Fs.write_all(fd, s.raw)?,
         .Framemd5 => {
             s.text.clear()
@@ -121,7 +123,7 @@ priv fn detect(data: [u8]) -> Codec fails { transfuse.media.Error } {
 }
 
 priv fn decode_file(file: str, output: Option<str>, format: OutputFormat, verify: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
-    if output is .None && !verify { fail std.sys.io(.Invalid, "-o") }
+    if output is .None && !verify && format != OutputFormat.Null { fail std.sys.io(.Invalid, "-o") }
     let data = std.sys.Fs.read(file)?
     let codec = detect(data)?
     if verify && codec is .H264 { fail .Unsupported { what: "--verify: H.264 streams carry no picture hashes" } }

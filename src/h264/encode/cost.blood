@@ -1,0 +1,203 @@
+namespace transfuse.h264.encode
+
+/// Bits a context coded bin costs, in 1/256 bit, by `context state ^ bin`: the average over the coder's
+/// interval range, which is taken to be spread evenly on a logarithmic scale.
+pub const COST: [u16; 128] = [
+    246, 268, 233, 281, 222, 295, 208, 312, 193, 332, 181, 351, 169, 371, 159, 389,
+    149, 408, 140, 427, 131, 448, 123, 466, 116, 486, 109, 505, 103, 524, 97, 543,
+    91, 564, 86, 582, 81, 601, 76, 622, 72, 638, 68, 659, 65, 677, 61, 698,
+    57, 718, 54, 736, 51, 755, 49, 774, 46, 795, 44, 810, 41, 833, 39, 849,
+    37, 872, 35, 890, 33, 911, 31, 931, 30, 946, 28, 965, 27, 985, 25, 1006,
+    24, 1022, 23, 1041, 21, 1063, 20, 1084, 19, 1105, 18, 1117, 17, 1139, 16, 1163,
+    16, 1178, 15, 1197, 14, 1213, 13, 1236, 13, 1246, 12, 1278, 11, 1289, 11, 1313,
+    10, 1335, 10, 1357, 9, 1365, 9, 1382, 8, 1409, 8, 1429, 7, 1446, 2, 1919,
+]
+
+/// Bits of a bypass bin.
+pub const BYPASS_COST: u32 = 256
+/// Bits of a terminating bin of 0, and of 1 with the alignment after it.
+priv const CONTINUE_COST: u32 = 2
+priv const STOP_COST: u32 = 2816
+
+/// Adds up what syntax elements cost without coding them. Contexts adapt as in the slice itself, so a
+/// copy of the running contexts goes from element to element.
+@derive(Copy)
+pub struct AdaptiveCost {
+    /// By ctxIdx.
+    pub ctx: [u8; 1024]
+    /// In 1/256 bit.
+    pub bits: u64 = 0
+}
+
+/// Contexts as at the start of a slice.
+pub fn AdaptiveCost.start(kind: transfuse.h264.SliceKind, init_idc: u32, qp: i32) -> AdaptiveCost {
+    AdaptiveCost { ctx: transfuse.h264.initial_contexts(kind, init_idc, qp) }
+}
+
+impl BinSink for AdaptiveCost {
+    @inline(always) @overflow(wrap)
+    fn bin(mut s: Self, ctx: u32, bin: u32) {
+        let at = (ctx & 1023).to_u64()
+        let state = s.ctx[at]
+        s.bits += COST[((state.to_u32() ^ bin) & 127).to_u64()].to_u64()
+        s.ctx[at] = transfuse.bits.adapted_state(state, bin)
+    }
+
+    @inline(always) @overflow(wrap)
+    fn run(mut s: Self, ctx: u32, ones: u32, stop: bool) {
+        for _ in 0..ones { s.bin(ctx, 1) }
+        if stop { s.bin(ctx, 0) }
+    }
+
+    @inline(always) @overflow(wrap)
+    fn bypass(mut s: Self, bins: u32, count: u32) { s.bits += (count * BYPASS_COST).to_u64() }
+
+    @inline(always) @overflow(wrap)
+    fn terminate(mut s: Self, bin: bool) { s.bits += (if bin { STOP_COST } else { CONTINUE_COST }).to_u64() }
+
+    @overflow(wrap)
+    fn samples(mut s: Self, values: [i32], luma_bits: u32, chroma_bits: u32) { s.bits += sample_cost(values.len(), luma_bits, chroma_bits) }
+}
+
+/// The same with contexts that stay as they are, so one value serves any number of estimates: `bits`
+/// can be set back to 0 between them. Good enough to compare ways to code one block or macroblock.
+@derive(Copy)
+pub struct FrozenCost {
+    /// By ctxIdx.
+    pub ctx: [u8; 1024]
+    /// In 1/256 bit.
+    pub bits: u64 = 0
+}
+
+impl BinSink for FrozenCost {
+    @inline(always) @overflow(wrap)
+    fn bin(mut s: Self, ctx: u32, bin: u32) { s.bits += bin_cost(s.ctx, ctx, bin).to_u64() }
+
+    @inline(always) @overflow(wrap)
+    fn run(mut s: Self, ctx: u32, ones: u32, stop: bool) {
+        let state = s.ctx[(ctx & 1023).to_u64()].to_u32() & 127
+        s.bits += (ones * COST[(state ^ 1).to_u64()].to_u32() + (if stop { COST[state.to_u64()].to_u32() } else { 0 })).to_u64()
+    }
+
+    @inline(always) @overflow(wrap)
+    fn bypass(mut s: Self, bins: u32, count: u32) { s.bits += (count * BYPASS_COST).to_u64() }
+
+    @inline(always) @overflow(wrap)
+    fn terminate(mut s: Self, bin: bool) { s.bits += (if bin { STOP_COST } else { CONTINUE_COST }).to_u64() }
+
+    @overflow(wrap)
+    fn samples(mut s: Self, values: [i32], luma_bits: u32, chroma_bits: u32) { s.bits += sample_cost(values.len(), luma_bits, chroma_bits) }
+}
+
+@overflow(wrap)
+priv fn sample_cost(count: u64, luma_bits: u32, chroma_bits: u32) -> u64 { 256 * (256 * luma_bits.to_u64() + (count - 256) * chroma_bits.to_u64()) }
+
+/// The cost of one bin with the contexts as they are.
+@inline(always) @overflow(wrap)
+pub fn bin_cost(ctx: [u8; 1024], idx: u32, bin: u32) -> u32 {
+    COST[((ctx[(idx & 1023).to_u64()].to_u32() ^ bin) & 127).to_u64()].to_u32()
+}
+
+/// Highest level list index of a block by ctxBlockCat.
+priv const LAST_INDEX: [u8; 8] = [15, 14, 15, 3, 14, 63, 0, 0]
+
+/// The costs of everything in the residual blocks of one ctxBlockCat, with the contexts as they were. For
+/// estimating many blocks and for trellis quantisation. Levels sit at their level list index: the scan
+/// position, less one in the AC categories 1 and 4, which leave out the DC coefficient.
+@derive(Copy)
+pub struct BlockCosts {
+    cat: u32
+    /// A level of 0 at index `i` before the last nonzero one.
+    pub zero: [u16; 64]
+    /// The flags of a nonzero level that isn't the last, and of the last one.
+    pub inner: [u16; 64]
+    pub last: [u16; 64]
+    /// By `LevelState.one`: a level of magnitude 1 with its sign, and the first bin and sign of a larger one.
+    ones: [u16; 8]
+    larger: [u16; 8]
+    /// By `LevelState.more`: another bin of 1, and the closing 0.
+    step: [u16; 16]
+    stop: [u16; 16]
+}
+
+@overflow(wrap)
+pub fn BlockCosts.of(ctx: [u8; 1024], cat: u32) -> BlockCosts {
+    let c = BlockCosts {
+        cat, zero: [0; 64], inner: [0; 64], last: [0; 64], ones: [0; 8], larger: [0; 8], step: [0; 16], stop: [0; 16],
+    }
+    let end = LAST_INDEX[(cat & 7).to_u64()].to_u32()
+    for i in 0..end {
+        let at = (i & 63).to_u64()
+        let sig = significant_ctx(cat, i)
+        let one = bin_cost(ctx, sig, 1)
+        let to = last_ctx(cat, i)
+        c.zero[at] = bin_cost(ctx, sig, 0).to_u16()
+        c.inner[at] = (one + bin_cost(ctx, to, 0)).to_u16()
+        c.last[at] = (one + bin_cost(ctx, to, 1)).to_u16()
+    }
+    let base = transfuse.h264.ABS_LEVEL[(cat & 15).to_u64()].to_u32()
+    for t in 0..5u32 {
+        let at = (t & 7).to_u64()
+        c.ones[at] = (bin_cost(ctx, base + t, 0) + BYPASS_COST).to_u16()
+        c.larger[at] = (bin_cost(ctx, base + t, 1) + BYPASS_COST).to_u16()
+    }
+    for t in 5..(if cat == 3 { 9u32 } else { 10 }) {
+        let at = (t & 15).to_u64()
+        c.step[at] = bin_cost(ctx, base + t, 1).to_u16()
+        c.stop[at] = bin_cost(ctx, base + t, 0).to_u16()
+    }
+    c
+}
+
+/// The cost of a nonzero level of magnitude `m` and its sign, without its significance flags. `t` starts
+/// as `LevelState {}` at the block's highest frequency and moves on with `LevelState.after`.
+@inline(always) @overflow(wrap)
+pub fn BlockCosts.level(c: BlockCosts, t: LevelState, m: u32) -> u32 {
+    let one = (t.one & 7).to_u64()
+    if m == 1 { return c.ones[one].to_u32() }
+    let more = (t.more & 15).to_u64()
+    let bits = c.larger[one].to_u32()
+    if m < 15 { return bits + (m - 2) * c.step[more].to_u32() + c.stop[more].to_u32() }
+    // An Exp-Golomb code of order 0 follows the 13 bins.
+    let zeros = 31 - (m - 14).leading_zeros()
+    bits + 13 * c.step[more].to_u32() + (2 * zeros + 1) * BYPASS_COST
+}
+
+/// The cost of a whole block by level list index, without its `coded_block_flag`; 0 if all levels are.
+@inline @overflow(wrap)
+pub fn BlockCosts.block(c: BlockCosts, levels: [i16]) -> u32 {
+    let i = levels.len()
+    while i > 0 && levels[i - 1] == 0 { i -= 1 }
+    if i == 0 { return 0 }
+    let bits = c.last[(i - 1) & 63].to_u32()
+    let t = LevelState {}
+    loop {
+        i -= 1
+        let v = levels[i].to_i32()
+        if v != 0 {
+            let m = (if v < 0 { -v } else { v }).to_u32()
+            bits += c.level(t, m)
+            t = t.after(c.cat, m)
+        }
+        if i == 0 { return bits }
+        bits += (if levels[i - 1] == 0 { c.zero[(i - 1) & 63] } else { c.inner[(i - 1) & 63] }).to_u32()
+    }
+}
+
+/// `BlockCosts.block` for a single block. Building the tables pays off from a few blocks on.
+pub fn residual_cost(ctx: [u8; 1024], cat: u32, levels: [i16]) -> u32 { BlockCosts.of(ctx, cat).block(levels) }
+
+/// The same with contexts that adapt within the block, from and into `s`.
+@overflow(wrap)
+pub fn residual_cost_adaptive(mut s: AdaptiveCost, cat: u32, levels: [i16]) -> u32 {
+    let list = [0i32; 64]
+    let map = 0u64
+    for i in 0..std.num.min(levels.len(), 64) {
+        list[i] = levels[i].to_i32()
+        if levels[i] != 0 { map |= 1u64 << i }
+    }
+    if map == 0 { return 0 }
+    let before = s.bits
+    put_levels(mut s, cat, (levels.len() - 1).to_u32(), map, list)
+    (s.bits - before).to_u32()
+}

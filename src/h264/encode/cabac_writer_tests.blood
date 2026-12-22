@@ -1,0 +1,215 @@
+namespace transfuse.h264.encode
+
+/// A repeatable source of random syntax.
+struct Dice { state: u64 }
+
+/// A number below `n`.
+@overflow(wrap)
+fn Dice.roll(mut d: Dice, n: u32) -> u32 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    ((d.state >> 33) % n.to_u64()).to_u32()
+}
+
+/// Mostly small, sometimes up to `most`, with a random sign.
+fn Dice.value(mut d: Dice, most: i32) -> i32 {
+    let top = (1u32 << d.roll(15)).to_i32()
+    let v = d.roll(std.num.min(top, most).to_u32() + 1).to_i32()
+    if d.roll(2) == 0 { -v } else { v }
+}
+
+/// Up to `last - first + 1` nonzero coefficients as the parser stores them, highest scan position first.
+fn Dice.block(mut d: Dice, mut levels: Vec<i32>, block: u32, scan: [u8], first: u64) -> u32 {
+    let head = levels.len()
+    levels.push(0)
+    let sparse = 1 + d.roll(12)
+    let at = scan.len()
+    while at > first {
+        at -= 1
+        if d.roll(sparse) != 0 { continue }
+        let v = d.value(40000)
+        levels.push(transfuse.h264.pack_level(if v == 0 { 1 } else { v }, scan[at].to_u32()))
+    }
+    let count = (levels.len() - head - 1).to_u32()
+    if count == 0 { levels.truncate(head) } else { levels[head] = transfuse.h264.block_header(block, count) }
+    count
+}
+
+const TOP_LEFT: [u8; 4] = [0, 1, 2, 3]
+
+/// A random picture of two slices that `put_macroblock` accepts and the parser would produce.
+fn random_picture(mut d: Dice, sps: transfuse.h264.Sps, h: transfuse.h264.SliceHeader, second: u64) -> transfuse.h264.PictureSyntax {
+    let p = transfuse.h264.PictureSyntax.new()
+    p.reset(sps, .Frame)
+    let run = h.qp
+    for addr in 0..p.mbs.len() {
+        if addr == second { run = h.qp }
+        let start = if addr < second { 0u64 } else { second }
+        let inside = addr % p.mbs_wide > 0 && addr >= start + p.mbs_wide + 1
+        let mb = transfuse.h264.Mb {
+            slice: if addr < second { 0 } else { 1 }, levels_at: p.levels.len().to_u32(), mvds_at: p.mvds.len().to_u32(),
+        }
+        let pick = d.roll(10)
+        if h.kind is .I { pick = 6 + pick % 4 }
+        if pick == 9 && d.roll(3) != 0 { pick = 8 }
+        if pick < 2 {
+            mb.kind = .Inter
+            mb.skip = true
+            if h.kind is .P { mb.refs[0] = [0; 4] } else { mb.part = .P8x8; mb.direct = 15; mb.sub = [.S4x4; 4] }
+        } else if pick < 6 {
+            random_motion(mut d, mut p.mvds, mut mb, h)
+        } else if pick == 9 {
+            mb.kind = .Pcm
+            mb.coded = 0xffff
+            mb.cbp = 0x2f
+            for _ in 0..384u32 { p.levels.push(d.roll(256).to_i32()) }
+            mb.levels_len = 384
+            p.mbs[addr] = mb
+            continue
+        } else {
+            mb.kind = if pick == 6 { .I4x4 } else if pick == 7 { .I8x8 } else { .I16x16 }
+            if inside { mb.chroma_mode = d.roll(4).to_u8() }
+            if pick == 8 {
+                mb.luma16_mode = if inside { d.roll(4).to_u8() } else { 2 }
+            } else {
+                mb.transform8 = pick == 7
+                for i in 0..16u64 {
+                    let quadrant = i & 10
+                    let own = i == quadrant || pick == 6
+                    let free = if pick == 6 { (i & 3) > 0 && i > 3 } else { i == 10 }
+                    mb.modes[i] = if !own { mb.modes[quadrant] } else if free || inside { d.roll(9).to_u8() } else { 2 }
+                }
+            }
+        }
+        if !mb.skip { random_residual(mut d, mut p.levels, mut mb, h, mut run) }
+        mb.levels_len = p.levels.len().to_u32() - mb.levels_at
+        mb.qp = run.to_i8()
+        p.mbs[addr] = mb
+    }
+    p
+}
+
+fn random_motion(mut d: Dice, mut mvds: Vec<transfuse.h264.Mv>, mut mb: transfuse.h264.Mb, h: transfuse.h264.SliceHeader) {
+    let parts: [transfuse.h264.Part; 4] = [.P16x16, .P16x8, .P8x16, .P8x8]
+    let shapes: [transfuse.h264.SubPart; 4] = [.S8x8, .S8x4, .S4x8, .S4x4]
+    let is_b = h.kind is .B
+    mb.kind = .Inter
+    mb.part = parts[d.roll(4).to_u64()]
+    let lists = [0u32; 4]
+    for q in 0..4u64 {
+        // The quadrant whose partition this one belongs to.
+        let owner = match mb.part { .P16x16 => 0u64, .P16x8 => q & 2, .P8x16 => q & 1, .P8x8 => q }
+        if owner < q {
+            lists[q] = lists[owner]
+            for l in 0..2u64 { mb.refs[l][q] = mb.refs[l][owner] }
+            continue
+        }
+        lists[q] = if is_b { 1 + d.roll(3) } else { 1 }
+        if mb.part is .P8x8 {
+            mb.sub[q] = shapes[d.roll(4).to_u64()]
+            if is_b && d.roll(4) == 0 {
+                mb.sub[q] = .S4x4
+                mb.direct |= 1u8 << q.to_u8()
+                lists[q] = 0
+            }
+        }
+        for l in 0..2u64 { if (lists[q] >> l.to_u32()) & 1 != 0 { mb.refs[l][q] = d.roll(h.num_ref[l]).to_i8() } }
+    }
+    for l in 0..2u64 {
+        for q in 0..4u64 {
+            let owner = match mb.part { .P16x16 => 0u64, .P16x8 => q & 2, .P8x16 => q & 1, .P8x8 => q }
+            if owner < q || mb.refs[l][q] < 0 { continue }
+            let count = match mb.sub[q] { .S8x8 => 1u32, .S8x4 | .S4x8 => 2, .S4x4 => 4 }
+            for _ in 0..count { mvds.push(transfuse.h264.Mv { x: d.value(9000).to_i16(), y: d.value(2000).to_i16() }) }
+        }
+    }
+}
+
+fn random_residual(mut d: Dice, mut levels: Vec<i32>, mut mb: transfuse.h264.Mb, h: transfuse.h264.SliceHeader, mut run: i32) {
+    let sixteen = mb.kind is .I16x16
+    let cbp = d.roll(48)
+    if sixteen && (cbp & 15) != 0 { cbp |= 15 }
+    if d.roll(4) == 0 { cbp = 0 }
+    if mb.kind is .Inter && (cbp & 15) != 0 {
+        let whole = true
+        for q in 0..4u64 { whole = whole && (mb.sub[q] is .S8x8 || ((mb.direct >> q.to_u8()) & 1) != 0) }
+        mb.transform8 = whole && d.roll(2) == 0
+    }
+    if sixteen {
+        let at = levels.len()
+        if d.block(mut levels, 16, transfuse.h264.ZIGZAG_4, 0) > 0 {
+            for c in levels[at + 1..] { mb.coded |= 1u16 << transfuse.h264.position_of(c).to_u16() }
+        }
+    }
+    for q in 0..4u32 {
+        if ((cbp >> q) & 1) == 0 { continue }
+        if mb.transform8 {
+            if d.block(mut levels, q * 4, transfuse.h264.ZIGZAG_8, 0) == 0 { cbp ^= 1 << q; continue }
+            for n in q * 4..q * 4 + 4 { mb.coded |= 1u16 << transfuse.h264.Z_TO_RASTER[n.to_u64()].to_u16() }
+        } else {
+            for n in q * 4..q * 4 + 4 {
+                if d.block(mut levels, n, transfuse.h264.ZIGZAG_4, if sixteen { 1 } else { 0 }) > 0 {
+                    mb.coded |= 1u16 << transfuse.h264.Z_TO_RASTER[n.to_u64()].to_u16()
+                }
+            }
+        }
+    }
+    if cbp > 15 { for plane in 1..3u32 { d.block(mut levels, plane * 32 + 16, TOP_LEFT, 0) } }
+    if cbp > 31 { for n in 0..8u32 { d.block(mut levels, 32 + (n >> 2) * 32 + (n & 3), transfuse.h264.ZIGZAG_4, 1) } }
+    mb.cbp = cbp.to_u8()
+    if mb.kind is .Inter && (cbp & 15) == 0 { mb.transform8 = false }
+    if (cbp != 0 || sixteen) && d.roll(3) == 0 { run = d.roll(52).to_i32() }
+}
+
+/// Parses both slices, which start at macroblocks 0 and `second`.
+fn parse_back(slices: [Vec<u8>], sps: transfuse.h264.Sps, pps: transfuse.h264.Pps) -> transfuse.h264.PictureSyntax fails { transfuse.media.Error } {
+    let p = transfuse.h264.PictureSyntax.new()
+    let st = transfuse.h264.ParseState.new()
+    p.reset(sps, .Frame)
+    st.reset(sps)
+    for i in 0..slices.len() {
+        let u = unit_of(slices[i])
+        let h = transfuse.h264.parse_slice_header(u.payload, u.kind, u.ref_idc, [.Some(sps.clone())], [.Some(pps.clone())])?
+        transfuse.h264.parse_slice(mut p, mut st, u.payload, sps, pps, h, i.to_u16())?
+    }
+    p
+}
+
+test "written slices parse to the same syntax" {
+    let sps = plain_sps()
+    sps.mbs_wide = 7
+    sps.mbs_high = 5
+    sps.crop = transfuse.media.Crop { left: 0, top: 0, width: 112, height: 80 }
+    let pps = plain_pps()
+    let d = Dice { state: 1 }
+    for round in 0..12u32 {
+        let h = plain_header()
+        h.kind = match round % 3 { 0 => .I, 1 => .P, _ => .B }
+        h.num_ref = match round % 3 { 0 => [0, 0], 1 => [3, 0], _ => [2, 1 + round % 2] }
+        h.cabac_init_idc = if round % 3 == 0 { 0 } else { d.roll(3) }
+        h.qp = d.roll(52).to_i32()
+        let second = 12u64
+        let picture = random_picture(mut d, sps, h, second)
+        let other = h.clone()
+        other.first_mb = second.to_u32()
+        let back = parse_back([write_slice(picture, sps, pps, h), write_slice(picture, sps, pps, other)], sps, pps)?
+        for i in 0..picture.mbs.len() { assert back.mbs[i] == picture.mbs[i] }
+        assert back == picture
+    }
+}
+
+test "coefficients may come in any order" {
+    let sps = plain_sps()
+    sps.mbs_wide = 1
+    sps.mbs_high = 1
+    sps.crop = transfuse.media.Crop { left: 0, top: 0, width: 16, height: 16 }
+    let h = plain_header()
+    h.kind = .I
+    h.num_ref = [0, 0]
+    let p = transfuse.h264.PictureSyntax.new()
+    p.reset(sps, .Frame)
+    p.levels = [transfuse.h264.block_header(16, 3), transfuse.h264.pack_level(5, 0), transfuse.h264.pack_level(-1, 4), transfuse.h264.pack_level(2, 15)]
+    p.mbs[0] = transfuse.h264.Mb { kind: .I16x16, luma16_mode: 2, qp: 30, levels_len: 4 }
+    let back = parse_back([write_slice(p, sps, plain_pps(), h)], sps, plain_pps())?
+    assert back.levels == [p.levels[0], p.levels[3], p.levels[2], p.levels[1]]
+    assert back.mbs[0].qp == 30
+}

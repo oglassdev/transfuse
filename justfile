@@ -52,6 +52,12 @@ build-bench-encode:
 @bench-encode *args:
     out/bench-encode --corpus "{{shared}}/corpus" --cache "{{shared}}/out" "$@"
 
+# Compare decoding speed and memory with FFmpeg on generated 1080p clips at 1, 4 and 16 threads,
+# or e.g. `just bench --threads 8 FILE`. Run `just build` first.
+[positional-arguments]
+@bench *args:
+    python3 tools/bench.py --shared "{{shared}}" "$@"
+
 # Download the official H.264 and HEVC conformance streams into corpus/
 corpus:
     mkdir -p corpus

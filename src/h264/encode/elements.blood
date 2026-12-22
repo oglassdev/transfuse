@@ -1,0 +1,261 @@
+namespace transfuse.h264.encode
+
+/// Where the bins of syntax elements go: into a slice (`SliceWriter`) or into an estimate of their size
+/// (`FrozenCost`, `AdaptiveCost`). Contexts are given by ctxIdx.
+///
+/// The `put_*` functions below are the inverses of the `SliceCabac` functions: binarizations of 9.3.2
+/// with contexts of 9.3.3.1, and `inc` arguments (ctxIdxInc of the first bin) derived by the caller.
+pub trait BinSink {
+    fn bin(mut s: Self, ctx: u32, bin: u32)
+    /// `ones` bins of 1, then a 0 if `stop`, all with one context.
+    fn run(mut s: Self, ctx: u32, ones: u32, stop: bool)
+    /// `count` bypass bins, at most 32, the most significant first.
+    fn bypass(mut s: Self, bins: u32, count: u32)
+    fn terminate(mut s: Self, bin: bool)
+    /// The aligned samples of an I_PCM macroblock, 256 of them luma.
+    fn samples(mut s: Self, values: [i32], luma_bits: u32, chroma_bits: u32)
+}
+
+@inline(always)
+priv fn one_if(c: bool) -> u32 { if c { 1 } else { 0 } }
+
+/// A k-th order Exp-Golomb suffix (9.3.2.3) followed by a sign, for `v` below 2^30.
+@inline @overflow(wrap)
+priv fn put_golomb_sign<S: BinSink>(mut s: S, k: u32, v: u32, negative: bool) {
+    let u = v + (1 << k)
+    let top = 31 - u.leading_zeros()
+    s.bypass(0xfffffffe, top - k + 1)
+    s.bypass(((u & ((1 << top) - 1)) << 1) | one_if(negative), top + 1)
+}
+
+pub fn put_skip<S: BinSink>(mut s: S, kind: transfuse.h264.SliceKind, inc: u32, skip: bool) {
+    s.bin((if kind == .B { 24 } else { 11 }) + inc, one_if(skip))
+}
+
+/// `mb_type` in I slices: table 7-11, 25 for PCM.
+pub fn put_mb_type_i<S: BinSink>(mut s: S, inc: u32, v: u32) {
+    s.bin(3 + inc, one_if(v > 0))
+    if v > 0 { put_intra_16x16(mut s, v, 6, 7, 8, 9, 10) }
+}
+
+/// Table 9-36 after the first bin. See `SliceCabac.intra_16x16`.
+@overflow(wrap)
+priv fn put_intra_16x16<S: BinSink>(mut s: S, v: u32, luma: u32, chroma: u32, chroma2: u32, mode: u32, mode2: u32) {
+    s.terminate(v == 25)
+    if v == 25 { return }
+    let k = v - 1
+    s.bin(luma, one_if(k >= 12))
+    let c = (k >> 2) % 3
+    s.bin(chroma, one_if(c > 0))
+    if c > 0 { s.bin(chroma2, c - 1) }
+    s.bin(mode, (k >> 1) & 1)
+    s.bin(mode2, k & 1)
+}
+
+priv fn put_intra_suffix<S: BinSink>(mut s: S, offset: u32, v: u32) {
+    s.bin(offset, one_if(v > 0))
+    if v > 0 { put_intra_16x16(mut s, v, offset + 1, offset + 2, offset + 2, offset + 3, offset + 3) }
+}
+
+/// `mb_type` in P slices: 0 to 3 from table 7-13, then intra types from 5.
+@overflow(wrap)
+pub fn put_mb_type_p<S: BinSink>(mut s: S, v: u32) {
+    s.bin(14, one_if(v >= 5))
+    if v >= 5 { return put_intra_suffix(mut s, 17, v - 5) }
+    let split = v == 1 || v == 2
+    s.bin(15, one_if(split))
+    if split { s.bin(17, 2 - v) } else { s.bin(16, one_if(v == 3)) }
+}
+
+/// `mb_type` in B slices: 0 to 22 from table 7-14, then intra types from 23.
+@overflow(wrap)
+pub fn put_mb_type_b<S: BinSink>(mut s: S, inc: u32, v: u32) {
+    s.bin(27 + inc, one_if(v > 0))
+    if v == 0 { return }
+    s.bin(30, one_if(v > 2))
+    if v <= 2 { return s.bin(32, v - 1) }
+    let code = if v <= 10 { v - 3 } else if v >= 23 { 13 } else if v == 11 { 14 } else if v == 22 { 15 } else { 8 + ((v - 12) >> 1) }
+    s.bin(31, code >> 3)
+    s.bin(32, (code >> 2) & 1)
+    s.bin(32, (code >> 1) & 1)
+    s.bin(32, code & 1)
+    if v >= 23 { put_intra_suffix(mut s, 32, v - 23) } else if v >= 12 && v < 22 { s.bin(32, v & 1) }
+}
+
+/// `sub_mb_type` in P slices (table 7-17).
+@overflow(wrap)
+pub fn put_sub_type_p<S: BinSink>(mut s: S, v: u32) {
+    s.bin(21, one_if(v == 0))
+    if v == 0 { return }
+    s.bin(22, one_if(v > 1))
+    if v > 1 { s.bin(23, 3 - v) }
+}
+
+/// `sub_mb_type` in B slices (table 7-18).
+@overflow(wrap)
+pub fn put_sub_type_b<S: BinSink>(mut s: S, v: u32) {
+    s.bin(36, one_if(v > 0))
+    if v == 0 { return }
+    s.bin(37, one_if(v > 2))
+    if v <= 2 { return s.bin(39, v - 1) }
+    s.bin(38, one_if(v > 6))
+    if v > 6 { s.bin(39, one_if(v > 10)) }
+    if v > 10 { return s.bin(39, v - 11) }
+    let low = if v > 6 { v - 7 } else { v - 3 }
+    s.bin(39, low >> 1)
+    s.bin(39, low & 1)
+}
+
+pub fn put_transform8<S: BinSink>(mut s: S, inc: u32, v: bool) { s.bin(399 + inc, one_if(v)) }
+
+pub fn put_chroma_mode<S: BinSink>(mut s: S, inc: u32, v: u32) {
+    s.bin(64 + inc, one_if(v > 0))
+    if v == 0 { return }
+    s.bin(67, one_if(v > 1))
+    if v > 1 { s.bin(67, one_if(v > 2)) }
+}
+
+/// An Intra 4x4 or 8x8 prediction mode, given the predicted one.
+@overflow(wrap)
+pub fn put_intra4_mode<S: BinSink>(mut s: S, predicted: u32, mode: u32) {
+    s.bin(68, one_if(mode == predicted))
+    if mode == predicted { return }
+    let rem = if mode < predicted { mode } else { mode - 1 }
+    s.bin(69, rem & 1)
+    s.bin(69, (rem >> 1) & 1)
+    s.bin(69, rem >> 2)
+}
+
+/// `left` and `top` are the neighbours' coded block patterns: 0x0f if unavailable, 0x2f for PCM and
+/// 0 if skipped.
+@overflow(wrap)
+pub fn put_coded_block_pattern<S: BinSink>(mut s: S, left: u32, top: u32, v: u32) {
+    let l = left ^ 15
+    let t = top ^ 15
+    let own = v ^ 15
+    s.bin(73 + ((l >> 1) & 1) + ((t >> 1) & 2), v & 1)
+    s.bin(73 + (own & 1) + ((t >> 2) & 2), (v >> 1) & 1)
+    s.bin(73 + ((l >> 3) & 1) + (own & 1) * 2, (v >> 2) & 1)
+    s.bin(73 + ((own >> 2) & 1) + (own & 2), (v >> 3) & 1)
+    let lc = left >> 4
+    let tc = top >> 4
+    let chroma = v >> 4
+    s.bin(77 + one_if(lc > 0) + one_if(tc > 0) * 2, one_if(chroma > 0))
+    if chroma > 0 { s.bin(81 + (lc >> 1) + (tc >> 1) * 2, chroma >> 1) }
+}
+
+@overflow(wrap)
+pub fn put_qp_delta<S: BinSink>(mut s: S, inc: u32, v: i32) {
+    s.bin(60 + inc, one_if(v != 0))
+    if v == 0 { return }
+    let mapped = if v > 0 { 2 * v.to_u32() - 1 } else { 2 * (-v).to_u32() }
+    s.bin(62, one_if(mapped > 1))
+    if mapped > 1 { s.run(63, mapped - 2, true) }
+}
+
+@overflow(wrap)
+pub fn put_ref_idx<S: BinSink>(mut s: S, inc: u32, v: u32) {
+    s.bin(54 + inc, one_if(v > 0))
+    if v == 0 { return }
+    s.bin(58, one_if(v > 1))
+    if v > 1 { s.run(59, v - 2, true) }
+}
+
+/// One component of `mvd_l0` or `mvd_l1`. `abs_sum` is absMvdCompA + absMvdCompB (9.3.3.1.1.7).
+@overflow(wrap)
+pub fn put_mvd<S: BinSink>(mut s: S, vertical: bool, abs_sum: u32, v: i32) {
+    let base = if vertical { 47u32 } else { 40u32 }
+    s.bin(base + (if abs_sum > 32 { 2 } else if abs_sum > 2 { 1 } else { 0 }), one_if(v != 0))
+    if v == 0 { return }
+    let m = if v < 0 { (-v).to_u32() } else { v.to_u32() }
+    let k = 1u32
+    while k < 4 && k < m { s.bin(base + 2 + k, 1); k += 1 }
+    if m < 4 {
+        s.bin(base + 2 + k, 0)
+    } else {
+        s.run(base + 6, std.num.min(m, 9) - 4, m < 9)
+    }
+    if m < 9 { s.bypass(one_if(v < 0), 1) } else { put_golomb_sign(mut s, 3, m - 9, v < 0) }
+}
+
+/// `cat` is ctxBlockCat, 0 to 5.
+@inline
+pub fn put_coded_block_flag<S: BinSink>(mut s: S, cat: u32, inc: u32, coded: bool) {
+    s.bin(transfuse.h264.CODED_BLOCK_FLAG[(cat & 15).to_u64()].to_u32() + inc, one_if(coded))
+}
+
+/// ctxIdx of `significant_coeff_flag` at level list index `i` of a frame macroblock's block. The
+/// context of `last_significant_coeff_flag` there is `last_ctx`.
+@inline(always) @overflow(wrap)
+pub fn significant_ctx(cat: u32, i: u32) -> u32 {
+    let at = if cat == 5 { transfuse.h264.SIG_8X8_FRAME[(i & 63).to_u64()].to_u32() } else if cat == 3 { std.num.min(i, 2) } else { i }
+    transfuse.h264.SIGNIFICANT[0][(cat & 15).to_u64()].to_u32() + at
+}
+
+@inline(always) @overflow(wrap)
+pub fn last_ctx(cat: u32, i: u32) -> u32 {
+    let at = if cat == 5 { transfuse.h264.LAST_8X8[(i & 63).to_u64()].to_u32() } else if cat == 3 { std.num.min(i, 2) } else { i }
+    transfuse.h264.LAST[0][(cat & 15).to_u64()].to_u32() + at
+}
+
+/// Which contexts the next level uses, from the ones already coded in the block (9-23, 9-24). Levels are
+/// coded from the highest frequency down.
+@derive(Copy, Eq)
+pub struct LevelState {
+    /// ctxIdxInc of the first bin: 1 to 4 as levels of magnitude 1 go by, 0 after a larger one.
+    pub one: u32 = 1
+    /// 5 plus the number of larger levels so far, limited.
+    pub more: u32 = 5
+}
+
+/// The state after a level of magnitude `m`.
+@inline(always) @overflow(wrap)
+pub fn LevelState.after(t: LevelState, cat: u32, m: u32) -> LevelState {
+    if m > 1 {
+        LevelState { one: 0, more: std.num.min(t.more + 1, if cat == 3 { 8 } else { 9 }) }
+    } else {
+        LevelState { one: if t.one == 0 { 0 } else { std.num.min(t.one + 1, 4) }, more: t.more }
+    }
+}
+
+/// `coeff_abs_level_minus1` and `coeff_sign_flag` of a nonzero level.
+@inline(always) @overflow(wrap)
+pub fn put_level<S: BinSink>(mut s: S, cat: u32, t: LevelState, level: i32) {
+    let base = transfuse.h264.ABS_LEVEL[(cat & 15).to_u64()].to_u32()
+    let sign = level >> 31
+    let m = ((level ^ sign) - sign).to_u32()
+    s.bin(base + t.one, one_if(m > 1))
+    if m == 1 { return s.bypass(sign.to_u32() & 1, 1) }
+    s.run(base + t.more, std.num.min(m, 15) - 2, m < 15)
+    if m < 15 { s.bypass(sign.to_u32() & 1, 1) } else { put_golomb_sign(mut s, 0, m - 15, level < 0) }
+}
+
+/// `residual_block_cabac` after a set `coded_block_flag`. Bit `i` of `map`, which isn't 0, is set if
+/// `levels[i]`, the level at list index `i`, is nonzero; other entries aren't read. `end` is the highest
+/// index the block has: 14 for the AC categories, whose lists start at scan position 1.
+@overflow(wrap)
+pub fn put_levels<S: BinSink>(mut s: S, cat: u32, end: u32, map: u64, levels: [i32; 64]) {
+    let last = 63 - map.leading_zeros().to_u32()
+    let rest = map
+    let i = 0u32
+    while i < last {
+        let coded = (rest & 1).to_u32()
+        rest >>= 1
+        s.bin(significant_ctx(cat, i), coded)
+        if coded != 0 { s.bin(last_ctx(cat, i), 0) }
+        i += 1
+    }
+    if last < end {
+        s.bin(significant_ctx(cat, last), 1)
+        s.bin(last_ctx(cat, last), 1)
+    }
+    let state = LevelState {}
+    let left = map
+    while left != 0 {
+        let at = 63 - left.leading_zeros()
+        left ^= 1u64 << at
+        let level = levels[at & 63]
+        put_level(mut s, cat, state, level)
+        state = state.after(cat, if level == 1 || level == -1 { 1 } else { 2 })
+    }
+}

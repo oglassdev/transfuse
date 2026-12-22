@@ -2,6 +2,7 @@ namespace transfuse.h264
 
 /// What the entropy decoding phase leaves for reconstruction. It depends on no other picture, so
 /// pictures parse in parallel. Everything here is validated: later phases can't fail.
+@derive(Eq)
 pub struct PictureSyntax {
     pub mbs_wide: u64
     pub mbs_high: u64
@@ -27,7 +28,7 @@ pub struct Mv { pub x: i16, pub y: i16 }
 
 /// One macroblock's syntax. Block numbers called "raster" are `y4 * 4 + x4` within the macroblock.
 /// Quadrants are 8x8 blocks numbered `y8 * 2 + x8`.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Mb {
     pub kind: MbKind = .Missing
     /// Index into the picture's slices.

@@ -101,3 +101,10 @@ priv fn CabacEncoder.carry(mut e: CabacEncoder) {
         if e.bytes[i] != 0 { return }
     }
 }
+
+/// The state of a context after coding `bin` with it, for estimates that code nothing.
+@inline(always) @overflow(wrap)
+pub fn adapted_state(state: u8, bin: u32) -> u8 {
+    let row = STATES[(state & 127).to_u64()]
+    (if ((state.to_u32() ^ bin) & 1) != 0 { row >> 8 } else { row }).to_u8()
+}
