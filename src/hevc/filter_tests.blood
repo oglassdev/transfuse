@@ -361,9 +361,8 @@ test "deblocking and sample adaptive offset match the equations at every bit dep
                     assert needs_sao(s.context())
                     let want_sao = [0i16 for _ in 0..s.layout.len]
                     for i in 0..3u64 { reference_sao(s, i, want, mut want_sao) }
-                    let got_sao = [0i16 for _ in 0..s.layout.len]
-                    sao_picture(s.context(), got, mut got_sao)
-                    assert first_filter_difference(s.layout, got_sao, want_sao) == .None
+                    sao_picture(s.context(), mut got)
+                    assert first_filter_difference(s.layout, got, want_sao) == .None
                 }
             }
         }
@@ -375,18 +374,15 @@ test "one thread filters like many" {
     let s = random_filter_scene(mut d, transfuse.media.Format { width: 264, height: 264, chroma: .C420, luma_bits: 8, chroma_bits: 8 }, 4)
     let many = s.samples.clone()
     let one = s.samples.clone()
-    let many_sao = s.samples.clone()
-    let one_sao = s.samples.clone()
     provide { std.tasks.PoolTasks } {
         deblock_picture(s.context(), mut many)
-        sao_picture(s.context(), many, mut many_sao)
+        sao_picture(s.context(), mut many)
     }
     provide { std.tasks.Tasks.Deterministic } {
         deblock_picture(s.context(), mut one)
-        sao_picture(s.context(), one, mut one_sao)
+        sao_picture(s.context(), mut one)
     }
     assert many == one
-    assert first_filter_difference(s.layout, many_sao, one_sao) == .None
 }
 
 test "a picture without offsets or deblocking is left alone" {

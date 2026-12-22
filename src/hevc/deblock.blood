@@ -42,13 +42,36 @@ pub fn deblock_horizontal_edges(ctx: FilterContext, row: u64, mut chunk: [i16]) 
     filter_edges(ctx, row, row << ctx.sps.log2_ctb, false, mut chunk)
 }
 
-/// Up to four segments of 4 luma samples along one edge.
+/// `β` and `tC` of one slice by `qPL + 64`, so segments only look them up.
+priv struct EdgeLimits {
+    beta: [i16; 128]
+    /// For `bS` 1 and 2.
+    tc: [[i16; 128]; 2]
+    /// Cb and Cr, whose edges always have `bS` 2.
+    chroma_tc: [[i16; 128]; 2]
+}
+
+@inline(never) @overflow(wrap)
+priv fn EdgeLimits.fill(mut l: EdgeLimits, f: transfuse.media.Format, pps: Pps, header: SliceHeader) {
+    for i in 0..128u64 {
+        let qp = i.to_i32() - 64
+        l.beta[i] = BETA_PRIME[std.num.clamp(qp + header.beta_offset, 0, 51).to_u64()].to_i16() << (f.luma_bits - 8).to_i16()
+        for k in 0..2u64 {
+            l.tc[k][i] = TC_PRIME[std.num.clamp(qp + 2 * k.to_i32() + header.tc_offset, 0, 53).to_u64()].to_i16() << (f.luma_bits - 8).to_i16()
+            let qpi = qp + (if k == 0 { pps.cb_qp_offset } else { pps.cr_qp_offset })
+            let qpc = if !(f.chroma is .C420) { std.num.min(qpi, 51) } else if qpi < 30 { qpi } else if qpi > 43 { qpi - 6 } else { CHROMA_QP[(qpi - 30).to_u64()].to_i32() }
+            l.chroma_tc[k][i] = TC_PRIME[std.num.clamp(qpc + 2 + header.tc_offset, 0, 53).to_u64()].to_i16() << (f.chroma_bits - 8).to_i16()
+        }
+    }
+}
+
+/// Up to four segments of 4 luma samples along one edge. Limits are 0 where nothing filters.
 @derive(Copy)
 priv struct LumaEdge {
-    /// 0 where nothing filters.
-    bs: [u32; 4]
-    /// `qPL`.
-    qp: [i32; 4]
+    beta: [i16; 4]
+    tc: [i16; 4]
+    /// Cb and Cr limits of the segments whose `bS` is 2.
+    chroma_tc: [[i16; 4]; 2]
     /// -1 where the samples of side P or Q may change, else 0.
     p: [i16; 4]
     q: [i16; 4]
@@ -65,7 +88,7 @@ priv fn filter_edges(ctx: FilterContext, row: u64, first_row: u64, vertical: boo
     let wide = ctx.syntax.units_wide
     let ctb = 1u64 << sps.log2_ctb
     let from = first_row * l.row
-    let has_chroma = l.format.chroma is .C420 | .C422 | .C444
+    let has_chroma = !(l.format.chroma is .Mono)
     let y0 = row * ctb
     let y1 = std.num.min(y0 + ctb, sps.height)
     // Along the edge, and across it.
@@ -77,12 +100,16 @@ priv fn filter_edges(ctx: FilterContext, row: u64, first_row: u64, vertical: boo
     let step_y = if vertical { 16 } else { 8 }
     // Chroma edges lie on a grid of 8 chroma samples.
     let grid = if vertical { 8u64 << l.format.chroma.shift_x() } else { 8u64 << l.format.chroma.shift_y() }
+    let limits = EdgeLimits { beta: [0; 128], tc: [[0; 128]; 2], chroma_tc: [[0; 128]; 2] }
+    let limits_slice = ctx.slices.len()
 
     for c in 0..sps.ctbs_wide {
         let slice = ctx.syntax.ctbs[row * sps.ctbs_wide + c].slice.to_u64()
         if slice >= ctx.slices.len() { continue }
-        let beta_offset = ctx.slices[slice].header.beta_offset
-        let tc_offset = ctx.slices[slice].header.tc_offset
+        if slice != limits_slice {
+            limits.fill(l.format, ctx.pps, ctx.slices[slice].header)
+            limits_slice = slice
+        }
         let x0 = c * ctb
         let x1 = std.num.min(x0 + ctb, sps.width)
         let y = y0
@@ -94,23 +121,25 @@ priv fn filter_edges(ctx: FilterContext, row: u64, first_row: u64, vertical: boo
                 let any = 0u8
                 for i in 0..n { any = any | units[at + i * along] }
                 if (any & flags) != 0 && at >= back && (if vertical { x } else { y }) != 0 {
-                    let e = LumaEdge { bs: [0; 4], qp: [0; 4], p: [0; 4], q: [0; 4] }
+                    let e = LumaEdge { beta: [0; 4], tc: [0; 4], chroma_tc: [[0; 4]; 2], p: [-1; 4], q: [-1; 4] }
                     let most = 0u32
                     for i in 0..n {
                         let q = at + i * along
-                        if (units[q] & flags) == 0 { continue }
-                        let p = q - back
-                        let bs = edge_strength(units, motion, p, q, tb)
-                        most = std.num.max(most, bs)
-                        e.bs[i] = bs
-                        e.qp[i] = (qps[q].to_i32() + qps[p].to_i32() + 1) >> 1
-                        e.p[i] = if (units[p] & UNIT_NO_FILTER) == 0 { -1 } else { 0 }
-                        e.q[i] = if (units[q] & UNIT_NO_FILTER) == 0 { -1 } else { 0 }
+                        if (units[q] & flags) != 0 {
+                            most = std.num.max(most, add_segment(units, qps, motion, limits, q - back, q, tb, i, mut e))
+                        }
                     }
                     if most > 0 {
-                        filter_luma(l, e, beta_offset, tc_offset, vertical, n, mut chunk, l.planes[0].at - from + y * l.row + x)
+                        let to = l.planes[0].at - from + y * l.row + x
+                        if l.format.luma_bits > LANE_BITS {
+                            filter_deep_luma(l, e, vertical, n, mut chunk, to)
+                        } else if vertical {
+                            filter_vertical_luma(l, e, n, mut chunk, to)
+                        } else {
+                            filter_horizontal_luma(l, e, mut chunk, to)
+                        }
                         if most == 2 && has_chroma && (if vertical { x } else { y }) % grid == 0 {
-                            filter_chroma(ctx.pps, l, e, tc_offset, vertical, n, mut chunk, from, x, y)
+                            filter_chroma(l, e, vertical, n, mut chunk, from, x, y)
                         }
                     }
                 }
@@ -121,18 +150,39 @@ priv fn filter_edges(ctx: FilterContext, row: u64, first_row: u64, vertical: boo
     }
 }
 
+/// Sets up segment `i` between units `p` and `q`, and returns its `bS`.
+@inline(never) @overflow(wrap)
+priv fn add_segment(units: [u8], qps: [i8], motion: [MotionUnit], limits: EdgeLimits, p: u64, q: u64, tb: u8, i: u64, mut e: LumaEdge) -> u32 {
+    let bs = edge_strength(units, motion, p, q, tb)
+    if bs == 0 || i >= 4 { return 0 }
+    let qp = (((qps[q].to_i32() + qps[p].to_i32() + 1) >> 1) + 64).to_u64() & 127
+    e.beta[i] = limits.beta[qp]
+    e.tc[i] = limits.tc[(bs - 1).to_u64() & 1][qp]
+    if bs == 2 {
+        e.chroma_tc[0][i] = limits.chroma_tc[0][qp]
+        e.chroma_tc[1][i] = limits.chroma_tc[1][qp]
+    }
+    if ((units[p] | units[q]) & UNIT_NO_FILTER) != 0 {
+        if (units[p] & UNIT_NO_FILTER) != 0 { e.p[i] = 0 }
+        if (units[q] & UNIT_NO_FILTER) != 0 { e.q[i] = 0 }
+    }
+    bs
+}
+
 /// `bS` for the units on both sides of an edge (8.7.2.4).
 @inline(always)
 priv fn edge_strength(units: [u8], motion: [MotionUnit], p: u64, q: u64, tb: u8) -> u32 {
     let both = units[p] | units[q]
     if (both & UNIT_INTRA) != 0 { return 2 }
     if (units[q] & tb) != 0 && (both & UNIT_CODED) != 0 { return 1 }
-    if same_prediction(motion[p], motion[q]) { 0 } else { 1 }
+    if same_prediction(motion, p, q) { 0 } else { 1 }
 }
 
 /// Whether two units predict from the same pictures with vectors less than a sample apart.
-@overflow(wrap)
-priv fn same_prediction(p: MotionUnit, q: MotionUnit) -> bool {
+@inline(never) @overflow(wrap)
+priv fn same_prediction(motion: [MotionUnit], at_p: u64, at_q: u64) -> bool {
+    let p = motion[at_p]
+    let q = motion[at_q]
     let pn = [p.refs[0] >= 0, p.refs[1] >= 0]
     let qn = [q.refs[0] >= 0, q.refs[1] >= 0]
     let p_two = pn[0] && pn[1]
@@ -154,56 +204,41 @@ priv fn near_vectors(a: Mv, b: Mv) -> bool {
     x > -4 && x < 4 && y > -4 && y < 4
 }
 
-/// `at` is the edge's first Q sample.
+/// The luma filters take `at`, the edge's first Q sample.
 @overflow(wrap)
-priv fn filter_luma(l: transfuse.media.Layout, e: LumaEdge, beta_offset: i32, tc_offset: i32, vertical: bool, n: u64, mut chunk: [i16], at: u64) {
-    let bits = l.format.luma_bits
-    let beta = [0i16; 4]
-    let tc = [0i16; 4]
-    for i in 0..4u64 {
-        if e.bs[i] == 0 { continue }
-        beta[i] = BETA_PRIME[std.num.clamp(e.qp[i] + beta_offset, 0, 51).to_u64()].to_i16() << (bits - 8).to_i16()
-        tc[i] = TC_PRIME[std.num.clamp(e.qp[i] + 2 * (e.bs[i].to_i32() - 1) + tc_offset, 0, 53).to_u64()].to_i16() << (bits - 8).to_i16()
-    }
-    if bits > LANE_BITS {
-        let (across, along) = if vertical { (1u64, l.row) } else { (l.row, 1u64) }
-        for i in 0..n {
-            if beta[i] > 0 {
-                filter_segment(mut chunk, at + 4 * i * along, across, along, beta[i].to_i32(), tc[i].to_i32(), e.p[i] != 0, e.q[i] != 0, (1i32 << bits.to_i32()) - 1)
-            }
-        }
-        return
-    }
-    let max = std.simd.i16x16.splat((1i16 << bits.to_i16()) - 1)
-    if vertical {
-        let v = load_columns(chunk, at - 4, l.row, at - 4 + 8 * l.row, l.row, 8, if n > 2 { 8 } else { 0 })
-        if luma_lanes(mut v, per4(beta), per4(tc), per4(e.p), per4(e.q), max) {
-            store_columns(v, mut chunk, at - 4, l.row, at - 4 + 8 * l.row, l.row, 8, if n > 2 { 8 } else { 0 })
-        }
-    } else {
-        let v = [std.simd.i16x16.splat(0); 8]
-        for i in 0..8u64 { v[i] = std.simd.i16x16.load_slice(chunk, at + i * l.row - 4 * l.row) }
-        if luma_lanes(mut v, per4(beta), per4(tc), per4(e.p), per4(e.q), max) {
-            for i in 1..7u64 { std.simd.i16x16.store_slice(v[i], mut chunk, at + i * l.row - 4 * l.row) }
+priv fn filter_deep_luma(l: transfuse.media.Layout, e: LumaEdge, vertical: bool, n: u64, mut chunk: [i16], at: u64) {
+    let (across, along) = if vertical { (1u64, l.row) } else { (l.row, 1u64) }
+    for i in 0..n {
+        if e.beta[i] > 0 {
+            filter_segment(mut chunk, at + 4 * i * along, across, along, e.beta[i].to_i32(), e.tc[i].to_i32(), e.p[i] != 0, e.q[i] != 0, (1i32 << l.format.luma_bits.to_i32()) - 1)
         }
     }
 }
 
+@inline(never) @overflow(wrap)
+priv fn filter_vertical_luma(l: transfuse.media.Layout, e: LumaEdge, n: u64, mut chunk: [i16], at: u64) {
+    let a = at - 4
+    let b = a + 8 * l.row
+    let rows_b = if n > 2 { 8u64 } else { 0 }
+    let v = load_columns(chunk, a, l.row, b, l.row, 8, rows_b)
+    if luma_lanes(mut v, e, l.format.luma_bits) { store_columns(v, mut chunk, a, l.row, b, l.row, 8, rows_b) }
+}
+
+@inline(never) @overflow(wrap)
+priv fn filter_horizontal_luma(l: transfuse.media.Layout, e: LumaEdge, mut chunk: [i16], at: u64) {
+    let v = [std.simd.i16x16.splat(0); 8]
+    for i in 0..8u64 { v[i] = std.simd.i16x16.load_slice(chunk, at + i * l.row - 4 * l.row) }
+    if luma_lanes(mut v, e, l.format.luma_bits) {
+        for i in 1..7u64 { std.simd.i16x16.store_slice(v[i], mut chunk, at + i * l.row - 4 * l.row) }
+    }
+}
+
 /// `x` and `y` are luma positions.
-@overflow(wrap)
-priv fn filter_chroma(pps: Pps, l: transfuse.media.Layout, e: LumaEdge, tc_offset: i32, vertical: bool, n: u64, mut chunk: [i16], from: u64, x: u64, y: u64) {
+@inline(never) @overflow(wrap)
+priv fn filter_chroma(l: transfuse.media.Layout, e: LumaEdge, vertical: bool, n: u64, mut chunk: [i16], from: u64, x: u64, y: u64) {
     let bits = l.format.chroma_bits
     let chroma = l.format.chroma
-    let tc = [[0i16; 4]; 2]
-    for p in 0..2u64 {
-        let offset = if p == 0 { pps.cb_qp_offset } else { pps.cr_qp_offset }
-        for i in 0..4u64 {
-            if e.bs[i] != 2 { continue }
-            let qpi = e.qp[i] + offset
-            let qpc = if !(chroma is .C420) { std.num.min(qpi, 51) } else if qpi < 30 { qpi } else if qpi > 43 { qpi - 6 } else { CHROMA_QP[(qpi - 30).to_u64()].to_i32() }
-            tc[p][i] = TC_PRIME[std.num.clamp(qpc + 2 + tc_offset, 0, 53).to_u64()].to_i16() << (bits - 8).to_i16()
-        }
-    }
+    let tc = e.chroma_tc
     let max = std.simd.i16x16.splat((1i16 << bits.to_i16()) - 1)
     let cb = l.planes[1]
     let cr = l.planes[2]
@@ -245,7 +280,10 @@ priv fn filter_chroma(pps: Pps, l: transfuse.media.Layout, e: LumaEdge, tc_offse
 /// Filters 16 luma samples along an edge, held as `[p3, p2, p1, p0, q0, q1, q2, q3]`, in groups of
 /// four that share their parameters (8.7.2.5.3, 8.7.2.5.6, 8.7.2.5.7). Returns whether anything filtered.
 @inline(always) @overflow(wrap)
-priv fn luma_lanes(mut v: [simd<i16, 16>; 8], beta: simd<i16, 16>, tc: simd<i16, 16>, p_on: simd<i16, 16>, q_on: simd<i16, 16>, max: simd<i16, 16>) -> bool {
+priv fn luma_lanes(mut v: [simd<i16, 16>; 8], e: LumaEdge, bits: u32) -> bool {
+    let beta = per4(e.beta)
+    let tc = per4(e.tc)
+    let max = std.simd.i16x16.splat((1i16 << bits.to_i16()) - 1)
     let zero = std.simd.i16x16.splat(0)
     let one = std.simd.i16x16.splat(1)
     let two = std.simd.i16x16.splat(2)
@@ -270,8 +308,8 @@ priv fn luma_lanes(mut v: [simd<i16, 16>; 8], beta: simd<i16, 16>, tc: simd<i16,
     let flat = mask_lanes((dpq + dpq < (beta >> two)) & (abs_lanes(p3 - p0) + abs_lanes(q0 - q3) < (beta >> three)) & (abs_lanes(p0 - q0) < ((tc * std.simd.i16x16.splat(5) + one) >> one)))
     let strong = on & ((line0(flat) & line3(flat)) != zero)
     let side = (beta + (beta >> one)) >> three
-    let p_mask = p_on != zero
-    let q_mask = q_on != zero
+    let p_mask = per4(e.p) != zero
+    let q_mask = per4(e.q) != zero
 
     // Normal filter. `9 * a - 3 * b` is split so it stays in 16 bits: with `d = 3 * a - b`,
     // `(3 * d + 8) >> 4` is `3 * (d >> 4) + ((3 * (d & 15) + 8) >> 4)`.
@@ -373,46 +411,92 @@ priv fn is_flat(v: [i32; 8], dpq: i32, beta: i32, tc: i32) -> bool {
 /// from `b` in the high lanes. Missing rows are zero.
 @inline(always) @overflow(wrap)
 priv fn load_columns(s: [i16], a: u64, stride_a: u64, b: u64, stride_b: u64, rows_a: u64, rows_b: u64) -> [simd<i16, 16>; 8] {
-    let v = [std.simd.i16x16.splat(0); 8]
-    for i in 0..8u64 {
-        let x = if i < rows_a { std.simd.i16x8.load_slice(s, a + i * stride_a) } else { std.simd.i16x8.splat(0) }
-        let y = if i < rows_b { std.simd.i16x8.load_slice(s, b + i * stride_b) } else { std.simd.i16x8.splat(0) }
-        v[i] = join_lanes(x, y)
-    }
+    let x = load_transposed(s, a, stride_a, rows_a)
+    let y = load_transposed(s, b, stride_b, rows_b)
+    [join_lanes(x[0], y[0]), join_lanes(x[1], y[1]), join_lanes(x[2], y[2]), join_lanes(x[3], y[3]),
+        join_lanes(x[4], y[4]), join_lanes(x[5], y[5]), join_lanes(x[6], y[6]), join_lanes(x[7], y[7])]
+}
+
+@inline(always) @overflow(wrap)
+priv fn load_transposed(s: [i16], at: u64, stride: u64, rows: u64) -> [simd<i16, 8>; 8] {
+    let v = [std.simd.i16x8.splat(0); 8]
+    for i in 0..8u64 { if i < rows { v[i] = std.simd.i16x8.load_slice(s, at + i * stride) } }
     transpose_lanes(v)
 }
 
 @inline(always) @overflow(wrap)
 priv fn store_columns(v: [simd<i16, 16>; 8], mut s: [i16], a: u64, stride_a: u64, b: u64, stride_b: u64, rows_a: u64, rows_b: u64) {
-    let r = transpose_lanes(v)
-    for i in 0..8u64 {
-        if i < rows_a { std.simd.i16x8.store_slice(low_lanes(r[i]), mut s, a + i * stride_a) }
-        if i < rows_b { std.simd.i16x8.store_slice(high_lanes(r[i]), mut s, b + i * stride_b) }
-    }
+    let x = transpose_lanes([low_lanes(v[0]), low_lanes(v[1]), low_lanes(v[2]), low_lanes(v[3]), low_lanes(v[4]), low_lanes(v[5]), low_lanes(v[6]), low_lanes(v[7])])
+    for i in 0..8u64 { if i < rows_a { std.simd.i16x8.store_slice(x[i], mut s, a + i * stride_a) } }
+    let y = transpose_lanes([high_lanes(v[0]), high_lanes(v[1]), high_lanes(v[2]), high_lanes(v[3]), high_lanes(v[4]), high_lanes(v[5]), high_lanes(v[6]), high_lanes(v[7])])
+    for i in 0..8u64 { if i < rows_b { std.simd.i16x8.store_slice(y[i], mut s, b + i * stride_b) } }
 }
 
-/// Transposes two 8x8 blocks, one in the low and one in the high lanes: three perfect shuffles.
+/// Transposes an 8x8 block. Interleaving 1, 2, then 4 samples at a time is the order LLVM turns
+/// into single unpack instructions.
 @inline(always)
-priv fn transpose_lanes(v: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 8] { shuffle_rows(shuffle_rows(shuffle_rows(v))) }
-
-@inline(always)
-priv fn shuffle_rows(v: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 8] {
-    [zip_low(v[0], v[4]), zip_high(v[0], v[4]), zip_low(v[1], v[5]), zip_high(v[1], v[5]),
-        zip_low(v[2], v[6]), zip_high(v[2], v[6]), zip_low(v[3], v[7]), zip_high(v[3], v[7])]
+priv fn transpose_lanes(v: [simd<i16, 8>; 8]) -> [simd<i16, 8>; 8] {
+    let t0 = zip1_low(v[0], v[1])
+    let t1 = zip1_high(v[0], v[1])
+    let t2 = zip1_low(v[2], v[3])
+    let t3 = zip1_high(v[2], v[3])
+    let t4 = zip1_low(v[4], v[5])
+    let t5 = zip1_high(v[4], v[5])
+    let t6 = zip1_low(v[6], v[7])
+    let t7 = zip1_high(v[6], v[7])
+    let u0 = zip2_low(t0, t2)
+    let u1 = zip2_high(t0, t2)
+    let u2 = zip2_low(t1, t3)
+    let u3 = zip2_high(t1, t3)
+    let u4 = zip2_low(t4, t6)
+    let u5 = zip2_high(t4, t6)
+    let u6 = zip2_low(t5, t7)
+    let u7 = zip2_high(t5, t7)
+    [zip4_low(u0, u4), zip4_high(u0, u4), zip4_low(u1, u5), zip4_high(u1, u5),
+        zip4_low(u2, u6), zip4_high(u2, u6), zip4_low(u3, u7), zip4_high(u3, u7)]
 }
 
+/// `zipN_low` interleaves the low halves of two vectors N samples at a time, `zipN_high` the high halves.
 @inline(always)
-priv fn zip_low(x: simd<i16, 16>, y: simd<i16, 16>) -> simd<i16, 16> {
+priv fn zip1_low(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
     let a = x.to_array()
     let b = y.to_array()
-    std.simd.i16x16.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3], a[8], b[8], a[9], b[9], a[10], b[10], a[11], b[11]])
+    std.simd.i16x8.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]])
 }
 
 @inline(always)
-priv fn zip_high(x: simd<i16, 16>, y: simd<i16, 16>) -> simd<i16, 16> {
+priv fn zip1_high(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
     let a = x.to_array()
     let b = y.to_array()
-    std.simd.i16x16.from_array([a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7], a[12], b[12], a[13], b[13], a[14], b[14], a[15], b[15]])
+    std.simd.i16x8.from_array([a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]])
+}
+
+@inline(always)
+priv fn zip2_low(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.i16x8.from_array([a[0], a[1], b[0], b[1], a[2], a[3], b[2], b[3]])
+}
+
+@inline(always)
+priv fn zip2_high(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.i16x8.from_array([a[4], a[5], b[4], b[5], a[6], a[7], b[6], b[7]])
+}
+
+@inline(always)
+priv fn zip4_low(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.i16x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+
+@inline(always)
+priv fn zip4_high(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.i16x8.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]])
 }
 
 @inline(always)

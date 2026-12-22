@@ -83,8 +83,6 @@ priv fn parse_picture(plan: PicturePlan, par: Parameters, mut syntax: PictureSyn
 priv struct Pool {
     frames: Vec<Frame>
     lines: RowLines
-    /// Receives the output of sample adaptive offset, then trades places with the current picture.
-    spare: transfuse.media.Picture
 }
 
 priv fn no_picture() -> transfuse.media.Picture {
@@ -92,7 +90,7 @@ priv fn no_picture() -> transfuse.media.Picture {
     transfuse.media.Picture.new(format, transfuse.media.Crop { left: 0, top: 0, width: 0, height: 0 })
 }
 
-priv fn Pool.new() -> Pool { Pool { frames: [], lines: RowLines.new(), spare: no_picture() } }
+priv fn Pool.new() -> Pool { Pool { frames: [], lines: RowLines.new() } }
 
 priv fn fit(mut p: transfuse.media.Picture, sps: Sps) {
     if p.layout.format != sps.format() { p = transfuse.media.Picture.new(sps.format(), sps.crop) }
@@ -139,10 +137,6 @@ priv fn Pool.reconstruct(mut p: Pool, plan: PicturePlan, par: Parameters, syntax
     }
     let filters = FilterContext { sps: par.sps, pps: par.pps, slices: plan.slices, syntax, motion: f.motion, layout }
     deblock_picture(filters, mut f.picture.samples)
-    if needs_sao(filters) {
-        fit(mut p.spare, par.sps)
-        sao_picture(filters, f.picture.samples, mut p.spare.samples)
-        std.mem.swap(mut f.picture, mut p.spare)
-    }
+    if needs_sao(filters) { sao_picture(filters, mut f.picture.samples) }
     p.frames[slot] = move f
 }
