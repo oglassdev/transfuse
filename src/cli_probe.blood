@@ -1,0 +1,7 @@
+namespace transfuse
+
+priv fn probe_file(file: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, transfuse.media.Error } {
+    let data = std.sys.Fs.read(file)?
+    let _ = detect(data)?
+    fail .Unsupported { what: "probing isn't implemented yet" }
+}

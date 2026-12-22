@@ -1,0 +1,28 @@
+namespace transfuse.media
+
+/// The start of an FFmpeg `framemd5` file. `width` and `height` are the first frame's.
+pub fn push_framemd5_header(mut out: std.bytes.Bytes, width: u64, height: u64) {
+    out.push_str("#format: frame checksums\n#version: 2\n#hash: MD5\n#software: transfuse\n#tb 0: 1/25\n")
+    out.push_str("#media_type 0: video\n#codec_id 0: rawvideo\n#dimensions 0: ${width}x$height\n#sar 0: 0/1\n")
+    out.push_str("#stream#, dts,        pts, duration,     size, hash\n")
+}
+
+/// The `framemd5` line of frame `index`, whose raw planar video is `raw`.
+pub fn push_framemd5_line(mut out: std.bytes.Bytes, index: u64, raw: [u8]) {
+    out.push_str("0, ")
+    push_padded(mut out, index, 10)
+    out.push_str(", ")
+    push_padded(mut out, index, 10)
+    out.push_str(",        1, ")
+    push_padded(mut out, raw.len(), 8)
+    out.push_str(", ")
+    let hash = std.crypto.md5(raw)
+    out.push_str(std.enc.hex_str(hash))
+    out.push_byte(10)
+}
+
+priv fn push_padded(mut out: std.bytes.Bytes, n: u64, width: u64) {
+    let digits = "$n"
+    for _ in digits.len()..std.num.max(width, digits.len()) { out.push_byte(32) }
+    out.push_str(digits)
+}

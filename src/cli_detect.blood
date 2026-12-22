@@ -1,0 +1,24 @@
+namespace transfuse
+
+@derive(Copy, Eq)
+pub enum Codec { H264, Hevc }
+
+/// Recognizes a raw Annex B stream by its first parameter set, which both formats need before
+/// any picture. `None` when it has neither.
+pub fn detect_codec(data: [u8], nals: [transfuse.bits.NalSpan]) -> Option<Codec> {
+    for n in nals {
+        if n.to - n.from < 4 { continue }
+        let b0 = data[n.from]
+        let b1 = data[n.from + 1]
+        // A VPS or SPS of the base layer. As an H.264 header the first byte would be a data partition
+        // or a reserved type, which can't come before a sequence parameter set.
+        if (b0 == 0x40 || b0 == 0x42) && b1 == 0x01 { return .Some(.Hevc) }
+        if (b0 & 0x9f) == 7 && is_h264_profile(b1) { return .Some(.H264) }
+    }
+    .None
+}
+
+/// `profile_idc` values of annexes A, G, H and I.
+priv fn is_h264_profile(p: u8) -> bool {
+    p is 66 | 77 | 88 | 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 134 | 135 | 138 | 139
+}

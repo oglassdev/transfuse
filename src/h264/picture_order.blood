@@ -1,0 +1,82 @@
+namespace transfuse.h264
+
+/// What picture order counts carry over from earlier pictures (8.2.1).
+@derive(Copy)
+struct PocState {
+    /// `prevPicOrderCntMsb` and `prevPicOrderCntLsb`, from the previous reference picture.
+    prev_msb: i32 = 0
+    prev_lsb: i32 = 0
+    /// `prevFrameNum` and `prevFrameNumOffset`, from the previous picture.
+    prev_frame_num: u32 = 0
+    prev_offset: i64 = 0
+}
+
+/// The slice header fields picture order counts depend on. A frame inferred for a gap in
+/// `frame_num` has only a number.
+@derive(Copy)
+struct PocInput {
+    idr: bool = false
+    is_ref: bool = true
+    structure: Structure = .Frame
+    frame_num: u32
+    lsb: u32 = 0
+    delta_bottom: i32 = 0
+    delta: [i32; 2] = [0, 0]
+}
+
+/// `[TopFieldOrderCnt, BottomFieldOrderCnt]`. For a field picture only its own parity's count means
+/// anything. A stream can push the counts out of range, in which case they wrap.
+@overflow(wrap)
+fn PocState.advance(mut st: PocState, sps: Sps, p: PocInput) -> [i32; 2] {
+    if p.idr { st = PocState {} }
+    let is_bottom = p.structure is .Bottom
+    if sps.poc_type == 0 {
+        let lsb = p.lsb.to_i32()
+        let max = 1i32 << sps.poc_lsb_bits.to_i32()
+        let msb = if lsb < st.prev_lsb && st.prev_lsb - lsb >= max / 2 { st.prev_msb + max }
+            else if lsb > st.prev_lsb && lsb - st.prev_lsb > max / 2 { st.prev_msb - max }
+            else { st.prev_msb }
+        if p.is_ref {
+            st.prev_msb = msb
+            st.prev_lsb = lsb
+        }
+        return [msb + lsb, msb + lsb + p.delta_bottom]
+    }
+
+    let offset = if p.frame_num < st.prev_frame_num { st.prev_offset + (1i64 << sps.frame_num_bits.to_i64()) } else { st.prev_offset }
+    st.prev_offset = offset
+    st.prev_frame_num = p.frame_num
+    let count = offset + p.frame_num.to_i64()
+    if sps.poc_type == 2 {
+        let poc = (if p.is_ref { 2 * count } else { 2 * count - 1 }).to_i32()
+        return [poc, poc]
+    }
+
+    let cycle = sps.poc_cycle.len().to_i64()
+    let abs = if cycle == 0 { 0 } else if !p.is_ref && count > 0 { count - 1 } else { count }
+    let expected = 0i64
+    if abs > 0 {
+        let whole = 0i64
+        for d in sps.poc_cycle { whole += d.to_i64() }
+        expected = (abs - 1) / cycle * whole
+        for i in 0..=((abs - 1) % cycle).to_u64() { expected += sps.poc_cycle[i].to_i64() }
+    }
+    if !p.is_ref { expected += sps.offset_non_ref.to_i64() }
+    let top = low_half(expected) + p.delta[0]
+    [top, top + sps.offset_top_to_bottom + (if is_bottom { 0 } else { p.delta[1] })]
+}
+
+@overflow(wrap)
+priv fn low_half(v: i64) -> i32 { ((v << 32) >> 32).to_i32() }
+
+/// Applies `memory_management_control_operation` 5 of the picture just decoded: later pictures see it
+/// with `frame_num` 0 and the returned counts.
+@overflow(wrap)
+fn PocState.restart(mut st: PocState, structure: Structure, poc: [i32; 2]) -> [i32; 2] {
+    let after: [i32; 2] = if structure is .Frame {
+        let least = std.num.min(poc[0], poc[1])
+        [poc[0] - least, poc[1] - least]
+    } else { [0, 0] }
+    st = PocState { prev_lsb: if structure is .Bottom { 0 } else { after[0] } }
+    after
+}

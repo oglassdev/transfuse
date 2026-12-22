@@ -1,0 +1,10 @@
+namespace transfuse.h264
+
+/// Decodes an Annex B stream and hands every picture to `emit` in output order.
+pub fn decode<E>(data: [u8], emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+    if data.is_empty() {
+        let f = transfuse.media.Format { width: 16, height: 16, chroma: .C420, luma_bits: 8, chroma_bits: 8 }
+        emit(transfuse.media.Picture.new(f, transfuse.media.Crop { left: 0, top: 0, width: 16, height: 16 }))?
+    }
+    fail .Unsupported { what: "decoding isn't implemented yet" }
+}

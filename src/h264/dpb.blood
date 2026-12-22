@@ -1,0 +1,539 @@
+namespace transfuse.h264
+
+/// The picture a set of slices decodes into.
+@derive(Copy)
+pub struct Target {
+    pub slot: u16
+    /// The slot already holds the first field of the same frame.
+    pub second_field: bool
+    pub pic: RefPic
+}
+
+/// Work that isn't decoding, in order with the decodes around it.
+@derive(Copy, Eq)
+pub enum Action {
+    /// Fill the slot with a grey picture without motion: it stands in for a missing reference.
+    Grey { slot: u16 },
+    /// The picture in the slot is next in output order.
+    Output { slot: u16 },
+}
+
+/// Field bits: 1 is the top field, 2 the bottom field, 3 a frame.
+priv fn field_bits(s: Structure) -> u8 {
+    match s { .Frame => 3, .Top => 1, .Bottom => 2 }
+}
+
+/// `slot` of a frame inferred for a gap in `frame_num`, which has no samples.
+priv const NO_SLOT: u16 = 0xffff
+
+/// A frame, complementary field pair or single field in the decoded picture buffer.
+@derive(Copy)
+priv struct Entry {
+    slot: u16
+    id: i32
+    /// Field bits: decoded, "used for short-term reference", "used for long-term reference".
+    fields: u8 = 0
+    short: u8 = 0
+    long: u8 = 0
+    frame_num: u32
+    /// `LongTermFrameIdx`, where `long` isn't 0.
+    long_idx: u32 = 0
+    poc: [i32; 2]
+    /// "Needed for output".
+    waiting: bool = false
+}
+
+/// `PicOrderCnt` over the decoded fields.
+priv fn Entry.order(e: Entry) -> i32 { order_of(e.poc, e.fields) }
+
+priv fn order_of(poc: [i32; 2], fields: u8) -> i32 {
+    if fields == 1 { poc[0] } else if fields == 2 { poc[1] } else { std.num.min(poc[0], poc[1]) }
+}
+
+/// One place in a reference list under construction: a frame or field of an entry, or `NO_REFERENCE`.
+@derive(Copy, Eq)
+priv struct Item { entry: u64, fields: u8, long: bool }
+priv const NO_REFERENCE: Item = Item { entry: 0, fields: 0, long: false }
+
+/// The decoded picture buffer (C.4): picture order, reference marking, reference lists and output order.
+/// It runs ahead of decoding and only names slots of the decoder's picture pool. The pool has to grow
+/// to whatever slot number turns up.
+pub struct Dpb {
+    entries: Vec<Entry>
+    poc: PocState
+    /// `PrevRefFrameNum`. `None` until a reference picture has been seen, so that a stream may start anywhere.
+    prev_ref_frame_num: Option<u32>
+    /// The next `RefPic.id`.
+    next_id: i32
+    /// The picture being decoded, always an entry.
+    current: Option<Target>
+    /// The first field of a frame whose second field may still come.
+    first_field: Option<Target>
+    /// The slot holding a grey picture, if one was needed.
+    grey: Option<u16>
+    /// Frame buffers, from the active sequence parameter set.
+    size: u64
+    /// `Max(max_num_ref_frames, 1)`.
+    max_refs: u64
+}
+
+pub fn Dpb.new() -> Dpb {
+    Dpb {
+        entries: [], poc: PocState {}, prev_ref_frame_num: .None, next_id: 0, current: .None, first_field: .None,
+        grey: .None, size: 1, max_refs: 1,
+    }
+}
+
+/// `MaxDpbFrames` (A.3.1), or what the stream itself promises.
+priv fn dpb_frames(sps: Sps) -> u64 {
+    if sps.max_dec_buffering is .Some(n) { return std.num.min(n.to_u64(), 16) }
+    // `constraint_set3_flag` turns level 1.1 into 1b in the older profiles.
+    let level_1b = sps.level == 11 && (sps.constraints & 8) != 0 && (sps.profile == 66 || sps.profile == 77 || sps.profile == 88)
+    let mbs = if sps.level <= 10 || level_1b { 396u64 }
+        else if sps.level <= 11 { 900 }
+        else if sps.level <= 20 { 2376 }
+        else if sps.level <= 21 { 4752 }
+        else if sps.level <= 30 { 8100 }
+        else if sps.level <= 31 { 18000 }
+        else if sps.level <= 32 { 20480 }
+        else if sps.level <= 41 { 32768 }
+        else if sps.level <= 42 { 34816 }
+        else if sps.level <= 50 { 110400 }
+        else if sps.level <= 52 { 184320 }
+        else { 696320 }
+    std.num.min(mbs / (sps.mbs_wide * sps.mbs_high), 16)
+}
+
+/// Starts a picture given its first slice header.
+pub fn Dpb.begin(mut d: Dpb, sps: Sps, h: SliceHeader, mut out: Vec<Action>) -> Target {
+    let input = PocInput {
+        idr: h.idr, is_ref: h.nal_ref_idc != 0, structure: h.structure, frame_num: h.frame_num, lsb: h.poc_lsb,
+        delta_bottom: h.delta_poc_bottom, delta: h.delta_poc,
+    }
+    let bits = field_bits(h.structure)
+    if d.first_field is .Some(first) {
+        let i = d.index_of(first.slot)
+        if !h.idr && bits == 3 - d.entries[i].fields && d.entries[i].frame_num == h.frame_num {
+            let poc = d.poc.advance(sps, input)
+            let field: u64 = if bits == 1 { 0 } else { 1 }
+            d.entries[i].poc[field] = poc[field]
+            let target = Target { slot: first.slot, second_field: true, pic: d.ref_pic(Item { entry: i, fields: bits, long: false }) }
+            d.current = .Some(target)
+            return target
+        }
+        d.store(first.slot, mut out)
+        d.first_field = .None
+    }
+
+    if h.idr {
+        d.forget_references()
+        d.output_all(mut out)
+        d.drop_unused(-1)
+        d.prev_ref_frame_num = .Some(h.frame_num)
+        d.grey = .None
+    }
+    d.size = std.num.max(dpb_frames(sps), 1)
+    d.max_refs = std.num.max(sps.max_ref_frames.to_u64(), 1)
+    if d.prev_ref_frame_num is .Some(prev) { d.fill_gap(sps, prev, h.frame_num, mut out) }
+
+    let poc = d.poc.advance(sps, input)
+    let slot = d.free_slot()
+    d.entries.push(Entry { slot, id: d.take_id(), frame_num: h.frame_num, poc })
+    let target = Target { slot, second_field: false, pic: d.ref_pic(Item { entry: d.entries.len() - 1, fields: bits, long: false }) }
+    d.current = .Some(target)
+    target
+}
+
+priv fn Dpb.index_of(d: Dpb, slot: u16) -> u64 {
+    d.entries.find_index { e => e.slot == slot } ?? 0
+}
+
+@overflow(wrap)
+priv fn Dpb.take_id(mut d: Dpb) -> i32 {
+    let id = d.next_id
+    d.next_id = (id + 4) & 0x7fff_fffc
+    id
+}
+
+priv fn Dpb.free_slot(d: Dpb) -> u16 {
+    let slot = 0u16
+    while d.grey == Option.Some(slot) || d.entries.any({ e => e.slot == slot }) { slot += 1 }
+    slot
+}
+
+/// Infers the frames missing between `prev` and `frame_num` (8.2.5.2). Only as many as can stay
+/// references are stored.
+@overflow(wrap)
+priv fn Dpb.fill_gap(mut d: Dpb, sps: Sps, prev: u32, frame_num: u32, mut out: Vec<Action>) {
+    let mask = (1u32 << sps.frame_num_bits) - 1
+    if frame_num == prev { return }
+    let missing = (frame_num - prev - 1) & mask
+    let skipped = if missing.to_u64() > d.max_refs { missing - d.max_refs.to_u32() } else { 0 }
+    if skipped > 0 { d.poc.advance(sps, PocInput { frame_num: (prev + skipped) & mask }) }
+    for i in skipped..missing {
+        let num = (prev + 1 + i) & mask
+        d.slide_window(num, d.max_refs - 1, d.entries.len())
+        // Picture order count type 0 has no counts for these frames and doesn't let them affect others.
+        let poc: [i32; 2] = if sps.poc_type == 0 { [0, 0] } else { d.poc.advance(sps, PocInput { frame_num: num }) }
+        d.make_room(-1, mut out)
+        d.entries.push(Entry { slot: NO_SLOT, id: d.take_id(), fields: 3, short: 3, frame_num: num, poc })
+        d.prev_ref_frame_num = .Some(num)
+    }
+}
+
+/// `FrameNumWrap` (8-27).
+@overflow(wrap)
+priv fn Entry.wrapped(e: Entry, frame_num: u32, max_frame_num: i32) -> i32 {
+    if e.frame_num > frame_num { e.frame_num.to_i32() - max_frame_num } else { e.frame_num.to_i32() }
+}
+
+/// Unmarks references until at most `most` are left (8.2.5.3), never the entry `keep`.
+priv fn Dpb.slide_window(mut d: Dpb, frame_num: u32, most: u64, keep: u64) {
+    while d.entries.count({ e => (e.short | e.long) != 0 }) > most {
+        let oldest: Option<u64> = .None
+        for i in 0..d.entries.len() {
+            if (d.entries[i].short | d.entries[i].long) == 0 || i == keep { continue }
+            let older = if oldest is .Some(j) { Entry.older(d.entries[i], d.entries[j], frame_num) } else { true }
+            if older { oldest = .Some(i) }
+        }
+        let .Some(i) = oldest else { return }
+        d.entries[i].short = 0
+        d.entries[i].long = 0
+    }
+}
+
+/// Whether the sliding window takes `a` before `b`: short-term references first, by `FrameNumWrap`.
+priv fn Entry.older(a: Entry, b: Entry, frame_num: u32) -> bool {
+    if (a.short != 0) != (b.short != 0) { return a.short != 0 }
+    let a_wrapped = a.frame_num > frame_num
+    let b_wrapped = b.frame_num > frame_num
+    if a_wrapped != b_wrapped { a_wrapped } else { a.frame_num < b.frame_num }
+}
+
+priv fn Dpb.forget_references(mut d: Dpb) {
+    for i in 0..d.entries.len() {
+        d.entries[i].short = 0
+        d.entries[i].long = 0
+    }
+}
+
+/// Builds the reference lists of a slice of the current picture (8.2.4). A missing reference becomes a
+/// grey picture, which `out` may have to create before the slice is decoded.
+pub fn Dpb.slice_refs(mut d: Dpb, sps: Sps, h: SliceHeader, mut out: Vec<Action>) -> SliceRefs {
+    let refs = SliceRefs { lists: [[], []] }
+    let .Some(target) = d.current else { return refs }
+    if h.kind is .I { return refs }
+    let lists: [Vec<Item>; 2] = if h.kind is .P { [d.initial_p(sps, h), []] } else { d.initial_b(sps, h, target.pic.poc) }
+    for l in 0..2u64 {
+        let count = h.num_ref[l].to_u64()
+        resize_items(mut lists[l], count)
+        d.modify(mut lists[l], sps, h, h.ref_changes[l])
+        for i in 0..count {
+            let item = lists[l][i]
+            let missing = item.fields == 0 || d.entries[item.entry].slot == NO_SLOT
+            refs.lists[l].push(if missing { d.substitute(h, target.pic, mut out) } else { d.ref_pic(item) })
+        }
+    }
+    refs
+}
+
+priv fn resize_items(mut list: Vec<Item>, count: u64) {
+    list.truncate(count)
+    while list.len() < count { list.push(NO_REFERENCE) }
+}
+
+priv fn Dpb.ref_pic(d: Dpb, item: Item) -> RefPic {
+    let e = d.entries[item.entry]
+    let structure: Structure = if item.fields == 1 { .Top } else if item.fields == 2 { .Bottom } else { .Frame }
+    let parity: i32 = if item.fields == 3 { 0 } else { item.fields.to_i32() }
+    RefPic { slot: e.slot, structure, id: e.id + parity, long_term: item.long, poc: order_of(e.poc, item.fields), field_poc: e.poc }
+}
+
+/// The grey picture, as a reference at the current picture's place in time.
+priv fn Dpb.substitute(mut d: Dpb, h: SliceHeader, target: RefPic, mut out: Vec<Action>) -> RefPic {
+    let slot = if d.grey is .Some(s) { s } else {
+        let s = d.free_slot()
+        out.push(.Grey { slot: s })
+        d.grey = .Some(s)
+        s
+    }
+    // Frames count up from 0, so this can't be the id of a decoded one.
+    let parity: i32 = match h.structure { .Frame => 0, .Top => 1, .Bottom => 2 }
+    RefPic { slot, structure: h.structure, id: GREY_ID + parity, long_term: false, poc: target.poc, field_poc: target.field_poc }
+}
+
+priv const GREY_ID: i32 = 0x7fff_fff0
+
+/// Long-term references with all of `need` marked, by `LongTermFrameIdx`.
+priv fn Dpb.long_entries(d: Dpb, need: u8) -> Vec<u64> {
+    let found = [i for i in 0..d.entries.len() if holds(d.entries[i].long, need)]
+    found.sort_by { a, b => d.entries[a].long_idx.cmp(d.entries[b].long_idx) }
+    found
+}
+
+/// A frame picture needs both fields of a reference, a field picture either.
+priv fn holds(marked: u8, need: u8) -> bool { if need == 3 { marked == 3 } else { marked != 0 } }
+
+/// The initial list 0 of a P slice (8.2.4.2.1, 8.2.4.2.2).
+priv fn Dpb.initial_p(d: Dpb, sps: Sps, h: SliceHeader) -> Vec<Item> {
+    let bits = field_bits(h.structure)
+    let max = 1i32 << sps.frame_num_bits.to_i32()
+    let short = [i for i in 0..d.entries.len() if holds(d.entries[i].short, bits)]
+    short.sort_by { a, b => d.entries[b].wrapped(h.frame_num, max).cmp(d.entries[a].wrapped(h.frame_num, max)) }
+    d.list_items(short, d.long_entries(bits), bits)
+}
+
+/// The initial lists of a B slice (8.2.4.2.3, 8.2.4.2.4).
+priv fn Dpb.initial_b(d: Dpb, sps: Sps, h: SliceHeader, poc: i32) -> [Vec<Item>; 2] {
+    let bits = field_bits(h.structure)
+    let usable = [i for i in 0..d.entries.len() if holds(d.entries[i].short, bits) && !(sps.poc_type == 0 && d.entries[i].slot == NO_SLOT)]
+    // A field may refer to the other field of its frame even when that has the same count.
+    let before = [i for i in usable if d.entries[i].order() < poc || (bits != 3 && d.entries[i].order() == poc)]
+    let after = [i for i in usable if !before.contains(i)]
+    before.sort_by { a, b => d.entries[b].order().cmp(d.entries[a].order()) }
+    after.sort_by { a, b => d.entries[a].order().cmp(d.entries[b].order()) }
+    let long = d.long_entries(bits)
+    let forward = before.clone()
+    forward.append_copy(after)
+    after.append_copy(before)
+    let list0 = d.list_items(forward, long, bits)
+    let list1 = d.list_items(after, long, bits)
+    if list1.len() > 1 && list0 == list1 { list1.swap(0, 1) }
+    [list0, list1]
+}
+
+/// Turns ordered entries into list items. For a field picture the fields alternate in parity (8.2.4.2.5).
+priv fn Dpb.list_items(d: Dpb, short: [u64], long: [u64], bits: u8) -> Vec<Item> {
+    let items: Vec<Item> = []
+    if bits == 3 {
+        for i in short { items.push(Item { entry: i, fields: 3, long: false }) }
+        for i in long { items.push(Item { entry: i, fields: 3, long: true }) }
+        return items
+    }
+    for term in 0..2u32 {
+        let from = if term == 0 { short } else { long }
+        // The next entry to look at for fields of the same and the opposite parity.
+        let next: [u64; 2] = [0, 0]
+        let turn = 0u64
+        let dry = 0u32
+        while dry < 2 {
+            let parity: u8 = if turn == 0 { bits } else { 3 - bits }
+            let i = next[turn]
+            while i < from.len() && ((if term == 0 { d.entries[from[i]].short } else { d.entries[from[i]].long }) & parity) == 0 { i += 1 }
+            if i < from.len() {
+                items.push(Item { entry: from[i], fields: parity, long: term == 1 })
+                next[turn] = i + 1
+                if dry == 0 { turn = 1 - turn }
+            } else {
+                next[turn] = i
+                turn = 1 - turn
+                dry += 1
+            }
+        }
+    }
+    items
+}
+
+/// Applies the modification commands of one list (8.2.4.3).
+@overflow(wrap)
+priv fn Dpb.modify(d: Dpb, mut list: Vec<Item>, sps: Sps, h: SliceHeader, changes: [RefChange]) {
+    let count = list.len()
+    let field = !(h.structure is .Frame)
+    let max = (if field { 2i32 } else { 1 }) << sps.frame_num_bits.to_i32()
+    let current = if field { 2 * h.frame_num.to_i32() + 1 } else { h.frame_num.to_i32() }
+    let pred = current
+    let at = 0u64
+    for c in changes {
+        if at >= count { return }
+        let item = match c {
+            .LongTerm { pic_num } => d.find_long(pic_num, h.structure),
+            .Sub { diff } => {
+                pred = (pred - diff.to_i32()) & (max - 1)
+                d.find_short(if pred > current { pred - max } else { pred }, sps, h)
+            },
+            .Add { diff } => {
+                pred = (pred + diff.to_i32()) & (max - 1)
+                d.find_short(if pred > current { pred - max } else { pred }, sps, h)
+            },
+        }
+        let kept: Vec<Item> = [list[i] for i in at..count if list[i] != item || item == NO_REFERENCE]
+        list.truncate(at)
+        list.push(item)
+        list.append_copy(kept)
+        resize_items(mut list, count)
+        at += 1
+    }
+}
+
+/// The short-term reference with `PicNum` equal to `pic_num` (8.2.4.1).
+@overflow(wrap)
+priv fn Dpb.find_short(d: Dpb, pic_num: i32, sps: Sps, h: SliceHeader) -> Item {
+    let bits = field_bits(h.structure)
+    let max = 1i32 << sps.frame_num_bits.to_i32()
+    let wrapped = if bits == 3 { pic_num } else { pic_num >> 1 }
+    let want: u8 = if bits == 3 { 3 } else if (pic_num & 1) == 1 { bits } else { 3 - bits }
+    for i in 0..d.entries.len() {
+        let e = d.entries[i]
+        if (e.short & want) == want && e.wrapped(h.frame_num, max) == wrapped { return Item { entry: i, fields: want, long: false } }
+    }
+    NO_REFERENCE
+}
+
+/// The long-term reference with `LongTermPicNum` equal to `pic_num` (8.2.4.1).
+priv fn Dpb.find_long(d: Dpb, pic_num: u32, s: Structure) -> Item {
+    let bits = field_bits(s)
+    let idx = if bits == 3 { pic_num } else { pic_num >> 1 }
+    let want: u8 = if bits == 3 { 3 } else if (pic_num & 1) == 1 { bits } else { 3 - bits }
+    for i in 0..d.entries.len() {
+        if (d.entries[i].long & want) == want && d.entries[i].long_idx == idx { return Item { entry: i, fields: want, long: true } }
+    }
+    NO_REFERENCE
+}
+
+/// Marks the current picture and earlier ones (8.2.5), then stores it for output (C.4.5).
+pub fn Dpb.finish(mut d: Dpb, sps: Sps, h: SliceHeader, mut out: Vec<Action>) {
+    let .Some(target) = d.current else { return }
+    d.current = .None
+    let bits = field_bits(h.structure)
+    let at = d.index_of(target.slot)
+    d.entries[at].fields |= bits
+    if h.nal_ref_idc != 0 {
+        d.mark(at, sps, h, bits)
+        // Everything before a restart of the picture order is output first (C.4.4).
+        if h.mmco.contains(.UnmarkAll) { d.output_all(mut out) }
+    }
+    if bits != 3 && !target.second_field {
+        d.first_field = .Some(target)
+    } else {
+        d.first_field = .None
+        d.store(target.slot, mut out)
+    }
+}
+
+/// Outputs everything that is left at the end of the stream.
+pub fn Dpb.flush(mut d: Dpb, mut out: Vec<Action>) {
+    if d.first_field is .Some(first) { d.store(first.slot, mut out) }
+    d.first_field = .None
+    d.output_all(mut out)
+}
+
+priv fn Dpb.mark(mut d: Dpb, at: u64, sps: Sps, h: SliceHeader, bits: u8) {
+    d.prev_ref_frame_num = .Some(h.frame_num)
+    if h.idr {
+        if h.long_term_idr {
+            d.entries[at].long |= bits
+            d.entries[at].long_idx = 0
+        } else {
+            d.entries[at].short |= bits
+        }
+        return
+    }
+    if !h.adaptive_marking {
+        // A second field joins its first field without taking another place in the window.
+        if d.entries[at].short == 0 { d.slide_window(h.frame_num, d.max_refs - 1, at) }
+        d.entries[at].short |= bits
+        return
+    }
+    let current = if bits == 3 { h.frame_num.to_i32() } else { 2 * h.frame_num.to_i32() + 1 }
+    for op in h.mmco {
+        match op {
+            .UnmarkShort { diff } => {
+                let item = d.find_short(current - diff.to_i32(), sps, h)
+                d.entries[item.entry].short &= 3 ^ item.fields
+            },
+            .UnmarkLong { pic_num } => {
+                let item = d.find_long(pic_num, h.structure)
+                d.entries[item.entry].long &= 3 ^ item.fields
+            },
+            .ShortToLong { diff, idx } => {
+                let item = d.find_short(current - diff.to_i32(), sps, h)
+                if item.fields != 0 {
+                    d.claim_long_idx(idx, item.entry)
+                    d.entries[item.entry].short &= 3 ^ item.fields
+                    d.entries[item.entry].long |= item.fields
+                }
+            },
+            .MaxLongIdx { plus1 } => {
+                for i in 0..d.entries.len() { if d.entries[i].long_idx >= plus1 { d.entries[i].long = 0 } }
+            },
+            .UnmarkAll => {
+                d.forget_references()
+                let restarted = d.poc.restart(h.structure, d.entries[at].poc)
+                d.entries[at].poc = restarted
+                d.entries[at].frame_num = 0
+                d.prev_ref_frame_num = .Some(0)
+            },
+            .CurrentToLong { idx } => {
+                d.claim_long_idx(idx, at)
+                d.entries[at].long |= bits
+            },
+        }
+    }
+    if (d.entries[at].long & bits) == 0 { d.entries[at].short |= bits }
+    d.slide_window(h.frame_num, d.max_refs, at)
+}
+
+/// Assigns `LongTermFrameIdx` `idx` to the entry `to`, which may already hold it for its other field,
+/// and takes it from any other.
+priv fn Dpb.claim_long_idx(mut d: Dpb, idx: u32, to: u64) {
+    for i in 0..d.entries.len() {
+        if d.entries[i].long != 0 && (d.entries[i].long_idx == idx) != (i == to) { d.entries[i].long = 0 }
+    }
+    d.entries[to].long_idx = idx
+}
+
+/// Stores a finished picture for output, or outputs it right away (C.4.5.1, C.4.5.2).
+priv fn Dpb.store(mut d: Dpb, slot: u16, mut out: Vec<Action>) {
+    let e = d.entries[d.index_of(slot)]
+    if (e.short | e.long) != 0 {
+        d.make_room(e.id, mut out)
+    } else {
+        d.drop_unused(e.id)
+        while d.entries.len() > d.size {
+            let first = if d.next_output() is .Some(i) { e.order() < d.entries[i].order() } else { true }
+            if first {
+                out.push(.Output { slot })
+                d.drop_unused(-1)
+                return
+            }
+            d.bump(mut out)
+            d.drop_unused(e.id)
+        }
+    }
+    d.entries[d.index_of(slot)].waiting = true
+}
+
+/// Outputs pictures until a frame buffer is free for the entry `keep`, which may be in the list already.
+priv fn Dpb.make_room(mut d: Dpb, keep: i32, mut out: Vec<Action>) {
+    d.drop_unused(keep)
+    while d.entries.count({ e => e.id != keep }) >= d.size && d.bump(mut out) { d.drop_unused(keep) }
+}
+
+/// Empties the frame buffers that are neither references nor waiting for output, except `keep`.
+priv fn Dpb.drop_unused(mut d: Dpb, keep: i32) {
+    d.entries.retain { e => (e.short | e.long) != 0 || e.waiting || e.id == keep }
+}
+
+/// The entry first in output order.
+priv fn Dpb.next_output(d: Dpb) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..d.entries.len() {
+        if !d.entries[i].waiting { continue }
+        let first = if best is .Some(j) { d.entries[i].order() < d.entries[j].order() } else { true }
+        if first { best = .Some(i) }
+    }
+    best
+}
+
+/// The "bumping" process (C.4.5.3). Returns false when nothing waits for output.
+priv fn Dpb.bump(mut d: Dpb, mut out: Vec<Action>) -> bool {
+    let .Some(i) = d.next_output() else { return false }
+    out.push(.Output { slot: d.entries[i].slot })
+    d.entries[i].waiting = false
+    true
+}
+
+/// Outputs every waiting picture.
+priv fn Dpb.output_all(mut d: Dpb, mut out: Vec<Action>) {
+    while d.bump(mut out) {}
+}

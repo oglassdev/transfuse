@@ -1,5 +1,8 @@
 namespace transfuse
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("transfuse 0.1.0\n")?
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        cli.run_as<Cli>("transfuse", "0.1.0") { c => run(c) }
+    }
 }

@@ -1,0 +1,21 @@
+namespace transfuse
+
+test "the first parameter set tells H.264 from H.265" {
+    let h264: Vec<u8> = [0, 0, 0, 1, 0x09, 0x10, 0, 0, 1, 0x67, 0x42, 0xe0, 0x14, 0xda]
+    let hevc: Vec<u8> = [0, 0, 0, 1, 0x46, 0x01, 0x50, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01]
+    assert detect_codec(h264, transfuse.bits.split_annexb(h264)) == .Some(.H264)
+    assert detect_codec(hevc, transfuse.bits.split_annexb(hevc)) == .Some(.Hevc)
+    let text = std.bytes.of_str("not a video")
+    assert detect_codec(text, transfuse.bits.split_annexb(text)) == .None
+}
+
+test "monochrome H.264 frames gain FFmpeg's grey chroma, monochrome H.265 frames don't" {
+    let f = transfuse.media.Format { width: 16, height: 16, chroma: .Mono, luma_bits: 10, chroma_bits: 10 }
+    let p = transfuse.media.Picture.new(f, transfuse.media.Crop { left: 0, top: 0, width: 16, height: 16 })
+    let raw = std.bytes.Bytes.new()
+    p.write_raw(mut raw)
+    assert raw.len() == 512
+    pad_mono(p, mut raw)
+    assert raw.len() == 768
+    assert std.bytes.load_u16_le(raw, 766) == 512
+}

@@ -1,0 +1,8 @@
+namespace transfuse.media
+
+test "framemd5 lines match FFmpeg's for one grey 4:2:0 frame" {
+    let raw: Vec<u8> = [128 for _ in 0..384u64]
+    let out = std.bytes.Bytes.new()
+    push_framemd5_line(mut out, 3, raw)
+    assert out.to_str()? == "0,          3,          3,        1,      384, 02b5d5d5ba2a5de00017b31c40c527bc\n"
+}
