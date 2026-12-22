@@ -174,9 +174,10 @@ priv fn filter_strong(mut s: EdgeSamples, l: SampleLimits) {
 }
 
 /// Filters the luma edges of a macroblock, or those of a 4:4:4 chroma plane. Only macroblock edges
-/// have bS 4, and then all along.
+/// have bS 4, and then all along. `above` is the first of the words that hold the rows over the top
+/// edge, unless `below` is empty and they are in `buf`.
 @inline(never) @overflow(wrap)
-priv fn luma_edges(mut buf: [i16], at: u64, stride: u64, bs: Strengths, transform8: bool, q: EdgeQps, rule: FilterRule, bits: u32) {
+priv fn luma_edges(mut buf: [i16], at: u64, stride: u64, bs: Strengths, transform8: bool, q: EdgeQps, rule: FilterRule, bits: u32, below: [std.sync.Atomic<u64>], above: u64) {
     let inner = edge_limits(q.inner, rule)
     let v = bs.v
     let h = bs.h
@@ -210,8 +211,23 @@ priv fn luma_edges(mut buf: [i16], at: u64, stride: u64, bs: Strengths, transfor
     for e in 0..4u64 {
         if h[e] == 0 { continue }
         let l = limits_by_four(if e == 0 { edge_limits(q.up, rule) } else { inner }, h[e], bits)
-        luma_horizontal(mut buf, at + 4 * e * stride, stride, (h[e] & 4) != 0, l)
+        if e == 0 && below.len() > 0 {
+            luma_top(mut buf, at, stride, (h[0] & 4) != 0, l, below, above)
+        } else {
+            luma_horizontal(mut buf, at + 4 * e * stride, stride, (h[e] & 4) != 0, l)
+        }
     }
+}
+
+/// The top edge when the rows over it are in `below`.
+@inline(never) @overflow(wrap)
+priv fn luma_top(mut buf: [i16], at: u64, stride: u64, whole: bool, l: SampleLimits, below: [std.sync.Atomic<u64>], above: u64) {
+    let t = [0i16; 128]
+    for i in 0..16u64 { store_four(below[above + i].load(.Relaxed), mut t, 4 * i) }
+    for i in 0..4u64 { std.simd.i16x16.store_slice(load_row(buf, at + i * stride), mut t, 64 + 16 * i) }
+    luma_horizontal(mut t, 64, 16, whole, l)
+    for i in 4..16u64 { below[above + i].store(four_samples(t, 4 * i), .Relaxed) }
+    for i in 0..3u64 { std.simd.i16x16.store_slice(load_row(t, 64 + 16 * i), mut buf, at + i * stride) }
 }
 
 @inline(always) @overflow(wrap)
@@ -304,6 +320,14 @@ priv fn store_four(v: u64, mut s: [i16], at: u64) {
     let _ = std.slice.copy_from(mut s[at..at + 4], d)
 }
 
+/// The four samples at `at`, packed. Reads eight.
+@inline(always) @overflow(wrap)
+priv fn four_samples(s: [i16], at: u64) -> u64 {
+    let t = [0u8; 16]
+    std.simd.i16x8.store(std.simd.i16x8.load_slice(s, at), mut t, 0)
+    std.bytes.load_u64_le(t, 0)
+}
+
 /// Four columns of eight rows from `a`, then eight from `b`.
 @inline(always) @overflow(wrap)
 priv fn load_columns(s: [i16], a: u64, b: u64, stride: u64) -> [simd<i16, 16>; 4] {
@@ -362,7 +386,7 @@ priv fn chroma_kernel(mut x: [simd<i16, 16>; 4], l: SampleLimits, whole: bool) {
 
 /// Filters the 4:2:0 or 4:2:2 chroma edges of a macroblock.
 @inline @overflow(wrap)
-priv fn chroma_edges(mut buf: [i16], cb: u64, cr: u64, stride: u64, bs: Strengths, q: [EdgeQps; 2], rule: FilterRule, tall: bool, bits: u32) {
+priv fn chroma_edges(mut buf: [i16], cb: u64, cr: u64, stride: u64, bs: Strengths, q: [EdgeQps; 2], rule: FilterRule, tall: bool, bits: u32, below: [std.sync.Atomic<u64>], above: u64) {
     let inner = [edge_limits(q[0].inner, rule), edge_limits(q[1].inner, rule)]
     let inner_off = inner[0].off() && inner[1].off()
     for e in 0..2u64 {
@@ -384,8 +408,33 @@ priv fn chroma_edges(mut buf: [i16], cb: u64, cr: u64, stride: u64, bs: Strength
         if strength == 0 || (e > 0 && inner_off) { continue }
         let l = if e == 0 { [edge_limits(q[0].up, rule), edge_limits(q[1].up, rule)] } else { inner }
         if l[0].off() && l[1].off() { continue }
-        chroma_horizontal(mut buf, cb + 4 * e * stride, cr + 4 * e * stride, stride, strength, l, bits)
+        if e == 0 && below.len() > 0 {
+            chroma_top(mut buf, cb, cr, stride, strength, l, bits, below, above)
+        } else {
+            chroma_horizontal(mut buf, cb + 4 * e * stride, cr + 4 * e * stride, stride, strength, l, bits)
+        }
     }
+}
+
+/// The top edge when the rows over it are in `below`: two of Cb, then two of Cr.
+@inline(never) @overflow(wrap)
+priv fn chroma_top(mut buf: [i16], cb: u64, cr: u64, stride: u64, bs: u32, l: [EdgeLimits; 2], bits: u32, below: [std.sync.Atomic<u64>], above: u64) {
+    let t = [0i16; 64]
+    for i in 0..4u64 {
+        store_four(below[above + i].load(.Relaxed), mut t, i / 2 * 16 + i % 2 * 4)
+        store_four(below[above + 4 + i].load(.Relaxed), mut t, i / 2 * 16 + i % 2 * 4 + 8)
+    }
+    for i in 0..2u64 {
+        std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(buf, cb + i * stride), mut t, 32 + 16 * i)
+        std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(buf, cr + i * stride), mut t, 40 + 16 * i)
+    }
+    chroma_horizontal(mut t, 32, 40, 16, bs, l, bits)
+    for i in 0..2u64 {
+        below[above + 2 + i].store(four_samples(t, 16 + 4 * i), .Relaxed)
+        below[above + 6 + i].store(four_samples(t, 24 + 4 * i), .Relaxed)
+    }
+    std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(t, 32), mut buf, cb)
+    std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(t, 40), mut buf, cr)
 }
 
 /// One horizontal edge, eight samples wide, of both chroma planes.

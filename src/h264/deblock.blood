@@ -1,5 +1,5 @@
 // Kernel: `deblock_picture` runs the loop filter of 8.7, sixteen samples along an edge at a time.
-// Reference: src/h264/deblock_tests.blood#spec_deblock
+// Reference: src/h264/deblock_tests.blood#deblock_spec
 // Test: src/h264/deblock_tests.blood#deblocking matches the equations of 8.7 for every format
 namespace transfuse.h264
 
@@ -72,24 +72,72 @@ priv fn rules_of(c: DeblockContext) -> Vec<FilterRule> {
     out
 }
 
+/// The bottom samples of each macroblock row. While rows run on different threads they live here
+/// instead of in the picture, because the row below changes them and needs them filtered.
+pub struct DeblockLines {
+    /// Four samples to a word, `words` words to a macroblock: per plane, row after row.
+    priv samples: Vec<std.sync.Atomic<u64>>
+    /// Finished macroblocks of row `r`, at `r * PROGRESS_STEP`.
+    priv progress: Vec<std.sync.Atomic<u64>>
+    priv words: u64
+}
+
+pub fn DeblockLines.new() -> DeblockLines { DeblockLines { samples: [], progress: [], words: 0 } }
+
+priv fn DeblockLines.reset(mut l: DeblockLines, g: FilterGrid) {
+    l.words = match g.chroma { .Mono => 16, .C420 | .C422 => 24, .C444 => 48 }
+    let need = g.wide * g.high * l.words
+    if l.samples.len() != need { l.samples = std.Vec.zeroed_atomic_u64(need) }
+    if l.progress.len() != g.high * PROGRESS_STEP { l.progress = std.Vec.zeroed_atomic_u64(g.high * PROGRESS_STEP) }
+    clear(l.progress)
+}
+
 /// Applies the deblocking filter (8.7) to a reconstructed picture. For a field picture `samples` is
-/// the whole frame and only the rows of `target`'s parity change.
+/// the whole frame and only the rows of `target`'s parity change. `lines` may come from any picture.
 @overflow(wrap)
-pub fn deblock_picture(c: DeblockContext, mut samples: [i16]) needs { std.tasks.Tasks } {
+pub fn deblock_picture(c: DeblockContext, mut lines: DeblockLines, mut samples: [i16]) needs { std.tasks.Tasks } {
     let g = FilterGrid.of(c)
+    if g.high < 2 || std.tasks.Tasks.width() < 2 { deblock_in_place(c, mut samples); return }
+    if samples.len() < c.layout.len || !has_work(c, g) { return }
     let rules = rules_of(c)
-    let mbs = g.wide * g.high
-    let motion_end = g.first_mb + mbs
-    if c.syntax.mbs.len() < mbs || samples.len() < c.layout.len || rules.len() == 0 { return }
-    for l in 0..2u64 {
-        if c.motion.mvs[l].len() < motion_end * 16 || c.motion.pics[l].len() < motion_end * 4 { return }
+    lines.reset(g)
+    let rows = RowGeometry.of(c.layout, c.target.structure)
+    let chunk = rows.rows * c.layout.row
+    let from = transfuse.media.LEAD_ROWS * c.layout.row
+    let to = from + g.high * chunk
+    let words = lines.words
+    let below: [std.sync.Atomic<u64>] = lines.samples
+    let progress: [std.sync.Atomic<u64>] = lines.progress
+    std.tasks.par_for_chunks_mut(mut samples[from..to], chunk) { y, mut part =>
+        filter_row(c, g, rules, y, mut part, rows, below, progress, words)
     }
-    let active = false
-    for r in rules { active = active || r.mode != 1 }
-    if !active { return }
+    std.tasks.par_for_chunks_mut(mut samples[from..to], chunk) { y, mut part =>
+        if y + 1 < g.high { restore_bottom(g, mut part, rows, below, y, words) }
+    }
+}
+
+/// The same on the calling thread alone.
+@overflow(wrap)
+priv fn deblock_in_place(c: DeblockContext, mut samples: [i16]) {
+    let g = FilterGrid.of(c)
+    if samples.len() < c.layout.len || !has_work(c, g) { return }
+    let rules = rules_of(c)
     for y in 0..g.high {
-        for x in 0..g.wide { filter_mb(c, g, rules, x, y, mut samples, row_origin(g, y)) }
+        let at = row_origin(g, y)
+        for x in 0..g.wide { filter_mb(c, g, rules, x, y, mut samples, at, [], [], 0) }
     }
+}
+
+/// Whether any slice asks for filtering and the picture's data is all there.
+@overflow(wrap)
+priv fn has_work(c: DeblockContext, g: FilterGrid) -> bool {
+    let end = g.first_mb + g.wide * g.high
+    if c.syntax.mbs.len() < g.wide * g.high { return false }
+    for l in 0..2u64 {
+        if c.motion.mvs[l].len() < end * 16 || c.motion.pics[l].len() < end * 4 { return false }
+    }
+    for s in c.slices { if s.header.deblock_mode != 1 { return true } }
+    false
 }
 
 /// Buffer index of each plane's first sample in macroblock row `y`.
@@ -103,13 +151,70 @@ priv fn row_origin(g: FilterGrid, y: u64) -> [u64; 3] {
     ]
 }
 
+/// Filters macroblock row `y`, whose samples are `part`. Its bottom samples go to `below` and those
+/// of the row above come from there.
+@overflow(wrap)
+priv fn filter_row(c: DeblockContext, g: FilterGrid, rules: [FilterRule], y: u64, mut part: [i16], rows: RowGeometry, below: [std.sync.Atomic<u64>], progress: [std.sync.Atomic<u64>], words: u64) {
+    for x in 0..g.wide {
+        filter_mb(c, g, rules, x, y, mut part, rows.at, below, progress, words)
+        if y + 1 == g.high { continue }
+        keep_bottom(g, part, rows, x, below, (y * g.wide + x) * words)
+        progress[y * PROGRESS_STEP].store(x + 1, .Release)
+    }
+}
+
+/// Rows of each plane that the row below reads.
+@inline(always)
+priv fn bottom_rows(g: FilterGrid, plane: u64) -> u64 { if plane == 0 || g.chroma is .C444 { 4 } else { 2 } }
+
+/// Hands on the bottom samples that macroblock `x` finished: up to four columns before its right
+/// edge, which the next macroblock still changes. `at` is the macroblock's first word.
+@inline @overflow(wrap)
+priv fn keep_bottom(g: FilterGrid, part: [i16], rows: RowGeometry, x: u64, below: [std.sync.Atomic<u64>], at: u64) {
+    let planes = if g.chroma is .Mono { 1u64 } else { 3 }
+    let mb_words = if g.chroma is .Mono { 16u64 } else if g.chroma is .C444 { 48 } else { 24 }
+    let to = at
+    for p in 0..planes {
+        let n = bottom_rows(g, p)
+        let high = if p == 0 { 16u64 } else { 16u64 >> g.chroma.shift_y() }
+        let across = if n == 4 { 4u64 } else { 2 }
+        for i in 0..n {
+            let from = rows.at[p] + (high - n + i) * rows.stride[p] + x * across * 4
+            if x > 0 { below[to + across - 1 - mb_words].store(four_samples(part, from - 4), .Relaxed) }
+            for w in 0..across - 1 { below[to + w].store(four_samples(part, from + 4 * w), .Relaxed) }
+            if x + 1 == g.wide { below[to + across - 1].store(four_samples(part, from + 4 * across - 4), .Relaxed) }
+            to += across
+        }
+    }
+}
+
+/// Puts the bottom samples of row `y` back into the picture.
+@overflow(wrap)
+priv fn restore_bottom(g: FilterGrid, mut part: [i16], rows: RowGeometry, below: [std.sync.Atomic<u64>], y: u64, words: u64) {
+    let planes = if g.chroma is .Mono { 1u64 } else { 3 }
+    for x in 0..g.wide {
+        let from = (y * g.wide + x) * words
+        for p in 0..planes {
+            let n = bottom_rows(g, p)
+            let high = if p == 0 { 16u64 } else { 16u64 >> g.chroma.shift_y() }
+            let across = if n == 4 { 4u64 } else { 2 }
+            for i in 0..n {
+                let to = rows.at[p] + (high - n + i) * rows.stride[p] + x * across * 4
+                for w in 0..across { store_four(below[from + w].load(.Relaxed), mut part, to + 4 * w) }
+                from += across
+            }
+        }
+    }
+}
+
 /// Average quantizers of a macroblock's edges in one plane.
 @derive(Copy)
 priv struct EdgeQps { left: i32, up: i32, inner: i32 }
 
 /// Filters the edges macroblock `(x, y)` controls. `at` is where its macroblock row starts in `buf`.
+/// The row above is in `buf` too when `below` is empty, else its bottom samples are in `below`.
 @inline @overflow(wrap)
-priv fn filter_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64, y: u64, mut buf: [i16], at: [u64; 3]) {
+priv fn filter_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64, y: u64, mut buf: [i16], at: [u64; 3], below: [std.sync.Atomic<u64>], progress: [std.sync.Atomic<u64>], words: u64) {
     let mbs: [Mb] = c.syntax.mbs
     let addr = y * g.wide + x
     let slice = mbs[addr].slice.to_u64()
@@ -120,13 +225,15 @@ priv fn filter_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64,
     let up = if y > 0 && edge_usable(mbs, addr - g.wide, slice, rule.mode, rules.len()) { addr - g.wide } else { addr }
     let bs = strengths(c, g, addr, left, up)
     if (bs.v[0] | bs.v[1] | bs.v[2] | bs.v[3] | bs.h[0] | bs.h[1] | bs.h[2] | bs.h[3]) == 0 { return }
+    if below.len() > 0 && bs.h[0] != 0 { wait_for(progress, y - 1, std.num.min(x + 2, g.wide)) }
+    let above = (addr - g.wide) * words
 
     let whole = mbs[addr].transform8
     let qp = mbs[addr].qp.to_i32()
     let qp_left = mbs[left].qp.to_i32()
     let qp_up = mbs[up].qp.to_i32()
     let luma = EdgeQps { left: (qp + qp_left + 1) >> 1, up: (qp + qp_up + 1) >> 1, inner: qp }
-    luma_edges(mut buf, at[0] + 16 * x, g.planes[0].stride, bs, whole, luma, rule, g.luma_bits)
+    luma_edges(mut buf, at[0] + 16 * x, g.planes[0].stride, bs, whole, luma, rule, g.luma_bits, below, above)
     if g.chroma is .Mono { return }
 
     // Each side of an edge maps its own luma QP to chroma before averaging.
@@ -140,10 +247,10 @@ priv fn filter_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64,
         qps[p] = EdgeQps { left: (q + ql + 1) >> 1, up: (q + qu + 1) >> 1, inner: q }
     }
     if g.chroma is .C444 {
-        for p in 0..2u64 { luma_edges(mut buf, at[p + 1] + 16 * x, g.planes[p + 1].stride, bs, whole, qps[p], rule, g.chroma_bits) }
+        for p in 0..2u64 { luma_edges(mut buf, at[p + 1] + 16 * x, g.planes[p + 1].stride, bs, whole, qps[p], rule, g.chroma_bits, below, above + 16 * (p + 1)) }
         return
     }
-    chroma_edges(mut buf, at[1] + 8 * x, at[2] + 8 * x, g.planes[1].stride, bs, qps, rule, g.chroma is .C422, g.chroma_bits)
+    chroma_edges(mut buf, at[1] + 8 * x, at[2] + 8 * x, g.planes[1].stride, bs, qps, rule, g.chroma is .C422, g.chroma_bits, below, above + 16)
 }
 
 /// Whether the edge towards neighbour `at` is filtered.

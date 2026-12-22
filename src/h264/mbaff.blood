@@ -1,0 +1,98 @@
+namespace transfuse.h264
+
+/// Where a macroblock of an MBAFF frame lies (6.4.1): its top left luma sample, and the picture rows
+/// from one of its rows to the next, 2 in a field macroblock.
+@derive(Copy, Eq)
+pub struct MbOrigin { pub x: u64, pub y: u64, pub step: u64 }
+
+/// The origin of the macroblock at address `addr`. Pairs of macroblocks are in raster order, the top one first.
+@inline @overflow(wrap)
+pub fn MbOrigin.of(addr: u64, field: bool, mbs_wide: u64) -> MbOrigin {
+    let pair = addr >> 1
+    let bottom = addr & 1
+    let y = pair / mbs_wide * 32
+    MbOrigin { x: pair % mbs_wide * 16, y: y + (if field { bottom } else { 16 * bottom }), step: if field { 2 } else { 1 } }
+}
+
+/// The address of a macroblock that isn't available.
+pub const NO_MB: u64 = 0xffffffffffffffff
+
+/// The macroblock that holds a neighbouring location, or `NO_MB`, and the location's row in it.
+@derive(Copy, Eq)
+pub struct MbRow { pub mb: u64, pub y: u64 }
+
+/// A neighbouring macroblock pair: the address of its top macroblock, or `NO_MB`.
+@derive(Copy, Eq)
+pub struct MbPair { pub top: u64, pub field: bool }
+
+/// The pairs around a macroblock of an MBAFF frame (6.4.10).
+@derive(Copy)
+pub struct PairNeighbours {
+    pub addr: u64
+    pub field: bool
+    pub left: MbPair
+    pub above: MbPair
+    pub above_right: MbPair
+    pub above_left: MbPair
+}
+
+/// Finds the pairs around macroblock `addr`, which is a field macroblock if `field`. Only decoded pairs
+/// count as available (6.4.8), and with a `slice` only that slice's.
+@inline @overflow(wrap)
+pub fn PairNeighbours.of(mbs: [Mb], mbs_wide: u64, addr: u64, field: bool, slice: Option<u16>) -> PairNeighbours {
+    let pair = addr >> 1
+    let x = pair % mbs_wide
+    let up = pair >= mbs_wide
+    PairNeighbours {
+        addr, field,
+        left: pair_at(mbs, x > 0, pair - 1, slice),
+        above: pair_at(mbs, up, pair - mbs_wide, slice),
+        above_right: pair_at(mbs, up && x + 1 < mbs_wide, pair - mbs_wide + 1, slice),
+        above_left: pair_at(mbs, up && x > 0, pair - mbs_wide - 1, slice),
+    }
+}
+
+@inline @overflow(wrap)
+priv fn pair_at(mbs: [Mb], inside: bool, pair: u64, slice: Option<u16>) -> MbPair {
+    if !inside { return MbPair { top: NO_MB, field: false } }
+    let mb = mbs[pair * 2]
+    let usable = !(mb.kind is .Missing) && (if slice is .Some(s) { mb.slice == s } else { true })
+    MbPair { top: if usable { pair * 2 } else { NO_MB }, field: mb.field }
+}
+
+/// The neighbouring location `(x, y)` relative to the macroblock, in a plane where a macroblock has
+/// `wide` by `high` samples (6.4.12.2, table 6-4). `(x + wide) % wide` is its column.
+@inline @overflow(wrap)
+pub fn PairNeighbours.at(n: PairNeighbours, x: i32, y: i32, wide: i32, high: i32) -> MbRow {
+    if y >= high || (x >= wide && y >= 0) { return MbRow { mb: NO_MB, y: 0 } }
+    if x >= 0 && x < wide && y >= 0 { return MbRow { mb: n.addr, y: y.to_u64() } }
+    let bottom = (n.addr & 1) != 0
+    if x < 0 && (y >= 0 || (bottom && !n.field)) { return n.left_at(y, high) }
+    // From here `y` is negative, in the pair above or its neighbours.
+    if bottom && !n.field { return if x < wide { MbRow { mb: n.addr - 1, y: (y + high).to_u64() } } else { MbRow { mb: NO_MB, y: 0 } } }
+    let pair = if x < 0 { n.above_left } else if x < wide { n.above } else { n.above_right }
+    if pair.top == NO_MB { return MbRow { mb: NO_MB, y: 0 } }
+    if n.field && !bottom {
+        if pair.field { return MbRow { mb: pair.top, y: (y + high).to_u64() } }
+        return MbRow { mb: pair.top + 1, y: (2 * y + high).to_u64() }
+    }
+    MbRow { mb: pair.top + 1, y: (y + high).to_u64() }
+}
+
+/// A location in the pair to the left. A frame macroblock continues straight across the pair's rows, so
+/// a bottom one can have a negative `y` here; a field macroblock continues in the rows of its parity.
+@inline @overflow(wrap)
+priv fn PairNeighbours.left_at(n: PairNeighbours, y: i32, high: i32) -> MbRow {
+    if n.left.top == NO_MB { return MbRow { mb: NO_MB, y: 0 } }
+    let bottom = (n.addr & 1).to_i32()
+    if n.field == n.left.field {
+        if y < 0 { return MbRow { mb: n.left.top, y: (y + high).to_u64() } }
+        return MbRow { mb: n.left.top + bottom.to_u64(), y: y.to_u64() }
+    }
+    if n.left.field {
+        let row = y + bottom * high
+        return MbRow { mb: n.left.top + (row & 1).to_u64(), y: (row >> 1).to_u64() }
+    }
+    let row = 2 * y + bottom
+    if row < high { MbRow { mb: n.left.top, y: row.to_u64() } } else { MbRow { mb: n.left.top + 1, y: (row - high).to_u64() } }
+}

@@ -137,7 +137,7 @@ priv fn deblock_scene(seed: u64, chroma: transfuse.media.Chroma, bits: u32, stru
 }
 
 /// 8.7 sample by sample: no early outs, every value looked up again for each sample.
-priv fn spec_deblock(c: DeblockContext, mut s: [i16]) {
+priv fn deblock_spec(c: DeblockContext, mut s: [i16]) {
     let f = c.layout.format
     let field = !(c.target.structure is .Frame)
     let high = f.height / (if field { 32 } else { 16 })
@@ -291,17 +291,19 @@ priv fn deblock_spec_vectors(m: Motion, block: u64) -> Vec<(i32, Mv)> {
     out
 }
 
-/// Runs both filters and returns the number of samples they changed.
+/// Runs the filter on one and on many threads and returns the number of samples it changed.
 priv fn deblock_compare(s: DeblockScene, label: str) -> u64 needs { std.test.Asserts, std.tasks.Tasks } {
     let want = s.samples.clone()
     let got = s.samples.clone()
-    spec_deblock(s.context(), mut want)
-    deblock_picture(s.context(), mut got)
+    let alone = s.samples.clone()
+    deblock_spec(s.context(), mut want)
+    deblock_picture(s.context(), mut DeblockLines.new(), mut got)
+    deblock_in_place(s.context(), mut alone)
     let changed = 0u64
     let wrong = 0u64
     for i in 0..want.len() {
         if want[i] != s.samples[i] { changed += 1 }
-        if want[i] != got[i] { wrong += 1 }
+        if want[i] != got[i] || want[i] != alone[i] { wrong += 1 }
     }
     std.test.assert_eq(label, wrong, 0)
     changed
@@ -323,10 +325,24 @@ test "deblocking matches the equations of 8.7 for every format" {
 test "deblocking a field leaves the other one alone and uses field rules" {
     provide { std.tasks.PoolTasks } {
         for structure in [Structure.Top, .Bottom] {
-            for chroma in [transfuse.media.Chroma.C420, .C422] {
+            for chroma in [transfuse.media.Chroma.C420, .C422, .C444] {
                 let changed = deblock_compare(deblock_scene(5, chroma, 8, structure, 5, 8), "field")
                 assert changed > 500
             }
+        }
+    }
+}
+
+test "deblocking a wide picture on many threads matches one thread" {
+    let scene = deblock_scene(3, .C420, 8, .Frame, 40, 12)
+    let alone = scene.samples.clone()
+    deblock_in_place(scene.context(), mut alone)
+    provide { std.tasks.PoolTasks } {
+        let lines = DeblockLines.new()
+        for _ in 0..20u64 {
+            let got = scene.samples.clone()
+            deblock_picture(scene.context(), mut lines, mut got)
+            assert got == alone
         }
     }
 }

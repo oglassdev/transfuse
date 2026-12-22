@@ -154,3 +154,23 @@ test "a macroblock can't be coded twice" {
     let again = try { parse_slice(mut p, mut st, data, u.sps, u.pps, h, 1)?; false } catch { transfuse.media.Error.Malformed { .. } => true, _ => ? }
     assert again
 }
+
+test "a skipped top macroblock takes its pair's field flag" {
+    let u = parse_units(CAVLC_STREAM)?
+    u.sps.mbaff = true
+    let h = hand_made(u, .P)
+    h.mbaff = true
+    // Skip the top one; the bottom one is a field macroblock, P_L0_16x16 with ref_idx 3 of 4. The next pair
+    // is skipped, so it takes the flag of the pair to its left.
+    let p = parse_one(u, 0, pack_bits("010 1 1 00100 1 1 1 011"), h)?
+    assert missing(p) == 0
+    for mb in p.mbs { assert mb.field }
+    assert p.mbs[0].skip && !p.mbs[1].skip && p.mbs[1].refs[0] == [3; 4]
+    assert p.mbs[2].skip && p.mbs[3].skip
+    // A frame macroblock beside it has half the references.
+    let q = parse_one(u, 0, pack_bits("010 0 1 0 1 1 1 011"), h)?
+    for mb in q.mbs { assert !mb.field }
+    assert q.mbs[1].refs[0] == [1; 4]
+    // Slices hold whole pairs.
+    assert error_of(u, pack_bits("010"), h) == "truncated"
+}

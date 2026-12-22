@@ -52,6 +52,7 @@ priv struct Decoder {
     open: bool
     pool: Vec<Frame>
     lines: RowLines
+    filtered: DeblockLines
 }
 
 priv fn Decoder.new() -> Decoder {
@@ -60,6 +61,7 @@ priv fn Decoder.new() -> Decoder {
         sps_bytes: [[] for _ in 0..32], pps_bytes: [[] for _ in 0..256],
         scales: [.None for _ in 0..256], stale_scales: false,
         dpb: Dpb.new(), format: .None, jobs: [], planned: 0, planned_bytes: 0, open: false, pool: [], lines: RowLines.new(),
+        filtered: DeblockLines.new(),
     }
 }
 
@@ -286,6 +288,6 @@ priv fn Decoder.reconstruct(mut d: Decoder, at: u64) needs { std.tasks.Tasks } {
     }
     recon_picture(ctx, mut work.picture.samples)
     let edges = DeblockContext { layout: work.picture.layout, target: target.pic, pps: d.pps, slices: job.slices, syntax: job.syntax, motion: work.motion }
-    deblock_picture(edges, mut work.picture.samples)
+    deblock_picture(edges, mut d.filtered, mut work.picture.samples)
     d.pool[slot] = move work
 }
