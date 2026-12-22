@@ -1,0 +1,193 @@
+namespace transfuse.h264.encode
+
+/// Samples each luma plane extends past the coded picture on every side; chroma has half of it.
+pub const REF_PAD: u64 = 32
+
+/// A reference picture made ready for motion search and prediction (4:2:0 frames, up to 10 bits).
+/// Four luma planes hold the full, `b`, `h` and `j` samples of 8.4.2.2.1; every other quarter position is
+/// the average of two of them.
+///
+/// Buffer row `REF_PAD + y` holds luma row `y` of all four planes side by side, then a chroma row: Cb row
+/// `c` with luma row `2c`, Cr row `c` with luma row `2c + 1`. So threads can build runs of whole rows.
+pub struct RefPlanes {
+    pub width: u64
+    pub height: u64
+    samples: Vec<i16>
+    /// Samples from one buffer row to the next, and from one luma plane to the next within a row.
+    row: u64
+    plane: u64
+    /// More than 8 bits.
+    deep: bool
+}
+
+pub fn RefPlanes.new(f: transfuse.media.Format) -> RefPlanes {
+    let plane = f.width + 2 * REF_PAD
+    let row = 4 * plane + plane / 2
+    // Rows a multiple of 4096 bytes apart would share cache sets.
+    let apart = row % 2048
+    if apart < 128 || apart > 1920 { row += 272 }
+    RefPlanes {
+        width: f.width, height: f.height, samples: Vec.filled((f.height + 2 * REF_PAD) * row, 0i16), row, plane, deep: f.luma_bits > 8,
+    }
+}
+
+/// Fills all planes from a finished picture of the format given to `new`.
+pub fn RefPlanes.build(mut r: RefPlanes, p: transfuse.media.Picture) needs { std.tasks.Tasks } {
+    let row = r.row
+    let plane = r.plane
+    let deep = r.deep
+    std.tasks.par_for_chunks_mut(mut r.samples, 16 * row) { n, mut part =>
+        // Room for a padded row with the filter's reach on both sides.
+        let line: Vec<i16> = Vec.filled(plane + 2 * LINE_LEAD, 0i16)
+        for i in 0..part.len() / row {
+            build_row(p, n * 16 + i, plane, deep, mut line, mut part[i * row..(i + 1) * row])
+        }
+    }
+}
+
+/// Samples in the line buffer before the first padded one.
+priv const LINE_LEAD: u64 = 16
+
+@overflow(wrap)
+priv fn build_row(p: transfuse.media.Picture, row: u64, plane: u64, deep: bool, mut line: [i16], mut out: [i16]) {
+    let luma = p.layout.planes[0]
+    let max = ((1i32 << p.layout.format.luma_bits.to_i32()) - 1).to_i16()
+    let y = row.to_i32() - REF_PAD.to_i32()
+    let start = LINE_LEAD + REF_PAD
+    let here = clamped_row(luma, y)
+    copy_samples(p.samples[here..here + luma.width], mut line[start..start + luma.width])
+    spread_edges(mut line, start, luma.width)
+    copy_samples(line[LINE_LEAD..LINE_LEAD + plane], mut out[0..plane])
+    half_across(line_taps(line, plane), deep, max, mut out[plane..2 * plane])
+    let down = transfuse.h264.Taps {
+        a: row_at(p.samples, luma, y - 2), b: row_at(p.samples, luma, y - 1), c: row_at(p.samples, luma, y), d: row_at(p.samples, luma, y + 1), e: row_at(p.samples, luma, y + 2), f: row_at(p.samples, luma, y + 3),
+    }
+    raw_down(down, deep, mut line[start..start + luma.width])
+    spread_edges(mut line, start, luma.width)
+    centre_across_line(line_taps(line, plane), deep, max, mut out[3 * plane..4 * plane])
+    round_line(line[LINE_LEAD..LINE_LEAD + plane], deep, max, mut out[2 * plane..3 * plane])
+
+    let c = p.layout.planes[1 + (row & 1)]
+    if c.width == 0 { return }
+    let from = clamped_row(c, (row >> 1).to_i32() - (REF_PAD >> 1).to_i32())
+    let to = 4 * plane + (REF_PAD >> 1)
+    copy_samples(p.samples[from..from + c.width], mut out[to..to + c.width])
+    spread_edges(mut out[4 * plane..4 * plane + plane / 2], REF_PAD >> 1, c.width)
+}
+
+/// Where a plane's row starts, with rows outside taken from the nearest edge.
+@inline(always) @overflow(wrap)
+priv fn clamped_row(p: transfuse.media.Plane, y: i32) -> u64 { p.at + std.num.clamp(y, 0, p.height.to_i32() - 1).to_u64() * p.stride }
+
+@inline(always) @overflow(wrap)
+priv fn row_at(samples: [i16], p: transfuse.media.Plane, y: i32) -> [i16] {
+    let at = clamped_row(p, y)
+    samples[at..at + p.width]
+}
+
+@inline
+priv fn copy_samples(s: [i16], mut d: [i16]) { for i in 0..std.num.min(s.len(), d.len()) { d[i] = s[i] } }
+
+/// Repeats the first and last of the `n` samples from `from` to both ends of the line.
+@inline @overflow(wrap)
+priv fn spread_edges(mut line: [i16], from: u64, n: u64) {
+    let first = line[from]
+    let last = line[from + n - 1]
+    for i in 0..from { line[i] = first }
+    for i in from + n..line.len() { line[i] = last }
+}
+
+@inline(always) @overflow(wrap)
+priv fn line_taps(line: [i16], n: u64) -> transfuse.h264.Taps {
+    let at = LINE_LEAD - 2
+    transfuse.h264.Taps {
+        a: line[at..at + n], b: line[at + 1..at + 1 + n], c: line[at + 2..at + 2 + n],
+        d: line[at + 3..at + 3 + n], e: line[at + 4..at + 4 + n], f: line[at + 5..at + 5 + n],
+    }
+}
+
+@inline @overflow(wrap)
+priv fn half_across(t: transfuse.h264.Taps, deep: bool, max: i16, mut out: [i16]) {
+    for i in 0..out.len() / 16 { std.simd.i16x16.store_slice(transfuse.h264.round5(t.sum(i * 16, deep), deep, max), mut out, i * 16) }
+}
+
+@inline @overflow(wrap)
+priv fn raw_down(t: transfuse.h264.Taps, deep: bool, mut out: [i16]) {
+    for i in 0..out.len() / 16 { std.simd.i16x16.store_slice(t.sum(i * 16, deep), mut out, i * 16) }
+}
+
+@inline @overflow(wrap)
+priv fn round_line(raw: [i16], deep: bool, max: i16, mut out: [i16]) {
+    for i in 0..out.len() / 16 { std.simd.i16x16.store_slice(transfuse.h264.round5(transfuse.mc.load16(raw, i * 16), deep, max), mut out, i * 16) }
+}
+
+@inline @overflow(wrap)
+priv fn centre_across_line(t: transfuse.h264.Taps, deep: bool, max: i16, mut out: [i16]) {
+    for i in 0..out.len() / 16 {
+        let v = if deep { transfuse.h264.centre_deep(t, i * 16, max) } else { transfuse.h264.centre8(t, i * 16) }
+        std.simd.i16x16.store_slice(v, mut out, i * 16)
+    }
+}
+
+/// Where a luma block's prediction comes from: the samples at `a`, averaged with those at `b` if they differ.
+@derive(Copy)
+struct Spot { a: u64, b: u64 }
+
+/// Table 8-12 by `yFrac * 4 + xFrac`: plane, column and row of both samples to average.
+priv const QUARTERS: [[u8; 6]; 16] = [
+    [0, 0, 0, 0, 0, 0], [0, 0, 0, 1, 0, 0], [1, 0, 0, 1, 0, 0], [0, 1, 0, 1, 0, 0],
+    [0, 0, 0, 2, 0, 0], [1, 0, 0, 2, 0, 0], [1, 0, 0, 3, 0, 0], [1, 0, 0, 2, 1, 0],
+    [2, 0, 0, 2, 0, 0], [2, 0, 0, 3, 0, 0], [3, 0, 0, 3, 0, 0], [3, 0, 0, 2, 1, 0],
+    [0, 0, 1, 2, 0, 0], [2, 0, 0, 1, 0, 1], [3, 0, 0, 1, 0, 1], [2, 1, 0, 1, 0, 1],
+]
+
+/// The full sample at `(x, y)`.
+@inline(always) @overflow(wrap)
+fn RefPlanes.full_at(r: RefPlanes, x: i32, y: i32) -> u64 {
+    (y + REF_PAD.to_i32()).to_u64() * r.row + (x + REF_PAD.to_i32()).to_u64()
+}
+
+/// Luma position in quarter samples.
+@inline(always) @overflow(wrap)
+fn RefPlanes.spot(r: RefPlanes, x: i32, y: i32) -> Spot {
+    let q = QUARTERS[((y & 3) * 4 + (x & 3)).to_u64()]
+    let at = r.full_at(x >> 2, y >> 2)
+    Spot {
+        a: at + q[0].to_u64() * r.plane + q[1].to_u64() + q[2].to_u64() * r.row,
+        b: at + q[3].to_u64() * r.plane + q[4].to_u64() + q[5].to_u64() * r.row,
+    }
+}
+
+/// Writes the prediction of a part from one reference, exactly as `predict_inter` does without weights.
+/// `scratch` and `at` are as there; `(x, y)` is the macroblock's luma position. The vector is in range.
+@overflow(wrap)
+pub fn RefPlanes.predict(r: RefPlanes, x: u64, y: u64, part: SearchPart, mv: transfuse.h264.Mv, mut scratch: [i16], at: [u64; 3]) {
+    let s = r.spot((x + part.x).to_i32() * 4 + mv.x.to_i32(), (y + part.y).to_i32() * 4 + mv.y.to_i32())
+    r.luma_to(s, part.w, part.h, mut scratch, at[0] + part.y * transfuse.h264.PRED_STRIDE + part.x)
+    let to = (part.y >> 1) * transfuse.h264.PRED_STRIDE + (part.x >> 1)
+    r.chroma_to(x + part.x, y + part.y, part.w >> 1, part.h >> 1, mv.x.to_i32(), mv.y.to_i32(), mut scratch, at[1] + to, at[2] + to)
+}
+
+@overflow(wrap)
+fn RefPlanes.luma_to(r: RefPlanes, s: Spot, w: u64, h: u64, mut out: [i16], to: u64) {
+    for i in 0..h {
+        let a = s.a + i * r.row
+        let b = s.b + i * r.row
+        let v = transfuse.mc.mean16(transfuse.mc.fetch_part(r.samples[a..a + w], w), transfuse.mc.fetch_part(r.samples[b..b + w], w))
+        let row = to + i * transfuse.h264.PRED_STRIDE
+        if w == 16 { std.simd.i16x16.store_slice(v, mut out, row) } else { transfuse.mc.store_part(v, mut out[row..row + w], w) }
+    }
+}
+
+/// `(x, y)` is the block's luma position, `w` by `h` its chroma size.
+@overflow(wrap)
+fn RefPlanes.chroma_to(r: RefPlanes, x: u64, y: u64, w: u64, h: u64, mx: i32, my: i32, mut out: [i16], cb: u64, cr: u64) {
+    let cx = (x * 4).to_i32() + mx
+    let cy = (y * 4).to_i32() + my
+    let pad = (REF_PAD >> 1).to_i32()
+    let from = ((cy >> 3) + pad).to_u64() * 2 * r.row + 4 * r.plane + ((cx >> 3) + pad).to_u64()
+    let fx = (cx & 7).to_i16()
+    let fy = (cy & 7).to_i16()
+    transfuse.h264.chroma_fast(r.samples, from, 2 * r.row, fx, fy, w, h, mut out, cb, false)
+    transfuse.h264.chroma_fast(r.samples, from + r.row, 2 * r.row, fx, fy, w, h, mut out, cr, false)
+}

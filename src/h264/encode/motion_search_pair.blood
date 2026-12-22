@@ -1,0 +1,116 @@
+namespace transfuse.h264.encode
+
+/// Two vectors whose predictions are averaged. `cost` covers the bits of both.
+@derive(Copy, Eq)
+pub struct FoundPair { pub mv: [transfuse.h264.Mv; 2], pub cost: u32, pub error: u32 }
+
+/// Weights of the two predictions, in 64ths: `w1C` of implicit weighting (8.4.2.3), or 32 for the average.
+@derive(Copy, Eq)
+pub struct PairWeight { pub second: i32 }
+
+/// A prediction rendered for blending: luma from 0, Cb from `PAIR_CB` and Cr 16 samples later.
+priv const PAIR_CB: u64 = 512
+
+/// Improves both vectors of a bi-predicted part together, from the best of each list. The result costs no
+/// more than `start`, moved into range. `goals` and `refs` are by list.
+@overflow(wrap)
+pub fn search_pair(
+    src: SearchSource, r0: RefPlanes, r1: RefPlanes, part: SearchPart, goals: [SearchGoal; 2], weight: PairWeight,
+    effort: SearchEffort, start: [transfuse.h264.Mv; 2],
+) -> FoundPair {
+    let p = PairHunt {
+        src, part, goals, weight: weight.second, chroma: effort.chroma && part.w >= 8 && part.h >= 8,
+        mv: [goals[0].range.clamp(start[0]), goals[1].range.clamp(start[1])], cost: 4294967295, error: 0,
+    }
+    let held = [0i16; 768]
+    p.render(r1, p.mv[1], mut held)
+    p.offer(r0, held, 0, p.mv[0], p.mv[1])
+    // Each list in turn, with the other's prediction held, until neither moves.
+    let still = 0u32
+    for i in 0..(2 * effort.quarter_steps + 2).to_u64() {
+        let list = i & 1
+        if p.around(if list == 0 { r0 } else { r1 }, held, list, effort.square) { still = 0 } else { still += 1 }
+        if still == 2 { break }
+        p.render(if list == 0 { r0 } else { r1 }, p.mv[list], mut held)
+    }
+    if effort.square { p.together(r0, r1, mut held) }
+    FoundPair { mv: p.mv, cost: p.cost, error: p.error }
+}
+
+priv struct PairHunt {
+    src: SearchSource
+    part: SearchPart
+    goals: [SearchGoal; 2]
+    weight: i32
+    chroma: bool
+    mv: [transfuse.h264.Mv; 2]
+    cost: u32
+    error: u32
+}
+
+@overflow(wrap)
+priv fn PairHunt.render(p: PairHunt, r: RefPlanes, mv: transfuse.h264.Mv, mut out: [i16]) {
+    let x = p.src.x + p.part.x
+    let y = p.src.y + p.part.y
+    r.luma_to(r.spot((x * 4).to_i32() + mv.x.to_i32(), (y * 4).to_i32() + mv.y.to_i32()), p.part.w, p.part.h, mut out, 0)
+    if p.chroma { r.chroma_to(x, y, p.part.w >> 1, p.part.h >> 1, mv.x.to_i32(), mv.y.to_i32(), mut out, PAIR_CB, PAIR_CB + 16) }
+}
+
+/// Tries the neighbours of one list's vector at half, then quarter sample distance.
+@overflow(wrap)
+priv fn PairHunt.around(mut p: PairHunt, r: RefPlanes, held: [i16], list: u64, square: bool) -> bool {
+    let moved = false
+    for step in 1..3i32 {
+        let c = p.mv[list]
+        for i in 0..(if square { 8u64 } else { 4 }) {
+            let v = vector(c.x.to_i32() + (3 - step) * NEAR_X[i], c.y.to_i32() + (3 - step) * NEAR_Y[i])
+            if p.offer(r, held, list, v, p.mv[1 - list]) { moved = true }
+        }
+    }
+    moved
+}
+
+/// Moves both vectors a quarter sample at once, the same way or opposite ways.
+@overflow(wrap)
+priv fn PairHunt.together(mut p: PairHunt, r0: RefPlanes, r1: RefPlanes, mut held: [i16]) {
+    let c = p.mv
+    for i in 0..8u64 {
+        let a = vector(c[0].x.to_i32() + NEAR_X[i], c[0].y.to_i32() + NEAR_Y[i])
+        if !p.goals[0].range.has(a.x.to_i32(), a.y.to_i32()) { continue }
+        p.render(r0, a, mut held)
+        p.offer(r1, held, 1, vector(c[1].x.to_i32() + NEAR_X[i], c[1].y.to_i32() + NEAR_Y[i]), a)
+        p.offer(r1, held, 1, vector(c[1].x.to_i32() - NEAR_X[i], c[1].y.to_i32() - NEAR_Y[i]), a)
+    }
+}
+
+/// Tries vector `v` of `list` with the other list's `other`, whose prediction is `held`.
+@overflow(wrap)
+priv fn PairHunt.offer(mut p: PairHunt, r: RefPlanes, held: [i16], list: u64, v: transfuse.h264.Mv, other: transfuse.h264.Mv) -> bool {
+    let vx = v.x.to_i32()
+    let vy = v.y.to_i32()
+    if !p.goals[list].range.has(vx, vy) { return false }
+    let extra = p.goals[list].vector_cost(vx, vy) + p.goals[1 - list].vector_cost(other.x.to_i32(), other.y.to_i32())
+    if extra >= p.cost { return false }
+    let x = p.src.x + p.part.x
+    let y = p.src.y + p.part.y
+    let from = p.src.at[0] + p.part.y * transfuse.h264.PRED_STRIDE + p.part.x
+    let blend = if list == 1 { p.weight } else { 64 - p.weight }
+    let max = if r.deep { 1023i16 } else { 255 }
+    let error = blended_satd(p.src.samples, from, r.samples, r.spot((x * 4).to_i32() + vx, (y * 4).to_i32() + vy), r.row, held, 0, blend, max, p.part.w, p.part.h)
+    if error + extra >= p.cost { return false }
+    if p.chroma {
+        let w = p.part.w >> 1
+        let h = p.part.h >> 1
+        let pred = [0i16; 256]
+        r.chroma_to(x, y, w, h, vx, vy, mut pred, 0, 16)
+        let c = (p.part.y >> 1) * transfuse.h264.PRED_STRIDE + (p.part.x >> 1)
+        error += blended_satd(p.src.samples, p.src.at[1] + c, pred, Spot { a: 0, b: 0 }, transfuse.h264.PRED_STRIDE, held, PAIR_CB, blend, max, w, h)
+            + blended_satd(p.src.samples, p.src.at[2] + c, pred, Spot { a: 16, b: 16 }, transfuse.h264.PRED_STRIDE, held, PAIR_CB + 16, blend, max, w, h)
+        if error + extra >= p.cost { return false }
+    }
+    p.mv[list] = v
+    p.mv[1 - list] = other
+    p.cost = error + extra
+    p.error = error
+    true
+}

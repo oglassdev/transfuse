@@ -1,0 +1,298 @@
+namespace transfuse.h264.encode
+
+// Distances between a source block, in rows `PRED_STRIDE` apart, and a reference block in rows `stride`
+// apart. Blocks are 16, 8 or 4 samples wide and 4 to 16 high. Samples have up to 10 bits.
+
+/// A source block and what it is compared with. The reference is the average of `a` and `b`, which start
+/// at the block and are equally long.
+@derive(Copy)
+struct Compared { src: [i16], a: [i16], b: [i16], stride: u64 }
+
+@inline(always) @overflow(wrap)
+fn Compared.at(src: [i16], from: u64, ref: [i16], s: Spot, stride: u64, w: u64, h: u64) -> Compared {
+    let len = (h - 1) * stride + w
+    Compared { src: src[from..from + (h - 1) * transfuse.h264.PRED_STRIDE + w], a: ref[s.a..s.a + len], b: ref[s.b..s.b + len], stride }
+}
+
+@derive(Copy, Eq)
+priv enum Metric { Sad, Satd, Ssd }
+
+/// Sum of absolute differences.
+pub fn block_sad(src: [i16], from: u64, ref: [i16], s: Spot, stride: u64, w: u64, h: u64) -> u32 {
+    let c = Compared.at(src, from, ref, s, stride, w, h)
+    if w == 16 { measure(c, 16, h, .Sad) } else if w == 8 { measure(c, 8, h, .Sad) } else { measure(c, 4, h, .Sad) }
+}
+
+/// Half the sum of absolute 4x4 Hadamard coefficients of the difference.
+pub fn block_satd(src: [i16], from: u64, ref: [i16], s: Spot, stride: u64, w: u64, h: u64) -> u32 {
+    let c = Compared.at(src, from, ref, s, stride, w, h)
+    if w == 16 { measure(c, 16, h, .Satd) } else if w == 8 { measure(c, 8, h, .Satd) } else { measure(c, 4, h, .Satd) }
+}
+
+/// Sum of squared differences.
+pub fn block_ssd(src: [i16], from: u64, ref: [i16], s: Spot, stride: u64, w: u64, h: u64) -> u32 {
+    let c = Compared.at(src, from, ref, s, stride, w, h)
+    if w == 16 { measure(c, 16, h, .Ssd) } else if w == 8 { measure(c, 8, h, .Ssd) } else { measure(c, 4, h, .Ssd) }
+}
+
+/// A quarter of the sum of absolute 8x8 Hadamard coefficients. Both sides are multiples of 8.
+pub fn block_satd8(src: [i16], from: u64, ref: [i16], s: Spot, stride: u64, w: u64, h: u64) -> u32 {
+    let c = Compared.at(src, from, ref, s, stride, w, h)
+    if w == 16 { measure8(c, 16, h) } else { measure8(c, 8, h) }
+}
+
+/// Four 4x4 blocks at a time: a strip of 16x4, or an 8x8 block as its upper and lower halves side by side.
+@inline(always) @overflow(wrap)
+priv fn measure(c: Compared, w: u64, h: u64, m: Metric) -> u32 {
+    let sum = std.simd.i32x8.splat(0)
+    let step = if w == 16 { 4u64 } else { 8 }
+    let y = 0u64
+    while y < h {
+        let paired = w == 16 || h - y >= 8
+        let d0 = c.difference(y, w, paired)
+        let d1 = c.difference(y + 1, w, paired)
+        let d2 = c.difference(y + 2, w, paired)
+        let d3 = c.difference(y + 3, w, paired)
+        sum = sum + (match m {
+            .Sad => spread16(size16(d0) + size16(d1) + size16(d2) + size16(d3)),
+            .Satd => transformed4(d0, d1, d2, d3),
+            .Ssd => std.simd.i16x16.madd(d0, d0) + std.simd.i16x16.madd(d1, d1) + std.simd.i16x16.madd(d2, d2) + std.simd.i16x16.madd(d3, d3),
+        })
+        y += step
+    }
+    std.simd.i32x8.reduce_add(sum).to_u32()
+}
+
+@inline(always) @overflow(wrap)
+priv fn measure8(c: Compared, w: u64, h: u64) -> u32 {
+    let sum = std.simd.i32x8.splat(0)
+    let y = 0u64
+    while y < h {
+        let rows = [transfuse.mc.splat16(0); 8]
+        for i in 0..8u64 {
+            rows[i] = if w == 16 { c.difference(y + i, 16, false) } else { c.difference(y + i, 8, false) }
+        }
+        sum = sum + transformed8(rows)
+        y += 8
+    }
+    ((std.simd.i32x8.reduce_add(sum) + 1) >> 1).to_u32()
+}
+
+/// Source less prediction for row `y`; for narrow blocks with row `y + 4` in the upper lanes if `paired`.
+@inline(always) @overflow(wrap)
+priv fn Compared.difference(c: Compared, y: u64, w: u64, paired: bool) -> simd<i16, 16> {
+    let i = y * transfuse.h264.PRED_STRIDE
+    let k = y * c.stride
+    if w == 16 { return transfuse.mc.load16(c.src, i) - transfuse.mc.mean16(transfuse.mc.load16(c.a, k), transfuse.mc.load16(c.b, k)) }
+    let src = narrow_rows(c.src, i, 4 * transfuse.h264.PRED_STRIDE, w, paired)
+    src - transfuse.mc.mean16(narrow_rows(c.a, k, 4 * c.stride, w, paired), narrow_rows(c.b, k, 4 * c.stride, w, paired))
+}
+
+/// 8 samples from `at` and, if `paired`, from `at + step`, in the lower and upper lanes; or 4 and 4 in the
+/// lower ones.
+@inline(always) @overflow(wrap)
+priv fn narrow_rows(s: [i16], at: u64, step: u64, w: u64, paired: bool) -> simd<i16, 16> {
+    let z = 0i16
+    if w == 4 {
+        let p = s[at..at + 4]
+        if !paired { return std.simd.i16x16.from_array([p[0], p[1], p[2], p[3], z, z, z, z, z, z, z, z, z, z, z, z]) }
+        let q = s[at + step..at + step + 4]
+        return std.simd.i16x16.from_array([p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3], z, z, z, z, z, z, z, z])
+    }
+    let p = std.simd.i16x8.load_slice(s, at).to_array()
+    let q = if paired { std.simd.i16x8.load_slice(s, at + step).to_array() } else { [0i16; 8] }
+    std.simd.i16x16.from_array([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]])
+}
+
+@inline(always) @overflow(wrap)
+priv fn size16(v: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.max(v, transfuse.mc.splat16(0) - v) }
+/// Sums of neighbouring lanes.
+@inline(always)
+priv fn spread16(v: simd<i16, 16>) -> simd<i32, 8> { std.simd.i16x16.madd(v, transfuse.mc.splat16(1)) }
+
+/// Sums and differences of neighbouring lanes 0-1, 2-3 and so on, those of `p` and `q` interleaved.
+@inline(always) @overflow(wrap)
+priv fn fold_ones(p: simd<i16, 16>, q: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>) {
+    let a = p.to_array()
+    let b = q.to_array()
+    let even = std.simd.i16x16.from_array([a[0], b[0], a[2], b[2], a[4], b[4], a[6], b[6], a[8], b[8], a[10], b[10], a[12], b[12], a[14], b[14]])
+    let odd = std.simd.i16x16.from_array([a[1], b[1], a[3], b[3], a[5], b[5], a[7], b[7], a[9], b[9], a[11], b[11], a[13], b[13], a[15], b[15]])
+    (even + odd, even - odd)
+}
+/// Lanes 0-1 and 4-5 of every eight from `p` then `q`, and lanes 2-3 and 6-7.
+@inline(always)
+priv fn split_twos(p: simd<i16, 16>, q: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>) {
+    let a = p.to_array()
+    let b = q.to_array()
+    (std.simd.i16x16.from_array([a[0], a[1], b[0], b[1], a[4], a[5], b[4], b[5], a[8], a[9], b[8], b[9], a[12], a[13], b[12], b[13]]),
+        std.simd.i16x16.from_array([a[2], a[3], b[2], b[3], a[6], a[7], b[6], b[7], a[10], a[11], b[10], b[11], a[14], a[15], b[14], b[15]]))
+}
+@inline(always)
+priv fn split_fours(p: simd<i16, 16>, q: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>) {
+    let a = p.to_array()
+    let b = q.to_array()
+    (std.simd.i16x16.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], a[8], a[9], a[10], a[11], b[8], b[9], b[10], b[11]]),
+        std.simd.i16x16.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7], a[12], a[13], a[14], a[15], b[12], b[13], b[14], b[15]]))
+}
+
+/// Half the magnitudes of four 4x4 blocks' coefficients, summed in parts. The last step of the transform
+/// only takes the larger magnitude, as `|a + b| + |a - b|` is `2 * max(|a|, |b|)`.
+@inline(always) @overflow(wrap)
+priv fn transformed4(d0: simd<i16, 16>, d1: simd<i16, 16>, d2: simd<i16, 16>, d3: simd<i16, 16>) -> simd<i32, 8> {
+    let a = d0 + d1
+    let b = d0 - d1
+    let c = d2 + d3
+    let d = d2 - d3
+    spread16(across4(a + c, a - c)) + spread16(across4(b + d, b - d))
+}
+@inline(always)
+priv fn across4(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<i16, 16> {
+    let (s, d) = fold_ones(p, q)
+    let (x, y) = split_twos(s, d)
+    std.simd.i16x16.max(size16(x), size16(y))
+}
+
+/// The same for two 8x8 blocks.
+@inline(always) @overflow(wrap)
+priv fn transformed8(r: [simd<i16, 16>; 8]) -> simd<i32, 8> {
+    let a = r
+    for i in 0..4u64 { a[i] = r[i] + r[i + 4]; a[i + 4] = r[i] - r[i + 4] }
+    let b = a
+    for i in 0..2u64 {
+        for k in 0..2u64 { b[4 * k + i] = a[4 * k + i] + a[4 * k + i + 2]; b[4 * k + i + 2] = a[4 * k + i] - a[4 * k + i + 2] }
+    }
+    let sum = std.simd.i32x8.splat(0)
+    for i in 0..4u64 {
+        let (s, d) = fold_ones(b[2 * i] + b[2 * i + 1], b[2 * i] - b[2 * i + 1])
+        let (x, y) = split_twos(s, d)
+        let (p, q) = split_fours(x + y, x - y)
+        sum = sum + spread16(std.simd.i16x16.max(size16(p), size16(q)))
+    }
+    sum
+}
+
+/// Sums of absolute differences for four places in one plane.
+@overflow(wrap)
+fn block_sad4(src: [i16], from: u64, ref: [i16], at: [u64; 4], stride: u64, w: u64, h: u64) -> [u32; 4] {
+    if w == 16 { sad4_kernel(src, from, ref, at, stride, 16, h) }
+    else if w == 8 { sad4_kernel(src, from, ref, at, stride, 8, h) }
+    else { sad4_kernel(src, from, ref, at, stride, 4, h) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn sad4_kernel(src: [i16], from: u64, ref: [i16], at: [u64; 4], stride: u64, w: u64, h: u64) -> [u32; 4] {
+    let len = (h - 1) * stride + w
+    let s = src[from..from + (h - 1) * transfuse.h264.PRED_STRIDE + w]
+    let r0 = ref[at[0]..at[0] + len]
+    let r1 = ref[at[1]..at[1] + len]
+    let r2 = ref[at[2]..at[2] + len]
+    let r3 = ref[at[3]..at[3] + len]
+    let zero = transfuse.mc.splat16(0)
+    let (a, b, c, d) = (zero, zero, zero, zero)
+    // A narrow block takes two rows at a time.
+    let step = if w == 16 { 1u64 } else { 2 }
+    let y = 0u64
+    while y < h {
+        let i = y * transfuse.h264.PRED_STRIDE
+        let k = y * stride
+        let v = if w == 16 { transfuse.mc.load16(s, i) } else { narrow_rows(s, i, transfuse.h264.PRED_STRIDE, w, true) }
+        a = a + size16(v - (if w == 16 { transfuse.mc.load16(r0, k) } else { narrow_rows(r0, k, stride, w, true) }))
+        b = b + size16(v - (if w == 16 { transfuse.mc.load16(r1, k) } else { narrow_rows(r1, k, stride, w, true) }))
+        c = c + size16(v - (if w == 16 { transfuse.mc.load16(r2, k) } else { narrow_rows(r2, k, stride, w, true) }))
+        d = d + size16(v - (if w == 16 { transfuse.mc.load16(r3, k) } else { narrow_rows(r3, k, stride, w, true) }))
+        y += step
+    }
+    totals4(spread16(a), spread16(b), spread16(c), spread16(d))
+}
+
+/// Four sums over all lanes.
+@inline(always) @overflow(wrap)
+priv fn totals4(a: simd<i32, 8>, b: simd<i32, 8>, c: simd<i32, 8>, d: simd<i32, 8>) -> [u32; 4] {
+    let v = pair_sums(pair_sums(a, b), pair_sums(c, d)).to_array()
+    [(v[0] + v[4]).to_u32(), (v[1] + v[5]).to_u32(), (v[2] + v[6]).to_u32(), (v[3] + v[7]).to_u32()]
+}
+/// Sums of lanes 0-1 and 2-3 of each half of `a`, then of `b`.
+@inline(always) @overflow(wrap)
+priv fn pair_sums(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i32x8.from_array([x[0], x[2], y[0], y[2], x[4], x[6], y[4], y[6]]) + std.simd.i32x8.from_array([x[1], x[3], y[1], y[3], x[5], x[7], y[5], y[7]])
+}
+
+/// For four places of a 16x16 block, the sums of its 8x8 quadrants, in raster order.
+@overflow(wrap)
+fn quadrant_sads(src: [i16], from: u64, ref: [i16], at: [u64; 4], stride: u64) -> [simd<i32, 4>; 4] {
+    let len = 15 * stride + 16
+    let s = src[from..from + 15 * transfuse.h264.PRED_STRIDE + 16]
+    let r0 = ref[at[0]..at[0] + len]
+    let r1 = ref[at[1]..at[1] + len]
+    let r2 = ref[at[2]..at[2] + len]
+    let r3 = ref[at[3]..at[3] + len]
+    let halves = [[std.simd.i32x8.splat(0); 2]; 4]
+    for half in 0..2u64 {
+        let zero = transfuse.mc.splat16(0)
+        let (a, b, c, d) = (zero, zero, zero, zero)
+        for y in half * 8..half * 8 + 8 {
+            let v = transfuse.mc.load16(s, y * transfuse.h264.PRED_STRIDE)
+            let k = y * stride
+            a = a + size16(v - transfuse.mc.load16(r0, k))
+            b = b + size16(v - transfuse.mc.load16(r1, k))
+            c = c + size16(v - transfuse.mc.load16(r2, k))
+            d = d + size16(v - transfuse.mc.load16(r3, k))
+        }
+        halves[0][half] = spread16(a)
+        halves[1][half] = spread16(b)
+        halves[2][half] = spread16(c)
+        halves[3][half] = spread16(d)
+    }
+    [quadrants_of(halves[0]), quadrants_of(halves[1]), quadrants_of(halves[2]), quadrants_of(halves[3])]
+}
+
+@inline(always) @overflow(wrap)
+priv fn quadrants_of(h: [simd<i32, 8>; 2]) -> simd<i32, 4> {
+    let v = pair_sums(h[0], h[1]).to_array()
+    std.simd.i32x4.from_array([v[0], v[4], v[2], v[6]]) + std.simd.i32x4.from_array([v[1], v[5], v[3], v[7]])
+}
+
+/// `block_satd` against a blend of the reference, at `weight` 64ths, with a prediction in `held` from `at`,
+/// rows `PRED_STRIDE` apart (8-273 and 8-276).
+@overflow(wrap)
+fn blended_satd(src: [i16], from: u64, ref: [i16], s: Spot, stride: u64, held: [i16], at: u64, weight: i32, max: i16, w: u64, h: u64) -> u32 {
+    let c = Compared.at(src, from, ref, s, stride, w, h)
+    let other = held[at..at + (h - 1) * transfuse.h264.PRED_STRIDE + w]
+    let k = weight.to_i16()
+    if w == 16 { measure_blend(c, other, k, max, 16, h) } else if w == 8 { measure_blend(c, other, k, max, 8, h) } else { measure_blend(c, other, k, max, 4, h) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn measure_blend(c: Compared, held: [i16], weight: i16, max: i16, w: u64, h: u64) -> u32 {
+    let sum = std.simd.i32x8.splat(0)
+    let y = 0u64
+    while y < h {
+        let paired = w == 16 || h - y >= 8
+        let d = [transfuse.mc.splat16(0); 4]
+        for i in 0..4u64 { d[i] = c.blend_difference(held, weight, max, y + i, w, paired) }
+        sum = sum + transformed4(d[0], d[1], d[2], d[3])
+        y += if w == 16 { 4 } else { 8 }
+    }
+    std.simd.i32x8.reduce_add(sum).to_u32()
+}
+
+@inline(always) @overflow(wrap)
+priv fn Compared.blend_difference(c: Compared, held: [i16], weight: i16, max: i16, y: u64, w: u64, paired: bool) -> simd<i16, 16> {
+    let i = y * transfuse.h264.PRED_STRIDE
+    let k = y * c.stride
+    let far = 4 * transfuse.h264.PRED_STRIDE
+    let src = if w == 16 { transfuse.mc.load16(c.src, i) } else { narrow_rows(c.src, i, far, w, paired) }
+    let other = if w == 16 { transfuse.mc.load16(held, i) } else { narrow_rows(held, i, far, w, paired) }
+    let a = if w == 16 { transfuse.mc.load16(c.a, k) } else { narrow_rows(c.a, k, 4 * c.stride, w, paired) }
+    let b = if w == 16 { transfuse.mc.load16(c.b, k) } else { narrow_rows(c.b, k, 4 * c.stride, w, paired) }
+    let new = transfuse.mc.mean16(a, b)
+    if weight == 32 { return src - transfuse.mc.mean16(new, other) }
+    let weights = transfuse.mc.pairs(weight, 64 - weight)
+    let round = std.simd.i32x8.splat(32)
+    let shift = std.simd.i32x8.splat(6)
+    let low = (std.simd.i16x16.madd(transfuse.mc.zip_low(new, other), weights) + round) >> shift
+    let high = (std.simd.i16x16.madd(transfuse.mc.zip_high(new, other), weights) + round) >> shift
+    src - transfuse.mc.clip_pack(low, high, max)
+}

@@ -3,7 +3,7 @@ namespace transfuse.h264
 /// Six (or fewer) equally long views of a block's source, one filter tap apart, so a row needs one
 /// bounds check for all taps.
 @derive(Copy)
-priv struct Taps { a: [i16], b: [i16], c: [i16], d: [i16], e: [i16], f: [i16] }
+struct Taps { a: [i16], b: [i16], c: [i16], d: [i16], e: [i16], f: [i16] }
 
 /// `c` starts at `at`. Vectors span 16 samples whatever the block width; planes and padding leave room.
 @inline(always) @overflow(wrap)
@@ -21,7 +21,7 @@ priv const BIAS: i16 = 16384
 
 /// (8-241) without rounding, less `BIAS` if `deep`.
 @inline(always) @overflow(wrap)
-priv fn Taps.sum(t: Taps, at: u64, deep: bool) -> simd<i16, 16> {
+fn Taps.sum(t: Taps, at: u64, deep: bool) -> simd<i16, 16> {
     let outer = transfuse.mc.load16(t.a, at) + transfuse.mc.load16(t.f, at)
     let mid = transfuse.mc.load16(t.b, at) + transfuse.mc.load16(t.e, at)
     let inner = transfuse.mc.load16(t.c, at) + transfuse.mc.load16(t.d, at)
@@ -31,7 +31,7 @@ priv fn Taps.sum(t: Taps, at: u64, deep: bool) -> simd<i16, 16> {
 
 /// `b` from `b1` (8-243).
 @inline(always) @overflow(wrap)
-priv fn round5(sum: simd<i16, 16>, deep: bool, max: i16) -> simd<i16, 16> {
+fn round5(sum: simd<i16, 16>, deep: bool, max: i16) -> simd<i16, 16> {
     let v = (sum + transfuse.mc.splat16(16)) >> transfuse.mc.splat16(5)
     if deep { transfuse.mc.clamp16(v, -512, max - 512) + transfuse.mc.splat16(512) } else { transfuse.mc.clamp16(v, 0, max) }
 }
@@ -144,7 +144,7 @@ priv fn centre_rows(m: Taps, row: u64, j: LumaJob, frac: u64, w: u64, deep: bool
 /// `(a - 5b + 20c + 512) >> 10 == (((((a - b) >> 2) - b + c) >> 2) + c + 32) >> 6`, because nested
 /// floors join. Only the second `+ c` can pass 16 bits, and only where the sample clips anyway.
 @inline(always) @overflow(wrap)
-priv fn centre8(m: Taps, i: u64) -> simd<i16, 16> {
+fn centre8(m: Taps, i: u64) -> simd<i16, 16> {
     let a = transfuse.mc.load16(m.a, i) + transfuse.mc.load16(m.f, i)
     let b = transfuse.mc.load16(m.b, i) + transfuse.mc.load16(m.e, i)
     let c = transfuse.mc.load16(m.c, i) + transfuse.mc.load16(m.d, i)
@@ -154,7 +154,7 @@ priv fn centre8(m: Taps, i: u64) -> simd<i16, 16> {
 
 /// `j` from sums less `BIAS`, which the taps multiply by 32 in all.
 @inline(always) @overflow(wrap)
-priv fn centre_deep(m: Taps, i: u64, max: i16) -> simd<i16, 16> {
+fn centre_deep(m: Taps, i: u64, max: i16) -> simd<i16, 16> {
     let first = transfuse.mc.pairs(1, -5)
     let inner = transfuse.mc.pairs(20, 20)
     let last = transfuse.mc.pairs(-5, 1)
@@ -173,7 +173,7 @@ priv fn centre_deep(m: Taps, i: u64, max: i16) -> simd<i16, 16> {
 
 /// (8-270) for up to 10 bits. Sums reach 16 bits unsigned, hence the mask after the signed shift.
 @overflow(wrap)
-priv fn chroma_fast(src: [i16], at: u64, stride: u64, fx: i16, fy: i16, w: u64, h: u64, mut dst: [i16], to: u64, mix: bool) {
+fn chroma_fast(src: [i16], at: u64, stride: u64, fx: i16, fy: i16, w: u64, h: u64, mut dst: [i16], to: u64, mix: bool) {
     if w == 8 { bilinear_kernel(src, at, stride, fx, fy, 8, h, mut dst, to, mix) }
     else if w == 4 { bilinear_kernel(src, at, stride, fx, fy, 4, h, mut dst, to, mix) }
     else { bilinear_kernel(src, at, stride, fx, fy, 2, h, mut dst, to, mix) }

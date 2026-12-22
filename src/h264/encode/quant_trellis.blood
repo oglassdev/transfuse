@@ -1,0 +1,123 @@
+namespace transfuse.h264.encode
+
+// Rate-distortion optimised quantisation. The bits of a level depend on the ones coded before it only
+// through eight states, so dynamic programming over list indices finds the best levels there are among
+// the candidates: both neighbours of the exact value, and 0 instead of a 1 or 2.
+
+/// Costs by state after a level of magnitude 1, given those by the state before it.
+@inline(always)
+priv fn after_one(c: simd<f32, 8>) -> simd<f32, 8> {
+    let v = std.simd.f32x8.to_array(c)
+    let m = std.simd.f32x8.to_array(std.simd.f32x8.min(c, std.simd.f32x8.from_array([v[0], v[1], v[3], v[3], v[4], v[5], v[6], v[7]])))
+    let none = std.f32.INFINITY
+    std.simd.f32x8.from_array([none, m[0], m[1], m[2], m[4], m[5], m[6], m[7]])
+}
+
+/// The same after a larger level.
+@inline(always)
+priv fn after_more(c: simd<f32, 8>) -> simd<f32, 8> {
+    let v = std.simd.f32x8.to_array(c)
+    let half = std.simd.f32x8.min(c, std.simd.f32x8.from_array([v[1], v[1], v[3], v[3], v[4], v[5], v[7], v[7]]))
+    let h = std.simd.f32x8.to_array(half)
+    let m = std.simd.f32x8.to_array(std.simd.f32x8.min(half, std.simd.f32x8.from_array([h[2], h[1], h[2], h[3], h[4], h[5], h[6], h[7]])))
+    let none = std.f32.INFINITY
+    std.simd.f32x8.from_array([none, none, none, none, m[0], m[4], m[5], m[6]])
+}
+
+/// Chooses the levels at the list indices of `map`, where `t.l` has the magnitudes rounded to nearest,
+/// and leaves them there. All others stay 0.
+@inline(never) @overflow(wrap)
+fn LevelCosts.search(c: LevelCosts, mut t: QuantScratch, at: u64, cells: [u8], first: u64, square: [f32], scale: f32, map: u64) -> Picked {
+    let none = std.f32.INFINITY
+    // By state: the least cost of the levels so far, taking all further ones to be zero.
+    let best = std.simd.f32x8.from_array([0.0, none, none, none, none, none, none, none])
+    let is_start = best == std.simd.f32x8.splat(0.0)
+    let energy = 0.0f32
+    let left = map
+    let row = 0u64
+    while left != 0 {
+        let k = 63 - left.leading_zeros()
+        left ^= 1u64 << k
+        let cell = cells[k + first].to_u64()
+        let u = std.f32.abs(t.x[(at + cell) & 255])
+        let n = t.l[(at + cell) & 255]
+        let w = square[cell] * scale
+        let lost = w * u * u
+        energy += lost
+        let base = best + std.simd.f32x8.select(is_start, std.simd.f32x8.splat(c.enter[k & 63]), std.simd.f32x8.splat(c.also[k & 63]))
+        let next = std.simd.f32x8.splat(none)
+        if n <= 2 {
+            let zero = best + std.simd.f32x8.splat(lost)
+            let d = u - 1.0
+            let one = base + std.simd.f32x8.load_slice(c.level, 8) + std.simd.f32x8.splat(w * d * d)
+            std.simd.f32x8.store_slice(zero, mut t.trace, row & 2047)
+            std.simd.f32x8.store_slice(one, mut t.trace, (row + 8) & 2047)
+            next = std.simd.f32x8.min(zero, after_one(one))
+        }
+        if n >= 2 {
+            let high = base + c.larger(n, w, u)
+            std.simd.f32x8.store_slice(high, mut t.trace, (row + 16) & 2047)
+            if n > 2 {
+                let low = base + c.larger(n - 1, w, u)
+                std.simd.f32x8.store_slice(low, mut t.trace, (row + 24) & 2047)
+                high = std.simd.f32x8.min(high, low)
+            }
+            next = std.simd.f32x8.min(next, after_more(high))
+        }
+        best = next
+        row += 32
+    }
+
+    let ends = std.simd.f32x8.to_array(best)
+    let state = 1u64
+    for s in 2..8u64 { if ends[s] < ends[state] { state = s } }
+    let total = ends[state]
+    if total == none { return Picked { map: 0, bits: 0.0, error: energy, energy } }
+    let error = 0.0f32
+    let kept = 0u64
+    left = map
+    while left != 0 {
+        let k = left.trailing_zeros()
+        left &= left - 1
+        row -= 32
+        let cell = cells[k + first].to_u64()
+        let u = std.f32.abs(t.x[(at + cell) & 255])
+        let n = t.l[(at + cell) & 255]
+        let chosen = 0i32
+        let cost = none
+        let from = state
+        if n <= 2 {
+            cost = t.trace[(row + state) & 2047]
+            if state > 0 {
+                let p = if state > 3 { state } else if state == 3 && t.trace[(row + 11) & 2047] < t.trace[(row + 10) & 2047] { 3 } else { state - 1 }
+                let v = t.trace[(row + 8 + p) & 2047]
+                if v < cost { cost = v; chosen = 1; from = p }
+            }
+        }
+        if n >= 2 && state > 3 {
+            let (lowest, highest) = if state == 4 { (0u64, 4u64) } else { (state - 1, if state == 7 { 8 } else { state }) }
+            for p in lowest..highest {
+                let v = t.trace[(row + 16 + p) & 2047]
+                if v < cost { cost = v; chosen = n; from = p }
+                if n > 2 {
+                    let v = t.trace[(row + 24 + p) & 2047]
+                    if v < cost { cost = v; chosen = n - 1; from = p }
+                }
+            }
+        }
+        let d = u - chosen.to_f32()
+        error += square[cell] * scale * d * d
+        t.l[(at + cell) & 255] = chosen
+        if chosen != 0 { kept |= 1u64 << k }
+        state = from
+    }
+    Picked { map: kept, bits: total - error, error, energy }
+}
+
+/// What a magnitude of 2 or more costs by state.
+@inline(always) @overflow(wrap)
+priv fn LevelCosts.larger(c: LevelCosts, m: i32, w: f32, u: f32) -> simd<f32, 8> {
+    let d = u - m.to_f32()
+    let own = w * d * d + (if m >= 15 { escape(m) } else { 0.0 })
+    std.simd.f32x8.load_slice(c.level, std.num.min(m, 15).to_u64() * 8) + std.simd.f32x8.splat(own)
+}

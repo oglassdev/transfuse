@@ -1,0 +1,179 @@
+namespace transfuse.h264.encode
+
+// Forward transforms leave coefficients column by column: the one of column `x` and row `y` is in cell
+// `size * x + y`. A second transpose would only undo that.
+
+/// Cells of 4x4 and 8x8 blocks by list index, that is in zig-zag order.
+priv const CELLS_4: [u8; 16] = [0, 4, 1, 2, 5, 8, 12, 9, 6, 3, 7, 10, 13, 14, 11, 15]
+priv const CELLS_8: [u8; 64] = [
+    0, 8, 1, 2, 9, 16, 24, 17, 10, 3, 4, 11, 18, 25, 32, 40,
+    33, 26, 19, 12, 5, 6, 13, 20, 27, 34, 41, 48, 56, 49, 42, 35,
+    28, 21, 14, 7, 15, 22, 29, 36, 43, 50, 57, 58, 51, 44, 37, 30,
+    23, 31, 38, 45, 52, 59, 60, 53, 46, 39, 47, 54, 61, 62, 55, 63,
+]
+/// List index by cell.
+priv const CELL_INDEX_4: [u8; 16] = [0, 2, 3, 9, 1, 4, 8, 10, 5, 7, 11, 14, 6, 12, 13, 15]
+priv const CELL_INDEX_8: [u8; 64] = [
+    0, 2, 3, 9, 10, 20, 21, 35, 1, 4, 8, 11, 19, 22, 34, 36,
+    5, 7, 12, 18, 23, 33, 37, 48, 6, 13, 17, 24, 32, 38, 47, 49,
+    14, 16, 25, 31, 39, 46, 50, 57, 15, 26, 30, 40, 45, 51, 56, 58,
+    27, 29, 41, 44, 52, 55, 59, 62, 28, 42, 43, 53, 54, 60, 61, 63,
+]
+
+/// One pass of the 4x4 forward transform over eight columns: the transpose of 8.5.12.2.
+@inline(always)
+priv fn forward_pass4(r: [simd<f32, 8>; 4]) -> [simd<f32, 8>; 4] {
+    let s03 = r[0] + r[3]
+    let s12 = r[1] + r[2]
+    let d03 = r[0] - r[3]
+    let d12 = r[1] - r[2]
+    [s03 + s12, d03 + d03 + d12, s03 - s12, d03 - d12 - d12]
+}
+
+/// The same for the 8x8 transform (8.5.13.2), without its roundings.
+@inline(always)
+priv fn forward_pass8(x: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let half = std.simd.f32x8.splat(0.5)
+    let quarter = std.simd.f32x8.splat(0.25)
+    let more = std.simd.f32x8.splat(1.5)
+    let s0 = x[0] + x[7]
+    let s1 = x[1] + x[6]
+    let s2 = x[2] + x[5]
+    let s3 = x[3] + x[4]
+    let d0 = x[0] - x[7]
+    let d1 = x[1] - x[6]
+    let d2 = x[2] - x[5]
+    let d3 = x[3] - x[4]
+    let a0 = s0 + s3
+    let a1 = s1 + s2
+    let a2 = s0 - s3
+    let a3 = s1 - s2
+    let b0 = std.simd.f32x8.fma(d0, more, d1 + d2)
+    let b1 = d0 - d3 - d2 * more
+    let b2 = d0 + d3 - d1 * more
+    let b3 = std.simd.f32x8.fma(d3, more, d1 - d2)
+    [
+        a0 + a1, std.simd.f32x8.fma(b3, quarter, b0), std.simd.f32x8.fma(a3, half, a2), std.simd.f32x8.fma(b2, quarter, b1),
+        a0 - a1, b2 - b1 * quarter, a2 * half - a3, b0 * quarter - b3,
+    ]
+}
+
+/// Interleaves the lower lanes of each half.
+@inline(always)
+priv fn zip_low(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(x)
+    let b = std.simd.f32x8.to_array(y)
+    std.simd.f32x8.from_array([a[0], b[0], a[1], b[1], a[4], b[4], a[5], b[5]])
+}
+
+@inline(always)
+priv fn zip_high(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(x)
+    let b = std.simd.f32x8.to_array(y)
+    std.simd.f32x8.from_array([a[2], b[2], a[3], b[3], a[6], b[6], a[7], b[7]])
+}
+
+@inline(always)
+priv fn pair_low(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(x)
+    let b = std.simd.f32x8.to_array(y)
+    std.simd.f32x8.from_array([a[0], a[1], b[0], b[1], a[4], a[5], b[4], b[5]])
+}
+
+@inline(always)
+priv fn pair_high(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(x)
+    let b = std.simd.f32x8.to_array(y)
+    std.simd.f32x8.from_array([a[2], a[3], b[2], b[3], a[6], a[7], b[6], b[7]])
+}
+
+@inline(always)
+priv fn half_low(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(x)
+    let b = std.simd.f32x8.to_array(y)
+    std.simd.f32x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+
+@inline(always)
+priv fn half_high(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(x)
+    let b = std.simd.f32x8.to_array(y)
+    std.simd.f32x8.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]])
+}
+
+/// Transposes the two 4x4 halves of four rows.
+@inline(always)
+priv fn transpose4x2(v: [simd<f32, 8>; 4]) -> [simd<f32, 8>; 4] {
+    let a = zip_low(v[0], v[1])
+    let b = zip_high(v[0], v[1])
+    let c = zip_low(v[2], v[3])
+    let d = zip_high(v[2], v[3])
+    [pair_low(a, c), pair_high(a, c), pair_low(b, d), pair_high(b, d)]
+}
+
+/// The difference of eight samples between the source and the prediction.
+@inline(always)
+priv fn difference(source: [i16], s: [i16], at: u64) -> simd<f32, 8> {
+    let d = std.simd.i16x8.wrapping_sub(std.simd.i16x8.load_slice(source, at), std.simd.i16x8.load_slice(s, at))
+    std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(d))
+}
+
+/// Transforms the residuals of the 4x4 blocks at `at` and to the right of it into `out[to..to + 32]`.
+/// Source and prediction have `STRIDE` samples to a row.
+@inline(always) @overflow(wrap)
+priv fn forward4x2(source: [i16], s: [i16], at: u64, mut out: [f32; 256], to: u64) {
+    let step = transfuse.h264.STRIDE
+    let v = forward_pass4([
+        difference(source, s, at), difference(source, s, at + step), difference(source, s, at + 2 * step), difference(source, s, at + 3 * step),
+    ])
+    let c = forward_pass4(transpose4x2(v))
+    std.simd.f32x8.store_slice(half_low(c[0], c[1]), mut out, to)
+    std.simd.f32x8.store_slice(half_low(c[2], c[3]), mut out, to + 8)
+    std.simd.f32x8.store_slice(half_high(c[0], c[1]), mut out, to + 16)
+    std.simd.f32x8.store_slice(half_high(c[2], c[3]), mut out, to + 24)
+}
+
+/// Transforms the residual of the 8x8 block at `at` into `out[to..to + 64]`.
+@inline(always) @overflow(wrap)
+priv fn forward8(source: [i16], s: [i16], at: u64, mut out: [f32; 256], to: u64) {
+    let step = transfuse.h264.STRIDE
+    let v = forward_pass8([
+        difference(source, s, at), difference(source, s, at + step), difference(source, s, at + 2 * step), difference(source, s, at + 3 * step),
+        difference(source, s, at + 4 * step), difference(source, s, at + 5 * step), difference(source, s, at + 6 * step), difference(source, s, at + 7 * step),
+    ])
+    let a = transpose4x2([v[0], v[1], v[2], v[3]])
+    let b = transpose4x2([v[4], v[5], v[6], v[7]])
+    let c = forward_pass8([
+        half_low(a[0], b[0]), half_low(a[1], b[1]), half_low(a[2], b[2]), half_low(a[3], b[3]),
+        half_high(a[0], b[0]), half_high(a[1], b[1]), half_high(a[2], b[2]), half_high(a[3], b[3]),
+    ])
+    for i in 0..8u64 { std.simd.f32x8.store_slice(c[i], mut out, to + 8 * i) }
+}
+
+/// The transform of the DC coefficients of an Intra 16x16 macroblock. Its matrix is symmetric, so cells
+/// may be rows or columns.
+@inline @overflow(wrap)
+priv fn forward_dc16(c: [f32; 16]) -> [f32; 16] {
+    let t = [0.0f32; 16]
+    for i in 0..4u64 {
+        let v = hadamard(c[4 * i], c[4 * i + 1], c[4 * i + 2], c[4 * i + 3])
+        for j in 0..4u64 { t[4 * i + j] = v[j] }
+    }
+    let out = [0.0f32; 16]
+    for j in 0..4u64 {
+        let v = hadamard(t[j], t[4 + j], t[8 + j], t[12 + j])
+        for i in 0..4u64 { out[4 * i + j] = v[i] }
+    }
+    out
+}
+
+@inline(always)
+priv fn hadamard(a: f32, b: f32, c: f32, d: f32) -> [f32; 4] {
+    [a + b + c + d, a + b - c - d, a - b - c + d, a - b + c - d]
+}
+
+/// The transform of the DC coefficients of a 4:2:0 chroma plane, in block order.
+@inline(always)
+priv fn forward_dc4(c: [f32; 4]) -> [f32; 4] {
+    [c[0] + c[1] + c[2] + c[3], c[0] - c[1] + c[2] - c[3], c[0] + c[1] - c[2] - c[3], c[0] - c[1] - c[2] + c[3]]
+}

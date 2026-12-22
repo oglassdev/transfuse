@@ -2,7 +2,7 @@ namespace transfuse.h264
 
 /// The macroblock scratch buffer holds three planes one below the other, each with a row above it,
 /// room for the left column and for eight samples above and to the right.
-priv const PLANE_AT: [u64; 3] = [STRIDE + 8, 18 * STRIDE + 8, 35 * STRIDE + 8]
+const PLANE_AT: [u64; 3] = [STRIDE + 8, 18 * STRIDE + 8, 35 * STRIDE + 8]
 
 /// Where the samples of one macroblock row lie in its chunk of the picture buffer.
 @derive(Copy)
@@ -276,13 +276,13 @@ priv fn usable_at(mbs: [Mb], r: MbRow, only_intra: bool) -> bool {
     r.mb != NO_MB && (!only_intra || mbs[r.mb].kind.is_intra())
 }
 
-priv const NO_SIDES: Sides = Sides { left: 0, corners: 0, top: false, top_right: false }
+const NO_SIDES: Sides = Sides { left: 0, corners: 0, top: false, top_right: false }
 
 /// The size of a macroblock in each plane, and the largest sample value.
 @derive(Copy)
 struct Shape { chroma: transfuse.media.Chroma, planes: u64, width: [u64; 3], height: [u64; 3], bits: [u32; 3], max: [i32; 3] }
 
-priv fn Shape.of(f: transfuse.media.Format) -> Shape {
+fn Shape.of(f: transfuse.media.Format) -> Shape {
     let w = 16u64 >> f.chroma.shift_x()
     let h = 16u64 >> f.chroma.shift_y()
     let luma = (1 << f.luma_bits.to_i32()) - 1
@@ -398,7 +398,7 @@ priv fn Blocks.coeffs(b: Blocks, levels: [i32], plane: u64, n: u64) -> [i32] fro
 
 /// Adds the residual to an inter prediction, or predicts and adds block by block.
 @overflow(wrap)
-priv fn recon_mb(mut s: [i16], mb: Mb, all: [i32], scales: Scales, pps: Pps, shape: Shape, near: Sides) {
+fn recon_mb(mut s: [i16], mb: Mb, all: [i32], scales: Scales, pps: Pps, shape: Shape, near: Sides) {
     let from = std.num.min(mb.levels_at.to_u64(), all.len())
     let levels = all[from..std.num.min(from + mb.levels_len.to_u64(), all.len())]
     if mb.kind is .Pcm { store_pcm(mut s, levels, shape); return }
@@ -479,12 +479,8 @@ priv fn recon_luma(mut s: [i16], mb: Mb, b: Blocks, levels: [i32], scales: Scale
                     let r = [0i32; 256]
                     spread(mut r, 0, c, 3)
                     add_bypass(mut s, o, 8, 8, mut r, if inter { .Plain } else { bypass_mode(mode, 0, 1) }, max)
-                } else if c.len() == 1 && position_of(c[0]) == 0 {
-                    add_dc(mut s, o, 8, q.apply(level_of(c[0]), 0), max)
                 } else {
-                    let d = [0i32; 64]
-                    q.block8(c, mut d)
-                    add8(mut s, o, d, max)
+                    q.add_block8(mut s, o, c, max)
                 }
             }
         }
@@ -503,10 +499,8 @@ priv fn recon_luma(mut s: [i16], mb: Mb, b: Blocks, levels: [i32], scales: Scale
                 let r = [0i32; 256]
                 spread(mut r, 0, c, 2)
                 add_bypass(mut s, o, 4, 4, mut r, if inter { .Plain } else { bypass_mode(mb.modes[raster], 0, 1) }, max)
-            } else if c.len() == 1 && position_of(c[0]) == 0 {
-                add_dc(mut s, o, 4, q.apply(level_of(c[0]), 0), max)
             } else {
-                add4(mut s, o, q.block4(c, 0), max)
+                q.add_block4(mut s, o, c, max)
             }
         }
     }

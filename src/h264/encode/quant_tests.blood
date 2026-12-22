@@ -1,0 +1,242 @@
+namespace transfuse.h264.encode
+
+struct Random { state: u64 }
+
+@overflow(wrap)
+fn Random.below(mut r: Random, n: u64) -> u64 {
+    r.state = r.state * 6364136223846793005 + 1442695040888963407
+    (r.state >> 33) % n
+}
+
+/// From `-size` to `size`.
+fn Random.around(mut r: Random, size: i32) -> i32 { r.below((2 * size + 1).to_u64()).to_i32() - size }
+
+/// A source macroblock over a prediction of 128: a slope and an edge with noise on top, up to `size` off.
+fn a_source(mut r: Random, size: i32) -> [i16; 1632] {
+    let s = [128i16; 1632]
+    for p in 0..3u64 {
+        let w = if p == 0 { 16u64 } else { 8 }
+        let (dx, dy, edge, step) = (r.around(size), r.around(size), r.below(w), r.around(size))
+        let noise = 1 + r.below(1 + (size / 4).to_u64()).to_i32()
+        for y in 0..w { for x in 0..w {
+            let v = 128 + dx * (x.to_i32() - 8) / 16 + dy * (y.to_i32() - 8) / 16 + (if x > edge { step } else { 0 }) + r.around(noise)
+            s[transfuse.h264.PLANE_AT[p] + y * transfuse.h264.STRIDE + x] = std.num.clamp(v, 0, 255).to_i16()
+        } }
+    }
+    s
+}
+
+fn some_lists(mut r: Random, flat: bool) -> transfuse.h264.ScalingLists {
+    let l = transfuse.h264.ScalingLists { l4: [[16; 16]; 6], l8: [[16; 64]; 6] }
+    if flat { return l }
+    for i in 0..6u64 {
+        for p in 0..16u64 { l.l4[i][p] = (6 + r.below(40)).to_u8() }
+        for p in 0..64u64 { l.l8[i][p] = (6 + r.below(40)).to_u8() }
+    }
+    l
+}
+
+fn luma_shape() -> transfuse.h264.Shape {
+    transfuse.h264.Shape.of(transfuse.media.Format { width: 16, height: 16, chroma: .C420, luma_bits: 8, chroma_bits: 8 })
+}
+
+fn squared_error(a: [i16], b: [i16], p: u64) -> f32 {
+    let w = if p == 0 { 16u64 } else { 8 }
+    let sum = 0i32
+    for y in 0..w { for x in 0..w {
+        let d = (a[transfuse.h264.PLANE_AT[p] + y * transfuse.h264.STRIDE + x] - b[transfuse.h264.PLANE_AT[p] + y * transfuse.h264.STRIDE + x]).to_i32()
+        sum += d * d
+    } }
+    sum.to_f32()
+}
+
+/// Counts what `Residual.bits` covers: residuals and `coded_block_pattern`, or its luma part in `mb_type`.
+struct ResidualBits { ctx: [u8; 1024], bits: f32, whole: bool }
+
+impl BinSink for ResidualBits {
+    fn bin(mut s: Self, ctx: u32, bin: u32) {
+        if s.whole && (ctx == 6 || (ctx > 84 && ctx < 1024)) || !s.whole && ctx > 72 && !(ctx > 398 && ctx < 402) { s.bits += bin_cost(s.ctx, ctx, bin).to_f32() }
+    }
+    fn run(mut s: Self, ctx: u32, ones: u32, stop: bool) {
+        for _ in 0..ones { s.bin(ctx, 1) }
+        if stop { s.bin(ctx, 0) }
+    }
+    fn bypass(mut s: Self, bins: u32, count: u32) { s.bits += 256.0 * count.to_f32() }
+    fn terminate(mut s: Self, bin: bool) {}
+    fn samples(mut s: Self, values: [i32], luma_bits: u32, chroma_bits: u32) {}
+}
+
+fn a_border(mut r: Random) -> MbBorder {
+    let b = MbBorder { available: r.below(4) != 0, inter: true, cbp: (r.below(16) + 16 * r.below(3)).to_u8(), dc: r.below(8).to_u8() }
+    for i in 0..8u64 { b.flags[i] = r.below(2).to_u8() }
+    b
+}
+
+fn close(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) <= by }
+
+/// Quantises and reconstructs random macroblocks of every kind, and compares errors and bits with
+/// those of the decoder's reconstruction and of the slice writer.
+fn check_macroblocks(seed: u64, trellis: bool, flat: bool) {
+    let r = Random { state: seed }
+    let scales = transfuse.h264.Scales.build(some_lists(mut r, flat))
+    let quants = Quants.build(scales)
+    let t = QuantScratch.new()
+    let pps = plain_pps()
+    let shape = luma_shape()
+    for qp in 0..52i32 {
+        for way in 0..4u64 {
+            let source = a_source(mut r, 1 + r.below(120).to_i32())
+            let around = [128i16; 1632]
+            let ctx = transfuse.h264.initial_contexts(if way == 2 { .I } else { .P }, 0, qp)
+            let costs = ResidualCosts.build(ctx, if way == 2 { .I } else { .P })
+            let left = a_border(mut r)
+            let top = a_border(mut r)
+            let c = Quantizer {
+                quants, costs, rule: QuantRule { lambda: 0.85 * std.f32.exp2((qp - 12).to_f32() / 3.0), trellis, keep: 0.3 }, inter: way != 2, left, top,
+            }
+            let levels = NO_LEVELS
+            let mb = transfuse.h264.Mb { kind: if way == 2 { .I16x16 } else { .Inter }, qp: qp.to_i8(), luma16_mode: 2, transform8: way == 1 }
+            if way != 2 { mb.refs[0] = [0; 4] }
+            let q = qp.to_u64()
+            let luma = if way == 3 { Residual { coded: 0, cbp: 0, error: squared_error(source, around, 0), bits: costs.luma_pattern(pattern_of(left), pattern_of(top), 0) } }
+                else if way == 0 { c.luma4(mut t, source, around, q, mut levels) }
+                else if way == 1 { c.luma8(mut t, source, around, q, mut levels) }
+                else { c.luma16(mut t, source, around, q, mut levels) }
+            if way == 0 { assert c.estimate4(mut t, source, around, q).bits == luma.bits }
+            if way == 1 { assert c.estimate8(mut t, source, around, q).error == luma.error }
+            let chroma = Residual { coded: 0, cbp: 0, error: 0.0, bits: costs.chroma_pattern(pattern_of(left), pattern_of(top))[0] }
+            if way != 1 {
+                let qpc = [transfuse.h264.chroma_qp(qp, -2, 8), transfuse.h264.chroma_qp(qp, -2, 8)]
+                chroma = c.chroma(mut t, source, around, qpc, mut levels)
+            }
+            mb.cbp = luma.cbp | chroma.cbp
+            mb.coded = luma.coded
+            mb.levels_len = levels.len.to_u32()
+
+            let s = around
+            transfuse.h264.recon_mb(mut s, mb, levels.view_of(), scales, pps, shape, transfuse.h264.NO_SIDES)
+            // Rounding samples adds less than 1/4 on average; what is left out is how it correlates.
+            let real = squared_error(source, s, 0)
+            assert close(real, luma.error, 40.0 + 0.1 * luma.error)
+            if way != 1 {
+                let real = squared_error(source, s, 1) + squared_error(source, s, 2)
+                assert close(real, chroma.error, 40.0 + 0.1 * chroma.error)
+            }
+
+            let params = CodeParams {
+                kind: if way == 2 { .I } else { .P }, transform_8x8: true, direct_8x8_inference: true, constrained_intra: false,
+                num_ref: [1, 1], luma_bits: 8, chroma_bits: 8,
+            }
+            let sink = ResidualBits { ctx, bits: 0.0, whole: way == 2 }
+            let run = QpRun { qp }
+            let still = [transfuse.h264.Mv { x: 0, y: 0 }]
+            let _ = put_macroblock(mut sink, params, left, top, mb, levels.view_of(), still, mut run)
+            let expected = luma.bits + chroma.bits
+            if way == 2 { expected -= costs.chroma_pattern(pattern_of(left), pattern_of(top))[(chroma.cbp >> 4).to_u64()] }
+            // Flags of later 4x4 blocks were priced before an 8x8 block next to them was dropped.
+            assert close(sink.bits, expected, if way == 0 && luma.cbp != 15 { 768.0 } else { 0.5 + 0.0001 * expected })
+        }
+    }
+}
+
+test "dead-zone levels reconstruct and cost what the quantiser says" {
+    check_macroblocks(1, false, true)
+    check_macroblocks(2, false, false)
+}
+
+test "trellis levels reconstruct and cost what the quantiser says" {
+    check_macroblocks(3, true, true)
+    check_macroblocks(4, true, false)
+}
+
+test "a fine quantiser keeps every sample" {
+    let r = Random { state: 5 }
+    let scales = transfuse.h264.Scales.build(some_lists(mut r, true))
+    let quants = Quants.build(scales)
+    let costs = ResidualCosts.build(transfuse.h264.initial_contexts(.P, 0, 0), .P)
+    let t = QuantScratch.new()
+    let rule = QuantRule { lambda: 0.0, trellis: false, keep: 0.5 }
+    let c = Quantizer { quants, costs, rule, inter: true, left: MbBorder {}, top: MbBorder {} }
+    for _ in 0..50u64 {
+        let source = a_source(mut r, 127)
+        let s = [128i16; 1632]
+        let grid = FlagGrid.luma(c.left, c.top, true)
+        let levels = NO_LEVELS
+        for n in 0..16u64 {
+            let b = c.block4(mut t, scales, source, mut s, n, grid.inc(n), 0, 255, mut levels)
+            grid.set(n, b.cbp != 0)
+        }
+        assert squared_error(source, s, 0) <= 40.0
+        s = [128; 1632]
+        levels = NO_LEVELS
+        let cbp = 0u8
+        for i in 0..4u64 { cbp |= c.block8(mut t, scales, source, mut s, i, cbp, 0, 255, mut levels).cbp }
+        assert squared_error(source, s, 0) <= 40.0
+    }
+}
+
+/// The least cost of any choice among the trellis' candidates for the coefficients of `map` in `t.x`.
+fn least_cost(costs: LevelCosts, mut t: QuantScratch, square: [f32], scale: f32, map: u64, rest: u64) -> f32 {
+    if rest == 0 {
+        let kept = 0u64
+        for k in 0..16u64 { if ((map >> k) & 1) != 0 && t.l[CELLS_4[k].to_u64()] != 0 { kept |= 1u64 << k } }
+        if kept == 0 { return std.f32.INFINITY }
+        let p = costs.measure(t, 0, CELLS_4, 0, square, scale, kept)
+        let lost = 0.0f32
+        for k in 0..16u64 {
+            let cell = CELLS_4[k].to_u64()
+            if ((map & ~kept) >> k) & 1 != 0 { lost += square[cell] * scale * t.x[cell] * t.x[cell] }
+        }
+        return p.bits + p.error + lost
+    }
+    let cell = CELLS_4[rest.trailing_zeros()].to_u64()
+    let n = std.f32.round(std.f32.abs(t.x[cell])).to_i32()
+    let least = std.f32.INFINITY
+    for m in [n, n - 1, 0] {
+        if m == 0 && n > 2 { continue }
+        t.l[cell] = m
+        least = std.f32.min(least, least_cost(costs, mut t, square, scale, map, rest & (rest - 1)))
+    }
+    t.l[cell] = n
+    least
+}
+
+test "the trellis finds the cheapest levels and never loses to a dead zone" {
+    let r = Random { state: 9 }
+    let quants = Quants.build(transfuse.h264.Scales.build(some_lists(mut r, false)))
+    for round in 0..400u64 {
+        let qp = r.below(52)
+        let cat = if round % 4 == 0 { 0u32 } else { 2 }
+        let costs = LevelCosts.build(transfuse.h264.initial_contexts(if round % 2 == 0 { .I } else { .P }, 0, qp.to_i32()), cat, 16)
+        let q = quants.for4(0, qp)
+        let t = QuantScratch.new()
+        let x = [0.0f32; 16]
+        // In steps; one block in eight has levels past the escape code.
+        for _ in 0..1 + r.below(6) {
+            let size = if round % 8 == 0 { 2400 } else { 260 }
+            x[r.below(16)] = r.around(size).to_f32() / 100.0
+        }
+        let rule = QuantRule { lambda: 0.85 * std.f32.exp2((qp.to_f32() - 12.0) / 3.0), trellis: true, keep: 0.0 }
+        for i in 0..16u64 { t.x[i] = x[i] / (q.per[i] * q.down) }
+        let raw = t.x
+        let p = t.pick(rule, costs, q, 0, 16, CELL_INDEX_4, CELLS_4, 0)
+
+        let scale = q.up * 256.0 / rule.lambda
+        let map = 0u64
+        let rest = 0.0f32
+        for k in 0..16u64 {
+            let cell = CELLS_4[k].to_u64()
+            if std.f32.abs(t.x[cell]) >= 0.5 { map |= 1u64 << k } else { rest += q.square[cell] * scale * t.x[cell] * t.x[cell] }
+        }
+        if map != 0 {
+            let least = least_cost(costs, mut t, q.square, scale, map, map) + rest
+            let found = p.bits + p.error
+            assert (p.map == 0 && least == std.f32.INFINITY) || close(found, least, 0.01 + 0.0001 * least)
+        }
+        for keep in [0.16f32, 0.33, 0.5] {
+            t.x = raw
+            let d = t.pick(QuantRule { trellis: false, keep, ..rule }, costs, q, 0, 16, CELL_INDEX_4, CELLS_4, 0)
+            if d.map != 0 { assert p.bits + p.error <= (d.bits + d.error) * 1.0001 + 0.01 }
+        }
+    }
+}

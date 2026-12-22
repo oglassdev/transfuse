@@ -1,0 +1,286 @@
+namespace transfuse.h264.encode
+
+/// The sample a block's prediction has at `(x, y)`.
+fn direct_reference(ref: [i16], s: Spot, stride: u64, x: u64, y: u64) -> i32 {
+    (ref[s.a + y * stride + x].to_i32() + ref[s.b + y * stride + x].to_i32() + 1) >> 1
+}
+
+/// Sum of absolute coefficients of the `n` by `n` Hadamard transform at a block position, by definition.
+fn direct_hadamard(d: [i32; 256], bx: u64, by: u64, n: u64) -> i32 {
+    let sum = 0i32
+    for v in 0..n {
+        for u in 0..n {
+            let c = 0i32
+            for y in 0..n {
+                for x in 0..n {
+                    let odd = ((u & x).popcount() + (v & y).popcount()) % 2 == 1
+                    c += if odd { -d[(by + y) * 16 + bx + x] } else { d[(by + y) * 16 + bx + x] }
+                }
+            }
+            sum += if c < 0 { -c } else { c }
+        }
+    }
+    sum
+}
+
+/// SAD, 4x4 SATD, SSD and 8x8 SATD of a difference, by definition.
+fn direct_distances(d: [i32; 256], w: u64, h: u64) -> [u32; 4] {
+    let sad = 0i32
+    let ssd = 0i32
+    for y in 0..h {
+        for x in 0..w {
+            let v = d[y * 16 + x]
+            sad += if v < 0 { -v } else { v }
+            ssd += v * v
+        }
+    }
+    let four = 0i32
+    for y in 0..h / 4 { for x in 0..w / 4 { four += direct_hadamard(d, x * 4, y * 4, 4) } }
+    let eight = 0i32
+    if w >= 8 && h >= 8 { for y in 0..h / 8 { for x in 0..w / 8 { eight += direct_hadamard(d, x * 8, y * 8, 8) } } }
+    [sad.to_u32(), (four / 2).to_u32(), ssd.to_u32(), ((eight / 2 + 1) / 2).to_u32()]
+}
+
+/// Values up to `max`, with many at the ends.
+fn extreme_samples(mut r: std.rand.Rng, n: u64, max: u64) -> Vec<i16> {
+    let out: Vec<i16> = []
+    let harsh = r.below(2) == 0
+    for _ in 0..n { out.push((if harsh { r.below(2) * max } else { r.below(max + 1) }).to_i16()) }
+    out
+}
+
+const PART_SIZES: [[u64; 2]; 7] = [[16, 16], [16, 8], [8, 16], [8, 8], [8, 4], [4, 8], [4, 4]]
+
+test "distances match their definitions for every size and depth" (seed: u64) {
+    let r = std.rand.seeded(seed + 5)
+    for max in [255u64, 1023] {
+        let src = extreme_samples(mut r, 600, max)
+        let ref = extreme_samples(mut r, 3000, max)
+        let held = extreme_samples(mut r, 600, max)
+        for size in PART_SIZES {
+            let (w, h) = (size[0], size[1])
+            let from = r.below(80)
+            let stride = 32 + r.below(60)
+            let s = Spot { a: r.below(1000), b: r.below(1000) }
+            if r.below(2) == 0 { s.b = s.a }
+            let d = [0i32; 256]
+            for y in 0..h { for x in 0..w { d[y * 16 + x] = src[from + y * 32 + x].to_i32() - direct_reference(ref, s, stride, x, y) } }
+            let want = direct_distances(d, w, h)
+            assert block_sad(src, from, ref, s, stride, w, h) == want[0]
+            assert block_satd(src, from, ref, s, stride, w, h) == want[1]
+            assert block_ssd(src, from, ref, s, stride, w, h) == want[2]
+            if w >= 8 && h >= 8 { assert block_satd8(src, from, ref, s, stride, w, h) == want[3] }
+
+            for weight in [32i32, 21, -64, 128] {
+                for y in 0..h {
+                    for x in 0..w {
+                        let p = direct_reference(ref, s, stride, x, y) * weight + held[7 + y * 32 + x].to_i32() * (64 - weight)
+                        d[y * 16 + x] = src[from + y * 32 + x].to_i32() - std.num.clamp((p + 32) >> 6, 0, max.to_i32())
+                    }
+                }
+                assert blended_satd(src, from, ref, s, stride, held, 7, weight, max.to_i16(), w, h) == direct_distances(d, w, h)[1]
+            }
+
+            let at = [r.below(1000), r.below(1000), r.below(1000), r.below(1000)]
+            let four = block_sad4(src, from, ref, at, stride, w, h)
+            for i in 0..4u64 { assert four[i] == block_sad(src, from, ref, Spot { a: at[i], b: at[i] }, stride, w, h) }
+            if w == 16 && h == 16 {
+                let quads = quadrant_sads(src, from, ref, at, stride)
+                for i in 0..4u64 {
+                    let got = quads[i].to_array()
+                    for q in 0..4u64 {
+                        let x = (q & 1) * 8
+                        let y = (q >> 1) * 8
+                        let place = at[i] + y * stride + x
+                        assert got[q].to_u32() == block_sad(src, from + y * 32 + x, ref, Spot { a: place, b: place }, stride, 8, 8)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The decoder's prediction of a macroblock that has the given vectors into the first reference of each list.
+fn decoder_prediction(mut c: transfuse.h264.Scene, mvs: [Option<transfuse.h264.Mv>; 2]) -> Vec<i16> {
+    for l in 0..2u64 {
+        for q in 0..4u64 { c.motion.refs[l][q] = if mvs[l].is_some() { 0 } else { -1 } }
+        for b in 0..16u64 { c.motion.mvs[l][b] = mvs[l] ?? transfuse.h264.Mv { x: 0, y: 0 } }
+    }
+    let out: Vec<i16> = Vec.filled(PREDICTED, 0i16)
+    transfuse.h264.predict_inter(c.frames, c.slice, c.pps, c.motion, c.target, c.mb, 0, c.mb_x, c.mb_y, mut out, SCRATCH_AT)
+    out
+}
+const PREDICTED: u64 = 32 * 24
+const SCRATCH_AT: [u64; 3] = [0, 512, 528]
+
+fn frames_scene(bits: u32, mut r: std.rand.Rng) -> transfuse.h264.Scene {
+    transfuse.h264.a_scene(transfuse.h264.a_format(.C420, bits), .B, .Frame, mut r)
+}
+fn planes_of(c: transfuse.h264.Scene, list: u64) -> RefPlanes needs { std.tasks.Tasks } {
+    let p = c.frames[c.slice.refs.lists[list][0].slot.to_u64()].picture
+    let out = RefPlanes.new(p.layout.format)
+    out.build(p)
+    out
+}
+
+fn vector_within(g: MvRange, mut r: std.rand.Rng) -> transfuse.h264.Mv { vector(r.range_i32(g.min_x, g.max_x), r.range_i32(g.min_y, g.max_y)) }
+
+test "planes give the decoder's prediction at every fraction, inside and across the edges" {
+    provide { std.tasks.PoolTasks } {
+        let r = std.rand.seeded(3)
+        for bits in [8u32, 8, 10, 10] {
+            let c = frames_scene(bits, mut r)
+            let planes = planes_of(c, 0)
+            for i in 0..160u64 {
+                c.mb_x = r.below(3)
+                c.mb_y = r.below(4)
+                let range = MvRange.of(40, planes, c.mb_x * 16, c.mb_y * 16)
+                let mv = vector_within(range, mut r)
+                mv = range.clamp(vector((mv.x.to_i32() & -4) + (i % 4).to_i32(), (mv.y.to_i32() & -4) + (i / 4 % 4).to_i32()))
+                let want = decoder_prediction(mut c, [.Some(mv), .None])
+                for size in PART_SIZES {
+                    let got: Vec<i16> = Vec.filled(PREDICTED, 0i16)
+                    for y in 0..16 / size[1] {
+                        for x in 0..16 / size[0] {
+                            planes.predict(c.mb_x * 16, c.mb_y * 16, SearchPart { x: x * size[0], y: y * size[1], w: size[0], h: size[1] }, mv, mut got, SCRATCH_AT)
+                        }
+                    }
+                    assert got == want
+                }
+            }
+        }
+    }
+}
+
+/// Direct cost of a macroblock's prediction, with or without chroma.
+fn direct_error(src: [i16], pred: [i16], part: SearchPart, chroma: bool) -> u32 {
+    let total = 0u32
+    for p in 0..(if chroma && part.w >= 8 && part.h >= 8 { 3u64 } else { 1 }) {
+        let s = if p == 0 { 0u64 } else { 1 }
+        let at = SCRATCH_AT[p] + (part.y >> s) * 32 + (part.x >> s)
+        let d = [0i32; 256]
+        for y in 0..part.h >> s { for x in 0..part.w >> s { d[y * 16 + x] = src[at + y * 32 + x].to_i32() - pred[at + y * 32 + x].to_i32() } }
+        total += direct_distances(d, part.w >> s, part.h >> s)[1]
+    }
+    total
+}
+
+test "a search reports its true cost, stays in range and never loses to its candidates" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed + 9)
+        let c = frames_scene(if r.below(3) == 0 { 10 } else { 8 }, mut r)
+        let planes = planes_of(c, 0)
+        for level in 0..6u32 {
+            let effort = SearchEffort.of(level)
+            effort.reach = std.num.min(effort.reach, 8)
+            c.mb_x = r.below(3)
+            c.mb_y = r.below(4)
+            let range = MvRange.of(40, planes, c.mb_x * 16, c.mb_y * 16)
+            let source = decoder_prediction(mut c, [.Some(vector_within(range, mut r)), .None])
+            for i in 0..source.len() { source[i] = std.num.clamp(source[i].to_i32() + r.range_i32(-9, 9), 0, 255).to_i16() }
+            let src = SearchSource { samples: source, at: SCRATCH_AT, x: c.mb_x * 16, y: c.mb_y * 16 }
+            let goal = SearchGoal { pred: vector(r.range_i32(-400, 400), r.range_i32(-400, 400)), lambda: r.below(4000).to_u32(), range }
+            let candidates = [vector_within(range, mut r), vector_within(range, mut r), vector_within(range, mut r), vector(-32768, 32767), goal.pred]
+            for size in PART_SIZES {
+                let part = SearchPart { x: r.below(16 / size[0]) * size[0], y: r.below(16 / size[1]) * size[1], w: size[0], h: size[1] }
+                let f = search(src, planes, part, goal, effort, candidates)
+                assert range.clamp(f.mv) == f.mv
+                let error = direct_error(source, decoder_prediction(mut c, [.Some(f.mv), .None]), part, effort.chroma)
+                assert f.error == error
+                assert f.cost == error + goal.vector_cost(f.mv.x.to_i32(), f.mv.y.to_i32())
+                for v in candidates {
+                    let start = range.clamp(v)
+                    let other = direct_error(source, decoder_prediction(mut c, [.Some(start), .None]), part, effort.chroma)
+                    assert f.cost <= other + goal.vector_cost(start.x.to_i32(), start.y.to_i32())
+                }
+            }
+        }
+    }
+}
+
+test "a pair search reports the true cost of both predictions blended and never loses to its start" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed + 31)
+        let c = frames_scene(if r.below(3) == 0 { 10 } else { 8 }, mut r)
+        for l in 0..2u64 { c.slice.refs.lists[l][0].long_term = false }
+        c.slice.refs.lists[0][0].poc = 0
+        c.slice.refs.lists[1][0].poc = 8
+        c.pps.weighted_bipred = 2
+        let planes = [planes_of(c, 0), planes_of(c, 1)]
+        for poc in 0..9i32 {
+            // Implicit weights for these distances are exactly `8 * poc`.
+            c.target.poc = poc
+            c.mb_x = r.below(3)
+            c.mb_y = r.below(4)
+            let range = MvRange.of(40, planes[0], c.mb_x * 16, c.mb_y * 16)
+            let truth = [vector_within(range, mut r), vector_within(range, mut r)]
+            let source = decoder_prediction(mut c, [.Some(truth[0]), .Some(truth[1])])
+            let src = SearchSource { samples: source, at: SCRATCH_AT, x: c.mb_x * 16, y: c.mb_y * 16 }
+            let goal = SearchGoal { pred: vector(8, -5), lambda: r.below(2000).to_u32(), range }
+            let start = [range.clamp(vector(truth[0].x.to_i32() + 2, truth[0].y.to_i32() - 1)), range.clamp(vector(truth[1].x.to_i32(), truth[1].y.to_i32() + 3))]
+            for size in PART_SIZES {
+                let part = SearchPart { x: r.below(16 / size[0]) * size[0], y: r.below(16 / size[1]) * size[1], w: size[0], h: size[1] }
+                let effort = SearchEffort.of((poc % 6).to_u32())
+                let f = search_pair(src, planes[0], planes[1], part, [goal, goal], PairWeight { second: poc * 8 }, effort, start)
+                let error = direct_error(source, decoder_prediction(mut c, [.Some(f.mv[0]), .Some(f.mv[1])]), part, effort.chroma)
+                assert f.error == error
+                let bits = 0u32
+                let before = direct_error(source, decoder_prediction(mut c, [.Some(start[0]), .Some(start[1])]), part, effort.chroma)
+                for l in 0..2u64 {
+                    bits += goal.vector_cost(f.mv[l].x.to_i32(), f.mv[l].y.to_i32())
+                    before += goal.vector_cost(start[l].x.to_i32(), start[l].y.to_i32())
+                }
+                assert f.cost == error + bits
+                assert f.cost <= before
+            }
+        }
+    }
+}
+
+/// Waves of several lengths and directions, so that no two places look alike.
+fn textured_picture(width: u64, height: u64) -> transfuse.media.Picture {
+    let f = transfuse.media.Format { width, height, chroma: .C420, luma_bits: 8, chroma_bits: 8 }
+    let p = transfuse.media.Picture.new(f, transfuse.media.Crop { left: 0, top: 0, width, height })
+    for i in 0..3u64 {
+        let plane = p.layout.planes[i]
+        let scale = if i == 0 { 1.0 } else { 2.0 }
+        for y in 0..plane.height {
+            for x in 0..plane.width {
+                let (u, v) = (x.to_f64() * scale, y.to_f64() * scale)
+                let wave = 45.0 * std.f64.sin(u * 0.09 + v * 0.01) + 45.0 * std.f64.sin(v * 0.08 - u * 0.012) + 10.0 * std.f64.sin(u * 0.19 + v * 0.23)
+                p.samples[plane.at + y * plane.stride + x] = (128.0 + wave).to_i64().to_i16()
+            }
+        }
+    }
+    p
+}
+
+test "every effort finds a whole-sample shift of a textured picture, and the thorough ones any shift" {
+    provide { std.tasks.PoolTasks } {
+        let p = textured_picture(128, 128)
+        let planes = RefPlanes.new(p.layout.format)
+        planes.build(p)
+        let r = std.rand.seeded(12)
+        for level in 0..6u32 {
+            for i in 0..24u64 {
+                let effort = SearchEffort.of(level)
+                let reach = if level == 0 { 2i32 } else if level < 3 { 4 } else { 7 }
+                let truth = vector(4 * r.range_i32(-reach, reach), 4 * r.range_i32(-reach, reach))
+                let whole = !effort.square || i % 2 == 0
+                if !whole { truth = vector(r.range_i32(-28, 28), r.range_i32(-28, 28)) }
+                let source: Vec<i16> = Vec.filled(PREDICTED, 0i16)
+                planes.predict(48, 48, WHOLE_PART, truth, mut source, SCRATCH_AT)
+                let src = SearchSource { samples: source, at: SCRATCH_AT, x: 48, y: 48 }
+                let goal = SearchGoal { pred: vector(0, 0), lambda: 16, range: MvRange.of(31, planes, 48, 48) }
+                let seeds = PartSeeds.new()
+                let f = search_whole(src, planes, goal, effort, [], mut seeds)
+                assert f.mv == truth && f.error == 0
+                if whole && level >= 3 {
+                    for part in [SearchPart { x: 0, y: 8, w: 16, h: 8 }, SearchPart { x: 8, y: 0, w: 8, h: 16 }, SearchPart { x: 8, y: 8, w: 8, h: 8 }] {
+                        assert seeds.of(part) == truth
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,7 +1,7 @@
 namespace transfuse.h264
 
 /// `LevelScale4x4` and `LevelScale8x8` (8.5.9), by list in `ScalingLists` order, `qP % 6` and raster position.
-pub struct Scales { priv s4: Vec<i32>, priv s8: Vec<i32> }
+pub struct Scales { s4: Vec<i32>, s8: Vec<i32> }
 
 /// `v` of equations 8-315 and 8-318.
 priv const NORM4: [[i32; 3]; 6] = [[10, 16, 13], [11, 18, 14], [13, 20, 16], [14, 23, 18], [16, 25, 20], [18, 29, 23]]
@@ -286,6 +286,22 @@ fn add_dc(mut s: [i16], at: u64, n: u64, dc: i32, max: i32) {
     let r = std.num.clamp((dc + 32) >> 6, -max, max).to_i16()
     if n == 4 { add_square4(mut s, at, std.simd.i16x16.splat(r), max); return }
     for y in 0..n { add_row8(mut s, at + y * STRIDE, std.simd.i16x8.splat(r), max) }
+}
+
+/// Adds the residual of a 4x4 block with packed coefficients `c` to the prediction at `at`.
+@inline(always) @overflow(wrap)
+fn Dequant.add_block4(q: Dequant, mut s: [i16], at: u64, c: [i32], max: i32) {
+    if c.len() == 1 && position_of(c[0]) == 0 { add_dc(mut s, at, 4, q.apply(level_of(c[0]), 0), max) }
+    else { add4(mut s, at, q.block4(c, 0), max) }
+}
+
+/// The 8x8 counterpart of `add_block4`.
+@inline(always) @overflow(wrap)
+fn Dequant.add_block8(q: Dequant, mut s: [i16], at: u64, c: [i32], max: i32) {
+    if c.len() == 1 && position_of(c[0]) == 0 { return add_dc(mut s, at, 8, q.apply(level_of(c[0]), 0), max) }
+    let d = [0i32; 64]
+    q.block8(c, mut d)
+    add8(mut s, at, d, max)
 }
 
 /// Inverse transform and scaling of the Intra 16x16 DC block (8.5.10). In and out are raster order.

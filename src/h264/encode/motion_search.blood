@@ -1,0 +1,424 @@
+namespace transfuse.h264.encode
+
+/// A macroblock to predict. `samples` holds it with rows `PRED_STRIDE` apart, plane `p` from `at[p]`,
+/// like the output of `predict_inter`.
+@derive(Copy)
+pub struct SearchSource {
+    pub samples: [i16]
+    pub at: [u64; 3]
+    /// Its luma position in the picture.
+    pub x: u64
+    pub y: u64
+}
+
+/// A partition's place in its macroblock, in luma samples.
+@derive(Copy, Eq)
+pub struct SearchPart { pub x: u64, pub y: u64, pub w: u64, pub h: u64 }
+
+pub const WHOLE_PART: SearchPart = SearchPart { x: 0, y: 0, w: 16, h: 16 }
+
+/// The vectors a macroblock may use, inclusive, in quarter samples.
+@derive(Copy, Eq)
+pub struct MvRange { pub min_x: i32, pub max_x: i32, pub min_y: i32, pub max_y: i32 }
+
+/// How far past the picture's edge a macroblock may lie, in full samples. Everything beyond the filters'
+/// reach repeats the edge, and `REF_PAD` leaves room for the filters.
+priv const OUTSIDE: i32 = 24
+
+/// Bounded by the level (table A-1; `level` is `level_idc`) and by the padding of `RefPlanes`.
+@overflow(wrap)
+pub fn MvRange.of(level: u32, r: RefPlanes, x: u64, y: u64) -> MvRange {
+    let down = if level <= 10 { 64i32 } else if level <= 20 { 128 } else if level <= 30 { 256 } else { 512 }
+    let px = x.to_i32()
+    let py = y.to_i32()
+    MvRange {
+        min_x: std.num.max(-(px + OUTSIDE) * 4, -8192), max_x: std.num.min((r.width.to_i32() - 16 + OUTSIDE - px) * 4, 8191),
+        min_y: std.num.max(-(py + OUTSIDE) * 4, -down * 4), max_y: std.num.min((r.height.to_i32() - 16 + OUTSIDE - py) * 4, down * 4 - 1),
+    }
+}
+
+@inline(always) @overflow(wrap)
+pub fn MvRange.clamp(r: MvRange, v: transfuse.h264.Mv) -> transfuse.h264.Mv {
+    vector(std.num.clamp(v.x.to_i32(), r.min_x, r.max_x), std.num.clamp(v.y.to_i32(), r.min_y, r.max_y))
+}
+@inline(always)
+fn MvRange.has(r: MvRange, x: i32, y: i32) -> bool { x >= r.min_x && x <= r.max_x && y >= r.min_y && y <= r.max_y }
+
+/// What a vector costs besides its prediction's error.
+@derive(Copy)
+pub struct SearchGoal {
+    /// The predicted vector that `mvd` counts from.
+    pub pred: transfuse.h264.Mv
+    /// What a bit is worth in absolute differences, times 256.
+    pub lambda: u32
+    pub range: MvRange
+}
+
+/// How full-sample positions are searched, after the candidates.
+@derive(Copy, Eq)
+pub enum SearchPattern { Diamond, Hexagon, MultiHexagon, Exhaustive }
+
+@derive(Copy, Eq)
+pub struct SearchEffort {
+    pub pattern: SearchPattern
+    /// Farthest a pattern looks from the best candidate, in full samples.
+    pub reach: i32
+    /// Most steps of the half and the quarter sample refinement.
+    pub half_steps: u32
+    pub quarter_steps: u32
+    /// Refine with all 8 neighbours instead of 4.
+    pub square: bool
+    /// Count chroma error in the refinement.
+    pub chroma: bool
+}
+
+/// `level` from 0, the fastest, to 5, exhaustive.
+pub fn SearchEffort.of(level: u32) -> SearchEffort {
+    match level {
+        0 => SearchEffort { pattern: .Diamond, reach: 8, half_steps: 1, quarter_steps: 1, square: false, chroma: false },
+        1 => SearchEffort { pattern: .Hexagon, reach: 16, half_steps: 1, quarter_steps: 1, square: false, chroma: false },
+        2 => SearchEffort { pattern: .Hexagon, reach: 16, half_steps: 2, quarter_steps: 2, square: false, chroma: true },
+        3 => SearchEffort { pattern: .MultiHexagon, reach: 16, half_steps: 2, quarter_steps: 3, square: false, chroma: true },
+        4 => SearchEffort { pattern: .MultiHexagon, reach: 24, half_steps: 3, quarter_steps: 4, square: true, chroma: true },
+        _ => SearchEffort { pattern: .Exhaustive, reach: 24, half_steps: 4, quarter_steps: 4, square: true, chroma: true },
+    }
+}
+
+/// A vector with its cost: half the 4x4 Hadamard magnitudes of the error, `error`, plus the vector's bits
+/// times lambda.
+@derive(Copy, Eq)
+pub struct Found { pub mv: transfuse.h264.Mv, pub cost: u32, pub error: u32 }
+
+/// Bits of one component of `mvd` with CABAC, in 1/256, by size: about `2 log2(d + 1) + 1.7`.
+priv const MVD_BITS: [u16; 256] = [
+    205, 947, 1247, 1459, 1624, 1759, 1873, 1971, 2058, 2136, 2206, 2271, 2330, 2385, 2436, 2483,
+    2528, 2570, 2610, 2648, 2684, 2718, 2751, 2783, 2813, 2842, 2870, 2897, 2922, 2948, 2972, 2995,
+    3018, 3040, 3061, 3082, 3102, 3122, 3141, 3160, 3178, 3196, 3213, 3230, 3247, 3263, 3279, 3295,
+    3310, 3325, 3339, 3354, 3368, 3382, 3395, 3409, 3422, 3434, 3447, 3460, 3472, 3484, 3496, 3507,
+    3519, 3530, 3541, 3552, 3563, 3573, 3584, 3594, 3604, 3614, 3624, 3634, 3644, 3653, 3663, 3672,
+    3681, 3690, 3699, 3708, 3717, 3725, 3734, 3742, 3751, 3759, 3767, 3775, 3783, 3791, 3799, 3807,
+    3814, 3822, 3829, 3837, 3844, 3851, 3859, 3866, 3873, 3880, 3887, 3894, 3901, 3907, 3914, 3921,
+    3927, 3934, 3940, 3946, 3953, 3959, 3965, 3972, 3978, 3984, 3990, 3996, 4002, 4008, 4013, 4019,
+    4025, 4031, 4036, 4042, 4048, 4053, 4059, 4064, 4069, 4075, 4080, 4085, 4091, 4096, 4101, 4106,
+    4111, 4116, 4121, 4126, 4131, 4136, 4141, 4146, 4151, 4156, 4161, 4165, 4170, 4175, 4179, 4184,
+    4189, 4193, 4198, 4202, 4207, 4211, 4216, 4220, 4224, 4229, 4233, 4237, 4242, 4246, 4250, 4254,
+    4259, 4263, 4267, 4271, 4275, 4279, 4283, 4287, 4291, 4295, 4299, 4303, 4307, 4311, 4315, 4319,
+    4323, 4326, 4330, 4334, 4338, 4341, 4345, 4349, 4353, 4356, 4360, 4363, 4367, 4371, 4374, 4378,
+    4381, 4385, 4388, 4392, 4395, 4399, 4402, 4406, 4409, 4413, 4416, 4419, 4423, 4426, 4429, 4433,
+    4436, 4439, 4442, 4446, 4449, 4452, 4455, 4458, 4462, 4465, 4468, 4471, 4474, 4477, 4480, 4484,
+    4487, 4490, 4493, 4496, 4499, 4502, 4505, 4508, 4511, 4514, 4517, 4520, 4522, 4525, 4528, 4531,
+]
+
+@inline(always) @overflow(wrap)
+priv fn mvd_bits(d: i32) -> u32 {
+    let n = std.num.max(d, -d).to_u32()
+    // Eight times the size takes 6 bits more.
+    if n < 256 { MVD_BITS[(n & 255).to_u64()].to_u32() }
+    else if n < 2048 { MVD_BITS[((n >> 3) & 255).to_u64()].to_u32() + 1536 }
+    else { MVD_BITS[(std.num.min(n >> 6, 255) & 255).to_u64()].to_u32() + 3072 }
+}
+
+/// Cost of the vector `(x, y)`.
+@inline(always) @overflow(wrap)
+fn SearchGoal.vector_cost(g: SearchGoal, x: i32, y: i32) -> u32 {
+    ((mvd_bits(x - g.pred.x.to_i32()) + mvd_bits(y - g.pred.y.to_i32())) * g.lambda + 32768) >> 16
+}
+
+@inline(always) @overflow(wrap)
+priv fn vector(x: i32, y: i32) -> transfuse.h264.Mv { transfuse.h264.Mv { x: x.to_i16(), y: y.to_i16() } }
+
+/// The best full-sample vector so far for each larger part of a macroblock, which a 16x16 search leaves for
+/// the searches of the parts.
+@derive(Copy)
+pub struct PartSeeds {
+    /// Quadrants 0 to 3, upper and lower half, left and right half; the last lanes repeat.
+    cost: simd<i32, 8>
+    mv: [transfuse.h264.Mv; 8]
+}
+
+pub fn PartSeeds.new() -> PartSeeds {
+    PartSeeds { cost: std.simd.i32x8.splat(1073741823), mv: [transfuse.h264.Mv { x: 0, y: 0 }; 8] }
+}
+
+/// A candidate for `part`. Parts under 8x8 get their quadrant's.
+@inline
+pub fn PartSeeds.of(s: PartSeeds, part: SearchPart) -> transfuse.h264.Mv {
+    if part.w == 16 { return s.mv[4 + ((part.y >> 3) & 1)] }
+    if part.h == 16 { return s.mv[6 + ((part.x >> 3) & 1)] }
+    s.mv[((part.y >> 3) & 1) * 2 + ((part.x >> 3) & 1)]
+}
+
+/// The state of a full-sample search.
+priv struct Hunt {
+    /// Full samples, as are the bounds.
+    x: i32
+    y: i32
+    cost: u32
+    min_x: i32
+    max_x: i32
+    min_y: i32
+    max_y: i32
+    /// Index of the reference sample for vector 0, and of the source block.
+    origin: u64
+    from: u64
+    w: u64
+    h: u64
+    goal: SearchGoal
+    /// Keep `seeds` up to date; only for 16x16.
+    track: bool
+    seeds: PartSeeds
+}
+
+/// Tries four places, moved into range.
+@overflow(wrap)
+priv fn Hunt.try4(mut t: Hunt, src: [i16], r: RefPlanes, xs: [i32; 4], ys: [i32; 4]) {
+    let px = [0i32; 4]
+    let py = [0i32; 4]
+    let at = [0u64; 4]
+    let extra = [0u32; 4]
+    for i in 0..4u64 {
+        px[i] = std.num.clamp(xs[i], t.min_x, t.max_x)
+        py[i] = std.num.clamp(ys[i], t.min_y, t.max_y)
+        at[i] = (t.origin.to_i64() + (py[i] * r.row.to_i32() + px[i]).to_i64()).to_u64()
+        extra[i] = t.goal.vector_cost(px[i] * 4, py[i] * 4)
+    }
+    if t.track { return t.track4(src, r, px, py, at, extra) }
+    let sads = block_sad4(src, t.from, r.samples, at, r.row, t.w, t.h)
+    for i in 0..4u64 { t.offer(px[i], py[i], sads[i] + extra[i]) }
+}
+
+@inline(always)
+priv fn Hunt.offer(mut t: Hunt, x: i32, y: i32, cost: u32) {
+    if cost < t.cost { t.cost = cost; t.x = x; t.y = y }
+}
+
+@inline(always) @overflow(wrap)
+priv fn Hunt.track4(mut t: Hunt, src: [i16], r: RefPlanes, px: [i32; 4], py: [i32; 4], at: [u64; 4], extra: [u32; 4]) {
+    let sads = quadrant_sads(src, t.from, r.samples, at, r.row)
+    for i in 0..4u64 {
+        let q = sads[i].to_array()
+        let parts = std.simd.i32x8.from_array([q[0], q[1], q[2], q[3], q[0] + q[1], q[2] + q[3], q[0] + q[2], q[1] + q[3]])
+            + std.simd.i32x8.splat(extra[i].to_i32())
+        let better = std.simd.boolx8.bitmask(parts < t.seeds.cost)
+        if better != 0 {
+            t.seeds.cost = std.simd.i32x8.min(parts, t.seeds.cost)
+            for k in 0..8u64 { if (better >> k.to_u32()) & 1 != 0 { t.seeds.mv[k] = vector(px[i] * 4, py[i] * 4) } }
+        }
+        t.offer(px[i], py[i], (q[0] + q[1] + q[2] + q[3]).to_u32() + extra[i])
+    }
+}
+
+@overflow(wrap)
+priv fn Hunt.around(mut t: Hunt, src: [i16], r: RefPlanes, x: i32, y: i32, dx: [i32; 4], dy: [i32; 4]) {
+    t.try4(src, r, [x + dx[0], x + dx[1], x + dx[2], x + dx[3]], [y + dy[0], y + dy[1], y + dy[2], y + dy[3]])
+}
+
+@overflow(wrap)
+priv fn Hunt.diamond(mut t: Hunt, src: [i16], r: RefPlanes, steps: i32) {
+    for _ in 0..steps {
+        let (x, y) = (t.x, t.y)
+        t.around(src, r, x, y, [-1, 1, 0, 0], [0, 0, -1, 1])
+        if t.x == x && t.y == y { return }
+    }
+}
+
+/// Corners of a hexagon in order around it.
+priv const HEX_X: [i32; 6] = [-2, -1, 1, 2, 1, -1]
+priv const HEX_Y: [i32; 6] = [0, -2, -2, 0, 2, 2]
+
+/// Moves a hexagon of radius 2 to its best corner until its middle is best, then tries all 8 neighbours.
+@overflow(wrap)
+priv fn Hunt.hexagon(mut t: Hunt, src: [i16], r: RefPlanes, steps: i32) {
+    let (x, y) = (t.x, t.y)
+    t.around(src, r, x, y, [-2, -1, 1, 2], [0, -2, -2, 0])
+    t.around(src, r, x, y, [1, -1, 0, 0], [2, 2, -1, 1])
+    for _ in 1..steps {
+        let corner = 6u64
+        for i in 0..6u64 { if t.x == x + HEX_X[i] && t.y == y + HEX_Y[i] { corner = i } }
+        if corner == 6 { break }
+        x = t.x
+        y = t.y
+        // Only the three corners ahead are new. The fourth place looks one step further.
+        let a = (corner + 5) % 6
+        let b = (corner + 1) % 6
+        t.around(src, r, x, y, [HEX_X[a], HEX_X[corner], HEX_X[b], 2 * HEX_X[corner]], [HEX_Y[a], HEX_Y[corner], HEX_Y[b], 2 * HEX_Y[corner]])
+    }
+    t.square(src, r)
+}
+
+@overflow(wrap)
+priv fn Hunt.square(mut t: Hunt, src: [i16], r: RefPlanes) {
+    let (x, y) = (t.x, t.y)
+    t.around(src, r, x, y, [-1, 0, 1, -1], [-1, -1, -1, 0])
+    t.around(src, r, x, y, [1, -1, 0, 1], [0, 1, 1, 1])
+}
+
+/// Quarter of a ring of 16 places, which is stretched along x as motion mostly is; the other quarters mirror it.
+priv const RING_X: [i32; 4] = [4, 4, 2, 0]
+priv const RING_Y: [i32; 4] = [1, 2, 3, 4]
+
+/// The unsymmetrical cross, small square and widening rings of the UMHexagonS method, then a hexagon.
+@overflow(wrap)
+priv fn Hunt.multi_hexagon(mut t: Hunt, src: [i16], r: RefPlanes, reach: i32) {
+    let (x, y) = (t.x, t.y)
+    let d = 1i32
+    while d < reach {
+        t.around(src, r, x, y, [-d, d, -d - 2, d + 2], [0, 0, 0, 0])
+        if d < reach / 2 { t.around(src, r, x, y, [0, 0, 0, 0], [-d, d, -d - 2, d + 2]) }
+        d += 4
+    }
+    x = t.x
+    y = t.y
+    for dy in -2..3i32 { t.around(src, r, x, y, [-2, -1, 1, 2], [dy, dy, dy, dy]) }
+    t.around(src, r, x, y, [0, 0, 0, 0], [-2, -1, 1, 2])
+    for k in 1..reach / 4 + 1 {
+        for i in 0..3u64 {
+            let (a, b) = (k * RING_X[i], k * RING_Y[i])
+            t.around(src, r, x, y, [a, -a, a, -a], [b, b, -b, -b])
+        }
+        t.around(src, r, x, y, [0, 0, 4 * k, -4 * k], [4 * k, -4 * k, 0, 0])
+    }
+    t.hexagon(src, r, reach)
+}
+
+@overflow(wrap)
+priv fn Hunt.exhaustive(mut t: Hunt, src: [i16], r: RefPlanes, reach: i32) {
+    let (x, y) = (t.x, t.y)
+    for dy in -reach..reach + 1 {
+        let dx = -reach
+        while dx <= reach {
+            t.around(src, r, x, y, [dx, dx + 1, dx + 2, dx + 3], [dy, dy, dy, dy])
+            dx += 4
+        }
+    }
+}
+
+/// Finds a vector for one partition. The result costs no more than any of the `candidates`, the predicted
+/// vector or the zero vector, each moved into the goal's range. At most 14 candidates count.
+pub fn search(src: SearchSource, r: RefPlanes, part: SearchPart, goal: SearchGoal, effort: SearchEffort, candidates: [transfuse.h264.Mv]) -> Found {
+    let seeds = PartSeeds.new()
+    run_search(src, r, part, goal, effort, candidates, false, mut seeds)
+}
+
+/// `search` for a whole macroblock, which also notes the best vectors for its parts on the way.
+pub fn search_whole(src: SearchSource, r: RefPlanes, goal: SearchGoal, effort: SearchEffort, candidates: [transfuse.h264.Mv], mut seeds: PartSeeds) -> Found {
+    seeds = PartSeeds.new()
+    run_search(src, r, WHOLE_PART, goal, effort, candidates, true, mut seeds)
+}
+
+@overflow(wrap)
+priv fn run_search(
+    src: SearchSource, r: RefPlanes, part: SearchPart, goal: SearchGoal, effort: SearchEffort, candidates: [transfuse.h264.Mv],
+    track: bool, mut seeds: PartSeeds,
+) -> Found {
+    // Distinct starting vectors, and distinct full-sample ones among them.
+    let starts = [transfuse.h264.Mv { x: 0, y: 0 }; 16]
+    let n = 0u64
+    let xs = [0i32; 16]
+    let ys = [0i32; 16]
+    let whole = 0u64
+    for i in 0..std.num.min(candidates.len(), 14) + 2 {
+        let v = goal.range.clamp(if i == 0 { goal.pred } else if i == 1 { transfuse.h264.Mv { x: 0, y: 0 } } else { candidates[i - 2] })
+        let known = false
+        for k in 0..n { if starts[k & 15] == v { known = true } }
+        if known { continue }
+        starts[n & 15] = v
+        n += 1
+        let x = (v.x.to_i32() + 2) >> 2
+        let y = (v.y.to_i32() + 2) >> 2
+        for k in 0..whole { if xs[k & 15] == x && ys[k & 15] == y { known = true } }
+        if known { continue }
+        xs[whole & 15] = x
+        ys[whole & 15] = y
+        whole += 1
+    }
+    let t = Hunt {
+        x: xs[0], y: ys[0], cost: 4294967295,
+        min_x: (goal.range.min_x + 3) >> 2, max_x: goal.range.max_x >> 2, min_y: (goal.range.min_y + 3) >> 2, max_y: goal.range.max_y >> 2,
+        origin: r.full_at((src.x + part.x).to_i32(), (src.y + part.y).to_i32()),
+        from: src.at[0] + part.y * transfuse.h264.PRED_STRIDE + part.x, w: part.w, h: part.h, goal, track, seeds,
+    }
+    let i = 0u64
+    while i < whole {
+        let k = [i & 15, (if i + 1 < whole { i + 1 } else { i }) & 15, (if i + 2 < whole { i + 2 } else { i }) & 15, (if i + 3 < whole { i + 3 } else { i }) & 15]
+        t.try4(src.samples, r, [xs[k[0]], xs[k[1]], xs[k[2]], xs[k[3]]], [ys[k[0]], ys[k[1]], ys[k[2]], ys[k[3]]])
+        i += 4
+    }
+    match effort.pattern {
+        .Diamond => t.diamond(src.samples, r, effort.reach),
+        .Hexagon => t.hexagon(src.samples, r, effort.reach),
+        .MultiHexagon => t.multi_hexagon(src.samples, r, effort.reach),
+        .Exhaustive => t.exhaustive(src.samples, r, effort.reach),
+    }
+    seeds = t.seeds
+    let f = Fine { src, part, goal, chroma: effort.chroma && part.w >= 8 && part.h >= 8, x: 0, y: 0, cost: 4294967295, error: 0 }
+    f.offer(r, t.x * 4, t.y * 4)
+    for k in 0..n { f.offer(r, starts[k & 15].x.to_i32(), starts[k & 15].y.to_i32()) }
+    f.refine(r, 2, effort.half_steps, effort.square)
+    f.refine(r, 1, effort.quarter_steps, effort.square)
+    Found { mv: vector(f.x, f.y), cost: f.cost, error: f.error }
+}
+
+/// The state of a sub-sample search.
+priv struct Fine {
+    src: SearchSource
+    part: SearchPart
+    goal: SearchGoal
+    chroma: bool
+    x: i32
+    y: i32
+    cost: u32
+    error: u32
+}
+
+/// The neighbours: 4 across and down, then the corners. Each is opposite the next or the last.
+priv const NEAR_X: [i32; 8] = [-1, 1, 0, 0, -1, 1, -1, 1]
+priv const NEAR_Y: [i32; 8] = [0, 0, -1, 1, -1, 1, 1, -1]
+
+@overflow(wrap)
+priv fn Fine.refine(mut f: Fine, r: RefPlanes, step: i32, rounds: u32, square: bool) {
+    // The neighbour that was the middle before.
+    let back = 8u64
+    for _ in 0..rounds {
+        let (x, y) = (f.x, f.y)
+        let to = 8u64
+        for i in 0..(if square { 8u64 } else { 4 }) {
+            if i == back { continue }
+            if f.offer(r, x + step * NEAR_X[i], y + step * NEAR_Y[i]) { to = i }
+        }
+        if to == 8 { return }
+        back = to ^ 1
+    }
+}
+
+/// Tries a vector, and returns whether it is the best so far.
+@overflow(wrap)
+priv fn Fine.offer(mut f: Fine, r: RefPlanes, x: i32, y: i32) -> bool {
+    if !f.goal.range.has(x, y) { return false }
+    let extra = f.goal.vector_cost(x, y)
+    if extra >= f.cost { return false }
+    let px = f.src.x + f.part.x
+    let py = f.src.y + f.part.y
+    let from = f.src.at[0] + f.part.y * transfuse.h264.PRED_STRIDE + f.part.x
+    let error = block_satd(f.src.samples, from, r.samples, r.spot(px.to_i32() * 4 + x, py.to_i32() * 4 + y), r.row, f.part.w, f.part.h)
+    if error + extra >= f.cost { return false }
+    if f.chroma {
+        error += chroma_satd(f.src, r, f.part, x, y)
+        if error + extra >= f.cost { return false }
+    }
+    f.x = x
+    f.y = y
+    f.cost = error + extra
+    f.error = error
+    true
+}
+
+/// Error of both chroma planes. The part is at least 8x8.
+@overflow(wrap)
+priv fn chroma_satd(src: SearchSource, r: RefPlanes, part: SearchPart, x: i32, y: i32) -> u32 {
+    let pred = [0i16; 256]
+    r.chroma_to(src.x + part.x, src.y + part.y, part.w >> 1, part.h >> 1, x, y, mut pred, 0, 16)
+    let from = (part.y >> 1) * transfuse.h264.PRED_STRIDE + (part.x >> 1)
+    block_satd(src.samples, src.at[1] + from, pred, Spot { a: 0, b: 0 }, transfuse.h264.PRED_STRIDE, part.w >> 1, part.h >> 1)
+        + block_satd(src.samples, src.at[2] + from, pred, Spot { a: 16, b: 16 }, transfuse.h264.PRED_STRIDE, part.w >> 1, part.h >> 1)
+}

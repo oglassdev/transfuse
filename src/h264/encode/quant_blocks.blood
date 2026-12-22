@@ -1,0 +1,417 @@
+namespace transfuse.h264.encode
+
+/// What quantising the residuals of a macroblock depends on. Source and prediction are scratch buffers
+/// like the decoder's: `STRIDE` samples to a row, planes from `PLANE_AT`.
+@derive(Copy)
+pub struct Quantizer {
+    pub quants: view Quants
+    pub costs: view ResidualCosts
+    pub rule: QuantRule
+    pub inter: bool
+    pub left: MbBorder
+    pub top: MbBorder
+}
+
+/// What a way to code a residual costs. Errors are measured on coefficients, which leaves out only
+/// the rounding and clipping of samples.
+@derive(Copy)
+pub struct Residual {
+    /// As in `Mb`; for chroma only `cbp`.
+    pub coded: u16
+    pub cbp: u8
+    /// Squared error.
+    pub error: f32
+    /// In 1/256 bit: levels, coded block flags and the part of `coded_block_pattern`. Off by a bit or so
+    /// when an 8x8 block with levels is dropped, since that changes the contexts of flags after it.
+    pub bits: f32
+}
+
+/// `coded_block_flag` of a macroblock's 4x4 luma blocks and of those next to it (9.3.3.1.1.9).
+@derive(Copy)
+pub struct FlagGrid { priv cells: [u8; 40] }
+
+@overflow(wrap)
+pub fn FlagGrid.luma(left: MbBorder, top: MbBorder, inter: bool) -> FlagGrid {
+    let absent = if inter { 0u8 } else { 1u8 }
+    let g = FlagGrid { cells: [absent; 40] }
+    for k in 0..4u64 {
+        if left.available { g.cells[8 + 8 * k] = left.flags[k] }
+        if top.available { g.cells[1 + k] = top.flags[k] }
+    }
+    g
+}
+
+/// ctxIdxInc of the flag of block `n` in decoding order.
+@inline(always) @overflow(wrap)
+pub fn FlagGrid.inc(g: FlagGrid, n: u64) -> u64 {
+    let cell = CELL[n & 15].to_u64()
+    (g.cells[cell - 1] + 2 * g.cells[cell - 8]).to_u64() & 3
+}
+
+@inline(always)
+pub fn FlagGrid.set(mut g: FlagGrid, n: u64, coded: bool) { g.cells[CELL[n & 15].to_u64()] = one_if(coded).to_u8() }
+
+/// Flags of an 8x8 block, which has none in the stream but counts as coded for its neighbours.
+@inline(always)
+pub fn FlagGrid.set8(mut g: FlagGrid, i: u64, coded: bool) { for n in i * 4..i * 4 + 4 { g.set(n, coded) } }
+
+/// `coded_block_pattern` as neighbours see it.
+@inline(always)
+priv fn pattern_of(b: MbBorder) -> u32 { if b.available { b.cbp.to_u32() } else { 15 } }
+
+/// Where block `n` in decoding order starts in the scratch buffers.
+@inline(always) @overflow(wrap)
+priv fn luma_at(n: u64) -> u64 {
+    let raster = transfuse.h264.Z_TO_RASTER[n & 15].to_u64()
+    transfuse.h264.PLANE_AT[0] + (raster >> 2) * 4 * transfuse.h264.STRIDE + (raster & 3) * 4
+}
+
+/// Squared error in 1/256 bit, and back.
+@inline(always)
+priv fn Quantizer.error_of(c: Quantizer, cost: f32) -> f32 { cost * std.num.max(c.rule.lambda, 0.001) / 256.0 }
+
+/// The levels of up to 16 luma blocks while it is open which of them to keep.
+@derive(Copy)
+struct LumaChoice {
+    maps: [u64; 16]
+    residual: Residual
+}
+
+/// Quantises one 4x4 block and compares it with coding none of it. Returns bits with the flag.
+@inline(always) @overflow(wrap)
+priv fn Quantizer.pick4(c: Quantizer, mut t: QuantScratch, q: Steps, cat: u64, at: u64, inc: u64) -> Picked {
+    let costs: LevelCosts = c.costs.blocks[cat]
+    let p = t.pick(c.rule, costs, q, at, 16, CELL_INDEX_4, CELLS_4, if cat == 2 { 0 } else { 1 })
+    let flag = costs.flag[inc]
+    if p.map == 0 || p.error + p.bits + flag[1] >= p.energy + flag[0] {
+        return Picked { map: 0, bits: flag[0], error: p.energy, energy: p.energy }
+    }
+    p.bits += flag[1]
+    p
+}
+
+/// Chooses which of the 8x8 blocks that have levels to keep, given what each costs with and without them.
+@overflow(wrap)
+priv fn Quantizer.choose_pattern(c: Quantizer, present: u32, with: [f32; 4], without: [f32; 4]) -> u32 {
+    if present == 0 { return 0 }
+    let left = pattern_of(c.left)
+    let top = pattern_of(c.top)
+    let best = 0u32
+    let least = std.f32.INFINITY
+    let s = present
+    loop {
+        let cost = c.costs.luma_pattern(left, top, s)
+        for i in 0..4u32 { cost += if ((s >> i) & 1) != 0 { with[i.to_u64()] } else { without[i.to_u64()] } }
+        if cost < least { least = cost; best = s }
+        if s == 0 { return best }
+        s = (s - 1) & present
+    }
+}
+
+/// Drops the 8x8 blocks that `choose_pattern` doesn't keep, and adds up the rest.
+@overflow(wrap)
+priv fn Quantizer.keep_best(c: Quantizer, mut l: LumaChoice, bits: [f32; 4], error: [f32; 4], energy: [f32; 4]) {
+    let present = 0u32
+    let with = [0.0f32; 4]
+    for i in 0..4u64 {
+        if (l.maps[4 * i] | l.maps[4 * i + 1] | l.maps[4 * i + 2] | l.maps[4 * i + 3]) != 0 { present |= 1u32 << i.to_u32() }
+        with[i] = bits[i] + error[i]
+    }
+    let cbp = c.choose_pattern(present, with, energy)
+    let total = 0.0f32
+    let r = Residual { coded: 0, cbp: cbp.to_u8(), error: 0.0, bits: c.costs.luma_pattern(pattern_of(c.left), pattern_of(c.top), cbp) }
+    for i in 0..4u64 {
+        if ((cbp >> i.to_u32()) & 1) != 0 {
+            r.bits += bits[i]
+            total += error[i]
+        } else {
+            for n in 4 * i..4 * i + 4 { l.maps[n] = 0 }
+            total += energy[i]
+        }
+    }
+    r.error = c.error_of(total)
+    l.residual = r
+}
+
+@overflow(wrap)
+priv fn Quantizer.choose_luma4(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], qp: u64) -> LumaChoice {
+    let q = c.quants.for4(if c.inter { 3 } else { 0 }, qp)
+    let grid = FlagGrid.luma(c.left, c.top, c.inter)
+    let l = LumaChoice { maps: [0; 16], residual: Residual { coded: 0, cbp: 0, error: 0.0, bits: 0.0 } }
+    let bits = [0.0f32; 4]
+    let error = [0.0f32; 4]
+    let energy = [0.0f32; 4]
+    for pair in 0..8u64 {
+        forward4x2(source, s, luma_at(2 * pair), mut t.x, 32 * pair)
+        for n in 2 * pair..2 * pair + 2 {
+            let p = c.pick4(mut t, q, 2, 16 * n, grid.inc(n))
+            grid.set(n, p.map != 0)
+            l.maps[n] = p.map
+            bits[n >> 2] += p.bits
+            error[n >> 2] += p.error
+            energy[n >> 2] += p.energy
+        }
+    }
+    c.keep_best(mut l, bits, error, energy)
+    for n in 0..16u64 { if l.maps[n] != 0 { l.residual.coded |= 1u16 << transfuse.h264.Z_TO_RASTER[n].to_u16() } }
+    l
+}
+
+@overflow(wrap)
+priv fn Quantizer.choose_luma8(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], qp: u64) -> LumaChoice {
+    let q = c.quants.for8(if c.inter { 1 } else { 0 }, qp)
+    let l = LumaChoice { maps: [0; 16], residual: Residual { coded: 0, cbp: 0, error: 0.0, bits: 0.0 } }
+    let bits = [0.0f32; 4]
+    let error = [0.0f32; 4]
+    let energy = [0.0f32; 4]
+    let costs: LevelCosts = c.costs.blocks[5]
+    for i in 0..4u64 {
+        forward8(source, s, luma_at(4 * i), mut t.x, 64 * i)
+        let p = t.pick(c.rule, costs, q, 64 * i, 64, CELL_INDEX_8, CELLS_8, 0)
+        l.maps[4 * i] = p.map
+        bits[i] = p.bits
+        error[i] = p.error
+        energy[i] = p.energy
+    }
+    c.keep_best(mut l, bits, error, energy)
+    l.residual.coded = coded_of(l.residual.cbp)
+    l
+}
+
+/// `Mb.coded` when all four 4x4 blocks of each coded 8x8 block count.
+@inline(always) @overflow(wrap)
+priv fn coded_of(cbp: u8) -> u16 {
+    let v = cbp.to_u16()
+    ((v & 1) | ((v & 2) << 1) | ((v & 4) << 6) | ((v & 8) << 7)) * 0x33
+}
+
+/// Codes the luma residual of an inter macroblock with 4x4 transforms. Leaves out 8x8 blocks and whole
+/// macroblocks whose levels aren't worth their bits.
+pub fn Quantizer.luma4(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], qp: u64, mut out: Levels) -> Residual {
+    let l = c.choose_luma4(mut t, source, s, qp)
+    for n in 0..16u64 { if l.maps[n] != 0 { out.put(t, n.to_u32(), 16 * n, 2, CELLS_4, 0, l.maps[n]) } }
+    l.residual
+}
+
+/// The same with 8x8 transforms.
+pub fn Quantizer.luma8(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], qp: u64, mut out: Levels) -> Residual {
+    let l = c.choose_luma8(mut t, source, s, qp)
+    for i in 0..4u64 { if l.maps[4 * i] != 0 { out.put(t, (4 * i).to_u32(), 64 * i, 3, CELLS_8, 0, l.maps[4 * i]) } }
+    l.residual
+}
+
+/// What `luma4` or `luma8` would return, without keeping any levels: for choosing a mode or transform.
+pub fn Quantizer.estimate4(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], qp: u64) -> Residual { c.choose_luma4(mut t, source, s, qp).residual }
+pub fn Quantizer.estimate8(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], qp: u64) -> Residual { c.choose_luma8(mut t, source, s, qp).residual }
+
+/// Codes the luma residual of an Intra 16x16 macroblock. `bits` has the luma bin of `mb_type`.
+@overflow(wrap)
+pub fn Quantizer.luma16(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], qp: u64, mut out: Levels) -> Residual {
+    for pair in 0..8u64 { forward4x2(source, s, luma_at(2 * pair), mut t.x, 32 * pair) }
+    let dc = [0.0f32; 16]
+    for n in 0..16u64 {
+        let raster = transfuse.h264.Z_TO_RASTER[n].to_u64()
+        dc[((raster & 3) << 2) | (raster >> 2)] = t.x[16 * n]
+        t.x[16 * n] = 0.0
+    }
+
+    // AC levels come first here because they stay in the scratch, while DC ones go to `out` at once.
+    let q = c.quants.for4(0, qp)
+    let grid = FlagGrid.luma(c.left, c.top, false)
+    let maps = [0u64; 16]
+    let any = false
+    let bits = 0.0f32
+    let error = 0.0f32
+    let energy = 0.0f32
+    for n in 0..16u64 {
+        let p = c.pick4(mut t, q, 1, 16 * n, grid.inc(n))
+        grid.set(n, p.map != 0)
+        maps[n] = p.map
+        any = any || p.map != 0
+        bits += p.bits
+        error += p.error
+        energy += p.energy
+    }
+    let bin = c.costs.luma16
+    let keep = any && bits + error + bin[1] < energy + bin[0]
+    let total = if keep { error } else { energy }
+    let r = Residual { coded: 0, cbp: if keep { 15 } else { 0 }, error: 0.0, bits: if keep { bits + bin[1] } else { bin[0] } }
+
+    let saved = [0.0f32; 16]
+    for i in 0..16u64 {
+        saved[i] = t.x[i]
+        t.x[i] = 0.0
+    }
+    let levels = [0i32; 16]
+    for i in 0..16u64 { levels[i] = t.l[i] }
+    let v = forward_dc16(dc)
+    for i in 0..16u64 { t.x[i] = v[i] }
+    let costs: LevelCosts = c.costs.blocks[0]
+    let p = t.pick(c.rule, costs, c.quants.for_dc(0, qp), 0, 16, CELL_INDEX_4, CELLS_4, 0)
+    let absent = !c.inter
+    let flag = costs.flag[near_flag(c.left, 0, absent) + 2 * near_flag(c.top, 0, absent)]
+    if p.map != 0 && p.error + p.bits + flag[1] < p.energy + flag[0] {
+        out.put(t, transfuse.h264.DC_BLOCK, 0, 2, CELLS_4, 0, p.map)
+        let left = p.map
+        while left != 0 {
+            let cell = CELLS_4[left.trailing_zeros() & 15].to_u16()
+            left &= left - 1
+            r.coded |= 1u16 << (((cell & 3) << 2) | (cell >> 2))
+        }
+        r.bits += p.bits + flag[1]
+        total += p.error
+    } else {
+        r.bits += flag[0]
+        total += p.energy
+    }
+    r.error = c.error_of(total)
+    if keep {
+        for i in 0..16u64 {
+            t.x[i] = saved[i]
+            t.l[i] = levels[i]
+        }
+        for n in 0..16u64 {
+            if maps[n] != 0 {
+                out.put(t, n.to_u32(), 16 * n, 2, CELLS_4, 1, maps[n])
+                r.coded |= 1u16 << transfuse.h264.Z_TO_RASTER[n].to_u16()
+            }
+        }
+    }
+    r
+}
+
+/// `coded_block_flag` of the DC block of plane `p` next door, as a context increment.
+@inline(always) @overflow(wrap)
+priv fn near_flag(b: MbBorder, p: u32, absent: bool) -> u64 { if b.available { ((b.dc >> p.to_u8()) & 1).to_u64() } else { one_if(absent).to_u64() } }
+
+/// Codes the residual of both 4:2:0 chroma planes. `qp` is `QP'c` by plane.
+@overflow(wrap)
+pub fn Quantizer.chroma(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], qp: [u64; 2], mut out: Levels) -> Residual {
+    let list = if c.inter { 4u64 } else { 1 }
+    let absent = !c.inter
+    let dc = [[0.0f32; 4]; 2]
+    let maps = [0u64; 8]
+    // Bits, error and energy of all AC blocks, then of the DC ones.
+    let ac = Picked { map: 0, bits: 0.0, error: 0.0, energy: 0.0 }
+    for p in 0..2u64 {
+        let q = c.quants.for4(list + p, qp[p])
+        let from = 2 + 2 * (p + 1)
+        let flags = [0u64; 4]
+        for n in 0..4u64 {
+            let to = 64 * p + 16 * n
+            if (n & 1) == 0 { forward4x2(source, s, transfuse.h264.PLANE_AT[p + 1] + n * 2 * transfuse.h264.STRIDE, mut t.x, to) }
+            dc[p][n] = t.x[to] * 2.0
+            t.x[to] = 0.0
+            let a = if (n & 1) != 0 { flags[n - 1] } else if c.left.available { c.left.flags[from + (n >> 1)].to_u64() } else { one_if(absent).to_u64() }
+            let b = if n > 1 { flags[n - 2] } else if c.top.available { c.top.flags[from + n].to_u64() } else { one_if(absent).to_u64() }
+            let k = c.pick4(mut t, q, 4, to, (a + 2 * b) & 3)
+            flags[n] = one_if(k.map != 0).to_u64()
+            maps[4 * p + n] = k.map
+            ac.map |= k.map
+            ac.bits += k.bits
+            ac.error += k.error
+            ac.energy += k.energy
+        }
+    }
+    let dcs = Picked { map: 0, bits: 0.0, error: 0.0, energy: 0.0 }
+    let dc_maps = [0u64; 2]
+    let costs: LevelCosts = c.costs.blocks[3]
+    for p in 0..2u64 {
+        let at = 128 + 16 * p
+        let v = forward_dc4(dc[p])
+        for i in 0..8u64 { t.x[at + i] = if i < 4 { v[i] } else { 0.0 } }
+        let k = t.pick(c.rule, costs, c.quants.for_dc(list + p, qp[p]), at, 8, CELL_INDEX_DC4, CELL_INDEX_DC4, 0)
+        let plane = p.to_u32() + 1
+        let flag = costs.flag[near_flag(c.left, plane, absent) + 2 * near_flag(c.top, plane, absent)]
+        dcs.energy += k.energy
+        if k.map != 0 && k.error + k.bits + flag[1] < k.energy + flag[0] {
+            dc_maps[p] = k.map
+            dcs.map |= k.map
+            dcs.bits += k.bits + flag[1]
+            dcs.error += k.error
+        } else {
+            dcs.bits += flag[0]
+            dcs.error += k.energy
+        }
+    }
+
+    let bits = c.costs.chroma_pattern(pattern_of(c.left), pattern_of(c.top))
+    let least = bits[0] + dcs.energy + ac.energy
+    let r = Residual { coded: 0, cbp: 0, error: dcs.energy + ac.energy, bits: bits[0] }
+    if dcs.map != 0 {
+        let cost = bits[1] + dcs.bits + dcs.error + ac.energy
+        if cost < least {
+            least = cost
+            r = Residual { coded: 0, cbp: 16, error: dcs.error + ac.energy, bits: bits[1] + dcs.bits }
+        }
+    }
+    if ac.map != 0 && bits[2] + dcs.bits + dcs.error + ac.bits + ac.error < least {
+        r = Residual { coded: 0, cbp: 32, error: dcs.error + ac.error, bits: bits[2] + dcs.bits + ac.bits }
+    }
+    r.error = c.error_of(r.error)
+    if r.cbp > 0 {
+        for p in 0..2u64 {
+            if dc_maps[p] != 0 { out.put_dc4(t, (p.to_u32() + 1) * 32 + transfuse.h264.DC_BLOCK, 128 + 16 * p, dc_maps[p]) }
+        }
+    }
+    if r.cbp == 32 {
+        for n in 0..8u64 { if maps[n] != 0 { out.put(t, 32 + ((n >> 2) * 32 + (n & 3)).to_u32(), 16 * n, 2, CELLS_4, 1, maps[n]) } }
+    }
+    r
+}
+
+/// Chroma DC coefficients keep their block order everywhere.
+priv const CELL_INDEX_DC4: [u8; 8] = [0, 1, 2, 3, 3, 3, 3, 3]
+
+@overflow(wrap)
+fn Levels.put_dc4(mut l: Levels, t: QuantScratch, block: u32, at: u64, map: u64) {
+    l.push(transfuse.h264.block_header(block, map.popcount().to_u32()))
+    for i in 0..4u64 {
+        let k = 3 - i
+        let m = t.l[(at + k) & 255]
+        if ((map >> k) & 1) != 0 { l.push(transfuse.h264.pack_level(if t.x[(at + k) & 255] < 0.0 { -m } else { m }, k.to_u32())) }
+    }
+}
+
+/// Codes 4x4 block `n` of an Intra 4x4 macroblock over its prediction in `s`, and reconstructs it there.
+/// `inc` is that of `FlagGrid`. `bits` leaves out `coded_block_pattern`; `coded` and `cbp` have the block's own bits.
+@overflow(wrap)
+pub fn Quantizer.block4(
+    c: Quantizer, mut t: QuantScratch, scales: transfuse.h264.Scales, source: [i16], mut s: [i16], n: u64, inc: u64, qp: u64, max: i32, mut out: Levels
+) -> Residual {
+    let list = if c.inter { 3u64 } else { 0 }
+    let at = luma_at(n)
+    forward4x2(source, s, at, mut t.x, 0)
+    let p = c.pick4(mut t, c.quants.for4(list, qp), 2, 0, inc & 3)
+    let r = Residual { coded: 0, cbp: 0, error: c.error_of(p.error), bits: p.bits }
+    if p.map != 0 {
+        let from = out.len + 1
+        out.put(t, n.to_u32(), 0, 2, CELLS_4, 0, p.map)
+        scales.dequant4(list, qp).add_block4(mut s, at, out.items[from..out.len], max)
+        r.coded = 1u16 << transfuse.h264.Z_TO_RASTER[n & 15].to_u16()
+        r.cbp = 1u8 << (n >> 2).to_u8()
+    }
+    r
+}
+
+/// Codes 8x8 block `i` of an Intra 8x8 macroblock over its prediction in `s`, and reconstructs it there.
+/// `cbp` has the bits of the blocks before it. `bits` includes the block's own bit of `coded_block_pattern`.
+@overflow(wrap)
+pub fn Quantizer.block8(
+    c: Quantizer, mut t: QuantScratch, scales: transfuse.h264.Scales, source: [i16], mut s: [i16], i: u64, cbp: u8, qp: u64, max: i32, mut out: Levels
+) -> Residual {
+    let list = if c.inter { 1u64 } else { 0 }
+    let at = luma_at(4 * i)
+    forward8(source, s, at, mut t.x, 0)
+    let costs: LevelCosts = c.costs.blocks[5]
+    let p = t.pick(c.rule, costs, c.quants.for8(list, qp), 0, 64, CELL_INDEX_8, CELLS_8, 0)
+    let flag = c.costs.luma_bit(pattern_of(c.left), pattern_of(c.top), cbp.to_u32(), i.to_u32() & 3)
+    if p.map == 0 || p.error + p.bits + flag[1] >= p.energy + flag[0] {
+        return Residual { coded: 0, cbp: 0, error: c.error_of(p.energy), bits: flag[0] }
+    }
+    let from = out.len + 1
+    out.put(t, (4 * i).to_u32(), 0, 3, CELLS_8, 0, p.map)
+    scales.dequant8(list, qp).add_block8(mut s, at, out.items[from..out.len], max)
+    let own = 1u8 << i.to_u8()
+    Residual { coded: coded_of(own), cbp: own, error: c.error_of(p.error), bits: p.bits + flag[1] }
+}
