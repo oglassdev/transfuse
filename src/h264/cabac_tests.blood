@@ -4,12 +4,12 @@ const BYPASS: u32 = 1024
 const TERMINATE: u32 = 276
 
 /// Encodes bins with the contexts a `SliceCabac` started the same way will have.
-struct Writer { e: transfuse.bits.CabacEncoder, ctx: [u8; 1024] }
+struct Writer { e: transfuse.bits.ReferenceEncoder, ctx: [u8; 1024] }
 
 fn Writer.new(kind: SliceKind, init_idc: u32, qp: i32) -> Writer {
     let empty = [0u8; 1]
     let s = SliceCabac.start(empty, 0, kind, init_idc, qp)
-    Writer { e: transfuse.bits.CabacEncoder.new(), ctx: s.ctx }
+    Writer { e: transfuse.bits.ReferenceEncoder.new(), ctx: s.ctx }
 }
 
 fn Writer.bin(mut w: Writer, idx: u32, bin: u32) {

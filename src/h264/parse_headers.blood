@@ -146,7 +146,7 @@ pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
 }
 
 /// The profiles whose sequence parameter sets carry the chroma format, bit depths and scaling lists.
-priv fn has_chroma_format(profile: u32) -> bool {
+fn has_chroma_format(profile: u32) -> bool {
     let high = profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44
     high || profile == 83 || profile == 86 || profile == 118 || profile == 128 || profile == 134 || profile == 135 || profile == 138 || profile == 139
 }

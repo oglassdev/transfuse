@@ -1,0 +1,103 @@
+namespace transfuse.bits
+
+/// The arithmetic encoding engine (H.264 9.3.4, H.265 9.3.4.x), the inverse of `Cabac`. It appends to
+/// `bytes`, which may already hold a header that ends on a byte boundary.
+///
+/// `low` is `codILow` without the outstanding bits of the informative description: the low nine bits
+/// are the register, the next `pending` bits are output that a carry can still change, and the bit
+/// above those is such a carry.
+pub struct CabacEncoder {
+    pub bytes: Vec<u8>
+    priv low: u64
+    priv range: u64
+    priv pending: u64
+}
+
+pub fn CabacEncoder.start(move bytes: Vec<u8>) -> CabacEncoder { CabacEncoder { bytes: move bytes, low: 0, range: 510, pending: 0 } }
+
+/// `EncodeDecision` with context `state`.
+@inline(always) @overflow(wrap)
+pub fn CabacEncoder.bin(mut e: CabacEncoder, mut state: u8, bin: u32) {
+    let s = state
+    let row = STATES[(s & 127).to_u64()]
+    let lps = (row >> (55 - ((e.range >> 3) & 24))) & 255
+    let mps_range = e.range - lps
+    let is_lps = ((s.to_u32() ^ bin) & 1) != 0
+    let r = if is_lps { lps } else { mps_range }
+    state = (if is_lps { row >> 8 } else { row }).to_u8()
+    let shift = r.leading_zeros() - 55
+    e.range = r << shift
+    e.low = (e.low + (if is_lps { mps_range } else { 0 })) << shift
+    e.pending += shift
+    if e.pending >= 32 { e.drain() }
+}
+
+/// `count` bypass bins, at most 32, the most significant first.
+@inline @overflow(wrap)
+pub fn CabacEncoder.bypass(mut e: CabacEncoder, bins: u32, count: u32) {
+    let rest = count
+    if rest > 16 {
+        rest -= 16
+        e.bypass_16((bins >> rest).to_u64() & 0xffff, 16)
+    }
+    e.bypass_16(bins.to_u64() & ((1u64 << rest.to_u64()) - 1), rest.to_u64())
+}
+
+@inline(always) @overflow(wrap)
+priv fn CabacEncoder.bypass_16(mut e: CabacEncoder, bins: u64, count: u64) {
+    e.low = (e.low << count) + bins * e.range
+    e.pending += count
+    if e.pending >= 32 { e.drain() }
+}
+
+/// `EncodeTerminate`. A 1 ends the codeword with its stop bit and zero bits up to the next byte; samples
+/// or trailing bytes can then be appended to `bytes`, and coding goes on with a new codeword.
+@overflow(wrap)
+pub fn CabacEncoder.terminate(mut e: CabacEncoder, bin: bool) {
+    e.range -= 2
+    if !bin {
+        let shift = e.range.leading_zeros() - 55
+        e.range = e.range << shift
+        e.low = e.low << shift
+        e.pending += shift
+        if e.pending >= 32 { e.drain() }
+        return
+    }
+    e.low = (e.low + e.range) << 7
+    e.pending += 7
+    if e.pending >= 32 { e.drain() }
+    let bits = e.pending + 2
+    let pad = (8 - (bits & 7)) & 7
+    let v = ((e.low >> 7) | 1) << pad
+    let left = bits + pad
+    if (v >> left) != 0 { e.carry() }
+    while left > 0 {
+        left -= 8
+        e.bytes.push((v >> left).to_u8())
+    }
+    e.low = 0
+    e.range = 510
+    e.pending = 0
+}
+
+/// Moves the oldest 32 pending bits to `bytes`.
+@inline @overflow(wrap)
+priv fn CabacEncoder.drain(mut e: CabacEncoder) {
+    let at = e.pending - 32
+    let out = e.low >> (9 + at)
+    if (out >> 32) != 0 { e.carry() }
+    e.bytes.push_u32_be(out.to_u32())
+    e.low &= (512u64 << at) - 1
+    e.pending = at
+}
+
+/// Adds one to the output so far. A codeword never carries out of its first byte.
+@inline(never) @overflow(wrap)
+priv fn CabacEncoder.carry(mut e: CabacEncoder) {
+    let i = e.bytes.len()
+    while i > 0 {
+        i -= 1
+        e.bytes[i] = e.bytes[i] + 1
+        if e.bytes[i] != 0 { return }
+    }
+}

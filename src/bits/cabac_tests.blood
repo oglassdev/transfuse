@@ -1,7 +1,7 @@
 namespace transfuse.bits
 
 /// The informative encoder of H.264 9.3.4.
-pub struct CabacEncoder {
+pub struct ReferenceEncoder {
     pub bytes: Vec<u8>
     bits: u64
     low: u32
@@ -10,23 +10,23 @@ pub struct CabacEncoder {
     first: bool
 }
 
-pub fn CabacEncoder.new() -> CabacEncoder {
-    CabacEncoder { bytes: [], bits: 0, low: 0, range: 510, outstanding: 0, first: true }
+pub fn ReferenceEncoder.new() -> ReferenceEncoder {
+    ReferenceEncoder { bytes: [], bits: 0, low: 0, range: 510, outstanding: 0, first: true }
 }
 
-pub fn CabacEncoder.write_bit(mut e: CabacEncoder, bit: u32) {
+pub fn ReferenceEncoder.write_bit(mut e: ReferenceEncoder, bit: u32) {
     if e.bits % 8 == 0 { e.bytes.push(0) }
     let at = e.bits / 8
     e.bytes[at] = e.bytes[at] | (bit << (7 - (e.bits % 8).to_u32())).to_u8()
     e.bits += 1
 }
 
-fn CabacEncoder.put(mut e: CabacEncoder, bit: u32) {
+fn ReferenceEncoder.put(mut e: ReferenceEncoder, bit: u32) {
     if e.first { e.first = false } else { e.write_bit(bit) }
     while e.outstanding > 0 { e.write_bit(1 - bit); e.outstanding -= 1 }
 }
 
-fn CabacEncoder.renorm(mut e: CabacEncoder) {
+fn ReferenceEncoder.renorm(mut e: ReferenceEncoder) {
     while e.range < 256 {
         if e.low < 256 { e.put(0) }
         else if e.low >= 512 { e.low -= 512; e.put(1) }
@@ -36,7 +36,7 @@ fn CabacEncoder.renorm(mut e: CabacEncoder) {
     }
 }
 
-pub fn CabacEncoder.bin(mut e: CabacEncoder, mut state: u8, bin: u32) {
+pub fn ReferenceEncoder.bin(mut e: ReferenceEncoder, mut state: u8, bin: u32) {
     let s = state.to_u32()
     let row = STATES[s.to_u64()]
     let lps = ((row >> (55 - ((e.range >> 6) & 3) * 8).to_u64()) & 255).to_u32()
@@ -46,7 +46,7 @@ pub fn CabacEncoder.bin(mut e: CabacEncoder, mut state: u8, bin: u32) {
     e.renorm()
 }
 
-pub fn CabacEncoder.bypass(mut e: CabacEncoder, bin: u32) {
+pub fn ReferenceEncoder.bypass(mut e: ReferenceEncoder, bin: u32) {
     e.low = e.low * 2
     if bin != 0 { e.low += e.range }
     if e.low >= 1024 { e.low -= 1024; e.put(1) }
@@ -55,7 +55,7 @@ pub fn CabacEncoder.bypass(mut e: CabacEncoder, bin: u32) {
 }
 
 /// A terminating bin of 1 also flushes, ending with the stop bit, and aligns.
-pub fn CabacEncoder.terminate(mut e: CabacEncoder, bin: u32) {
+pub fn ReferenceEncoder.terminate(mut e: ReferenceEncoder, bin: u32) {
     e.range -= 2
     if bin == 0 { e.renorm(); return }
     e.low += e.range
@@ -68,7 +68,7 @@ pub fn CabacEncoder.terminate(mut e: CabacEncoder, bin: u32) {
 }
 
 /// Starts a new arithmetic codeword at the byte position reached.
-pub fn CabacEncoder.restart(mut e: CabacEncoder) {
+pub fn ReferenceEncoder.restart(mut e: ReferenceEncoder) {
     e.low = 0
     e.range = 510
     e.outstanding = 0
@@ -95,7 +95,7 @@ test "cabac engine decodes what the 9.3.4 encoder wrote" {
         kinds.push(kind)
         bins.push(if kind == 9 { 0 } else if kind == 8 { ((r >> 8) & 1).to_u32() } else if (r >> 8) % 128 < 1 << kind { 1 } else { 0 })
     }
-    let e = CabacEncoder.new()
+    let e = ReferenceEncoder.new()
     for part in 0..2u64 {
         let states = [30u8; 8]
         for i in 0..bins.len() {
@@ -132,7 +132,7 @@ test "cabac engine decodes what the 9.3.4 encoder wrote" {
 }
 
 test "cabac bypass runs and Exp-Golomb codes" {
-    let e = CabacEncoder.new()
+    let e = ReferenceEncoder.new()
     for i in 0..32u32 { e.bypass((0xdeadbeefu32 >> (31 - i)) & 1) }
     // 40 as EG3: 1 (8), 1 (16), 0, then 40 - 24 = 16 in 5 bits.
     for b in [1u32, 1, 0, 1, 0, 0, 0, 0] { e.bypass(b) }
@@ -150,4 +150,35 @@ test "cabac reads past the end end in an overrun" {
     assert !c.overrun()
     for _ in 0..200u64 { let _ = c.bypass() }
     assert c.overrun()
+}
+
+test "cabac encoder writes the bytes of the 9.3.4 procedures" {
+    // Long runs of probable bins force outstanding bits and carries.
+    let seed = 0xa4093822299f31d0u64
+    let slow = ReferenceEncoder.new()
+    let fast = CabacEncoder.start([])
+    let a = [0u8; 4]
+    let b = [0u8; 4]
+    for i in 0..60000u64 {
+        let r = next_random(mut seed)
+        let k = r % 4
+        let bin = if (r >> 8) % 256 < [128u64, 40, 6, 1][k] { 1u32 } else { 0 }
+        slow.bin(mut a[k], bin)
+        fast.bin(mut b[k], bin)
+        if r % 7 == 0 {
+            let count = 1 + ((r >> 20) % 32).to_u32()
+            let bins = if r % 3 == 0 { 0xffffffffu32 } else { (r >> 21).to_u32() }
+            for j in 0..count { slow.bypass((bins >> (count - 1 - j)) & 1) }
+            fast.bypass(bins, count)
+        }
+        let end = i % 997 == 996
+        if i % 5 == 0 || end {
+            slow.terminate(if end { 1 } else { 0 })
+            fast.terminate(end)
+            if end { slow.restart() }
+        }
+    }
+    slow.terminate(1)
+    fast.terminate(true)
+    assert fast.bytes == slow.bytes
 }

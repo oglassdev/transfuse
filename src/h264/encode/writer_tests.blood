@@ -1,0 +1,188 @@
+namespace transfuse.h264.encode
+
+/// `kind`, `nal_ref_idc` and the unescaped payload of the one NAL unit in `data`.
+struct Unit { kind: u32, ref_idc: u32, payload: Vec<u8> }
+
+fn unit_of(data: [u8]) -> Unit {
+    let spans = transfuse.bits.split_annexb(data)
+    assert spans.len() == 1
+    let bytes = data[spans[0].from..spans[0].to]
+    Unit { kind: (bytes[0] & 31).to_u32(), ref_idc: (bytes[0] >> 5).to_u32(), payload: transfuse.bits.unescape(bytes[1..]).bytes }
+}
+
+fn plain_sps() -> transfuse.h264.Sps {
+    transfuse.h264.Sps {
+        id: 0, profile: 100, constraints: 0, level: 40, chroma: .C420, separate_planes: false, luma_bits: 8, chroma_bits: 8,
+        lossless: false, scaling: [], frame_num_bits: 4, poc_type: 0, poc_lsb_bits: 6, delta_poc_always_zero: false,
+        offset_non_ref: 0, offset_top_to_bottom: 0, poc_cycle: [], max_ref_frames: 4, gaps_allowed: false, mbs_wide: 120,
+        mbs_high: 68, frame_mbs_only: true, mbaff: false, direct_8x8_inference: true,
+        crop: transfuse.media.Crop { left: 0, top: 0, width: 1920, height: 1080 }, reorder_frames: .Some(2),
+        max_dec_buffering: .Some(4), frame_rate: .Some([60000, 2002]),
+    }
+}
+
+fn plain_pps() -> transfuse.h264.Pps {
+    transfuse.h264.Pps {
+        id: 0, sps_id: 0, cabac: true, bottom_poc: false, slice_groups: 1, num_ref: [3, 1], weighted_pred: false,
+        weighted_bipred: 0, qp: 26, chroma_qp_offset: [-2, -2], deblocking_control: true, constrained_intra: false,
+        redundant_pic_cnt: false, transform_8x8: true, scaling: [],
+    }
+}
+
+fn plain_header() -> transfuse.h264.SliceHeader {
+    transfuse.h264.SliceHeader {
+        nal_ref_idc: 2, idr: false, first_mb: 0, kind: .P, pps_id: 0, frame_num: 3, structure: .Frame, mbaff: false,
+        idr_pic_id: 0, poc_lsb: 6, delta_poc_bottom: 0, delta_poc: [0, 0], redundant_pic_cnt: 0, direct_spatial: false,
+        num_ref: [3, 0], ref_changes: [[], []], weights: .None, no_output_of_prior_pics: false, long_term_idr: false,
+        adaptive_marking: false, mmco: [], cabac_init_idc: 0, qp: 26, deblock_mode: 0, alpha_offset: 0, beta_offset: 0, data_pos: 0,
+    }
+}
+
+fn check_sps(sps: transfuse.h264.Sps) fails { transfuse.media.Error } {
+    let u = unit_of(write_sps(sps))
+    assert u.kind == 7
+    assert transfuse.h264.parse_sps(u.payload)? == sps
+}
+
+fn check_pps(pps: transfuse.h264.Pps) fails { transfuse.media.Error } {
+    let u = unit_of(write_pps(pps))
+    assert u.kind == 8
+    assert transfuse.h264.parse_pps(u.payload, [.Some(plain_sps())])? == pps
+}
+
+fn check_header(h: transfuse.h264.SliceHeader, sps: transfuse.h264.Sps, pps: transfuse.h264.Pps) fails { transfuse.media.Error } {
+    let w = BitWriter.new()
+    write_slice_header(mut w, h, sps, pps)
+    let payload = w.finish()
+    let back = transfuse.h264.parse_slice_header(payload, if h.idr { 5 } else { 1 }, h.nal_ref_idc, [.Some(sps.clone())], [.Some(pps.clone())])?
+    // The stop bit follows directly.
+    assert (payload[back.data_pos / 8] >> (7 - back.data_pos % 8).to_u8()) & 1 == 1 && back.data_pos / 8 + 1 == payload.len()
+    back.data_pos = h.data_pos
+    assert back == h
+}
+
+test "nal escapes start codes" {
+    let cases: [Vec<u8>] = [
+        [1, 2, 3, 128], [0, 0, 1, 128], [0, 0, 0, 0, 0, 0, 1, 7], [5, 0, 0, 4, 0, 0, 3], [0, 0, 2, 0, 0, 0, 128], [9, 0, 0], [0], [],
+    ]
+    for rbsp in cases {
+        let data = nal(1, 2, rbsp)
+        for i in 4..data.len() { assert i + 2 >= data.len() || data[i] != 0 || data[i + 1] != 0 || data[i + 2] == 3 || data[i + 2] > 3 }
+        let u = unit_of(data)
+        assert u.kind == 1 && u.ref_idc == 2
+        assert u.payload == rbsp || (!rbsp.is_empty() && rbsp[rbsp.len() - 1] == 0)
+        assert data[data.len() - 1] != 0
+    }
+    assert nal(7, 3, [0, 0, 0, 0, 1]) == [0, 0, 0, 1, 0x67, 0, 0, 3, 0, 0, 3, 1]
+}
+
+test "sequence parameter sets survive a round trip" {
+    let s = plain_sps()
+    check_sps(s)?
+    s.frame_rate = .None
+    check_sps(s)?
+    s.reorder_frames = .None
+    s.max_dec_buffering = .None
+    s.crop = transfuse.media.Crop { left: 2, top: 4, width: 1910, height: 1078 }
+    check_sps(s)?
+    s.frame_rate = .Some([50, 2])
+    s.profile = 77
+    s.constraints = 2
+    s.poc_type = 1
+    s.poc_lsb_bits = 4
+    s.offset_non_ref = -2
+    s.offset_top_to_bottom = 1
+    s.poc_cycle = [4, -3]
+    s.frame_mbs_only = false
+    s.mbaff = true
+    s.crop = transfuse.media.Crop { left: 0, top: 0, width: 1920, height: 1088 }
+    check_sps(s)?
+    s.profile = 122
+    s.chroma = .C422
+    s.luma_bits = 10
+    s.chroma_bits = 9
+    s.poc_type = 2
+    s.offset_non_ref = 0
+    s.offset_top_to_bottom = 0
+    s.poc_cycle = []
+    s.scaling = coded_lists(8)
+    check_sps(s)?
+}
+
+/// Absent, default and transmitted lists in turn. The transmitted ones jump further than one
+/// `delta_scale` reaches without wrapping.
+fn coded_lists(count: u64) -> Vec<transfuse.h264.ListSyntax> {
+    let lists: Vec<transfuse.h264.ListSyntax> = []
+    for i in 0..count {
+        let values: [u8; 64] = [0; 64]
+        for j in 0..(if i < 6 { 16u64 } else { 64 }) { values[j] = (1 + (j * j * 37 + i) % 255).to_u8() }
+        lists.push(match i % 3 { 0 => .Absent, 1 => .Default, _ => .Coded { values } })
+    }
+    lists
+}
+
+test "picture parameter sets survive a round trip" {
+    let p = plain_pps()
+    check_pps(p)?
+    p.transform_8x8 = false
+    check_pps(p)?
+    p.chroma_qp_offset = [3, -12]
+    p.qp = 0
+    p.num_ref = [16, 2]
+    p.weighted_pred = true
+    p.weighted_bipred = 2
+    p.constrained_intra = true
+    check_pps(p)?
+    p.scaling = coded_lists(6)
+    check_pps(p)?
+    p.transform_8x8 = true
+    p.scaling = coded_lists(8)
+    check_pps(p)?
+}
+
+test "slice headers survive a round trip" {
+    let s = plain_sps()
+    let p = plain_pps()
+    let h = plain_header()
+    check_header(h, s, p)?
+
+    h.num_ref = [2, 0]
+    h.ref_changes[0] = [.Sub { diff: 1 }, .Add { diff: 300 }]
+    h.adaptive_marking = true
+    h.mmco = [.UnmarkShort { diff: 2 }, .UnmarkLong { pic_num: 1 }, .ShortToLong { diff: 1, idx: 3 }, .MaxLongIdx { plus1: 4 }, .CurrentToLong { idx: 0 }, .UnmarkAll]
+    h.cabac_init_idc = 2
+    h.qp = 51
+    h.deblock_mode = 2
+    h.alpha_offset = -12
+    h.beta_offset = 6
+    check_header(h, s, p)?
+
+    p.weighted_pred = true
+    h.weights = .Some(transfuse.h264.WeightTable {
+        luma_denom: 6, chroma_denom: 5, lists: [
+            [transfuse.h264.Weight { w: [64, 32, 32], o: [0, 0, 0] }, transfuse.h264.Weight { w: [60, 32, 31], o: [-3, 0, 0] }], [],
+        ],
+    })
+    check_header(h, s, p)?
+
+    let b = plain_header()
+    b.kind = .B
+    b.nal_ref_idc = 0
+    b.direct_spatial = true
+    b.num_ref = [3, 2]
+    b.first_mb = 1200
+    b.ref_changes[1] = [.LongTerm { pic_num: 2 }]
+    check_header(b, s, p)?
+    b.num_ref = [3, 1]
+    b.deblock_mode = 1
+    check_header(b, s, p)?
+
+    let i = plain_header()
+    i.kind = .I
+    i.idr = true
+    i.idr_pic_id = 65535
+    i.frame_num = 0
+    i.num_ref = [0, 0]
+    i.long_term_idr = true
+    check_header(i, s, p)?
+}
