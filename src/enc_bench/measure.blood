@@ -1,0 +1,167 @@
+namespace transfuse.enc_bench
+
+@derive(Copy, Eq)
+pub enum Tune { Psnr, Ssim }
+
+pub fn Tune.name(t: Tune) -> str { match t { .Psnr => "psnr", .Ssim => "ssim" } }
+
+/// A program that writes an H.264 stream. `{in}`, `{out}`, `{q}`, `{tune}` and `{threads}` in
+/// `command` stand for the y4m file, the stream, the quality level, `psnr` or `ssim`, and the thread count.
+pub struct Encoder {
+    pub name: str
+    pub command: Vec<str>
+    /// Results can be kept between runs when the encoder isn't the one under test.
+    pub cached: bool
+}
+
+/// libx264 through FFmpeg: constant rate factor, one keyframe per 250 frames at least, and the
+/// preset's own choice for everything else.
+pub fn Encoder.x264(preset: str) -> Encoder {
+    let line = "ffmpeg -loglevel error -nostdin -y -i {in} -c:v libx264 -preset $preset -tune {tune} -crf {q} -threads {threads} -g 250 -f h264 {out}"
+    Encoder { name: "x264 $preset", command: line.split(" "), cached: true }
+}
+
+/// `x264:PRESET`, or a command template split at spaces.
+pub fn Encoder.parse(text: str) -> Encoder {
+    if text.starts_with("x264:") { return Encoder.x264(text.replace("x264:", "")) }
+    Encoder { name: text.clone(), command: [w.clone() for w in text.split(" ") if !w.is_empty()], cached: false }
+}
+
+/// A name for tables and files.
+pub fn Encoder.short_name(e: Encoder) -> str { if e.cached { e.name.replace("x264 ", "x264:") } else { "tested" } }
+
+pub fn Encoder.uses_tune(e: Encoder) -> bool {
+    for w in e.command { if w.contains("{tune}") { return true } }
+    false
+}
+
+/// One encode to run.
+pub struct Job { pub clip: u64, pub encoder: u64, pub tune: Tune, pub q: str }
+
+/// What one encode gave.
+@derive(Copy)
+pub struct Point {
+    /// Stream size without SEI messages, where libx264 stores its settings as text.
+    pub bytes: f64
+    pub psnr_y: f64
+    /// Over all three planes.
+    pub psnr: f64
+    /// Luma, 0 to 1.
+    pub ssim: f64
+    pub wall: f64
+    pub cpu: f64
+}
+
+pub struct Paths { pub streams: str, pub cache: str, pub decoder: str }
+
+/// Encodes, measures and, for the encoder under test, checks that our decoder and FFmpeg agree on
+/// every frame. `Err` says what went wrong.
+pub fn Job.run(j: Job, e: Encoder, clip: Clip, input: str, threads: u64, check: bool, paths: Paths) -> Result<Point, str> needs { std.sys.Fs, std.sys.Process } {
+    let label = "${clip.key()}-${file_safe(e.short_name())}-${j.tune.name()}-q${file_safe(j.q)}-t$threads"
+    let kept = "${paths.cache}/$label.tsv"
+    if e.cached && !check {
+        let text = std.sys.Fs.read_text(kept) ?? ""
+        if parse_point(text.split("\n")[0]) is .Some(p) { return .Ok(p) }
+    }
+    let stream = "${paths.streams}/$label.264"
+    let result = try { j.encode_and_measure(e, clip, input, stream, threads, check, paths, kept)? } catch {
+        std.sys.IoError { kind, path } => .Err("$path: ${kind.message()}"),
+    }
+    if result is .Ok(_) { std.sys.Fs.remove(stream) ?? () }
+    result
+}
+
+priv fn file_safe(s: str) -> str { s.replace(" ", "_").replace("/", "_").replace(":", "_") }
+
+priv fn Job.encode_and_measure(
+    j: Job, e: Encoder, clip: Clip, input: str, stream: str, threads: u64, check: bool, paths: Paths, kept: str,
+) -> Result<Point, str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let words = [w.replace("{in}", input).replace("{out}", stream).replace("{q}", j.q).replace("{tune}", j.tune.name()).replace("{threads}", "$threads") for w in e.command]
+    let (wall, cpu) = match run_timed(words)? { .Ok(t) => t, .Err(why) => return .Err("encoder: $why") }
+    let data = std.sys.Fs.read(stream)?
+    let bytes = 0u64
+    for n in transfuse.bits.split_annexb(data) { if (data[n.from] & 31) != 6 { bytes += n.to - n.from + 3 } }
+
+    let cmd = std.sys.command("ffmpeg")
+    let same_clock = "settb=1/25,setpts=N"
+    let graph = "[0:v]$same_clock,split=3[a][b][c];[1:v]$same_clock,split=2[x][y];[a][x]psnr[p];[b][y]ssim[s]"
+    for a in ["-hide_banner", "-nostdin", "-nostats", "-threads", "1", "-f", "h264", "-i", stream.clone(), "-threads", "1", "-i", input.clone(),
+        "-filter_complex_threads", "1", "-lavfi", graph, "-map", "[c]", "-fps_mode", "passthrough", "-f", "framemd5", "-",
+        "-map", "[p]", "-f", "null", "/dev/null", "-map", "[s]", "-f", "null", "/dev/null"] { cmd.args.push(a.clone()) }
+    std.sys.timeout(mut cmd, 600_000_000_000)
+    let run = std.sys.Process.run_status(cmd)?
+    let theirs = transfuse.conform.parse_framemd5(run.stdout)
+    if theirs.len() != clip.frames { return .Err("FFmpeg decodes ${theirs.len()} frames instead of ${clip.frames}") }
+    for line in run.stderr.lines() { if line.starts_with("[h264 @") { return .Err("FFmpeg complains: $line") } }
+    let (psnr_y, psnr) = (value_after(run.stderr, "PSNR y:"), value_after(run.stderr, " average:"))
+    let ssim = value_after(run.stderr, "SSIM Y:")
+    let point = Point { bytes: bytes.to_f64(), psnr_y: psnr_y ?? 100.0, psnr: psnr ?? 100.0, ssim: ssim ?? return .Err("FFmpeg printed no SSIM: ${run.stderr.trim()}"), wall, cpu }
+
+    if check && check_decoder(stream, theirs, paths.decoder)? is .Some(why) { return .Err(why) }
+    if e.cached && !check { std.sys.Fs.write_atomic(kept, "${point.line()}\n${settings_text(data)}\n")? }
+    .Ok(point)
+}
+
+/// Compares our decoder's frames with FFmpeg's.
+priv fn check_decoder(stream: str, theirs: [transfuse.conform.FrameSum], decoder: str) -> Option<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(decoder)
+    for a in ["decode", stream.clone(), "-o", "-", "-f", "framemd5", "-t", "1"] { cmd.args.push(a.clone()) }
+    std.sys.timeout(mut cmd, 300_000_000_000)
+    let run = std.sys.Process.run_status(cmd)?
+    if !(run.status is .Code { code: 0 }) { return .Some("our decoder fails: ${run.stderr.trim()}") }
+    let ours = transfuse.conform.parse_framemd5(run.stdout)
+    if transfuse.conform.first_mismatch(ours, theirs) is .Some(i) { return .Some("our decoder and FFmpeg differ from frame $i") }
+    if ours.len() != theirs.len() { return .Some("our decoder gives ${ours.len()} frames, FFmpeg ${theirs.len()}") }
+    .None
+}
+
+/// Runs a command and returns its wall and CPU seconds, from the shell's `time`, or its first line on stderr.
+pub fn run_timed(words: [str]) -> Result<(f64, f64), str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("bash")
+    for a in ["-c", "TIMEFORMAT='time %R %U %S'; time \"$$@\"", "bash"] { cmd.args.push(a.clone()) }
+    for w in words { cmd.args.push(w.clone()) }
+    cmd.stdout = .Null
+    std.sys.timeout(mut cmd, 900_000_000_000)
+    let run = std.sys.Process.run_status(cmd)?
+    let lines = run.stderr.trim().lines()
+    if !(run.status is .Code { code: 0 }) {
+        return .Err(if lines.len() > 1 { "${lines[0]} (${std.text.show(run.status)})" } else { std.text.show(run.status) })
+    }
+    if lines.is_empty() { return .Err("no timing") }
+    let t = lines[lines.len() - 1].split(" ")
+    if t.len() != 4 { return .Err("no timing") }
+    .Ok((std.num.parse_f64(t[1]) ?? 0.0, (std.num.parse_f64(t[2]) ?? 0.0) + (std.num.parse_f64(t[3]) ?? 0.0)))
+}
+
+/// The number that follows `label`, up to the next space.
+priv fn value_after(text: str, label: str) -> Option<f64> {
+    let parts = text.split(label)
+    if parts.len() < 2 { return .None }
+    let word = parts[1].split(" ")[0].trim()
+    .Some(std.num.parse_f64(word) ?? return .None)
+}
+
+priv fn fixed(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed(x, decimals) }
+
+/// Tab-separated, the format of the cache and the table.
+pub fn Point.line(p: Point) -> str {
+    "${fixed(p.bytes, 0)}\t${fixed(p.psnr_y, 4)}\t${fixed(p.psnr, 4)}\t${fixed(p.ssim, 6)}\t${fixed(p.wall, 3)}\t${fixed(p.cpu, 3)}"
+}
+
+priv fn parse_point(line: str) -> Option<Point> {
+    let v: Vec<f64> = []
+    for word in line.split("\t") { v.push(std.num.parse_f64(word) ?? return .None) }
+    if v.len() != 6 { return .None }
+    .Some(Point { bytes: v[0], psnr_y: v[1], psnr: v[2], ssim: v[3], wall: v[4], cpu: v[5] })
+}
+
+/// The settings libx264 writes into its first SEI message, or empty.
+priv fn settings_text(data: [u8]) -> str {
+    for n in transfuse.bits.split_annexb(data) {
+        if (data[n.from] & 31) != 6 { continue }
+        let text = std.text.from_utf8_lossy(data[n.from..n.to])
+        let parts = text.split("options: ")
+        if parts.len() == 2 { return parts[1].split("\0")[0].clone() }
+    }
+    ""
+}

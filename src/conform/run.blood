@@ -1,17 +1,21 @@
 namespace transfuse.conform
 
+/// `Hash` means that the output isn't FFmpeg's, but every picture matches the hash its stream carries.
 @derive(Copy, Eq)
-pub enum Status { Exact, Mismatch, Count, Error, Trap, Timeout, Unsupported, NoReference }
+pub enum Status { Exact, Hash, Mismatch, Count, Error, Trap, Timeout, Unsupported, NoReference }
+
+/// The order of the summary.
+pub const STATUSES: [Status; 9] = [.Exact, .Hash, .Mismatch, .Count, .Error, .Trap, .Timeout, .Unsupported, .NoReference]
 
 pub fn Status.name(s: Status) -> str {
     match s {
-        .Exact => "exact", .Mismatch => "mismatch", .Count => "count", .Error => "error",
+        .Exact => "exact", .Hash => "hash", .Mismatch => "mismatch", .Count => "count", .Error => "error",
         .Trap => "trap", .Timeout => "timeout", .Unsupported => "unsupported", .NoReference => "noref",
     }
 }
 
 /// Whether the decoder did something wrong, as opposed to refusing a stream or lacking a reference.
-pub fn Status.is_failure(s: Status) -> bool { !(s is .Exact | .Unsupported | .NoReference) }
+pub fn Status.is_failure(s: Status) -> bool { !(s is .Exact | .Hash | .Unsupported | .NoReference) }
 
 pub struct Outcome { pub group: str, pub status: Status, pub detail: str, pub note: str }
 
@@ -29,7 +33,10 @@ pub fn check_stream(s: Stream, setup: Setup) -> Outcome needs { std.sys.Fs, std.
         std.sys.IoError { kind, path } => return Outcome { group: "unknown", status: .NoReference, detail: "$path: ${kind.message()}", note: "" },
     }
     let traits = traits_of(s, reference) ?? Traits { group: "unknown", grid: .None }
-    let (status, detail) = try { judge(s, setup, reference, traits)? } catch {
+    let (status, detail) = try {
+        let (status, detail) = judge(s, setup, reference, traits)?
+        if s.codec is .Hevc && status is .Mismatch | .Count | .NoReference { judge_by_hash(s, setup, reference, status, detail)? } else { (status, detail) }
+    } catch {
         std.sys.IoError { kind: .TimedOut, .. } => (Status.Timeout, "still running after ${setup.timeout_ns / 1_000_000_000} s"),
         std.sys.IoError { kind, path } => (Status.Error, "$path: ${kind.message()}"),
     }
@@ -64,6 +71,23 @@ priv fn judge(s: Stream, setup: Setup, r: Reference, traits: Traits) -> (Status,
     }
     if ours.len() != r.frames.len() { return (.Count, "${ours.len()} frames instead of ${r.frames.len()}, the common ones exact") }
     (.Exact, "${ours.len()} frames")
+}
+
+/// Asks the hashes inside an H.265 stream who is right when we and FFmpeg disagree, or FFmpeg gives up.
+priv fn judge_by_hash(s: Stream, setup: Setup, r: Reference, status: Status, detail: str) -> (Status, str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(setup.decoder[0])
+    cmd.args = [a.clone() for a in setup.decoder[1..]]
+    for a in ["decode", s.path.clone(), "--verify", "-t", "1"] { cmd.args.push(a.clone()) }
+    std.sys.timeout(mut cmd, setup.timeout_ns)
+    let run = std.sys.Process.run_status(cmd)?
+    let message = last_line(run.stderr)
+    if !(run.status is .Code { code: 0 }) { return (status, "$detail; $message") }
+    let words = message.split(" ")
+    let hashed = words[0].parse_u64() ?? 0
+    let pictures = (if words.len() > 2 { words[2] } else { "" }).parse_u64() ?? 0
+    if hashed == 0 || hashed < pictures { return (status, "$detail; $hashed of $pictures pictures match a hash") }
+    let theirs = if r.note.is_empty() { "" } else { " (${r.note})" }
+    (.Hash, "all $pictures pictures match their hash; FFmpeg gives ${r.frames.len()} frames$theirs")
 }
 
 priv fn decoder_args(s: Stream, setup: Setup, format: str) -> Vec<str> {

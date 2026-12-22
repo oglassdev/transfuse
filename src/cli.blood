@@ -10,12 +10,14 @@ pub enum Cli {
     Decode {
         @cli.Command(positional: true, value_name: "FILE", help: "Annex B stream; the codec is detected from its content")
         file: str,
-        @cli.Command(short: "o", value_name: "OUT", help: "Output file, or - for standard output")
-        output: str,
+        @cli.Command(short: "o", value_name: "OUT", help: "Output file, or - for standard output; only --verify works without one")
+        output: Option<str>,
         @cli.Command(short: "f", default: "yuv", help: "Raw planar video, or FFmpeg's framemd5 listing")
         format: OutputFormat,
         @cli.Command(short: "t", value_name: "THREADS", help: "Threads to decode with (default: one per CPU)")
         threads: Option<u64>,
+        @cli.Command(help: "Fail at the first H.265 picture that differs from the hash its stream carries")
+        verify: bool,
     },
     @cli.Command(help: "Describe a raw H.264 or H.265 stream")
     Probe {
@@ -28,9 +30,9 @@ pub enum Cli {
 pub fn run(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     try {
         match c {
-            .Decode { file, output, format, threads } => {
+            .Decode { file, output, format, threads, verify } => {
                 if threads is .Some(n) && rerun_with_threads(n)? is .Some(status) { return status }
-                decode_file(file, output, format)?
+                decode_file(file, output, format, verify)?
             },
             .Probe { file } => probe_file(file)?,
         }
@@ -118,12 +120,21 @@ priv fn detect(data: [u8]) -> Codec fails { transfuse.media.Error } {
     detect_codec(data, transfuse.bits.split_annexb(data)) ?? fail .Malformed { what: "no H.264 or H.265 parameter sets" }
 }
 
-priv fn decode_file(file: str, output: str, format: OutputFormat) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
+priv fn decode_file(file: str, output: Option<str>, format: OutputFormat, verify: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
+    if output is .None && !verify { fail std.sys.io(.Invalid, "-o") }
     let data = std.sys.Fs.read(file)?
     let codec = detect(data)?
-    let fd = if output == "-" { std.os.from_raw(1) } else { std.sys.Fs.open(output, .Truncate)? }
+    if verify && codec is .H264 { fail .Unsupported { what: "--verify: H.264 streams carry no picture hashes" } }
+    let path = output ?? "/dev/null"
+    let fd = if path == "-" { std.os.from_raw(1) } else { std.sys.Fs.open(path, .Truncate)? }
     defer std.sys.Fs.close_quiet(move fd)
-    let sink = Sink { codec, format, raw: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), frames: 0, name: output.clone() }
+    let sink = Sink { codec, format, raw: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), frames: 0, name: path.clone() }
+    if verify {
+        let quiet = output is .None
+        let n = transfuse.hevc.decode_verified<std.tasks.NoError>(data) { p => if !quiet { sink.put_or_exit(p, fd) } }?
+        complain("${n.hashed} of ${n.pictures} pictures carry a hash, and all of those match")
+        return
+    }
     match codec {
         .H264 => transfuse.h264.decode<std.tasks.NoError>(data) { p => sink.put_or_exit(p, fd) }?,
         .Hevc => transfuse.hevc.decode<std.tasks.NoError>(data) { p => sink.put_or_exit(p, fd) }?,

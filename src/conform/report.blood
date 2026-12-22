@@ -1,6 +1,6 @@
 namespace transfuse.conform
 
-priv struct Tally { name: str, counts: [u64; 8] }
+priv struct Tally { name: str, counts: [u64; 9] }
 
 /// Collects outcomes into the table file and the printed summary.
 pub struct Report {
@@ -20,6 +20,7 @@ pub fn Report.new(show: u64) -> Report {
 pub fn Report.add(mut r: Report, s: Stream, o: Outcome) {
     let codec = codec_name(s.codec)
     r.table.push("$codec/${s.name}\t$codec ${o.group}\t${o.status.name()}\t${o.detail}\t${o.note}\n")
+    if o.status is .Hash { r.lines.push("hash $codec/${s.name} [${o.group}] ${o.detail}") }
     if o.status.is_failure() {
         r.failures += 1
         if r.failures <= r.show { r.lines.push("${o.status.name()} $codec/${s.name} [${o.group}] ${o.detail}") }
@@ -32,14 +33,12 @@ pub fn Report.add(mut r: Report, s: Stream, o: Outcome) {
 priv fn bump(mut tallies: Vec<Tally>, name: str, s: Status) {
     let at = tallies.len()
     for i in 0..tallies.len() { if tallies[i].name == name { at = i } }
-    if at == tallies.len() { tallies.push(Tally { name: name.clone(), counts: [0; 8] }) }
+    if at == tallies.len() { tallies.push(Tally { name: name.clone(), counts: [0; 9] }) }
     tallies[at].counts[s.index()] += 1
 }
 
-priv const STATUSES: [Status; 8] = [.Exact, .Mismatch, .Count, .Error, .Trap, .Timeout, .Unsupported, .NoReference]
-
 priv fn Status.index(s: Status) -> u64 {
-    for i in 0..8u64 { if STATUSES[i] == s { return i } }
+    for i in 0..STATUSES.len() { if STATUSES[i] == s { return i } }
     0
 }
 
@@ -50,7 +49,7 @@ priv fn Tally.line(t: Tally) -> str {
     let line = t.name.clone()
     while line.len() < 34 { line.push(" ") }
     line.push("exact ${t.counts[0]}/$total")
-    for i in 1..8u64 { if t.counts[i] > 0 { line.push("  ${STATUSES[i].name()} ${t.counts[i]}") } }
+    for i in 1..STATUSES.len() { if t.counts[i] > 0 { line.push("  ${STATUSES[i].name()} ${t.counts[i]}") } }
     line
 }
 
@@ -58,7 +57,7 @@ pub fn Report.summary(r: Report) -> str {
     let lines = r.lines.clone()
     if r.failures > r.show { lines.push("... and ${r.failures - r.show} more failures in the table") }
     if !lines.is_empty() { lines.push("") }
-    for t in r.reasons { lines.push("${t.counts[6]} x ${t.name}") }
+    for t in r.reasons { lines.push("${t.counts[Status.index(.Unsupported)]} x ${t.name}") }
     if !r.reasons.is_empty() { lines.push("") }
     let groups = [t.line() for t in r.groups]
     groups.sort()

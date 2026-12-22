@@ -1,0 +1,27 @@
+namespace transfuse.enc_bench
+
+priv const CURVE: [RatePoint; 4] = [
+    RatePoint { bytes: 100.0, db: 30.0 }, RatePoint { bytes: 210.0, db: 33.1 },
+    RatePoint { bytes: 400.0, db: 36.2 }, RatePoint { bytes: 900.0, db: 39.8 },
+]
+
+priv fn is_near(got: Option<f64>, want: f64) -> bool { if got is .Some(x) { (x - want).abs() < 1.0e-6 } else { false } }
+
+test "bd_rate is the rate difference at equal quality" {
+    let larger = [RatePoint { bytes: p.bytes * 1.1, db: p.db } for p in CURVE]
+    assert is_near(bd_rate(CURVE[..], larger), 10.0)
+    assert is_near(bd_rate(CURVE[..], CURVE[..]), 0.0)
+    // Expected value from integrating both curves numerically in a separate program.
+    let crossing = [
+        RatePoint { bytes: 800.0, db: 39.5 }, RatePoint { bytes: 95.0, db: 30.4 },
+        RatePoint { bytes: 420.0, db: 37.0 }, RatePoint { bytes: 190.0, db: 33.0 },
+    ]
+    assert is_near(bd_rate(CURVE[..], crossing), -9.560020308)
+}
+
+test "bd_rate needs increasing curves that share a quality range" {
+    let better = [RatePoint { bytes: p.bytes, db: p.db + 10.0 } for p in CURVE]
+    assert bd_rate(CURVE[..], better) == .None
+    let folded = [CURVE[0], CURVE[2], RatePoint { bytes: 500.0, db: 35.0 }]
+    assert bd_rate(CURVE[..], folded) == .None
+}

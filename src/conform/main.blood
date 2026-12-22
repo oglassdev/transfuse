@@ -74,7 +74,7 @@ priv fn is_wanted(s: Stream, filters: [str], reference_dir: str) -> bool needs {
 }
 
 /// One job for each 400 MB of available memory beyond the first 2 GB, up to 12.
-priv fn default_jobs() -> u64 needs { std.sys.Fs } {
+pub fn default_jobs() -> u64 needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text("/proc/meminfo") ?? ""
     for line in text.lines() {
         if !line.starts_with("MemAvailable:") { continue }

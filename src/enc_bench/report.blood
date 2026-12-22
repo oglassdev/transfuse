@@ -1,0 +1,123 @@
+namespace transfuse.enc_bench
+
+priv fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    let gap = ""
+    for _ in s.len()..std.num.max(width, s.len()) { gap.push(" ") }
+    "$gap$s"
+}
+
+pub fn list_text(clips: [Clip]) -> str {
+    let out = ""
+    for c in clips {
+        let source = if c.source.is_empty() { "generated" } else { c.source.clone() }
+        out.push("${pad(c.name, 12)}${pad("${c.width}x${c.height}", 11)}${pad_left("${c.frames}", 3)} frames${if c.quick { "  quick" } else { "       " }}  ${c.about}\n${pad("", 12)}from $source\n")
+    }
+    out
+}
+
+/// SSIM on a logarithmic scale, so that equal steps are about equally visible.
+priv fn ssim_db(ssim: f64) -> f64 { -10.0 * std.f64.max(1.0 - ssim, 1.0e-9).log10() }
+
+/// The rate-distortion curve and total CPU time of one encoder on one clip.
+priv struct Series { points: Vec<RatePoint>, cpu: f64 }
+
+priv fn series(todo: [Job], results: [Result<Point, str>], clip: u64, encoder: u64, uses_tune: bool, metric: Tune) -> Series {
+    let s = Series { points: [], cpu: 0.0 }
+    for i in 0..todo.len() {
+        let j = todo[i]
+        if j.clip != clip || j.encoder != encoder || (uses_tune && j.tune != metric) { continue }
+        if results[i] is .Ok(p) {
+            s.points.push(RatePoint { bytes: p.bytes, db: if metric is .Psnr { p.psnr_y } else { ssim_db(p.ssim) } })
+            s.cpu += p.cpu
+        }
+    }
+    s
+}
+
+/// The printed summary, the table of every encode, and the number of failed encodes.
+priv fn report(clips: [Clip], encoders: [Encoder], todo: [Job], results: [Result<Point, str>], threads: u64) -> (str, str, u64) {
+    let table = "clip\tencoder\ttune\tq\tbytes\tpsnr_y\tpsnr\tssim_y\twall_s\tcpu_s\n"
+    let text = "tested: ${encoders[0].name}, $threads thread(s) per encode\n"
+    let failures = 0u64
+    for i in 0..todo.len() {
+        let j = todo[i]
+        let line = "${clips[j.clip].name}\t${encoders[j.encoder].short_name()}\t${j.tune.name()}\t${j.q}\t"
+        table.push(line)
+        match results[i] {
+            .Ok(p) => table.push("${p.line()}\n"),
+            .Err(why) => {
+                table.push("failed: ${why.replace("\n", " ")}\n")
+                failures += 1
+                if failures <= 8 { text.push("FAILED ${line.replace("\t", " ")}${why.replace("\n", " ")}\n") }
+            },
+        }
+    }
+    if failures == 0 { text.push("our decoder and FFmpeg agree on every frame of the tested streams\n") } else { text.push("$failures encodes failed\n") }
+
+    let anchors = encoders.len() - 1
+    text.push("\nBD-rate, % more bits than libx264 at equal quality (negative is better); speed from CPU time, above 1 is faster\n")
+    let head = pad("", 12)
+    for title in ["PSNR-Y, tune psnr", "SSIM-Y, tune ssim", "speed"] { head.push("  ${pad(title, 10 * anchors)}") }
+    text.push("$head\n${pad("clip", 12)}")
+    for _ in 0..3u32 { text.push("  "); for k in 1..encoders.len() { text.push(pad_left(encoders[k].name.replace("x264 ", ""), 10)) } }
+    text.push("\n")
+
+    let sums: Vec<f64> = [0.0 for _ in 0..3 * anchors]
+    let counts: Vec<f64> = [0.0 for _ in 0..3 * anchors]
+    for c in 0..clips.len() {
+        text.push(pad(clips[c].name, 12))
+        let cells = ["n/a" for _ in 0..3 * anchors]
+        let cpu: Vec<f64> = [0.0 for _ in 0..encoders.len()]
+        for metric in [Tune.Psnr, .Ssim] {
+            let ours = series(todo, results, c, 0, encoders[0].uses_tune(), metric)
+            for k in 1..encoders.len() {
+                let theirs = series(todo, results, c, k, true, metric)
+                let at = (if metric is .Psnr { 0 } else { anchors }) + k - 1
+                if ours.points.len() >= 3 && bd_rate(theirs.points, ours.points) is .Some(bd) {
+                    cells[at] = signed(bd)
+                    sums[at] += bd
+                    counts[at] += 1.0
+                }
+                if ours.points.len() == theirs.points.len() && ours.cpu > 0.0 { cpu[0] += ours.cpu / anchors.to_f64(); cpu[k] += theirs.cpu }
+            }
+        }
+        for k in 1..encoders.len() {
+            if cpu[0] > 0.0 && cpu[k] > 0.0 {
+                let ratio = cpu[k] / cpu[0]
+                let at = 2 * anchors + k - 1
+                cells[at] = "${fixed(ratio, 2)}x"
+                sums[at] += ratio.ln()
+                counts[at] += 1.0
+            }
+        }
+        push_cells(mut text, cells, anchors)
+    }
+    let means: Vec<str> = []
+    for i in 0..3 * anchors {
+        if counts[i] == 0.0 { means.push("n/a"); continue }
+        let mean = sums[i] / counts[i]
+        means.push(if i >= 2 * anchors { "${fixed(mean.exp(), 2)}x" } else { signed(mean) })
+    }
+    text.push(pad("average", 12))
+    push_cells(mut text, means, anchors)
+    (text, table, failures)
+}
+
+/// A percentage with its sign, or a plain zero when it rounds to one.
+priv fn signed(x: f64) -> str {
+    if x.abs() < 0.005 { "0.00" } else if x > 0.0 { "+${fixed(x, 2)}" } else { fixed(x, 2) }
+}
+
+priv fn push_cells(mut text: str, cells: [str], anchors: u64) {
+    for i in 0..cells.len() {
+        if i % anchors == 0 { text.push("  ") }
+        text.push(pad_left(cells[i], 10))
+    }
+    text.push("\n")
+}

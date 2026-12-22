@@ -120,6 +120,9 @@ pub fn Planner.next_picture(mut p: Planner) -> Option<PicturePlan> fails { trans
     p.close()
 }
 
+/// After a failure: the picture being gathered, which lacks at least the slice that failed.
+pub fn Planner.abandon(mut p: Planner) -> Option<PicturePlan> { p.close() }
+
 /// The pictures still waiting at the end of the stream.
 pub fn Planner.finish(mut p: Planner, mut out: Vec<Action>) { p.dpb.flush(mut out) }
 

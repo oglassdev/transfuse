@@ -1,0 +1,131 @@
+namespace transfuse.enc_bench
+
+@derive(cli.Command)
+@cli.Command(name: "bench-encode", about: "Compares an H.264 encoder with libx264: BD-rate, speed, and whether two decoders agree on its streams")
+pub struct Cli {
+    @cli.Command(positional: true, value_name: "FILTER", help: "Only clips whose name contains one of these")
+    pub filters: Vec<str>
+    @cli.Command(help: "Only the four smallest clips")
+    pub quick: bool
+    @cli.Command(default: "out/transfuse encode {in} -o {out} --crf {q} --tune {tune} -t {threads}", value_name: "CMD", help: "Encoder to test: a command with {in} {out} {q} {tune} {threads}, or x264:PRESET")
+    pub encoder: str
+    @cli.Command(default: "medium,slow,veryslow", value_name: "LIST", help: "libx264 presets to compare with")
+    pub presets: str
+    @cli.Command(default: "22,27,32,37", value_name: "LIST", help: "Values of {q} for the encoder under test. libx264 always uses crf 22, 27, 32 and 37")
+    pub points: str
+    @cli.Command(short: "t", default: "1", value_name: "N", help: "Threads per encode")
+    pub threads: u64
+    @cli.Command(short: "j", value_name: "N", help: "Encodes at once (default: 12 threads' worth, fewer when memory is short)")
+    pub jobs: Option<u64>
+    @cli.Command(help: "Time one encode per clip and encoder alone on the machine instead, nothing cached")
+    pub speed: bool
+    @cli.Command(help: "Describe the clips and exit")
+    pub list: bool
+    @cli.Command(default: "corpus", value_name: "DIR", help: "Folder with the conformance streams")
+    pub corpus: str
+    @cli.Command(default: "out", value_name: "DIR", help: "Where enc_clips/ and enc_x264/ are kept")
+    pub cache: str
+    @cli.Command(default: "out/transfuse", value_name: "PROG", help: "Decoder that must agree with FFmpeg")
+    pub decoder: str
+    @cli.Command(default: "out/bench-encode.tsv", value_name: "FILE", help: "Table of every encode")
+    pub table: str
+}
+
+priv const X264_POINTS: [str; 4] = ["22", "27", "32", "37"]
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        cli.run_as<Cli>("bench-encode", "") { c =>
+            try { run_all(c)? } catch {
+                std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bench-encode: $path: ${kind.message()}"); 2 },
+            }
+        }
+    }
+}
+
+priv fn run_all(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let clips = [k.clone() for k in all_clips() if is_chosen(k, c)]
+    if c.list { std.sys.Stdio.write_out(list_text(clips))?; return 0 }
+    if clips.is_empty() { fail std.sys.io(.Invalid, "no clip matches") }
+    let paths = Paths { streams: "out/enc_streams", cache: "${c.cache}/enc_x264", decoder: c.decoder.clone() }
+    for d in [paths.streams.clone(), paths.cache.clone(), "${c.cache}/enc_clips"] { std.sys.Fs.make_dir_all(d)? }
+
+    // The encoder under test comes first.
+    let encoders: Vec<Encoder> = [Encoder.parse(c.encoder)]
+    if encoders[0].command.is_empty() { fail std.sys.io(.Invalid, "--encoder") }
+    for p in c.presets.split(",") { encoders.push(Encoder.x264(p)) }
+    let threads = std.num.max(1, c.threads)
+    let jobs = std.num.max(1, c.jobs ?? std.num.min(transfuse.conform.default_jobs(), std.num.max(1, 12 / threads)))
+
+    let made = std.tasks.for_n_bounded(clips.len(), std.num.min(jobs, 3), |i: u64| -> Result<str, std.sys.IoError> { try clips[i].prepare(c.corpus, "${c.cache}/enc_clips") })
+    let inputs: Vec<str> = []
+    for m in move made { inputs.push((move m)?) }
+    if c.speed { return compare_speed(clips, inputs, encoders, threads, paths)? }
+
+    let points = c.points.split(",")
+    let todo = plan(clips, encoders, points)
+    let results = std.tasks.for_n_bounded(todo.len(), jobs, |i: u64| -> Result<Point, str> {
+        let j = todo[i]
+        j.run(encoders[j.encoder], clips[j.clip], inputs[j.clip], threads, j.encoder == 0, paths)
+    })
+    let (text, table, failures) = report(clips, encoders, todo, results, threads)
+    std.sys.write_text(c.table, table)?
+    std.sys.Stdio.write_out(text)?
+    if failures > 0 { 1 } else { 0 }
+}
+
+priv fn is_chosen(k: Clip, c: Cli) -> bool {
+    if c.quick && !k.quick { return false }
+    if c.filters.is_empty() { return true }
+    for f in c.filters { if k.name.contains(f) { return true } }
+    false
+}
+
+/// Every encode, those that take longest first so the last ones to finish are short. An encoder
+/// without a tune option is run once and its result used for both.
+priv fn plan(clips: [Clip], encoders: [Encoder], points: [str]) -> Vec<Job> {
+    let order = [i for i in 0..clips.len()]
+    order.sort_by { (a: u64, b: u64) -> Ordering => (clips[b].width * clips[b].height * clips[b].frames).cmp(clips[a].width * clips[a].height * clips[a].frames) }
+    let todo: Vec<Job> = []
+    for k in 0..encoders.len() {
+        let e = encoders.len() - 1 - k
+        for clip in order {
+            for q in if e == 0 { points } else { X264_POINTS[..] } {
+                todo.push(Job { clip, encoder: e, tune: .Psnr, q: q.clone() })
+                if encoders[e].uses_tune() { todo.push(Job { clip, encoder: e, tune: .Ssim, q: q.clone() }) }
+            }
+        }
+    }
+    todo
+}
+
+/// Times crf 27 encodes one after another, so no other encode of ours disturbs them.
+priv fn compare_speed(clips: [Clip], inputs: [str], encoders: [Encoder], threads: u64, paths: Paths) -> u8 needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("frames/s at q 27, $threads thread(s), each encode alone, best of 2\n${pad("clip", 12)}")?
+    for e in encoders { std.sys.Stdio.write_out(pad_left(e.short_name(), 14))? }
+    std.sys.Stdio.write_out("\n")?
+    let logs: Vec<f64> = [0.0 for _ in encoders]
+    let stream = "${paths.streams}/speed.264"
+    for i in 0..clips.len() {
+        std.sys.Stdio.write_out(pad(clips[i].name, 12))?
+        for k in 0..encoders.len() {
+            let words = [w.replace("{in}", inputs[i]).replace("{out}", stream).replace("{q}", "27").replace("{tune}", "psnr").replace("{threads}", "$threads") for w in encoders[k].command]
+            let best = 1.0e9
+            for _ in 0..2u32 {
+                match run_timed(words)? {
+                    .Ok(t) => { best = std.f64.min(best, std.f64.max(t.0, 0.001)) },
+                    .Err(why) => { std.sys.Stdio.eprintln("${encoders[k].name}: $why"); return 1 },
+                }
+            }
+            let fps = clips[i].frames.to_f64() / best
+            logs[k] += fps.ln()
+            std.sys.Stdio.write_out(pad_left(fixed(fps, 1), 14))?
+        }
+        std.sys.Stdio.write_out("\n")?
+    }
+    std.sys.Stdio.write_out(pad("speed ratio", 12))?
+    for k in 0..encoders.len() { std.sys.Stdio.write_out(pad_left(if k == 0 { "1" } else { "${fixed(((logs[0] - logs[k]) / clips.len().to_f64()).exp(), 2)}x" }, 14))? }
+    std.sys.Stdio.write_out("\n")?
+    0
+}

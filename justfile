@@ -21,9 +21,9 @@ lint:
 test *args:
     {{dev_cpu}} blood test {{args}}
 
-# Build the optimized program to out/transfuse and the conformance runner to out/conform
+# Build the optimized program to out/transfuse, and out/conform and out/bench-encode
 [parallel]
-build: build-transfuse build-conform
+build: build-transfuse build-conform build-bench-encode
 
 [private]
 build-transfuse:
@@ -35,11 +35,22 @@ build-conform:
     mkdir -p out
     blood build transfuse.conform.main --release -o out/conform
 
+[private]
+build-bench-encode:
+    mkdir -p out
+    blood build transfuse.enc_bench.main --release -o out/bench-encode
+
 # Compare out/transfuse with FFmpeg on every conformance stream, or those matching a filter,
 # e.g. `just conform cabac`, `just conform "hevc main 10"`. Run `just build` first.
 [positional-arguments]
 @conform *args:
     out/conform --corpus "{{shared}}/corpus" --reference "{{shared}}/out/ref" "$@"
+
+# Compare our H.264 encoder with libx264: BD-rate, speed, and whether our decoder and FFmpeg agree
+# on its streams, e.g. `just bench-encode --quick`, `just bench-encode screen`. `just build` first.
+[positional-arguments]
+@bench-encode *args:
+    out/bench-encode --corpus "{{shared}}/corpus" --cache "{{shared}}/out" "$@"
 
 # Download the official H.264 and HEVC conformance streams into corpus/
 corpus:

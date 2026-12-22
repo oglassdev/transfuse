@@ -1,0 +1,111 @@
+namespace transfuse.enc_bench
+
+/// 32 characters as five column bytes each, first column lowest, bit 0 at the top.
+priv const GLYPHS: [u64; 32] = [
+    0x7E1111117E, 0x364949497F, 0x224141413E, 0x414949497F, 0x010909097F, 0x00417F4100, 0x7F020C027F, 0x7F1008047F,
+    0x060909097F, 0x3149494946, 0x01017F0101, 0x7854545420, 0x2044444438, 0x1854545438, 0x780404087C, 0x3844444438,
+    0x080404087C, 0x2054545448, 0x2040443F04, 0x00407D4400, 0x00407F4100, 0x7F48444438, 0x7C2040403C, 0x0041221C00,
+    0x001C224100, 0x1414141414, 0x0000606000, 0x4040404040, 0x3E4549513E, 0x00407F4200, 0x4649516142, 0x0041360800,
+]
+
+@overflow(wrap)
+priv fn mix(a: u64, b: u64) -> u64 {
+    let x = (a + 0x9e37_79b9_7f4a_7c15) ^ (b * 0xbf58_476d_1ce4_e5b9)
+    x = (x ^ (x >> 30)) * 0xbf58_476d_1ce4_e5b9
+    x = (x ^ (x >> 27)) * 0x94d0_49bb_1331_11eb
+    x ^ (x >> 31)
+}
+
+/// Whether text covers point `(x, y)` of a page of invented words. Characters are 6x8 dots of
+/// `scale` pixels, lines are 10 dots apart. `shown` limits line `last` to that many characters.
+@overflow(wrap)
+priv fn is_ink(x: u64, y: u64, scale: u64, page: u64, last: u64, shown: u64) -> bool {
+    let line = y / (10 * scale)
+    let row = y / scale % 10
+    let column = x / (6 * scale)
+    let dot = x / scale % 6
+    if row >= 8 || dot >= 5 || line > last { return false }
+    let shape = mix(page, line)
+    let indent = shape % 4 * 3
+    let length = if line == last { shown } else { shape / 16 % 60 }
+    if column < indent || column >= indent + length { return false }
+    let c = mix(shape, column)
+    if c % 6 == 0 { return false }
+    (GLYPHS[c / 64 % 32] >> (dot * 8 + row)) & 1 == 1
+}
+
+/// Editor text takes its colour from the word, a run of eight columns. Colours are packed as
+/// `Y << 16 | Cb << 8 | Cr`.
+priv fn token_colour(x: u64, y: u64) -> u32 {
+    match mix(y / 20, x / 96) % 4 { 0 => 0xb06a90, 1 => 0xa0a070, 2 => 0xc84098, _ => 0xd08080 }
+}
+
+/// An editor: file list, code that scrolls a line every eight frames while its last line is typed,
+/// a log pane that scrolls smoothly, and a dialog being dragged.
+@overflow(wrap)
+priv fn editor(f: u64, x: u64, y: u64) -> u32 {
+    if f >= 12 {
+        let left = 300 + 7 * (f - 12)
+        let top = 180 + 3 * (f - 12)
+        if x >= left && x < left + 320 && y >= top && y < top + 180 {
+            let dx = x - left
+            let dy = y - top
+            if dy < 24 { return if is_ink(dx, dy, 2, 7, 0, 18) { 0xeb8080 } else { 0x60a070 } }
+            if dx < 2 || dx >= 318 || dy >= 178 { return 0x60a070 }
+            if dy >= 140 && dy < 166 && dx >= 220 && dx < 300 { return 0x78b060 }
+            return if dy >= 36 && dy < 130 && dx >= 16 && is_ink(dx - 16, dy - 36, 2, 9, 4, 20) { 0x208080 } else { 0xdc8080 }
+        }
+    }
+    if y < 28 { return if y >= 6 && is_ink(x, y - 6, 2, 3, 0, 40) { 0xc08080 } else { 0x348280 } }
+    if x < 200 { return if y >= 40 && x >= 12 && is_ink(x - 12, y - 40, 2, 5, 60, 0) { 0xa08080 } else { 0x288480 } }
+    if x >= 900 {
+        let moved = y + 3 * f
+        return if x >= 908 && is_ink(x - 908, moved, 1, 11, 1000, 0) { 0x98709a } else { 0x188080 }
+    }
+    let first = f / 8
+    let line = (y - 28) / 20 + first
+    let last = first + 30
+    if line == last && x < 212 + 12 * (f % 8 * 5 + 6) && x >= 212 + 12 * (f % 8 * 5 + 5) { return 0xe08080 }
+    let text = is_ink(x - 212, y - 28 + 20 * first, 2, 1, last, f % 8 * 5 + 5)
+    if x >= 212 && text { token_colour(x - 212, y - 28 + 20 * first) } else if line == last { 0x2c8480 } else { 0x1e8280 }
+}
+
+/// A light page with a heading, a shaded picture and body text, scrolled smoothly.
+@overflow(wrap)
+priv fn browser(f: u64, x: u64, y: u64) -> u32 {
+    if y < 48 { return if x >= 40 && y >= 14 && is_ink(x - 40, y - 14, 2, 21, 0, 60) { 0x408080 } else { 0xc08480 } }
+    let down = y - 48 + 5 * f
+    if x < 160 || x >= 1120 { return 0xe28080 }
+    let across = x - 160
+    if across >= 24 && down >= 24 && down < 74 { return if is_ink(across - 24, down - 24, 5, 23, 0, 28) { 0x188080 } else { 0xeb8080 } }
+    if across >= 560 && across < 920 && down >= 110 && down < 380 {
+        let shade = (0x30 + across / 6 + down / 5).to_u32()
+        return (shade << 16) | ((0x60 + down / 8).to_u32() << 8) | (0xa0 - across / 16).to_u32()
+    }
+    let width = if down >= 100 && down < 390 { 520u64 } else { 900 }
+    if across >= 24 && across < width && down >= 110 && is_ink(across - 24, down - 110, 2, 25, 1000, 0) { 0x288080 } else { 0xeb8080 }
+}
+
+/// Writes the generated clip as y4m.
+priv fn write_screen(c: Clip, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "YUV4MPEG2 W${c.width} H${c.height} F${c.fps}:1 Ip A1:1 C420jpeg\n")?
+    let luma = c.width * c.height
+    let frame: Vec<u8> = [0 for _ in 0..luma * 3 / 2]
+    for f in 0..c.frames {
+        for y in 0..c.height {
+            for x in 0..c.width {
+                let p = if f < 40 { editor(f, x, y) } else { browser(f - 40, x, y) }
+                frame[y * c.width + x] = (p >> 16).to_u8()
+                if (x | y) & 1 == 0 {
+                    let at = luma + (y / 2) * (c.width / 2) + x / 2
+                    frame[at] = ((p >> 8) & 255).to_u8()
+                    frame[at + luma / 4] = (p & 255).to_u8()
+                }
+            }
+        }
+        std.sys.Fs.write_all(fd, "FRAME\n")?
+        std.sys.Fs.write_all(fd, frame)?
+    }
+}
