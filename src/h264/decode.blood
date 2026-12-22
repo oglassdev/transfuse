@@ -146,7 +146,6 @@ priv fn Decoder.plan_slice(mut d: Decoder, data: [u8], span: transfuse.bits.NalS
     let start = transfuse.bits.unescape(data[span.from..std.num.min(span.to, span.from + HEADER_BYTES)]).bytes
     let h = parse_slice_header(start, nal_type, ref_idc, d.sps, d.pps)?
     if h.redundant_pic_cnt > 0 { return .Done }
-    if h.mbaff { fail .Unsupported { what: "macroblock-adaptive frame/field coding" } }
     let .Some(pps) = d.pps[h.pps_id.to_u64()] else { fail .Malformed { what: "missing picture parameter set" } }
     let sps_id = pps.sps_id.to_u64()
     let .Some(sps) = d.sps[sps_id] else { fail .Malformed { what: "missing sequence parameter set" } }

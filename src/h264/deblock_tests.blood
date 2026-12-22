@@ -45,8 +45,9 @@ priv fn DeblockScene.context(s: DeblockScene) -> DeblockContext {
 }
 
 /// Random macroblocks, motion and samples: `wide` by `high` macroblocks in a frame. Neighbouring
-/// blocks are close in level and motion often sits right at the bS 1 threshold.
-priv fn deblock_scene(seed: u64, chroma: transfuse.media.Chroma, bits: u32, structure: Structure, wide: u64, high: u64) -> DeblockScene {
+/// blocks are close in level and motion often sits right at the bS 1 threshold. With `mbaff` every
+/// other pair or so has field macroblocks.
+priv fn deblock_scene(seed: u64, chroma: transfuse.media.Chroma, bits: u32, structure: Structure, mbaff: bool, wide: u64, high: u64) -> DeblockScene {
     let n = DeblockNoise { state: seed }
     let layout = transfuse.media.Layout.of(transfuse.media.Format {
         width: wide * 16, height: high * 16, chroma, luma_bits: bits, chroma_bits: if bits == 10 { 9 } else { bits },
@@ -57,6 +58,7 @@ priv fn deblock_scene(seed: u64, chroma: transfuse.media.Chroma, bits: u32, stru
     let slices: Vec<Slice> = []
     for i in 0..3u32 {
         let header = deblock_header(i & 1, [0u32, 2, 1][((i + seed.to_u32()) % 3).to_u64()], 2 * n.between(-6, 6), 2 * n.between(-3, 6))
+        header.mbaff = mbaff
         slices.push(Slice { header, refs: SliceRefs { lists: [[], []] } })
     }
     let motion = Motion {
@@ -66,14 +68,20 @@ priv fn deblock_scene(seed: u64, chroma: transfuse.media.Chroma, bits: u32, stru
     }
     let lowest = -6 * (bits.to_i32() - 8)
     let mbs: Vec<Mb> = []
+    let pair_field = false
     for i in 0..count {
-        let slice = (i * 3 / count).to_u16()
+        let slice = ((if mbaff { i / 2 * 2 } else { i }) * 3 / count).to_u16()
+        if mbaff && i % 2 == 0 { pair_field = n.one_in(2) }
         let qp = n.between(if n.one_in(4) { lowest } else { 24 }, 51)
-        let mb = Mb { slice, qp: qp.to_i8(), field, transform8: n.one_in(2) }
+        let mb = Mb { slice, qp: qp.to_i8(), field: field || pair_field, transform8: n.one_in(2) }
         if n.one_in(4) {
             mb.kind = .I4x4
             if n.one_in(3) { mb.kind = .Pcm; mb.qp = 0; mb.transform8 = false }
-            if n.one_in(9) { mb.kind = .Missing }
+            // Slices of an MBAFF frame hold whole pairs.
+            if n.one_in(9) && (!mbaff || i % 2 == 1) {
+                mb.kind = .Missing
+                if mbaff { mbs[i - 1].kind = .Missing }
+            }
             mbs.push(mb)
             continue
         }
@@ -93,7 +101,7 @@ priv fn deblock_scene(seed: u64, chroma: transfuse.media.Chroma, bits: u32, stru
             let used = n.below(3)
             for l in 0..2u64 {
                 if used != 2 && used != l { continue }
-                motion.pics[l][at + q] = 4 * n.between(1, 2)
+                motion.pics[l][at + q] = 4 * n.between(1, 2) + (if pair_field && n.one_in(4) { 1 } else { 0 })
             }
             for b in 0..4u64 {
                 let r = at * 4 + q / 2 * 8 + q % 2 * 2 + b / 2 * 4 + b % 2
@@ -136,63 +144,78 @@ priv fn deblock_scene(seed: u64, chroma: transfuse.media.Chroma, bits: u32, stru
     }
 }
 
+/// Address of the macroblock, and its raster block, that cover a luma sample of the picture.
+priv fn deblock_spec_cover(c: DeblockContext, x: u64, y: u64) -> (u64, u64) {
+    let wide = c.layout.format.width / 16
+    if !c.slices[0].header.mbaff { return (y / 16 * wide + x / 16, y % 16 / 4 * 4 + x % 16 / 4) }
+    let top = (y / 32 * wide + x / 16) * 2
+    let row = y % 32
+    if c.syntax.mbs[top].field { (top + row % 2, row / 2 / 4 * 4 + x % 16 / 4) } else { (top + row / 16, row % 16 / 4 * 4 + x % 16 / 4) }
+}
+
 /// 8.7 sample by sample: no early outs, every value looked up again for each sample.
 priv fn deblock_spec(c: DeblockContext, mut s: [i16]) {
     let f = c.layout.format
-    let field = !(c.target.structure is .Frame)
-    let high = f.height / (if field { 32 } else { 16 })
+    let mbaff = c.slices[0].header.mbaff
+    let high = f.height / (if c.target.structure is .Frame { 16 } else { 32 })
     let wide = f.width / 16
     for addr in 0..wide * high {
         let mb = c.syntax.mbs[addr]
         if mb.kind is .Missing { continue }
         let mode = c.slices[mb.slice.to_u64()].header.deblock_mode
         if mode == 1 { continue }
+        // The macroblock's column, and whether it is in the first row of macroblocks or pairs.
+        let place = if mbaff { addr / 2 } else { addr }
+        let first_row = place < wide && !(mbaff && !mb.field && addr % 2 == 1)
+        let field = mbaff && mb.field
         for plane in 0..3u64 {
             if plane > 0 && f.chroma is .Mono { continue }
             let style = plane > 0 && !(f.chroma is .C444)
             let w = if style { 8u64 } else { 16 }
             let h = if style && f.chroma is .C420 { 8u64 } else { 16 }
-            for vertical in [true, false] {
-                let across = if vertical { w } else { h }
-                let along = if vertical { h } else { w }
-                for e in 0..across / 4 {
-                    if e == 0 {
-                        if if vertical { addr % wide == 0 } else { addr < wide } { continue }
-                        let near_mb = c.syntax.mbs[if vertical { addr - 1 } else { addr - wide }]
-                        if near_mb.kind is .Missing || (mode == 2 && near_mb.slice != mb.slice) { continue }
-                    } else if mb.transform8 && !style && e % 2 == 1 { continue }
-                    for k in 0..along {
-                        let x = addr % wide * w + (if vertical { 4 * e } else { k })
-                        let y = addr / wide * h + (if vertical { k } else { 4 * e })
-                        deblock_spec_sample(c, mut s, plane, vertical, x, y, field, style)
-                    }
+            let xp = place % wide * w
+            let yp = if mbaff { place / wide * 2 * h + (if field { addr % 2 } else { addr % 2 * h }) } else { place / wide * h }
+            for e in 0..w / 4 {
+                if e == 0 && place % wide == 0 { continue }
+                if e % 2 == 1 && mb.transform8 && !style { continue }
+                for k in 0..h {
+                    deblock_spec_sample(c, mut s, plane, true, e == 0, xp + 4 * e, yp + (if field { 2 * k } else { k }), 1, style)
+                }
+            }
+            for e in 0..h / 4 {
+                if e == 0 && first_row { continue }
+                if e % 2 == 1 && mb.transform8 && !style { continue }
+                let twice = e == 0 && mbaff && !field && addr % 2 == 0 && c.syntax.mbs[addr - 2 * wide + 1].field
+                for pass in 0..(if twice { 2u64 } else { 1 }) {
+                    let dy = if field || twice { 2u64 } else { 1 }
+                    for k in 0..w { deblock_spec_sample(c, mut s, plane, false, e == 0, xp + k, yp + dy * 4 * e + pass, dy, style) }
                 }
             }
         }
     }
 }
 
-/// Filters the samples across one edge at `q0 = (x, y)` (8.7.2).
-priv fn deblock_spec_sample(c: DeblockContext, mut s: [i16], plane: u64, vertical: bool, x: u64, y: u64, field: bool, style: bool) {
+/// Filters the samples across one edge at `q0 = (x, y)` (8.7.2). Those of a horizontal edge are `dy`
+/// rows apart. `outer` tells a macroblock edge.
+priv fn deblock_spec_sample(c: DeblockContext, mut s: [i16], plane: u64, vertical: bool, outer: bool, x: u64, y: u64, dy: u64, style: bool) {
     let f = c.layout.format
-    let sx = if style { 2u64 } else { 1 }
-    let sy = if style && f.chroma is .C420 { 2u64 } else { 1 }
+    let mbaff = c.slices[0].header.mbaff
+    let picture_field = !(c.target.structure is .Frame)
     let wide = f.width / 16
-    let lx = x * sx
-    let ly = y * sy
-    let px = if vertical { lx - 1 } else { lx }
-    let py = if vertical { ly } else { ly - 1 }
-    let q_addr = ly / 16 * wide + lx / 16
-    let p_addr = py / 16 * wide + px / 16
+    // The luma sample that a chroma sample stands for, in the same field if there are two.
+    let lx = if style { 2 * x } else { x }
+    let ly = if !(style && f.chroma is .C420) { y } else if mbaff { y / 2 * 4 + y % 2 } else { 2 * y }
+    let (q_addr, bq) = deblock_spec_cover(c, lx, ly)
+    let (p_addr, bp) = if vertical { deblock_spec_cover(c, lx - 1, ly) } else { deblock_spec_cover(c, lx, ly - dy) }
     let mq = c.syntax.mbs[q_addr]
     let mp = c.syntax.mbs[p_addr]
+    if mp.kind is .Missing || (outer && c.slices[mq.slice.to_u64()].header.deblock_mode == 2 && mp.slice != mq.slice) { return }
     let first = if c.target.structure is .Bottom { wide * (f.height / 32) } else { 0 }
-    let bq = ly % 16 / 4 * 4 + lx % 16 / 4
-    let bp = py % 16 / 4 * 4 + px % 16 / 4
+    let mixed = mbaff && mp.field != mq.field
     let bs = if mq.kind.is_intra() || mp.kind.is_intra() {
-        if q_addr != p_addr && (vertical || !field) { 4 } else { 3 }
-    } else if ((mq.coded >> bq.to_u16()) & 1) != 0 || ((mp.coded >> bp.to_u16()) & 1) != 0 { 2 } else {
-        deblock_spec_motion(c.motion, (first + q_addr) * 16 + bq, (first + p_addr) * 16 + bp, if field { 2 } else { 4 })
+        if outer && (vertical || !(mq.field || mp.field)) { 4 } else { 3 }
+    } else if ((mq.coded >> bq.to_u16()) & 1) != 0 || ((mp.coded >> bp.to_u16()) & 1) != 0 { 2 } else if mixed { 1 } else {
+        deblock_spec_motion(c.motion, (first + q_addr) * 16 + bq, (first + p_addr) * 16 + bp, if mq.field { 2 } else { 4 })
     }
     if bs == 0 { return }
 
@@ -208,9 +231,9 @@ priv fn deblock_spec_sample(c: DeblockContext, mut s: [i16], plane: u64, vertica
     let beta = BETA[index_b].to_i32() * scale
 
     let pl = c.layout.planes[plane]
-    let stride = if field { 2 * pl.stride } else { pl.stride }
+    let stride = if picture_field { 2 * pl.stride } else { pl.stride }
     let at = pl.at + (if c.target.structure is .Bottom { pl.stride } else { 0 }) + y * stride + x
-    let d = if vertical { 1u64 } else { stride }
+    let d = if vertical { 1u64 } else { dy * stride }
     let p = [s[at - d].to_i32(), s[at - 2 * d].to_i32(), if style { 0 } else { s[at - 3 * d].to_i32() }, if style { 0 } else { s[at - 4 * d].to_i32() }]
     let q = [s[at].to_i32(), s[at + d].to_i32(), if style { 0 } else { s[at + 2 * d].to_i32() }, if style { 0 } else { s[at + 3 * d].to_i32() }]
     if !((p[0] - q[0]).abs() < alpha && (p[1] - p[0]).abs() < beta && (q[1] - q[0]).abs() < beta) { return }
@@ -314,7 +337,7 @@ test "deblocking matches the equations of 8.7 for every format" {
         for bits in [8u32, 10, 14] {
             for chroma in [transfuse.media.Chroma.Mono, .C420, .C422, .C444] {
                 for seed in 0..3u64 {
-                    let changed = deblock_compare(deblock_scene(seed + 17, chroma, bits, .Frame, 5, 6), "$bits bits, seed $seed")
+                    let changed = deblock_compare(deblock_scene(seed + 17, chroma, bits, .Frame, false, 5, 6), "$bits bits, seed $seed")
                     assert changed > 1000
                 }
             }
@@ -326,23 +349,38 @@ test "deblocking a field leaves the other one alone and uses field rules" {
     provide { std.tasks.PoolTasks } {
         for structure in [Structure.Top, .Bottom] {
             for chroma in [transfuse.media.Chroma.C420, .C422, .C444] {
-                let changed = deblock_compare(deblock_scene(5, chroma, 8, structure, 5, 8), "field")
+                let changed = deblock_compare(deblock_scene(5, chroma, 8, structure, false, 5, 8), "field")
                 assert changed > 500
             }
         }
     }
 }
 
-test "deblocking a wide picture on many threads matches one thread" {
-    let scene = deblock_scene(3, .C420, 8, .Frame, 40, 12)
-    let alone = scene.samples.clone()
-    deblock_in_place(scene.context(), mut alone)
+test "deblocking an MBAFF frame mixes frame and field pairs" {
     provide { std.tasks.PoolTasks } {
-        let lines = DeblockLines.new()
-        for _ in 0..20u64 {
-            let got = scene.samples.clone()
-            deblock_picture(scene.context(), mut lines, mut got)
-            assert got == alone
+        for bits in [8u32, 10] {
+            for chroma in [transfuse.media.Chroma.Mono, .C420, .C422, .C444] {
+                for seed in 0..4u64 {
+                    let changed = deblock_compare(deblock_scene(seed + 40, chroma, bits, .Frame, true, 6, 8), "$bits bits, seed $seed")
+                    assert changed > 1000
+                }
+            }
+        }
+    }
+}
+
+test "deblocking a wide picture on many threads matches one thread" {
+    for mbaff in [false, true] {
+        let scene = deblock_scene(3, .C420, 8, .Frame, mbaff, 40, 12)
+        let alone = scene.samples.clone()
+        deblock_in_place(scene.context(), mut alone)
+        provide { std.tasks.PoolTasks } {
+            let lines = DeblockLines.new()
+            for _ in 0..20u64 {
+                let got = scene.samples.clone()
+                deblock_picture(scene.context(), mut lines, mut got)
+                assert got == alone
+            }
         }
     }
 }

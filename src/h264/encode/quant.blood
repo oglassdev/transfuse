@@ -101,13 +101,13 @@ fn Levels.push(mut l: Levels, v: i32) {
 pub struct QuantScratch {
     /// Coefficients, then in units of steps. A 4x4 block takes 16 cells and an 8x8 block 64, in decoding order.
     priv x: [f32; 256]
-    /// Magnitudes of the levels, by cell.
-    priv l: [i32; 256]
+    /// Magnitudes of the levels, by cell: whole numbers.
+    priv l: [f32; 256]
     /// Costs along the way of `LevelCosts.search`: four vectors for each step.
     priv trace: [f32; 2048]
 }
 
-pub fn QuantScratch.new() -> QuantScratch { QuantScratch { x: [0.0; 256], l: [0; 256], trace: [0.0; 2048] } }
+pub fn QuantScratch.new() -> QuantScratch { QuantScratch { x: [0.0; 256], l: [0.0; 256], trace: [0.0; 2048] } }
 
 /// The levels chosen for one block. Errors are in 1/256 bit too, at the rate of `lambda`.
 @derive(Copy)
@@ -126,7 +126,9 @@ struct Picked {
 fn QuantScratch.pick(mut t: QuantScratch, rule: QuantRule, costs: LevelCosts, q: Steps, at: u64, size: u64, index: [u8], cells: [u8], first: u64) -> Picked {
     let scale = q.up * 256.0 / std.num.max(rule.lambda, 0.001)
     let down = std.simd.f32x8.splat(q.down)
-    let keep = std.simd.f32x8.splat(if rule.trellis { 0.5 } else { rule.keep })
+    // Adding and subtracting this rounds to nearest, which with half a step less rounds down.
+    let whole = std.simd.f32x8.splat(12582912.0)
+    let keep = std.simd.f32x8.splat(if rule.trellis { 0.0 } else { rule.keep - 0.5 })
     let none = std.simd.f32x8.splat(0.0)
     let rest = none
     let map = 0u64
@@ -134,10 +136,10 @@ fn QuantScratch.pick(mut t: QuantScratch, rule: QuantRule, costs: LevelCosts, q:
     while i < size {
         let x = std.simd.f32x8.load_slice(t.x, at + i) * std.simd.f32x8.load_slice(q.per, i) * down
         let u = std.simd.f32x8.abs(x)
-        let l = std.simd.f32x8.to_i32(u + keep)
+        let l = std.simd.f32x8.abs((u + keep + whole) - whole)
         std.simd.f32x8.store_slice(x, mut t.x, at + i)
-        std.simd.i32x8.store_slice(l, mut t.l, at + i)
-        let zero = l == std.simd.i32x8.splat(0)
+        std.simd.f32x8.store_slice(l, mut t.l, at + i)
+        let zero = l == none
         rest = rest + std.simd.f32x8.select(zero, u * u * std.simd.f32x8.load_slice(q.square, i), none)
         let found = std.simd.boolx8.bitmask(zero) ^ 255
         while found != 0 {
@@ -166,7 +168,7 @@ fn LevelCosts.measure(c: LevelCosts, t: QuantScratch, at: u64, cells: [u8], firs
         left ^= 1u64 << k
         let cell = cells[k + first].to_u64()
         let u = std.f32.abs(t.x[(at + cell) & 255])
-        let m = t.l[(at + cell) & 255]
+        let m = t.l[(at + cell) & 255].to_i32()
         let w = square[cell]
         let d = u - m.to_f32()
         error += w * d * d
@@ -187,7 +189,7 @@ fn Levels.put(mut l: Levels, t: QuantScratch, block: u32, at: u64, size_log2: u6
         let k = 63 - left.leading_zeros()
         left ^= 1u64 << k
         let cell = cells[k + first].to_u64()
-        let m = t.l[(at + cell) & 255]
+        let m = t.l[(at + cell) & 255].to_i32()
         let raster = ((cell & ((1u64 << size_log2) - 1)) << size_log2) | (cell >> size_log2)
         l.push(transfuse.h264.pack_level(if t.x[(at + cell) & 255] < 0.0 { -m } else { m }, raster.to_u32()))
     }

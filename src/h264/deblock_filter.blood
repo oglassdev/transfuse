@@ -33,7 +33,7 @@ priv fn edge_limits(qp: i32, r: FilterRule) -> EdgeLimits {
 
 /// Whether the thresholds stop every sample. Both are zero below index 16.
 @inline(always)
-priv fn EdgeLimits.off(l: EdgeLimits) -> bool { l.alpha == 0 || l.beta == 0 }
+priv fn limits_off(l: EdgeLimits) -> bool { l.alpha == 0 || l.beta == 0 }
 
 @inline(always)
 priv fn all16(x: i16) -> simd<i16, 16> { std.simd.i16x16.splat(x) }
@@ -182,9 +182,9 @@ priv fn luma_edges(mut buf: [i16], at: u64, stride: u64, bs: Strengths, transfor
     let v = bs.v
     let h = bs.h
     if transform8 { v[1] = 0; v[3] = 0; h[1] = 0; h[3] = 0 }
-    if inner.off() { v = [v[0], 0, 0, 0]; h = [h[0], 0, 0, 0] }
-    if v[0] != 0 && edge_limits(q.left, rule).off() { v[0] = 0 }
-    if h[0] != 0 && edge_limits(q.up, rule).off() { h[0] = 0 }
+    if limits_off(inner) { v = [v[0], 0, 0, 0]; h = [h[0], 0, 0, 0] }
+    if v[0] != 0 && limits_off(edge_limits(q.left, rule)) { v[0] = 0 }
+    if h[0] != 0 && limits_off(edge_limits(q.up, rule)) { h[0] = 0 }
 
     // Four columns at a time. `held` keeps the ones right of an edge for the next edge.
     if (v[0] | v[1] | v[2] | v[3]) != 0 {
@@ -400,11 +400,11 @@ priv fn chroma_kernel(mut x: [simd<i16, 16>; 4], l: SampleLimits, whole: bool) {
 @inline @overflow(wrap)
 priv fn chroma_edges(mut buf: [i16], cb: u64, cr: u64, stride: u64, bs: Strengths, q: [EdgeQps; 2], rule: FilterRule, tall: bool, bits: u32, below: [std.sync.Atomic<u64>], above: u64) {
     let inner = [edge_limits(q[0].inner, rule), edge_limits(q[1].inner, rule)]
-    let inner_off = inner[0].off() && inner[1].off()
+    let inner_off = limits_off(inner[0]) && limits_off(inner[1])
     for e in 0..2u64 {
         if bs.v[2 * e] == 0 || (e == 1 && inner_off) { continue }
         let l = if e == 0 { [edge_limits(q[0].left, rule), edge_limits(q[1].left, rule)] } else { inner }
-        if l[0].off() && l[1].off() { continue }
+        if limits_off(l[0]) && limits_off(l[1]) { continue }
         if tall {
             chroma_vertical_tall(mut buf, cb + 4 * e, stride, bs.v[2 * e], l[0], bits)
             chroma_vertical_tall(mut buf, cr + 4 * e, stride, bs.v[2 * e], l[1], bits)
@@ -419,7 +419,7 @@ priv fn chroma_edges(mut buf: [i16], cb: u64, cr: u64, stride: u64, bs: Strength
         let strength = bs.h[if tall { e } else { 2 * e }]
         if strength == 0 || (e > 0 && inner_off) { continue }
         let l = if e == 0 { [edge_limits(q[0].up, rule), edge_limits(q[1].up, rule)] } else { inner }
-        if l[0].off() && l[1].off() { continue }
+        if limits_off(l[0]) && limits_off(l[1]) { continue }
         if e == 0 && below.len() > 0 {
             chroma_top(mut buf, cb, cr, stride, strength, l, bits, below, above)
         } else {

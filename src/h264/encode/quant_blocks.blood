@@ -80,9 +80,8 @@ struct LumaChoice {
 /// Quantises one 4x4 block and compares it with coding none of it. Returns bits with the flag.
 @inline(always) @overflow(wrap)
 priv fn Quantizer.pick4(c: Quantizer, mut t: QuantScratch, q: Steps, cat: u64, at: u64, inc: u64) -> Picked {
-    let costs: LevelCosts = c.costs.blocks[cat]
-    let p = t.pick(c.rule, costs, q, at, 16, CELL_INDEX_4, CELLS_4, if cat == 2 { 0 } else { 1 })
-    let flag = costs.flag[inc]
+    let p = t.pick(c.rule, c.costs.blocks[cat], q, at, 16, CELL_INDEX_4, CELLS_4, if cat == 2 { 0 } else { 1 })
+    let flag = c.costs.blocks[cat].flag[inc]
     if p.map == 0 || p.error + p.bits + flag[1] >= p.energy + flag[0] {
         return Picked { map: 0, bits: flag[0], error: p.energy, energy: p.energy }
     }
@@ -164,10 +163,9 @@ priv fn Quantizer.choose_luma8(c: Quantizer, mut t: QuantScratch, source: [i16],
     let bits = [0.0f32; 4]
     let error = [0.0f32; 4]
     let energy = [0.0f32; 4]
-    let costs: LevelCosts = c.costs.blocks[5]
     for i in 0..4u64 {
         forward8(source, s, luma_at(4 * i), mut t.x, 64 * i)
-        let p = t.pick(c.rule, costs, q, 64 * i, 64, CELL_INDEX_8, CELLS_8, 0)
+        let p = t.pick(c.rule, c.costs.blocks[5], q, 64 * i, 64, CELL_INDEX_8, CELLS_8, 0)
         l.maps[4 * i] = p.map
         bits[i] = p.bits
         error[i] = p.error
@@ -242,14 +240,13 @@ pub fn Quantizer.luma16(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i1
         saved[i] = t.x[i]
         t.x[i] = 0.0
     }
-    let levels = [0i32; 16]
+    let levels = [0.0f32; 16]
     for i in 0..16u64 { levels[i] = t.l[i] }
     let v = forward_dc16(dc)
     for i in 0..16u64 { t.x[i] = v[i] }
-    let costs: LevelCosts = c.costs.blocks[0]
-    let p = t.pick(c.rule, costs, c.quants.for_dc(0, qp), 0, 16, CELL_INDEX_4, CELLS_4, 0)
+    let p = t.pick(c.rule, c.costs.blocks[0], c.quants.for_dc(0, qp), 0, 16, CELL_INDEX_4, CELLS_4, 0)
     let absent = !c.inter
-    let flag = costs.flag[near_flag(c.left, 0, absent) + 2 * near_flag(c.top, 0, absent)]
+    let flag = c.costs.blocks[0].flag[near_flag(c.left, 0, absent) + 2 * near_flag(c.top, 0, absent)]
     if p.map != 0 && p.error + p.bits + flag[1] < p.energy + flag[0] {
         out.put(t, transfuse.h264.DC_BLOCK, 0, 2, CELLS_4, 0, p.map)
         let left = p.map
@@ -315,14 +312,13 @@ pub fn Quantizer.chroma(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i1
     }
     let dcs = Picked { map: 0, bits: 0.0, error: 0.0, energy: 0.0 }
     let dc_maps = [0u64; 2]
-    let costs: LevelCosts = c.costs.blocks[3]
     for p in 0..2u64 {
         let at = 128 + 16 * p
         let v = forward_dc4(dc[p])
         for i in 0..8u64 { t.x[at + i] = if i < 4 { v[i] } else { 0.0 } }
-        let k = t.pick(c.rule, costs, c.quants.for_dc(list + p, qp[p]), at, 8, CELL_INDEX_DC4, CELL_INDEX_DC4, 0)
+        let k = t.pick(c.rule, c.costs.blocks[3], c.quants.for_dc(list + p, qp[p]), at, 8, CELL_INDEX_DC4, CELL_INDEX_DC4, 0)
         let plane = p.to_u32() + 1
-        let flag = costs.flag[near_flag(c.left, plane, absent) + 2 * near_flag(c.top, plane, absent)]
+        let flag = c.costs.blocks[3].flag[near_flag(c.left, plane, absent) + 2 * near_flag(c.top, plane, absent)]
         dcs.energy += k.energy
         if k.map != 0 && k.error + k.bits + flag[1] < k.energy + flag[0] {
             dc_maps[p] = k.map
@@ -368,7 +364,7 @@ fn Levels.put_dc4(mut l: Levels, t: QuantScratch, block: u32, at: u64, map: u64)
     l.push(transfuse.h264.block_header(block, map.popcount().to_u32()))
     for i in 0..4u64 {
         let k = 3 - i
-        let m = t.l[(at + k) & 255]
+        let m = t.l[(at + k) & 255].to_i32()
         if ((map >> k) & 1) != 0 { l.push(transfuse.h264.pack_level(if t.x[(at + k) & 255] < 0.0 { -m } else { m }, k.to_u32())) }
     }
 }
@@ -403,8 +399,7 @@ pub fn Quantizer.block8(
     let list = if c.inter { 1u64 } else { 0 }
     let at = luma_at(4 * i)
     forward8(source, s, at, mut t.x, 0)
-    let costs: LevelCosts = c.costs.blocks[5]
-    let p = t.pick(c.rule, costs, c.quants.for8(list, qp), 0, 64, CELL_INDEX_8, CELLS_8, 0)
+    let p = t.pick(c.rule, c.costs.blocks[5], c.quants.for8(list, qp), 0, 64, CELL_INDEX_8, CELLS_8, 0)
     let flag = c.costs.luma_bit(pattern_of(c.left), pattern_of(c.top), cbp.to_u32(), i.to_u32() & 3)
     if p.map == 0 || p.error + p.bits + flag[1] >= p.energy + flag[0] {
         return Residual { coded: 0, cbp: 0, error: c.error_of(p.energy), bits: flag[0] }

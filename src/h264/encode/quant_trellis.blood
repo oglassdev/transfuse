@@ -28,6 +28,10 @@ priv fn after_more(c: simd<f32, 8>) -> simd<f32, 8> {
 /// and leaves them there. All others stay 0.
 @inline(never) @overflow(wrap)
 fn LevelCosts.search(c: LevelCosts, mut t: QuantScratch, at: u64, cells: [u8], first: u64, square: [f32], scale: f32, map: u64) -> Picked {
+    if (map & (map - 1)) == 0 {
+        let cell = cells[map.trailing_zeros() + first].to_u64()
+        return c.search_one(mut t, at + cell, square[cell] * scale, map)
+    }
     let none = std.f32.INFINITY
     // By state: the least cost of the levels so far, taking all further ones to be zero.
     let best = std.simd.f32x8.from_array([0.0, none, none, none, none, none, none, none])
@@ -40,7 +44,7 @@ fn LevelCosts.search(c: LevelCosts, mut t: QuantScratch, at: u64, cells: [u8], f
         left ^= 1u64 << k
         let cell = cells[k + first].to_u64()
         let u = std.f32.abs(t.x[(at + cell) & 255])
-        let n = t.l[(at + cell) & 255]
+        let n = t.l[(at + cell) & 255].to_i32()
         let w = square[cell] * scale
         let lost = w * u * u
         energy += lost
@@ -82,7 +86,7 @@ fn LevelCosts.search(c: LevelCosts, mut t: QuantScratch, at: u64, cells: [u8], f
         row -= 32
         let cell = cells[k + first].to_u64()
         let u = std.f32.abs(t.x[(at + cell) & 255])
-        let n = t.l[(at + cell) & 255]
+        let n = t.l[(at + cell) & 255].to_i32()
         let chosen = 0i32
         let cost = none
         let from = state
@@ -107,11 +111,29 @@ fn LevelCosts.search(c: LevelCosts, mut t: QuantScratch, at: u64, cells: [u8], f
         }
         let d = u - chosen.to_f32()
         error += square[cell] * scale * d * d
-        t.l[(at + cell) & 255] = chosen
+        t.l[(at + cell) & 255] = chosen.to_f32()
         if chosen != 0 { kept |= 1u64 << k }
         state = from
     }
     Picked { map: kept, bits: total - error, error, energy }
+}
+
+/// `search` for a single coefficient, in cell `cell` of the scratch.
+@inline(always) @overflow(wrap)
+priv fn LevelCosts.search_one(c: LevelCosts, mut t: QuantScratch, cell: u64, w: f32, map: u64) -> Picked {
+    let u = std.f32.abs(t.x[cell & 255])
+    let n = t.l[cell & 255].to_i32()
+    let p = Picked { map, bits: 0.0, error: std.f32.INFINITY, energy: w * u * u }
+    for m in std.num.max(n - 1, 1)..n + 1 {
+        let bits = c.enter[map.trailing_zeros() & 63] + c.level[(std.num.min(m, 15) * 8).to_u64() & 127] + (if m >= 15 { escape(m) } else { 0.0 })
+        let d = u - m.to_f32()
+        if w * d * d + bits < p.error + p.bits {
+            p.error = w * d * d
+            p.bits = bits
+            t.l[cell & 255] = m.to_f32()
+        }
+    }
+    p
 }
 
 /// What a magnitude of 2 or more costs by state.

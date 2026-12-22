@@ -16,6 +16,8 @@ pub struct DeblockContext {
     pub motion: view Motion
 }
 
+priv fn DeblockContext.is_mbaff(c: DeblockContext) -> bool { c.slices.len() > 0 && c.slices[0].header.mbaff }
+
 /// Table 8-15 from `qPI` 30.
 priv const EDGE_CHROMA_QP: [u8; 22] = [29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39]
 
@@ -75,9 +77,10 @@ priv fn rules_of(c: DeblockContext) -> Vec<FilterRule> {
 /// The bottom samples of each macroblock row. While rows run on different threads they live here
 /// instead of in the picture, because the row below changes them and needs them filtered.
 pub struct DeblockLines {
-    /// Four samples to a word, `words` words to a macroblock: per plane, row after row.
+    /// Four samples to a word, `words` words to a macroblock: per plane, row after row. An MBAFF
+    /// pair has twice as many rows and words.
     priv samples: Vec<std.sync.Atomic<u64>>
-    /// Finished macroblocks of row `r`, at `r * PROGRESS_STEP`.
+    /// Finished macroblocks or pairs of row `r`, at `r * PROGRESS_STEP`.
     priv progress: Vec<std.sync.Atomic<u64>>
     priv words: u64
 }
@@ -97,22 +100,29 @@ priv fn DeblockLines.reset(mut l: DeblockLines, g: FilterGrid) {
 @overflow(wrap)
 pub fn deblock_picture(c: DeblockContext, mut lines: DeblockLines, mut samples: [i16]) needs { std.tasks.Tasks } {
     let g = FilterGrid.of(c)
-    if g.high < 2 || std.tasks.Tasks.width() < 2 { deblock_in_place(c, mut samples); return }
+    let mbaff = c.is_mbaff()
+    let high = if mbaff { g.high / 2 } else { g.high }
+    if high < 2 || std.tasks.Tasks.width() < 2 { deblock_in_place(c, mut samples); return }
     if samples.len() < c.layout.len || !has_work(c, g) { return }
     let rules = rules_of(c)
     lines.reset(g)
-    let rows = RowGeometry.of(c.layout, c.target.structure, false)
+    let rows = RowGeometry.of(c.layout, c.target.structure, mbaff)
     let chunk = rows.rows * c.layout.row
     let from = transfuse.media.LEAD_ROWS * c.layout.row
-    let to = from + g.high * chunk
+    let to = from + high * chunk
     let words = lines.words
     let below: [std.sync.Atomic<u64>] = lines.samples
     let progress: [std.sync.Atomic<u64>] = lines.progress
     std.tasks.par_for_chunks_mut(mut samples[from..to], chunk) { y, mut part =>
-        filter_row(c, g, rules, y, mut part, rows, below, progress, words)
+        if mbaff {
+            filter_pairs(c, g, rules, y, mut part, rows, below, progress, words)
+        } else {
+            filter_row(c, g, rules, y, mut part, rows, below, progress, words)
+        }
     }
     std.tasks.par_for_chunks_mut(mut samples[from..to], chunk) { y, mut part =>
-        if y + 1 < g.high { restore_bottom(g, mut part, rows, below, y, words) }
+        if y + 1 == high { return }
+        if mbaff { restore_pairs(g, mut part, rows, below, y, words) } else { restore_bottom(g, mut part, rows, below, y, words) }
     }
 }
 
@@ -122,6 +132,12 @@ priv fn deblock_in_place(c: DeblockContext, mut samples: [i16]) {
     let g = FilterGrid.of(c)
     if samples.len() < c.layout.len || !has_work(c, g) { return }
     let rules = rules_of(c)
+    if c.is_mbaff() {
+        for y in 0..g.high / 2 {
+            for x in 0..g.wide { filter_pair(c, g, rules, x, y, mut samples, row_origin(g, 2 * y), [], [], 0) }
+        }
+        return
+    }
     for y in 0..g.high {
         let at = row_origin(g, y)
         for x in 0..g.wide { filter_mb(c, g, rules, x, y, mut samples, at, [], [], 0) }

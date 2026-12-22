@@ -179,7 +179,7 @@ test "a fine quantiser keeps every sample" {
 fn least_cost(costs: LevelCosts, mut t: QuantScratch, square: [f32], scale: f32, map: u64, rest: u64) -> f32 {
     if rest == 0 {
         let kept = 0u64
-        for k in 0..16u64 { if ((map >> k) & 1) != 0 && t.l[CELLS_4[k].to_u64()] != 0 { kept |= 1u64 << k } }
+        for k in 0..16u64 { if ((map >> k) & 1) != 0 && t.l[CELLS_4[k].to_u64()] != 0.0 { kept |= 1u64 << k } }
         if kept == 0 { return std.f32.INFINITY }
         let p = costs.measure(t, 0, CELLS_4, 0, square, scale, kept)
         let lost = 0.0f32
@@ -194,10 +194,10 @@ fn least_cost(costs: LevelCosts, mut t: QuantScratch, square: [f32], scale: f32,
     let least = std.f32.INFINITY
     for m in [n, n - 1, 0] {
         if m == 0 && n > 2 { continue }
-        t.l[cell] = m
+        t.l[cell] = m.to_f32()
         least = std.f32.min(least, least_cost(costs, mut t, square, scale, map, rest & (rest - 1)))
     }
-    t.l[cell] = n
+    t.l[cell] = n.to_f32()
     least
 }
 
