@@ -1,0 +1,159 @@
+namespace transfuse.bits
+
+/// The arithmetic decoding engine that H.264 (9.3.3.2) and H.265 (9.3.4.3) share. A context is one
+/// `u8` holding `pStateIdx * 2 + valMps`.
+///
+/// `value` keeps `codIOffset` shifted left by `extra`, the number of bits read ahead of the spec's
+/// 9-bit register. Reads past the end see zeros and never fail, so callers check `overrun` once
+/// per macroblock or coding unit.
+@derive(Copy)
+pub struct Cabac {
+    pub data: [u8]
+    /// Next byte to load.
+    priv next: u64
+    priv value: u64
+    priv range: u32
+    priv extra: u32
+}
+
+/// `rangeTabLPS`, H.264 table 9-44 and H.265 table 9-52, as `[pStateIdx * 4 + qRangeIdx]`.
+priv const RANGE_LPS: [u8; 256] = [
+    128, 176, 208, 240, 128, 167, 197, 227, 128, 158, 187, 216, 123, 150, 178, 205,
+    116, 142, 169, 195, 111, 135, 160, 185, 105, 128, 152, 175, 100, 122, 144, 166,
+    95, 116, 137, 158, 90, 110, 130, 150, 85, 104, 123, 142, 81, 99, 117, 135,
+    77, 94, 111, 128, 73, 89, 105, 122, 69, 85, 100, 116, 66, 80, 95, 110,
+    62, 76, 90, 104, 59, 72, 86, 99, 56, 69, 81, 94, 53, 65, 77, 89,
+    51, 62, 73, 85, 48, 59, 69, 80, 46, 56, 66, 76, 43, 53, 63, 72,
+    41, 50, 59, 69, 39, 48, 56, 65, 37, 45, 54, 62, 35, 43, 51, 59,
+    33, 41, 48, 56, 32, 39, 46, 53, 30, 37, 43, 50, 29, 35, 41, 48,
+    27, 33, 39, 45, 26, 31, 37, 43, 24, 30, 35, 41, 23, 28, 33, 39,
+    22, 27, 32, 37, 21, 26, 30, 35, 20, 24, 29, 33, 19, 23, 27, 31,
+    18, 22, 26, 30, 17, 21, 25, 28, 16, 20, 23, 27, 15, 19, 22, 25,
+    14, 18, 21, 24, 14, 17, 20, 23, 13, 16, 19, 22, 12, 15, 18, 21,
+    12, 14, 17, 20, 11, 14, 16, 19, 11, 13, 15, 18, 10, 12, 15, 17,
+    10, 12, 14, 16, 9, 11, 13, 15, 9, 11, 12, 14, 8, 10, 12, 14,
+    8, 9, 11, 13, 7, 9, 11, 12, 7, 9, 10, 12, 7, 8, 10, 11,
+    6, 8, 9, 11, 6, 7, 9, 10, 6, 7, 8, 9, 2, 2, 2, 2,
+]
+
+/// The next state after decoding `bin`, as `[state * 2 + bin]`, from H.264 table 9-45 and H.265 table 9-53.
+priv const NEXT: [u8; 256] = [
+    2, 1, 0, 3, 4, 0, 1, 5, 6, 2, 3, 7, 8, 4, 5, 9,
+    10, 4, 5, 11, 12, 8, 9, 13, 14, 8, 9, 15, 16, 10, 11, 17,
+    18, 12, 13, 19, 20, 14, 15, 21, 22, 16, 17, 23, 24, 18, 19, 25,
+    26, 18, 19, 27, 28, 22, 23, 29, 30, 22, 23, 31, 32, 24, 25, 33,
+    34, 26, 27, 35, 36, 26, 27, 37, 38, 30, 31, 39, 40, 30, 31, 41,
+    42, 32, 33, 43, 44, 32, 33, 45, 46, 36, 37, 47, 48, 36, 37, 49,
+    50, 38, 39, 51, 52, 38, 39, 53, 54, 42, 43, 55, 56, 42, 43, 57,
+    58, 44, 45, 59, 60, 44, 45, 61, 62, 46, 47, 63, 64, 48, 49, 65,
+    66, 48, 49, 67, 68, 50, 51, 69, 70, 52, 53, 71, 72, 52, 53, 73,
+    74, 54, 55, 75, 76, 54, 55, 77, 78, 56, 57, 79, 80, 58, 59, 81,
+    82, 58, 59, 83, 84, 60, 61, 85, 86, 60, 61, 87, 88, 60, 61, 89,
+    90, 62, 63, 91, 92, 64, 65, 93, 94, 64, 65, 95, 96, 66, 67, 97,
+    98, 66, 67, 99, 100, 66, 67, 101, 102, 68, 69, 103, 104, 68, 69, 105,
+    106, 70, 71, 107, 108, 70, 71, 109, 110, 70, 71, 111, 112, 72, 73, 113,
+    114, 72, 73, 115, 116, 72, 73, 117, 118, 74, 75, 119, 120, 74, 75, 121,
+    122, 74, 75, 123, 124, 76, 77, 125, 124, 76, 77, 125, 126, 126, 127, 127,
+]
+
+/// Starts decoding at byte `at` (9.3.1.2 / 9.3.2.5).
+@overflow(wrap)
+pub fn Cabac.start(data: [u8], at: u64) -> Cabac {
+    let c = Cabac { data, next: at, value: 0, range: 510, extra: 0 }
+    for _ in 0..5u64 { c.value = (c.value << 8) | c.byte_at(c.next); c.next += 1 }
+    c.extra = 31
+    c
+}
+
+@inline(always) @overflow(wrap)
+priv fn Cabac.byte_at(c: Cabac, at: u64) -> u64 { if at < c.data.len() { c.data[at].to_u64() } else { 0 } }
+
+/// Tops the read-ahead up to more than 24 bits.
+@inline(always) @overflow(wrap)
+priv fn Cabac.refill(mut c: Cabac) {
+    if c.extra < 24 {
+        let next = c.next
+        let w = if next + 4 <= c.data.len() { std.bytes.load_u32_be(c.data, next).to_u64() } else { c.tail32() }
+        c.value = (c.value << 32) | w
+        c.next = next + 4
+        c.extra += 32
+    }
+}
+
+@cold @overflow(wrap)
+priv fn Cabac.tail32(c: Cabac) -> u64 {
+    (c.byte_at(c.next) << 24) | (c.byte_at(c.next + 1) << 16) | (c.byte_at(c.next + 2) << 8) | c.byte_at(c.next + 3)
+}
+
+/// `DecodeDecision` with context `state`.
+@inline(always) @overflow(wrap)
+pub fn Cabac.bin(mut c: Cabac, mut state: u8) -> u32 {
+    c.refill()
+    let s = state.to_u32()
+    let lps = RANGE_LPS[(((s >> 1) << 2) | ((c.range >> 6) & 3)).to_u64() & 255].to_u32()
+    let mps_range = c.range - lps
+    let edge = mps_range.to_u64() << c.extra
+    let is_lps = c.value >= edge
+    c.value = if is_lps { c.value - edge } else { c.value }
+    let r = if is_lps { lps } else { mps_range }
+    let bin = (s & 1) ^ (if is_lps { 1 } else { 0 })
+    state = NEXT[((s << 1) | bin).to_u64() & 255]
+    let shift = r.leading_zeros() - 23
+    c.range = r << shift
+    c.extra -= shift
+    bin
+}
+
+/// `DecodeBypass`.
+@inline(always) @overflow(wrap)
+pub fn Cabac.bypass(mut c: Cabac) -> u32 {
+    c.refill()
+    c.extra -= 1
+    let edge = c.range.to_u64() << c.extra
+    let one = c.value >= edge
+    c.value = if one { c.value - edge } else { c.value }
+    if one { 1 } else { 0 }
+}
+
+/// `n` bypass bins as one number, the first bin most significant. `n` is at most 32.
+@inline @overflow(wrap)
+pub fn Cabac.bypass_bits(mut c: Cabac, n: u32) -> u32 {
+    let v = 0u32
+    for _ in 0..n { v = (v << 1) | c.bypass() }
+    v
+}
+
+/// `DecodeTerminate`. After a 1, `bit_pos` is where unarithmetic data resumes.
+@inline @overflow(wrap)
+pub fn Cabac.terminate(mut c: Cabac) -> bool {
+    c.refill()
+    c.range -= 2
+    let edge = c.range.to_u64() << c.extra
+    if c.value >= edge { return true }
+    let shift = c.range.leading_zeros() - 23
+    c.range = c.range << shift
+    c.extra -= shift
+    false
+}
+
+/// The bit just after the spec's 9-bit register. After `terminate` returns true this follows the
+/// stop bit; round it up to a byte for PCM samples or the next substream.
+@overflow(wrap)
+pub fn Cabac.bit_pos(c: Cabac) -> u64 { c.next * 8 - c.extra.to_u64() }
+
+/// Whether decoding has consumed bits past the end of the data.
+@inline @overflow(wrap)
+pub fn Cabac.overrun(c: Cabac) -> bool { c.bit_pos() > c.data.len() * 8 + 8 }
+
+/// Sets the range to 256 before aligned bypass bins (H.265 9.3.4.3.6).
+@inline
+pub fn Cabac.align_bypass(mut c: Cabac) { c.range = 256 }
+
+/// The initial state from table values `m`, `n` and the clipped slice QP (H.264 9.3.1.1).
+/// H.265 derives `m` and `n` from its `initValue` first.
+@overflow(wrap)
+pub fn initial_state(m: i32, n: i32, qp: i32) -> u8 {
+    let pre = std.num.clamp(((m * qp) >> 4) + n, 1, 126)
+    let s = if pre <= 63 { (63 - pre) << 1 } else { ((pre - 64) << 1) | 1 }
+    s.to_u8()
+}

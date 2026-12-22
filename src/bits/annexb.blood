@@ -1,0 +1,61 @@
+namespace transfuse.bits
+
+/// A NAL unit's byte range in the stream, without its start code or trailing zeros.
+@derive(Copy, Eq)
+pub struct NalSpan { pub from: u64, pub to: u64 }
+
+/// Finds every NAL unit in an Annex B byte stream (H.264 and H.265 share the format).
+pub fn split_annexb(data: [u8]) -> Vec<NalSpan> {
+    let out: Vec<NalSpan> = []
+    let at = next_start(data, 0)
+    while at < data.len() {
+        let from = at + 3
+        let next = next_start(data, from)
+        let to = next
+        while to > from && data[to - 1] == 0 { to -= 1 }
+        if to > from { out.push(NalSpan { from, to }) }
+        at = next
+    }
+    out
+}
+
+/// The offset of the next `00 00 01` at or after `from`, or `data.len()`.
+priv fn next_start(data: [u8], from: u64) -> u64 {
+    let at = from
+    while at + 3 <= data.len() {
+        let one = std.bytes.find_byte(data, at + 2, data.len(), 1)
+        if one >= data.len() { break }
+        if data[one - 1] == 0 && data[one - 2] == 0 { return one - 2 }
+        at = one - 1
+    }
+    data.len()
+}
+
+/// A NAL unit payload with its emulation prevention bytes removed.
+pub struct Rbsp {
+    pub bytes: Vec<u8>
+    /// Offsets in the escaped NAL unit of each removed `03`, ascending. HEVC entry points count them.
+    pub removed: Vec<u64>
+}
+
+/// Removes emulation prevention bytes: the `03` of each `00 00 03`.
+pub fn unescape(nal: [u8]) -> Rbsp {
+    let bytes = std.bytes.Bytes.with_capacity(nal.len())
+    let removed: Vec<u64> = []
+    let from = 0u64
+    let scan = 2u64
+    while scan < nal.len() {
+        let three = std.bytes.find_byte(nal, scan, nal.len(), 3)
+        if three >= nal.len() { break }
+        if three >= from + 2 && nal[three - 1] == 0 && nal[three - 2] == 0 {
+            bytes.push_bytes(nal[from..three])
+            removed.push(three)
+            from = three + 1
+            scan = from + 2
+        } else {
+            scan = three + 1
+        }
+    }
+    bytes.push_bytes(nal[from..])
+    Rbsp { bytes: bytes.into_vec(), removed }
+}

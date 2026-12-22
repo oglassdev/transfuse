@@ -1,0 +1,163 @@
+namespace transfuse.h264
+
+/// Scaling lists in raster order, after every fall-back rule. The six 4x4 lists are Intra Y, Cb, Cr
+/// then Inter Y, Cb, Cr; the six 8x8 lists are Intra Y, Inter Y, Intra Cb, Inter Cb, Intra Cr, Inter Cr.
+@derive(Copy, Eq)
+pub struct ScalingLists { pub l4: [[u8; 16]; 6], pub l8: [[u8; 64]; 6] }
+
+/// One transmitted scaling list, still in zig-zag order, before fall-back.
+@derive(Copy, Eq)
+pub enum ListSyntax {
+    /// `scaling_list_present_flag` is 0: use the fall-back rule.
+    Absent,
+    /// `useDefaultScalingMatrixFlag`.
+    Default,
+    /// 4x4 lists use the first 16 values.
+    Coded { values: [u8; 64] },
+}
+
+pub struct Sps {
+    pub id: u32
+    pub profile: u32
+    /// `constraint_set0_flag` is bit 0.
+    pub constraints: u32
+    pub level: u32
+    pub chroma: transfuse.media.Chroma
+    /// `separate_colour_plane_flag`; `chroma` is then `.Mono` for parsing (ChromaArrayType 0).
+    pub separate_planes: bool
+    pub luma_bits: u32
+    pub chroma_bits: u32
+    /// `qpprime_y_zero_transform_bypass_flag`.
+    pub lossless: bool
+    /// Empty when `seq_scaling_matrix_present_flag` is 0, else 8 or 12 lists.
+    pub scaling: Vec<ListSyntax>
+    pub frame_num_bits: u32
+    pub poc_type: u32
+    pub poc_lsb_bits: u32
+    pub delta_poc_always_zero: bool
+    pub offset_non_ref: i32
+    pub offset_top_to_bottom: i32
+    pub poc_cycle: Vec<i32>
+    pub max_ref_frames: u32
+    pub gaps_allowed: bool
+    pub mbs_wide: u64
+    /// Macroblock rows in a frame.
+    pub mbs_high: u64
+    pub frame_mbs_only: bool
+    /// `mb_adaptive_frame_field_flag`.
+    pub mbaff: bool
+    pub direct_8x8_inference: bool
+    pub crop: transfuse.media.Crop
+    /// From the VUI bitstream restriction, if present.
+    pub reorder_frames: Option<u32>
+    pub max_dec_buffering: Option<u32>
+}
+
+pub struct Pps {
+    pub id: u32
+    pub sps_id: u32
+    pub cabac: bool
+    /// `bottom_field_pic_order_in_frame_present_flag`.
+    pub bottom_poc: bool
+    /// `num_slice_groups_minus1 + 1`.
+    pub slice_groups: u32
+    /// Default active reference counts.
+    pub num_ref: [u32; 2]
+    pub weighted_pred: bool
+    pub weighted_bipred: u32
+    /// `26 + pic_init_qp_minus26`.
+    pub qp: i32
+    /// `[chroma_qp_index_offset, second_chroma_qp_index_offset]`.
+    pub chroma_qp_offset: [i32; 2]
+    pub deblocking_control: bool
+    pub constrained_intra: bool
+    pub redundant_pic_cnt: bool
+    pub transform_8x8: bool
+    /// Empty when `pic_scaling_matrix_present_flag` is 0.
+    pub scaling: Vec<ListSyntax>
+}
+
+@derive(Copy, Eq)
+pub enum SliceKind { P, B, I }
+
+/// `Frame` also covers MBAFF frames.
+@derive(Copy, Eq)
+pub enum Structure { Frame, Top, Bottom }
+
+/// One `modification_of_pic_nums_idc` command.
+@derive(Copy, Eq)
+pub enum RefChange {
+    /// Subtract `abs_diff_pic_num_minus1 + 1`.
+    Sub { diff: u32 },
+    Add { diff: u32 },
+    LongTerm { pic_num: u32 },
+}
+
+/// One memory management control operation, `mmco` 1 to 6.
+@derive(Copy, Eq)
+pub enum Mmco {
+    /// 1, with `difference_of_pic_nums_minus1 + 1`.
+    UnmarkShort { diff: u32 },
+    /// 2
+    UnmarkLong { pic_num: u32 },
+    /// 3
+    ShortToLong { diff: u32, idx: u32 },
+    /// 4: `max_long_term_frame_idx_plus1`.
+    MaxLongIdx { plus1: u32 },
+    /// 5
+    UnmarkAll,
+    /// 6
+    CurrentToLong { idx: u32 },
+}
+
+/// Explicit prediction weights for one reference index, `[Y, Cb, Cr]`. Absent flags are already
+/// replaced by the default weight `1 << log2_denom` and offset 0. Offsets are not yet scaled by bit depth.
+@derive(Copy, Eq)
+pub struct Weight { pub w: [i32; 3], pub o: [i32; 3] }
+
+pub struct WeightTable {
+    pub luma_denom: u32
+    pub chroma_denom: u32
+    /// By list, then `ref_idx`.
+    pub lists: [Vec<Weight>; 2]
+}
+
+pub struct SliceHeader {
+    pub nal_ref_idc: u32
+    pub idr: bool
+    /// Already doubled for MBAFF, so it is always a macroblock address.
+    pub first_mb: u32
+    pub kind: SliceKind
+    pub pps_id: u32
+    pub frame_num: u32
+    pub structure: Structure
+    /// This picture is an MBAFF frame.
+    pub mbaff: bool
+    pub idr_pic_id: u32
+    pub poc_lsb: u32
+    pub delta_poc_bottom: i32
+    pub delta_poc: [i32; 2]
+    pub redundant_pic_cnt: u32
+    pub direct_spatial: bool
+    /// Active reference counts; 0 where the slice kind doesn't use the list.
+    pub num_ref: [u32; 2]
+    pub ref_changes: [Vec<RefChange>; 2]
+    /// Present for explicit weighted prediction only.
+    pub weights: Option<WeightTable>
+    pub no_output_of_prior_pics: bool
+    /// `long_term_reference_flag` of an IDR picture.
+    pub long_term_idr: bool
+    /// `adaptive_ref_pic_marking_mode_flag`.
+    pub adaptive_marking: bool
+    pub mmco: Vec<Mmco>
+    pub cabac_init_idc: u32
+    /// `SliceQPY`.
+    pub qp: i32
+    /// `disable_deblocking_filter_idc`.
+    pub deblock_mode: u32
+    /// `FilterOffsetA` and `FilterOffsetB`.
+    pub alpha_offset: i32
+    pub beta_offset: i32
+    /// Bit position of `slice_data()` in the unescaped NAL payload, which starts after the NAL header byte.
+    pub data_pos: u64
+}

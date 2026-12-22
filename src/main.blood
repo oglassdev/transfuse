@@ -1,0 +1,5 @@
+namespace transfuse
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("transfuse 0.1.0\n")?
+}

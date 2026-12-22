@@ -1,0 +1,93 @@
+namespace transfuse.bits
+
+/// Reads syntax elements from a payload whose emulation prevention bytes are already gone.
+/// The `peek`/`skip` pair never fails: past the end it sees zeros, so hot loops check `overrun`
+/// once per block. The other methods fail `Truncated`.
+@derive(Copy)
+pub struct Reader {
+    pub data: [u8]
+    /// Position in bits.
+    pub pos: u64
+}
+
+pub fn Reader.new(data: [u8]) -> Reader { Reader { data, pos: 0 } }
+
+@cold @overflow(wrap)
+priv fn peek_tail(data: [u8], at: u64) -> u64 {
+    let v = 0u64
+    for i in 0..8u64 {
+        v = (v << 8) | (if at + i < data.len() { data[at + i].to_u64() } else { 0 })
+    }
+    v
+}
+
+/// The next 32 bits, most significant first.
+@inline(always) @overflow(wrap)
+pub fn Reader.peek32(r: Reader) -> u32 {
+    let at = r.pos >> 3
+    let w = if at + 8 <= r.data.len() { std.bytes.load_u64_be(r.data, at) } else { peek_tail(r.data, at) }
+    ((w << (r.pos & 7)) >> 32).to_u32()
+}
+
+@inline(always) @overflow(wrap)
+pub fn Reader.skip(mut r: Reader, n: u32) { r.pos += n.to_u64() }
+
+@inline
+pub fn Reader.overrun(r: Reader) -> bool { r.pos > r.data.len() * 8 }
+
+@inline
+pub fn Reader.remaining(r: Reader) -> u64 {
+    if r.overrun() { 0 } else { r.data.len() * 8 - r.pos }
+}
+
+/// `u(n)` for `n` in `0..=32`.
+@overflow(wrap)
+pub fn Reader.u(mut r: Reader, n: u32) -> u32 fails { transfuse.media.Error } {
+    if n == 0 { return 0 }
+    if n.to_u64() > r.remaining() { fail .Truncated { what: "fixed-length field" } }
+    let v = r.peek32() >> (32 - n)
+    r.skip(n)
+    v
+}
+
+pub fn Reader.flag(mut r: Reader) -> bool fails { transfuse.media.Error } { r.u(1)? != 0 }
+
+/// `ue(v)`: at most 32 leading zeros, so every value fits.
+@overflow(wrap)
+pub fn Reader.ue(mut r: Reader) -> u32 fails { transfuse.media.Error } {
+    let zeros = r.peek32().leading_zeros()
+    if zeros >= 32 {
+        if r.remaining() < 32 { fail .Truncated { what: "Exp-Golomb code" } }
+        fail .Malformed { what: "Exp-Golomb code longer than 32 bits" }
+    }
+    r.skip(zeros)
+    let v = r.u(zeros + 1)?
+    v - 1
+}
+
+/// `se(v)`.
+@overflow(wrap)
+pub fn Reader.se(mut r: Reader) -> i32 fails { transfuse.media.Error } {
+    let k = r.ue()?
+    let half = (k >> 1).to_i32()
+    if (k & 1) != 0 { half + 1 } else { -half }
+}
+
+/// `ue(v)` that must not exceed `max`; `what` names the element in the error.
+pub fn Reader.ue_max(mut r: Reader, max: u32, what: str) -> u32 fails { transfuse.media.Error } {
+    let v = r.ue()?
+    if v > max { fail .Malformed { what: what.clone() } }
+    v
+}
+
+pub fn Reader.is_aligned(r: Reader) -> bool { (r.pos & 7) == 0 }
+
+/// `more_rbsp_data()`: whether anything is left before the stop bit.
+@overflow(wrap)
+pub fn Reader.more_rbsp_data(r: Reader) -> bool {
+    let end = r.data.len()
+    while end > 0 && r.data[end - 1] == 0 { end -= 1 }
+    if end == 0 { return false }
+    let stop = (end - 1) * 8 + 7 - r.data[end - 1].trailing_zeros().to_u64()
+    r.pos < stop
+}

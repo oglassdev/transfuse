@@ -1,0 +1,132 @@
+namespace transfuse.media
+
+@derive(Copy, Eq)
+pub enum Chroma { Mono, C420, C422, C444 }
+
+/// Luma samples per chroma sample, as shifts. `.Mono` reports the 4:2:0 shifts but has no chroma planes.
+pub fn Chroma.shift_x(c: Chroma) -> u64 { if c is .C444 { 0 } else { 1 } }
+pub fn Chroma.shift_y(c: Chroma) -> u64 { if c is .C444 | .C422 { 0 } else { 1 } }
+
+@derive(Copy, Eq)
+pub struct Format {
+    /// Coded size in luma samples, before cropping.
+    pub width: u64
+    pub height: u64
+    pub chroma: Chroma
+    /// 8 to 14 bits.
+    pub luma_bits: u32
+    pub chroma_bits: u32
+}
+
+/// The part of the coded picture to show, in luma samples.
+@derive(Copy, Eq)
+pub struct Crop { pub left: u64, pub top: u64, pub width: u64, pub height: u64 }
+
+/// One plane inside `Picture.samples`: sample `(x, y)` is at `at + y * stride + x`.
+@derive(Copy, Eq)
+pub struct Plane { pub at: u64, pub stride: u64, pub width: u64, pub height: u64 }
+
+/// Buffer rows above the first picture row. Deblocking hands row chunks to threads four rows early.
+pub const LEAD_ROWS: u64 = 4
+
+/// Samples after the last row, so a vector load that starts inside the picture stays in the buffer.
+priv const TAIL: u64 = 64
+
+/// Every plane lives in one buffer, so `par_for_chunks_mut` can give each thread a run of whole
+/// block rows with luma and chroma together. Chroma sits to the right of luma:
+///
+/// - buffer row `LEAD_ROWS + y` holds luma row `y`;
+/// - 4:2:0 puts Cb row `c` beside luma row `2c` and Cr row `c` beside luma row `2c + 1`;
+/// - 4:2:2 and 4:4:4 put Cb and Cr side by side, both beside the luma row of the same number.
+///
+/// So luma rows `y0..y1` (even bounds) and their chroma are exactly buffer rows `LEAD_ROWS + y0..LEAD_ROWS + y1`.
+@derive(Copy, Eq)
+pub struct Layout {
+    pub format: Format
+    /// Samples from one buffer row to the next.
+    pub row: u64
+    pub len: u64
+    /// `[Y, Cb, Cr]`. Mono pictures have zero-sized chroma planes.
+    pub planes: [Plane; 3]
+}
+
+pub fn Layout.of(f: Format) -> Layout {
+    let luma = (f.width + 31) / 16 * 16
+    let cw = if f.chroma is .Mono { 0 } else { f.width >> f.chroma.shift_x() }
+    let ch = if f.chroma is .Mono { 0 } else { f.height >> f.chroma.shift_y() }
+    let gap = if cw == 0 { 0 } else { (cw + 31) / 16 * 16 }
+    let stacked = f.chroma is .C420 | .Mono
+    let row = luma + (if stacked { gap } else { 2 * gap })
+    let base = LEAD_ROWS * row
+    let step = if stacked { 2 * row } else { row }
+    let cr = if stacked { base + luma + row } else { base + luma + gap }
+    Layout {
+        format: f, row, len: base + f.height * row + TAIL,
+        planes: [
+            Plane { at: base, stride: row, width: f.width, height: f.height },
+            Plane { at: base + luma, stride: step, width: cw, height: ch },
+            Plane { at: cr, stride: step, width: cw, height: ch },
+        ],
+    }
+}
+
+/// A decoded picture. Samples are `i16` so 8 to 14 bit video shares one code path and vector
+/// arithmetic needs no widening.
+pub struct Picture {
+    pub layout: Layout
+    pub crop: Crop
+    pub samples: Vec<i16>
+}
+
+pub fn Picture.new(f: Format, crop: Crop) -> Picture {
+    let layout = Layout.of(f)
+    Picture { layout, crop, samples: [0i16 for _ in 0..layout.len] }
+}
+
+/// Sets every sample of every plane to mid-grey, as when a reference picture is missing.
+pub fn Picture.fill_grey(mut p: Picture) {
+    for i in 0..3u64 {
+        let plane = p.layout.planes[i]
+        let bits = if i == 0 { p.layout.format.luma_bits } else { p.layout.format.chroma_bits }
+        for y in 0..plane.height {
+            let at = plane.at + y * plane.stride
+            for x in at..at + plane.width { p.samples[x] = (1u32 << (bits - 1)).to_i16() }
+        }
+    }
+}
+
+/// Appends the cropped picture as FFmpeg's planar raw video: one byte per sample at 8 bits, else
+/// two bytes, little-endian. Mono pictures write luma only.
+pub fn Picture.write_raw(p: Picture, mut out: std.bytes.Bytes) {
+    let f = p.layout.format
+    let wide = f.luma_bits > 8 || f.chroma_bits > 8
+    for i in 0..3u64 {
+        let plane = p.layout.planes[i]
+        if plane.width == 0 { continue }
+        let sx = if i == 0 { 0 } else { f.chroma.shift_x() }
+        let sy = if i == 0 { 0 } else { f.chroma.shift_y() }
+        let w = p.crop.width >> sx
+        for y in (p.crop.top >> sy)..(p.crop.top + p.crop.height) >> sy {
+            let at = plane.at + y * plane.stride + (p.crop.left >> sx)
+            let src = p.samples[at..at + w]
+            let start = out.len()
+            out.resize(start + (if wide { 2 * w } else { w }), 0)
+            let dst = out.slice_mut(start, start + (if wide { 2 * w } else { w }))
+            if wide { pack16(src, mut dst) } else { pack8(src, mut dst) }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn pack8(src: [i16], mut dst: [u8]) {
+    for i in 0..std.num.min(src.len(), dst.len()) { dst[i] = (src[i] & 255).to_u8() }
+}
+
+@overflow(wrap)
+priv fn pack16(src: [i16], mut dst: [u8]) {
+    for i in 0..std.num.min(src.len(), dst.len() / 2) {
+        let v = src[i].to_i32()
+        dst[2 * i] = (v & 255).to_u8()
+        dst[2 * i + 1] = ((v >> 8) & 255).to_u8()
+    }
+}

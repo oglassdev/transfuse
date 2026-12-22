@@ -1,0 +1,179 @@
+namespace transfuse.hevc
+
+/// What the entropy decoding phase leaves for motion derivation, reconstruction and filtering.
+/// It depends on no other picture, so pictures parse in parallel. Everything is validated: later
+/// phases can't fail.
+pub struct PictureSyntax {
+    /// By raster address.
+    pub ctbs: Vec<Ctb>
+    pub pus: Vec<Pu>
+    pub tbs: Vec<Tb>
+    /// Coefficients packed by `pack_level`, or raw PCM samples.
+    pub levels: Vec<i32>
+    /// One entry per 4x4 luma block in raster order, `units_wide` per row; see the `UNIT_*` bits.
+    pub units: Vec<u8>
+    /// `QpY` per 4x4 luma block.
+    pub qps: Vec<i8>
+    pub units_wide: u64
+    pub units_high: u64
+}
+
+@derive(Copy)
+pub struct Ctb {
+    /// Index into the picture's slices (dependent segments share their slice's entry). `NO_SLICE`
+    /// when no slice covered this block.
+    pub slice: u16 = NO_SLICE
+    /// Address in tile scan.
+    pub ts_addr: u32 = 0
+    pub tile: u16 = 0
+    /// `pus[pus_at..pus_at + pus_len]` and `tbs[..]` in decoding order.
+    pub pus_at: u32 = 0
+    pub pus_len: u32 = 0
+    pub tbs_at: u32 = 0
+    pub tbs_len: u32 = 0
+    /// By plane.
+    pub sao: [Sao; 3] = [.Off; 3]
+}
+pub const NO_SLICE: u16 = 0xffff
+
+/// Offsets already carry their sign and `log2OffsetScale` and bit depth shifts.
+@derive(Copy, Eq)
+pub enum Sao {
+    Off,
+    /// Bands `first..first + 4` (wrapping at 32).
+    Band { first: u8, offsets: [i16; 4] },
+    /// `class` is `SaoEoClass`; `offsets` are for `edgeIdx` 1, 2, 3, 4 (0 needs none).
+    Edge { class: u8, offsets: [i16; 4] },
+}
+
+/// Transform block edges to deblock, on this block's left or top side. Unset where filtering is
+/// off: picture edges, disabled slices, and slice or tile boundaries that aren't filtered across.
+pub const UNIT_TB_LEFT: u8 = 1
+pub const UNIT_TB_TOP: u8 = 2
+/// The same for prediction block edges.
+pub const UNIT_PB_LEFT: u8 = 4
+pub const UNIT_PB_TOP: u8 = 8
+/// The luma transform block here has nonzero coefficients.
+pub const UNIT_CODED: u8 = 16
+pub const UNIT_INTRA: u8 = 32
+/// In-loop filters leave these samples alone: `cu_transquant_bypass_flag`, or PCM with
+/// `pcm_loop_filter_disabled_flag`.
+pub const UNIT_NO_FILTER: u8 = 64
+pub const UNIT_SKIP: u8 = 128
+
+/// A motion vector (or difference) in quarter samples.
+@derive(Copy, Eq)
+pub struct Mv { pub x: i16, pub y: i16 }
+
+/// `part` numbers the prediction units in a coding unit.
+@derive(Copy, Eq)
+pub enum PartMode { P2Nx2N, P2NxN, PNx2N, PNxN, P2NxnU, P2NxnD, PnLx2N, PnRx2N }
+
+/// One inter prediction unit.
+@derive(Copy)
+pub struct Pu {
+    /// Luma position and size.
+    pub x: u16
+    pub y: u16
+    pub w: u8
+    pub h: u8
+    /// Its coding unit.
+    pub cu_x: u16
+    pub cu_y: u16
+    pub cu_log2: u8
+    pub mode: PartMode
+    pub part: u8
+    pub merge: bool
+    pub merge_idx: u8
+    /// Not merged: `ref_idx` by list, or -1 for an unused list.
+    pub refs: [i8; 2]
+    pub mvds: [Mv; 2]
+    /// `mvp_lX_flag`.
+    pub mvp: [u8; 2]
+}
+
+@derive(Copy, Eq)
+pub enum Residual {
+    /// Prediction only.
+    None,
+    Transform,
+    /// `transform_skip_flag`.
+    Skip,
+    /// `cu_transquant_bypass_flag`.
+    Bypass,
+    /// Raw samples: `levels_len` entries replace the prediction.
+    Pcm,
+}
+
+/// Residual DPCM, implicit or explicit.
+@derive(Copy, Eq)
+pub enum Rdpcm { None, Horizontal, Vertical }
+
+/// One transform block of one plane, in decoding order. An intra block has a record even without a
+/// residual, because prediction runs per transform block; an inter block only has one if it changes samples.
+/// 4:2:2 chroma has two square blocks, upper first. A 4x4 luma split puts its shared chroma after the fourth luma block.
+@derive(Copy)
+pub struct Tb {
+    /// Position in this plane's samples.
+    pub x: u16
+    pub y: u16
+    pub plane: u8
+    pub log2: u8
+    /// Intra prediction mode 0..34 (final, after the 4:2:2 mapping), or `INTER`.
+    pub intra: u8
+    pub residual: Residual
+    pub rdpcm: Rdpcm = .None
+    /// `Qp'Y`, `Qp'Cb` or `Qp'Cr`: the bit depth offset is included.
+    pub qp: i8
+    /// `ResScaleVal` for cross-component prediction: the luma residual at the same place times this,
+    /// `>> 3`, joins this block's residual, even when `residual` is `.None`.
+    pub cross: i8 = 0
+    pub levels_at: u32 = 0
+    pub levels_len: u32 = 0
+}
+pub const INTER: u8 = 255
+
+/// Coefficients are `level << 10 | position`, with raster `position` (`y << log2 | x`).
+@inline @overflow(wrap)
+pub fn pack_level(level: i32, position: u32) -> i32 { (level << 10) | position.to_i32() }
+@inline @overflow(wrap)
+pub fn level_of(c: i32) -> i32 { c >> 10 }
+@inline @overflow(wrap)
+pub fn position_of(c: i32) -> u64 { (c & 1023).to_u64() }
+
+/// A slice (an independent segment and its dependents) as later phases see it.
+pub struct Slice {
+    pub header: SliceHeader
+    pub refs: SliceRefs
+}
+pub struct SliceRefs { pub lists: [Vec<RefPic>; 2] }
+
+@derive(Copy, Eq)
+pub struct RefPic {
+    /// Index of the picture's slot in the decoder's pool.
+    pub slot: u16
+    pub poc: i32
+    pub long_term: bool
+}
+
+/// Motion of one 4x4 luma block. Both `refs` are -1 when it isn't inter predicted. `pocs` and
+/// `long` (bit per list) identify the references, so deblocking and temporal prediction need no
+/// slice lookup.
+@derive(Copy, Eq)
+pub struct MotionUnit {
+    pub mvs: [Mv; 2]
+    pub pocs: [i32; 2]
+    pub refs: [i8; 2]
+    pub long: u8
+}
+pub const NO_MOTION: MotionUnit = MotionUnit { mvs: [Mv { x: 0, y: 0 }; 2], pocs: [0; 2], refs: [-1; 2], long: 0 }
+
+/// Raster 4x4 units, `units_wide` per row as in `PictureSyntax`.
+pub struct Motion { pub units: Vec<MotionUnit>, pub units_wide: u64 }
+
+/// One slot of the decoder's picture pool.
+pub struct Frame {
+    pub poc: i32
+    pub picture: transfuse.media.Picture
+    pub motion: Motion
+}

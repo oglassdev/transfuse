@@ -1,0 +1,19 @@
+namespace transfuse.media
+
+/// Why a stream can't be decoded. Input is untrusted, so every malformed stream ends in one of these.
+pub enum Error {
+    /// The stream breaks a rule of its specification. `what` names the syntax element or rule.
+    Malformed { what: str },
+    /// The stream ends inside a syntax structure.
+    Truncated { what: str },
+    /// The stream is valid but uses a feature this decoder doesn't have.
+    Unsupported { what: str },
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Malformed { what } => "malformed stream: $what",
+        .Truncated { what } => "truncated stream: $what",
+        .Unsupported { what } => "unsupported stream: $what",
+    }
+}

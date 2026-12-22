@@ -1,0 +1,140 @@
+namespace transfuse.h264
+
+/// What the entropy decoding phase leaves for reconstruction. It depends on no other picture, so
+/// pictures parse in parallel. Everything here is validated: later phases can't fail.
+pub struct PictureSyntax {
+    pub mbs_wide: u64
+    pub mbs_high: u64
+    /// By macroblock address. `kind` is `.Missing` for a macroblock no slice covered.
+    pub mbs: Vec<Mb>
+    pub levels: Vec<i32>
+    pub mvds: Vec<Mv>
+}
+
+@derive(Copy, Eq)
+pub enum MbKind { Missing, I4x4, I8x8, I16x16, Pcm, Inter }
+pub fn MbKind.is_intra(k: MbKind) -> bool { k is .I4x4 | .I8x8 | .I16x16 | .Pcm }
+
+@derive(Copy, Eq)
+pub enum Part { P16x16, P16x8, P8x16, P8x8 }
+
+@derive(Copy, Eq)
+pub enum SubPart { S8x8, S8x4, S4x8, S4x4 }
+
+/// A motion vector (or difference) in quarter samples.
+@derive(Copy, Eq)
+pub struct Mv { pub x: i16, pub y: i16 }
+
+/// One macroblock's syntax. Block numbers called "raster" are `y4 * 4 + x4` within the macroblock.
+/// Quadrants are 8x8 blocks numbered `y8 * 2 + x8`.
+@derive(Copy)
+pub struct Mb {
+    pub kind: MbKind = .Missing
+    /// Index into the picture's slices.
+    pub slice: u16 = 0
+    /// `mb_field_decoding_flag`, or true throughout a field picture.
+    pub field: bool = false
+    /// `transform_size_8x8_flag`.
+    pub transform8: bool = false
+    /// `QPY`, which may be negative above 8 bits. 0 for PCM.
+    pub qp: i8 = 0
+    /// `TransformBypassModeFlag`: residuals are added without a transform.
+    pub bypass: bool = false
+    /// Raster bits: the 4x4 luma block has nonzero coefficients. Under the 8x8 transform all four
+    /// bits of a quadrant are set together. Intra 16x16 counts DC, PCM sets all. Deblocking uses this.
+    pub coded: u16 = 0
+    pub cbp: u8 = 0
+    /// `intra_chroma_pred_mode`.
+    pub chroma_mode: u8 = 0
+    /// `Intra16x16PredMode`.
+    pub luma16_mode: u8 = 0
+    /// Resolved `Intra4x4PredMode` by raster block. 8x8 modes fill their quadrant.
+    pub modes: [u8; 16] = [2; 16]
+    /// This macroblock's part of `PictureSyntax.levels`; see `push_block`.
+    pub levels_at: u32 = 0
+    pub levels_len: u32 = 0
+    pub part: Part = .P16x16
+    /// By quadrant; `.S8x8` unless `part` is `.P8x8`.
+    pub sub: [SubPart; 4] = [.S8x8; 4]
+    /// P_Skip or B_Skip.
+    pub skip: bool = false
+    /// Quadrant bits whose motion is derived by direct prediction. B_Skip and B_Direct_16x16 set all
+    /// four with `part` `.P8x8`.
+    pub direct: u8 = 0
+    /// `ref_idx` by list and quadrant, -1 where the list is unused or the quadrant is direct.
+    pub refs: [[i8; 4]; 2] = [[-1; 4]; 2]
+    /// First of this macroblock's `mvds`: all list 0 partitions in decoding order, then list 1.
+    /// Only partitions that use the list and aren't direct or skipped have an entry.
+    pub mvds_at: u32 = 0
+}
+
+/// Residual data. `levels` holds a run of blocks per macroblock, each a header then its nonzero
+/// coefficients: header = `block | count << 8`, coefficient = `level << 10 | position`, where
+/// position is the raster index in the block after inverse scanning (`y * 4 + x` or `y * 8 + x`).
+/// H.265 packs coefficients the same way, up to `y * 32 + x`.
+///
+/// `block` is `plane * 32 + n`. `n` is 0..15 for a 4x4 block in decoding (z) order, or the first of
+/// an 8x8 block's four. AC-only blocks leave position 0 out. `n` 16 is the plane's DC block, with
+/// `position` the raster index `y * 4 + x` of the 4x4 block for Intra 16x16, or
+/// `chroma4x4BlkIdx` (raster order, two blocks wide) for 4:2:0 and 4:2:2 chroma. Chroma AC blocks
+/// of those formats use `n = chroma4x4BlkIdx`; 4:4:4 chroma is numbered like luma.
+///
+/// PCM macroblocks hold no headers: 256 luma samples, then Cb, then Cr, one per entry.
+@inline
+pub fn block_header(block: u32, count: u32) -> i32 { (block | (count << 8)).to_i32() }
+
+@inline @overflow(wrap)
+pub fn pack_level(level: i32, position: u32) -> i32 { (level << 10) | position.to_i32() }
+
+pub const DC_BLOCK: u32 = 16
+
+/// `level` of a packed coefficient.
+@inline @overflow(wrap)
+pub fn level_of(c: i32) -> i32 { c >> 10 }
+@inline @overflow(wrap)
+pub fn position_of(c: i32) -> u64 { (c & 1023).to_u64() }
+
+/// Raster index (`y4 * 4 + x4`) of 4x4 block `n` in decoding order, and back; the map is its own inverse.
+pub const Z_TO_RASTER: [u8; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15]
+
+/// A slice as every later phase sees it.
+pub struct Slice {
+    pub header: SliceHeader
+    pub refs: SliceRefs
+}
+
+/// A frame or field in a reference list.
+@derive(Copy, Eq)
+pub struct RefPic {
+    /// Index of the frame's slot in the decoder's picture pool.
+    pub slot: u16
+    pub structure: Structure
+    /// Unique to the frame across the stream, plus parity: `frame * 4`, `+ 1` for its top field and
+    /// `+ 2` for its bottom field.
+    pub id: i32
+    pub long_term: bool
+    /// `PicOrderCnt` of the frame or field.
+    pub poc: i32
+    /// `[top, bottom]` counts of the frame, for MBAFF and direct prediction.
+    pub field_poc: [i32; 2]
+}
+
+pub struct SliceRefs { pub lists: [Vec<RefPic>; 2] }
+
+/// Motion of a decoded picture, kept for deblocking and for later pictures' direct prediction.
+/// `mvs[list][mb * 16 + raster]`; `refs` and `pics` are `[list][mb * 4 + quadrant]`.
+pub struct Motion {
+    pub mvs: [Vec<Mv>; 2]
+    /// `ref_idx`, or -1.
+    pub refs: [Vec<i8>; 2]
+    /// `RefPic.id` of the reference, or -1. Intra macroblocks have -1 in both lists.
+    pub pics: [Vec<i32>; 2]
+    /// By macroblock: decoded as a field macroblock.
+    pub field: Vec<bool>
+}
+
+/// One slot of the decoder's picture pool.
+pub struct Frame {
+    pub picture: transfuse.media.Picture
+    pub motion: Motion
+}

@@ -1,0 +1,194 @@
+namespace transfuse.hevc
+
+/// Scaling factors `m[x][y]` in raster order (`y * size + x`), after prediction and defaults.
+/// Index is `sizeId` (4x4, 8x8, 16x16, 32x32), then `matrixId` 0..5, flattened to
+/// `matrix * size * size + y * size + x`. 32x32 chroma matrices (used by 4:4:4) are filled in too.
+pub struct ScalingFactors { pub sizes: [Vec<u8>; 4] }
+
+/// One short-term reference picture set. POC deltas are relative to the current picture:
+/// `before` is `DeltaPocS0` (negative, nearest first) and `after` is `DeltaPocS1`.
+pub struct ShortTermSet {
+    pub before: Vec<RpsEntry>
+    pub after: Vec<RpsEntry>
+}
+@derive(Copy, Eq)
+pub struct RpsEntry { pub delta: i32, pub used: bool }
+
+/// A long-term reference of the current picture. `poc` is the full count when `has_msb`, else only
+/// its `MaxPicOrderCntLsb` remainder.
+@derive(Copy, Eq)
+pub struct LongTermRef { pub poc: i32, pub has_msb: bool, pub used: bool }
+
+pub struct Sps {
+    pub id: u32
+    pub profile: u32
+    pub level: u32
+    pub chroma: transfuse.media.Chroma
+    pub separate_planes: bool
+    pub width: u64
+    pub height: u64
+    pub crop: transfuse.media.Crop
+    pub luma_bits: u32
+    pub chroma_bits: u32
+    pub poc_lsb_bits: u32
+    /// Values of the highest temporal sub-layer.
+    pub max_dec_buffering: u32
+    pub max_reorder: u32
+    /// `sps_max_latency_increase_plus1`.
+    pub max_latency_plus1: u32
+    pub log2_min_cb: u32
+    pub log2_ctb: u32
+    pub log2_min_tb: u32
+    pub log2_max_tb: u32
+    pub max_transform_depth_inter: u32
+    pub max_transform_depth_intra: u32
+    /// `scaling_list_enabled_flag`; the lists are the defaults unless coded.
+    pub scaling_enabled: bool
+    pub scaling: ScalingFactors
+    pub amp: bool
+    pub sao: bool
+    /// `None` when `pcm_enabled_flag` is 0.
+    pub pcm: Option<Pcm>
+    pub short_term_sets: Vec<ShortTermSet>
+    pub long_term_refs: bool
+    /// `lt_ref_pic_poc_lsb_sps` with `used_by_curr_pic_lt_sps_flag`; `has_msb` is false.
+    pub long_term_table: Vec<LongTermRef>
+    pub temporal_mvp: bool
+    pub strong_intra_smoothing: bool
+    // Range extension.
+    pub transform_skip_rotation: bool
+    pub transform_skip_context: bool
+    pub implicit_rdpcm: bool
+    pub explicit_rdpcm: bool
+    pub extended_precision: bool
+    pub intra_smoothing_disabled: bool
+    pub high_precision_offsets: bool
+    pub persistent_rice: bool
+    pub bypass_alignment: bool
+    /// Picture size in coding tree blocks.
+    pub ctbs_wide: u64
+    pub ctbs_high: u64
+}
+
+@derive(Copy, Eq)
+pub struct Pcm {
+    pub luma_bits: u32
+    pub chroma_bits: u32
+    pub log2_min: u32
+    pub log2_max: u32
+    pub loop_filter_disabled: bool
+}
+
+pub struct Pps {
+    pub id: u32
+    pub sps_id: u32
+    pub dependent_slices: bool
+    pub output_flag_present: bool
+    pub extra_slice_header_bits: u32
+    pub sign_hiding: bool
+    pub cabac_init_present: bool
+    pub num_ref: [u32; 2]
+    /// `26 + init_qp_minus26`.
+    pub qp: i32
+    pub constrained_intra: bool
+    pub transform_skip: bool
+    /// `cu_qp_delta_enabled_flag`; `qg_depth` is `diff_cu_qp_delta_depth`.
+    pub cu_qp_delta: bool
+    pub qg_depth: u32
+    pub cb_qp_offset: i32
+    pub cr_qp_offset: i32
+    pub slice_chroma_qp_offsets: bool
+    pub weighted_pred: bool
+    pub weighted_bipred: bool
+    pub transquant_bypass: bool
+    pub tiles: bool
+    /// `entropy_coding_sync_enabled_flag`.
+    pub wavefront: bool
+    /// Tile boundaries in coding tree blocks, first 0 and last the picture size, or empty when
+    /// `uniform_spacing_flag` leaves them to the SPS. `resolve_tiles` fills both.
+    pub tile_columns: u32
+    pub tile_rows: u32
+    pub column_bounds: Vec<u32>
+    pub row_bounds: Vec<u32>
+    pub loop_filter_across_tiles: bool
+    pub loop_filter_across_slices: bool
+    pub deblocking_override: bool
+    pub deblocking_disabled: bool
+    /// Already doubled: `pps_beta_offset_div2 * 2` and `pps_tc_offset_div2 * 2`.
+    pub beta_offset: i32
+    pub tc_offset: i32
+    /// Present when `pps_scaling_list_data_present_flag` is 1.
+    pub scaling: Option<ScalingFactors>
+    pub lists_modification: bool
+    pub log2_parallel_merge: u32
+    pub slice_header_extension: bool
+    // Range extension.
+    pub log2_max_transform_skip: u32
+    pub cross_component: bool
+    /// `cu_chroma_qp_offset` lists, empty when disabled, as `[Cb, Cr]`.
+    pub chroma_qp_offsets: Vec<[i32; 2]>
+    pub chroma_qp_offset_depth: u32
+    pub log2_sao_scale_luma: u32
+    pub log2_sao_scale_chroma: u32
+}
+
+@derive(Copy, Eq)
+pub enum SliceKind { B, P, I }
+
+/// As in H.264: absent flags already hold the default weight. Offsets are final values in the
+/// sample range the weighted prediction equations use (`<< (BitDepth - 8)` applied).
+@derive(Copy, Eq)
+pub struct Weight { pub w: [i32; 3], pub o: [i32; 3] }
+pub struct WeightTable {
+    pub luma_denom: u32
+    pub chroma_denom: u32
+    pub lists: [Vec<Weight>; 2]
+}
+
+pub struct SliceHeader {
+    pub nal_type: u32
+    pub temporal_id: u32
+    pub first_in_picture: bool
+    pub no_output_of_prior_pics: bool
+    pub pps_id: u32
+    /// A dependent slice segment repeats the fields of the previous independent one, except
+    /// `segment_addr`, `entry_points` and `data_pos`.
+    pub dependent: bool
+    /// `slice_segment_address`, in raster scan.
+    pub segment_addr: u32
+    /// `SliceAddrRs`: the address of the slice's independent segment.
+    pub slice_addr: u32
+    pub kind: SliceKind
+    pub pic_output: bool
+    pub poc_lsb: u32
+    /// The set in use, from the SPS or coded here. Empty for IDR pictures.
+    pub short_term: ShortTermSet
+    pub long_term: Vec<LongTermRef>
+    pub temporal_mvp: bool
+    pub sao_luma: bool
+    pub sao_chroma: bool
+    pub num_ref: [u32; 2]
+    /// `list_entry_lX`, empty when `ref_pic_list_modification_flag_lX` is 0.
+    pub list_entries: [Vec<u32>; 2]
+    pub mvd_l1_zero: bool
+    pub cabac_init: bool
+    pub collocated_from_l0: bool
+    pub collocated_ref: u32
+    pub weights: Option<WeightTable>
+    pub max_merge: u32
+    /// `SliceQpY`.
+    pub qp: i32
+    /// `slice_cb_qp_offset` and `slice_cr_qp_offset`, without the PPS offsets.
+    pub cb_qp_offset: i32
+    pub cr_qp_offset: i32
+    pub cu_chroma_qp_offset: bool
+    pub deblocking_disabled: bool
+    pub beta_offset: i32
+    pub tc_offset: i32
+    pub loop_filter_across: bool
+    /// Substream starts as byte offsets in the unescaped payload, one per entry point.
+    pub entry_points: Vec<u64>
+    /// Byte offset of `slice_segment_data()` in the unescaped payload, which starts after the two
+    /// NAL header bytes.
+    pub data_at: u64
+}
