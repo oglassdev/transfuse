@@ -12,6 +12,7 @@ pub struct Encoder {
     dpb: transfuse.h264.Dpb
     /// Reconstructed pictures by slot.
     pool: Vec<transfuse.h264.Frame>
+    planes: Vec<RefPlanes>
     rows: Vec<RowJob>
     /// The last coded picture.
     syntax: transfuse.h264.PictureSyntax
@@ -28,7 +29,7 @@ pub fn Encoder.new(options: EncodeOptions) -> Encoder {
     let quants = Quants.build(scales)
     let rows = [RowJob.new() for _ in 0..sps.mbs_high]
     Encoder {
-        options, sps: move sps, pps: [.Some(move pps)], scales: move scales, quants: move quants, dpb: transfuse.h264.Dpb.new(), pool: [],
+        options, sps: move sps, pps: [.Some(move pps)], scales: move scales, quants: move quants, dpb: transfuse.h264.Dpb.new(), pool: [], planes: [],
         rows: move rows, syntax: transfuse.h264.PictureSyntax.new(), slices: [], target: .None, lines: transfuse.h264.DeblockLines.new(), pushed: 0, frame_num: 0,
     }
 }
@@ -87,7 +88,10 @@ priv fn Encoder.act<E>(e: Encoder, actions: [transfuse.h264.Action], emit: |tran
 /// syntax in `syntax`.
 priv fn Encoder.code_picture(mut e: Encoder, source: transfuse.media.Picture, target: transfuse.h264.Target) needs { std.tasks.Tasks } {
     let slot = target.slot.to_u64()
-    while e.pool.len() <= slot { e.pool.push(transfuse.h264.Frame.empty()) }
+    while e.pool.len() <= slot {
+        e.pool.push(transfuse.h264.Frame.empty())
+        e.planes.push(RefPlanes.new(source.layout.format))
+    }
     let work = std.Vec.replace(mut e.pool, slot, transfuse.h264.Frame.empty()) ?? transfuse.h264.Frame.empty()
     let layout = source.layout
     if work.picture.layout != layout { work.picture = transfuse.media.Picture.new(layout.format, e.sps.crop) }
@@ -95,11 +99,13 @@ priv fn Encoder.code_picture(mut e: Encoder, source: transfuse.media.Picture, ta
 
     let .Some(pps) = e.pps[0] else { return }
     let h = e.slices[0].header
+    let contexts = transfuse.h264.initial_contexts(h.kind, h.cabac_init_idc, h.qp)
+    let costs = ResidualCosts.build(contexts, h.kind)
     let c = PictureContext {
-        sps: e.sps, pps, slice: e.slices[0], target: target.pic, frames: e.pool, source, scales: e.scales, quants: e.quants, lambdas: lambdas(),
+        sps: e.sps, pps, slice: e.slices[0], target: target.pic, frames: e.pool, planes: e.planes, source, scales: e.scales, quants: e.quants, costs, lambdas: lambdas(),
         params: CodeParams.of(e.sps, pps, h), shape: transfuse.h264.Shape.of(layout.format),
         motion: transfuse.h264.slice_motion(e.slices[0], .All, e.sps, target.pic, e.pool, work.motion),
-        contexts: transfuse.h264.initial_contexts(h.kind, h.cabac_init_idc, h.qp), qp: h.qp, qp_offsets: [],
+        contexts, qp: h.qp, qp_offsets: [],
     }
     let wide = e.sps.mbs_wide
     let edges = [std.sync.Mutex.new(NO_EDGE) for _ in 0..wide * e.sps.mbs_high]
@@ -114,6 +120,7 @@ priv fn Encoder.code_picture(mut e: Encoder, source: transfuse.media.Picture, ta
     e.gather(mut work, qp)
     let edges_in = transfuse.h264.DeblockContext { layout, target: target.pic, pps: e.pps, slices: e.slices, syntax: e.syntax, motion: work.motion }
     transfuse.h264.deblock_picture(edges_in, mut e.lines, mut work.picture.samples)
+    if e.slices[0].header.nal_ref_idc != 0 { e.planes[slot].build(work.picture) }
     e.pool[slot] = move work
 }
 

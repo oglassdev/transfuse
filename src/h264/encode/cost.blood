@@ -87,6 +87,9 @@ impl BinSink for FrozenCost {
 
     @overflow(wrap)
     fn samples(mut s: Self, values: [i32], luma_bits: u32, chroma_bits: u32) { s.bits += sample_cost(values.len(), luma_bits, chroma_bits) }
+
+    @overflow(wrap)
+    fn levels(mut s: Self, cat: u32, end: u32, map: u64, list: [i32; 64]) { s.bits += frozen_levels(s.ctx, cat, end, map, list).to_u64() }
 }
 
 @overflow(wrap)
@@ -96,6 +99,42 @@ priv fn sample_cost(count: u64, luma_bits: u32, chroma_bits: u32) -> u64 { 256 *
 @inline(always) @overflow(wrap)
 pub fn bin_cost(ctx: [u8; 1024], idx: u32, bin: u32) -> u32 {
     COST[((ctx[(idx & 1023).to_u64()].to_u32() ^ bin) & 127).to_u64()].to_u32()
+}
+
+/// `put_levels` with contexts as they are, as sums without unpredictable branches.
+@overflow(wrap)
+priv fn frozen_levels(ctx: [u8; 1024], cat: u32, end: u32, map: u64, list: [i32; 64]) -> u32 {
+    let last = 63 - map.leading_zeros().to_u32()
+    let bits = if last < end { bin_cost(ctx, significant_ctx(cat, last), 1) + bin_cost(ctx, last_ctx(cat, last), 1) } else { 0 }
+    let rest = map
+    for i in 0..last {
+        let coded = (rest & 1).to_u32()
+        rest >>= 1
+        bits += bin_cost(ctx, significant_ctx(cat, i), coded) + (bin_cost(ctx, last_ctx(cat, i), 0) & (0 - coded))
+    }
+    let base = transfuse.h264.ABS_LEVEL[(cat & 15).to_u64()].to_u32()
+    let t = LevelState {}
+    let left = map
+    while left != 0 {
+        let at = 63 - left.leading_zeros()
+        left ^= 1u64 << at
+        let sign = list[at & 63] >> 31
+        let m = ((list[at & 63] ^ sign) - sign).to_u32()
+        let big = one_if(m > 1)
+        bits += bin_cost(ctx, base + t.one, big) + BYPASS_COST
+        bits += (rest_cost(m, bin_cost(ctx, base + t.more, 1), bin_cost(ctx, base + t.more, 0))) & (0 - big)
+        t = t.after(cat, m)
+    }
+    bits
+}
+
+/// The bins of magnitude `m` above 1 after the first one, given the costs of a further 1 and of the closing 0.
+@inline(always) @overflow(wrap)
+priv fn rest_cost(m: u32, step: u32, stop: u32) -> u32 {
+    if m < 15 { return (m - 2) * step + stop }
+    // An Exp-Golomb code of order 0 follows the 13 bins.
+    let zeros = 31 - (m - 14).leading_zeros()
+    13 * step + (2 * zeros + 1) * BYPASS_COST
 }
 
 /// Highest level list index of a block by ctxBlockCat.
@@ -112,6 +151,8 @@ pub struct BlockCosts {
     /// The flags of a nonzero level that isn't the last, and of the last one.
     pub inner: [u16; 64]
     pub last: [u16; 64]
+    /// `zeros[i]` is the sum of the first `i` of `zero`.
+    zeros: [u32; 128]
     /// By `LevelState.one`: a level of magnitude 1 with its sign, and the first bin and sign of a larger one.
     ones: [u16; 8]
     larger: [u16; 8]
@@ -123,7 +164,7 @@ pub struct BlockCosts {
 @overflow(wrap)
 pub fn BlockCosts.of(ctx: [u8; 1024], cat: u32) -> BlockCosts {
     let c = BlockCosts {
-        cat, zero: [0; 64], inner: [0; 64], last: [0; 64], ones: [0; 8], larger: [0; 8], step: [0; 16], stop: [0; 16],
+        cat, zero: [0; 64], inner: [0; 64], last: [0; 64], zeros: [0; 128], ones: [0; 8], larger: [0; 8], step: [0; 16], stop: [0; 16],
     }
     let end = LAST_INDEX[(cat & 7).to_u64()].to_u32()
     for i in 0..end {
@@ -134,7 +175,9 @@ pub fn BlockCosts.of(ctx: [u8; 1024], cat: u32) -> BlockCosts {
         c.zero[at] = bin_cost(ctx, sig, 0).to_u16()
         c.inner[at] = (one + bin_cost(ctx, to, 0)).to_u16()
         c.last[at] = (one + bin_cost(ctx, to, 1)).to_u16()
+        c.zeros[at + 1] = c.zeros[at] + c.zero[at].to_u32()
     }
+    c.zeros[(end + 1).to_u64()] = c.zeros[end.to_u64()]
     let base = transfuse.h264.ABS_LEVEL[(cat & 15).to_u64()].to_u32()
     for t in 0..5u32 {
         let at = (t & 7).to_u64()
@@ -154,34 +197,40 @@ pub fn BlockCosts.of(ctx: [u8; 1024], cat: u32) -> BlockCosts {
 @inline(always) @overflow(wrap)
 pub fn BlockCosts.level(c: BlockCosts, t: LevelState, m: u32) -> u32 {
     let one = (t.one & 7).to_u64()
-    if m == 1 { return c.ones[one].to_u32() }
     let more = (t.more & 15).to_u64()
-    let bits = c.larger[one].to_u32()
-    if m < 15 { return bits + (m - 2) * c.step[more].to_u32() + c.stop[more].to_u32() }
-    // An Exp-Golomb code of order 0 follows the 13 bins.
-    let zeros = 31 - (m - 14).leading_zeros()
-    bits + 13 * c.step[more].to_u32() + (2 * zeros + 1) * BYPASS_COST
+    if m == 1 { return c.ones[one].to_u32() }
+    c.larger[one].to_u32() + rest_cost(m, c.step[more].to_u32(), c.stop[more].to_u32())
 }
 
 /// The cost of a whole block by level list index, without its `coded_block_flag`; 0 if all levels are.
 @inline @overflow(wrap)
 pub fn BlockCosts.block(c: BlockCosts, levels: [i16]) -> u32 {
-    let i = levels.len()
-    while i > 0 && levels[i - 1] == 0 { i -= 1 }
-    if i == 0 { return 0 }
-    let bits = c.last[(i - 1) & 63].to_u32()
-    let t = LevelState {}
-    loop {
-        i -= 1
-        let v = levels[i].to_i32()
-        if v != 0 {
-            let m = (if v < 0 { -v } else { v }).to_u32()
-            bits += c.level(t, m)
-            t = t.after(c.cat, m)
-        }
-        if i == 0 { return bits }
-        bits += (if levels[i - 1] == 0 { c.zero[(i - 1) & 63] } else { c.inner[(i - 1) & 63] }).to_u32()
+    let map = 0u64
+    let bits = 0u32
+    for i in 0..std.num.min(levels.len(), 64) {
+        let coded = one_if(levels[i] != 0)
+        map |= coded.to_u64() << i
+        let zero = c.zero[i].to_u32()
+        bits += zero ^ ((zero ^ c.inner[i].to_u32()) & (0 - coded))
     }
+    if map == 0 { return 0 }
+    // Take back what the loop added from the last nonzero level on.
+    let last = 63 - map.leading_zeros()
+    bits += c.last[last & 63].to_u32() - c.inner[last & 63].to_u32() - (c.zeros[levels.len() & 127] - c.zeros[(last + 1) & 127])
+    let t = LevelState {}
+    while map != 0 {
+        let at = 63 - map.leading_zeros()
+        map ^= 1u64 << at
+        let v = levels[at].to_i32()
+        let m = (if v < 0 { -v } else { v }).to_u32()
+        let big = one_if(m > 1)
+        let one = (t.one & 7).to_u64()
+        let more = (t.more & 15).to_u64()
+        bits += if big != 0 { c.larger[one] } else { c.ones[one] }.to_u32()
+        bits += rest_cost(m, c.step[more].to_u32(), c.stop[more].to_u32()) & (0 - big)
+        t = t.after(c.cat, m)
+    }
+    bits
 }
 
 /// `BlockCosts.block` for a single block. Building the tables pays off from a few blocks on.

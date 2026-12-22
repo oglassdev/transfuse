@@ -388,7 +388,7 @@ priv fn put_residual<S: BinSink>(
     if mb.kind is .I16x16 {
         let coded = c.take(levels, transfuse.h264.DC_BLOCK, LIST_INDEX_4, 0)
         put_coded_block_flag(mut s, 0, ((dc_near[0] & 1) + 2 * (dc_near[1] & 1)).to_u32(), coded)
-        if coded { put_levels(mut s, 0, 15, c.map, c.list) }
+        if coded { s.levels(0, 15, c.map, c.list) }
         dc = one_if(coded).to_u8()
         cat = 1
         first = 1
@@ -398,7 +398,7 @@ priv fn put_residual<S: BinSink>(
         if transform8 {
             let coded = c.take(levels, (q * 4).to_u32(), LIST_INDEX_8, 0)
             assert coded
-            put_levels(mut s, 5, 63, c.map, c.list)
+            s.levels(5, 63, c.map, c.list)
             let cell = CELL[q * 4].to_u64()
             for k in [0u64, 1, 8, 9] { grid[(cell + k) % 40] = 1 }
             continue
@@ -409,7 +409,7 @@ priv fn put_residual<S: BinSink>(
             put_coded_block_flag(mut s, cat, (grid[cell - 1] + 2 * grid[cell - 8]).to_u32(), coded)
             if coded {
                 grid[cell] = 1
-                put_levels(mut s, cat, 15 - first.to_u32(), c.map, c.list)
+                s.levels(cat, 15 - first.to_u32(), c.map, c.list)
             }
         }
     }
@@ -424,7 +424,7 @@ priv fn put_residual<S: BinSink>(
             put_coded_block_flag(mut s, 3, (((dc_near[0] >> shift) & 1) + 2 * ((dc_near[1] >> shift) & 1)).to_u32(), coded)
             if coded {
                 dc |= 1 << shift
-                put_levels(mut s, 3, 3, c.map, c.list)
+                s.levels(3, 3, c.map, c.list)
             }
         }
     }
@@ -440,7 +440,7 @@ priv fn put_residual<S: BinSink>(
                 let coded = c.take(levels, (plane * 32 + n).to_u32(), LIST_INDEX_4, 1)
                 put_coded_block_flag(mut s, 4, a + 2 * b, coded)
                 f[n] = one_if(coded)
-                if coded { put_levels(mut s, 4, 14, c.map, c.list) }
+                if coded { s.levels(4, 14, c.map, c.list) }
             }
             right.flags[at] = f[1].to_u8()
             right.flags[at + 1] = f[3].to_u8()

@@ -3,7 +3,7 @@ namespace transfuse.h264
 /// Writes the prediction of a `w` by `h` block at quarter-sample position `(x, y)` of a plane to
 /// `dst[to..]`, or averages it with what is there if `mix` (8.4.2.2.1).
 @overflow(wrap)
-fn luma_block(src: [i16], p: transfuse.media.Plane, x: i32, y: i32, w: u64, h: u64, bits: u32, mut dst: [i16], to: u64, mix: bool) {
+priv fn luma_block(src: [i16], p: transfuse.media.Plane, x: i32, y: i32, w: u64, h: u64, bits: u32, mut dst: [i16], to: u64, mix: bool) {
     let ix = x >> 2
     let iy = y >> 2
     let j = LumaJob { at: 0, stride: p.stride, fx: (x & 3).to_u64(), fy: (y & 3).to_u64(), h, max: ((1i32 << bits.to_i32()) - 1).to_i16(), to, mix }

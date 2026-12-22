@@ -10,7 +10,7 @@ fn Current.has_sides(cur: Current, vertical: bool, horizontal: bool) -> bool {
 
 /// Intra 16x16 with the mode that predicts best.
 @overflow(wrap)
-fn Current.try_intra16(mut cur: Current, c: PictureContext) -> Trial {
+fn Current.try_intra16(mut cur: Current, c: PictureContext, mut w: QuantScratch) -> Trial {
     let t = cur.trial(.I16x16)
     let best = 0xffff_ffffu32
     let at = transfuse.h264.PLANE_AT[0]
@@ -18,7 +18,7 @@ fn Current.try_intra16(mut cur: Current, c: PictureContext) -> Trial {
         if !cur.has_sides(mode == 0 || mode == 3, mode == 1 || mode == 3) { continue }
         let s = cur.around
         transfuse.h264.predict16(mut s, at, mode, cur.sides.whole(), 8)
-        let cost = satd(cur.source, s, at, 16, 16)
+        let cost = cur.satd_of(s, 0, 16)
         if cost < best {
             best = cost
             t.s = s
@@ -26,8 +26,9 @@ fn Current.try_intra16(mut cur: Current, c: PictureContext) -> Trial {
         }
     }
     t.mb.chroma_mode = cur.predict_chroma(mut t.s)
-    cur.code_luma16(c, mut t)
-    cur.code_chroma(c, mut t)
+    let q = cur.quantizer(c, false)
+    t.take(q.luma16(mut w, cur.source, t.s, cur.qp.to_u64(), mut t.levels))
+    cur.code_chroma(c, q, mut w, mut t)
     cur.finish(c, mut t)
     t
 }
@@ -43,7 +44,7 @@ fn Current.predict_chroma(cur: Current, mut out: [i16; 1632]) -> u8 {
         let cost = 0u32
         for p in 1..3u64 {
             transfuse.h264.predict_chroma(mut s, transfuse.h264.PLANE_AT[p], 8, mode, cur.sides, 8)
-            cost += satd(cur.source, s, transfuse.h264.PLANE_AT[p], 8, 8)
+            cost += cur.satd_of(s, p, 8)
         }
         if cost < best {
             best = cost

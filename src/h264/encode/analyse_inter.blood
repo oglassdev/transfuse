@@ -22,104 +22,23 @@ fn Current.try_skip(mut cur: Current, c: PictureContext, mut m: transfuse.h264.M
 
 /// P_L0_16x16.
 @overflow(wrap)
-fn Current.try_whole(mut cur: Current, c: PictureContext, mut m: transfuse.h264.Motion) -> Trial {
+fn Current.try_whole(mut cur: Current, c: PictureContext, mut m: transfuse.h264.Motion, mut w: QuantScratch) -> Trial {
     let t = cur.trial(.Inter)
     let n = transfuse.h264.trio(m, cur.near, 0)
     let predicted = transfuse.h264.median(n.a, n.b, n.c, 0)
-    let mv = cur.search(c, 0, predicted, [n.a.mv, n.b.mv, n.c.mv, STILL])
+    let r = c.planes[c.slice.refs.lists[0][0].slot.to_u64()]
+    let from = SearchSource { samples: cur.source, at: transfuse.h264.PLANE_AT, x: cur.x * 16, y: cur.y * 16 }
+    let goal = SearchGoal { pred: predicted, lambda: cur.lambda.sad, range: MvRange.of(c.sps.level, r, from.x, from.y) }
+    let mv = search(from, r, WHOLE_PART, goal, SearchEffort.of(1), [n.a.mv, n.b.mv, n.c.mv]).mv
     t.mb.refs[0] = [0; 4]
     t.mvds[0] = transfuse.h264.Mv { x: mv.x - predicted.x, y: mv.y - predicted.y }
     t.mvd_count = 1
     t.motion.mvs[0] = [mv; 16]
     t.motion.refs[0] = [0; 4]
     cur.predict(c, mut m, mut t)
-    cur.code_luma4(c, mut t)
-    cur.code_chroma(c, mut t)
+    let q = cur.quantizer(c, true)
+    t.take(q.luma4(mut w, cur.source, t.s, cur.qp.to_u64(), mut t.levels))
+    cur.code_chroma(c, q, mut w, mut t)
     cur.finish(c, mut t)
     t
-}
-
-/// Bits of one vector difference component, roughly, times 256.
-@inline(always) @overflow(wrap)
-priv fn vector_bits(d: i32) -> u32 { if d == 0 { 128 } else { 512 * (32 - size_of(d).to_u32().leading_zeros()) + 256 } }
-
-@inline(always) @overflow(wrap)
-fn Current.vector_cost(cur: Current, mv: transfuse.h264.Mv, predicted: transfuse.h264.Mv) -> u32 {
-    let bits = vector_bits(mv.x.to_i32() - predicted.x.to_i32()) + vector_bits(mv.y.to_i32() - predicted.y.to_i32())
-    (bits * cur.lambda.sad) >> 16
-}
-
-/// How far a predicted macroblock may lie outside the picture, in samples.
-priv const OUTSIDE: i32 = 24
-
-/// Finds a 16x16 vector into list 0 entry `ref`, starting from the best of `starts`.
-@overflow(wrap)
-fn Current.search(cur: Current, c: PictureContext, ref: u64, predicted: transfuse.h264.Mv, starts: [transfuse.h264.Mv; 4]) -> transfuse.h264.Mv {
-    let frame = c.frames[c.slice.refs.lists[0][ref].slot.to_u64()]
-    let plane = frame.picture.layout.planes[0]
-    let px = (cur.x * 16).to_i32()
-    let py = (cur.y * 16).to_i32()
-    let low = [std.num.max(-px - OUTSIDE, -2000), std.num.max(-py - OUTSIDE, -500)]
-    let high = [std.num.min(plane.width.to_i32() - px + OUTSIDE - 16, 2000), std.num.min(plane.height.to_i32() - py + OUTSIDE - 16, 500)]
-    let best = STILL
-    let cost = 0xffff_ffffu32
-    let start = [predicted, starts[0], starts[1], starts[2], starts[3]]
-    for s in start {
-        let mv = transfuse.h264.Mv {
-            x: (std.num.clamp((s.x.to_i32() + 2) >> 2, low[0], high[0]) << 2).to_i16(),
-            y: (std.num.clamp((s.y.to_i32() + 2) >> 2, low[1], high[1]) << 2).to_i16(),
-        }
-        let k = cur.sad_at(frame, plane, mv) + cur.vector_cost(mv, predicted)
-        if k < cost { cost = k; best = mv }
-    }
-    // Whole samples: steps along a diamond that shrinks once its centre is best.
-    let step = 4i32
-    while step > 0 {
-        let from = best
-        for d in DIAMOND {
-            let x = (from.x.to_i32() >> 2) + d[0] * step
-            let y = (from.y.to_i32() >> 2) + d[1] * step
-            if x < low[0] || x > high[0] || y < low[1] || y > high[1] { continue }
-            let mv = transfuse.h264.Mv { x: (x << 2).to_i16(), y: (y << 2).to_i16() }
-            let k = cur.sad_at(frame, plane, mv) + cur.vector_cost(mv, predicted)
-            if k < cost { cost = k; best = mv }
-        }
-        if best == from { step >>= 1 }
-    }
-    // Half, then quarter samples.
-    cost = cur.satd_at(frame, plane, best) + cur.vector_cost(best, predicted)
-    for step in [2i32, 1] {
-        let from = best
-        for d in AROUND {
-            let mv = transfuse.h264.Mv { x: (from.x.to_i32() + d[0] * step).to_i16(), y: (from.y.to_i32() + d[1] * step).to_i16() }
-            let k = cur.satd_at(frame, plane, mv) + cur.vector_cost(mv, predicted)
-            if k < cost { cost = k; best = mv }
-        }
-    }
-    best
-}
-
-priv const DIAMOND: [[i32; 2]; 4] = [[0, -1], [-1, 0], [1, 0], [0, 1]]
-priv const AROUND: [[i32; 2]; 8] = [[0, -1], [-1, 0], [1, 0], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1]]
-
-/// Sum of absolute differences at a whole-sample vector.
-@inline @overflow(wrap)
-fn Current.sad_at(cur: Current, frame: transfuse.h264.Frame, plane: transfuse.media.Plane, mv: transfuse.h264.Mv) -> u32 {
-    let x = (cur.x * 16).to_i32() + (mv.x.to_i32() >> 2)
-    let y = (cur.y * 16).to_i32() + (mv.y.to_i32() >> 2)
-    let at = transfuse.h264.PLANE_AT[0]
-    if transfuse.mc.is_inside(plane, x, y, 16, 16) {
-        return sad(cur.source, at, frame.picture.samples, plane.at + y.to_u64() * plane.stride + x.to_u64(), plane.stride, 16, 16)
-    }
-    let s = [0i16; 1632]
-    transfuse.h264.luma_block(frame.picture.samples, plane, x * 4, y * 4, 16, 16, 8, mut s, at, false)
-    sad(cur.source, at, s, at, transfuse.h264.STRIDE, 16, 16)
-}
-
-@inline @overflow(wrap)
-fn Current.satd_at(cur: Current, frame: transfuse.h264.Frame, plane: transfuse.media.Plane, mv: transfuse.h264.Mv) -> u32 {
-    let s = [0i16; 1632]
-    let at = transfuse.h264.PLANE_AT[0]
-    transfuse.h264.luma_block(frame.picture.samples, plane, (cur.x * 64).to_i32() + mv.x.to_i32(), (cur.y * 64).to_i32() + mv.y.to_i32(), 16, 16, 8, mut s, at, false)
-    satd(cur.source, s, at, 16, 16)
 }
