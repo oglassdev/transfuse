@@ -1,0 +1,457 @@
+namespace transfuse.h264
+
+/// The largest picture any level allows (table A-1), and the longest side that goes with it (A.3.1).
+priv const MAX_FRAME_MBS: u32 = 139264
+priv const MAX_SIDE_MBS: u32 = 1055
+
+/// Raster index of each zig-zag position (6.4.5 and 8.5.6). Scaling lists always use the frame scan.
+priv const ZIGZAG4: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+priv const ZIGZAG8: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+/// Tables 7-3 and 7-4, in zig-zag order.
+priv const DEFAULT_4X4_INTRA: [u8; 16] = [6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42]
+priv const DEFAULT_4X4_INTER: [u8; 16] = [10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34]
+priv const DEFAULT_8X8_INTRA: [u8; 64] = [
+    6, 10, 10, 13, 11, 13, 16, 16, 16, 16, 18, 18, 18, 18, 18, 23,
+    23, 23, 23, 23, 23, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27,
+    27, 27, 27, 27, 29, 29, 29, 29, 29, 29, 29, 31, 31, 31, 31, 31,
+    31, 33, 33, 33, 33, 33, 36, 36, 36, 36, 38, 38, 38, 40, 40, 42,
+]
+priv const DEFAULT_8X8_INTER: [u8; 64] = [
+    9, 13, 13, 15, 13, 15, 17, 17, 17, 17, 19, 19, 19, 19, 19, 21,
+    21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 24, 24, 24, 24,
+    24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27, 27,
+    27, 28, 28, 28, 28, 28, 30, 30, 30, 30, 32, 32, 32, 33, 33, 35,
+]
+
+/// `se(v)` that must lie in `min..=max`.
+priv fn se_range(mut r: transfuse.bits.Reader, min: i32, max: i32, what: str) -> i32 fails { transfuse.media.Error } {
+    let v = r.se()?
+    if v < min || v > max { fail .Malformed { what: what.clone() } }
+    v
+}
+
+/// 7.3.2.1.1.1
+@overflow(wrap)
+priv fn scaling_list(mut r: transfuse.bits.Reader, size: u64) -> ListSyntax fails { transfuse.media.Error } {
+    let values: [u8; 64] = [0; 64]
+    let last = 8i32
+    let next = 8i32
+    for j in 0..size {
+        if next != 0 {
+            next = (last + se_range(mut r, -128, 127, "delta_scale")? + 256) & 255
+            if j == 0 && next == 0 { return .Default }
+        }
+        if next != 0 { last = next }
+        values[j] = last.to_u8()
+    }
+    .Coded { values }
+}
+
+priv fn scaling_lists(mut r: transfuse.bits.Reader, count: u64) -> Vec<ListSyntax> fails { transfuse.media.Error } {
+    let lists: Vec<ListSyntax> = []
+    for i in 0..count {
+        lists.push(if r.flag()? { scaling_list(mut r, if i < 6 { 16 } else { 64 })? } else { .Absent })
+    }
+    lists
+}
+
+/// Parses `seq_parameter_set_data` (7.3.2.1.1).
+pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
+    let r = transfuse.bits.Reader.new(payload)
+    let profile = r.u(8)?
+    let constraints = 0u32
+    for i in 0..6u32 { if r.flag()? { constraints |= 1 << i } }
+    r.u(2)?
+    let level = r.u(8)?
+    let id = r.ue_max(31, "seq_parameter_set_id")?
+
+    let format = 1u32
+    let separate_planes = false
+    let luma_bits = 8u32
+    let chroma_bits = 8u32
+    let lossless = false
+    let scaling: Vec<ListSyntax> = []
+    if has_chroma_format(profile) {
+        format = r.ue_max(3, "chroma_format_idc")?
+        if format == 3 { separate_planes = r.flag()? }
+        luma_bits = 8 + r.ue_max(6, "bit_depth_luma_minus8")?
+        chroma_bits = 8 + r.ue_max(6, "bit_depth_chroma_minus8")?
+        lossless = r.flag()?
+        if r.flag()? { scaling = scaling_lists(mut r, if format == 3 { 12 } else { 8 })? }
+    }
+
+    let frame_num_bits = 4 + r.ue_max(12, "log2_max_frame_num_minus4")?
+    let poc_type = r.ue_max(2, "pic_order_cnt_type")?
+    let poc_lsb_bits = 4u32
+    let delta_poc_always_zero = false
+    let offset_non_ref = 0i32
+    let offset_top_to_bottom = 0i32
+    let poc_cycle: Vec<i32> = []
+    if poc_type == 0 {
+        poc_lsb_bits = 4 + r.ue_max(12, "log2_max_pic_order_cnt_lsb_minus4")?
+    } else if poc_type == 1 {
+        delta_poc_always_zero = r.flag()?
+        offset_non_ref = r.se()?
+        offset_top_to_bottom = r.se()?
+        for _ in 0..r.ue_max(255, "num_ref_frames_in_pic_order_cnt_cycle")? { poc_cycle.push(r.se()?) }
+    }
+
+    let max_ref_frames = r.ue_max(16, "max_num_ref_frames")?
+    let gaps_allowed = r.flag()?
+    let wide = r.ue_max(MAX_SIDE_MBS - 1, "pic_width_in_mbs_minus1")? + 1
+    let map_high = r.ue_max(MAX_SIDE_MBS - 1, "pic_height_in_map_units_minus1")? + 1
+    let frame_mbs_only = r.flag()?
+    let mbaff = if frame_mbs_only { false } else { r.flag()? }
+    let high = if frame_mbs_only { map_high } else { 2 * map_high }
+    if high > MAX_SIDE_MBS || wide * high > MAX_FRAME_MBS { fail .Malformed { what: "picture size" } }
+    let direct_8x8_inference = r.flag()?
+    if !frame_mbs_only && !direct_8x8_inference { fail .Malformed { what: "direct_8x8_inference_flag" } }
+
+    let chroma: transfuse.media.Chroma = if separate_planes || format == 0 { .Mono } else if format == 1 { .C420 } else if format == 2 { .C422 } else { .C444 }
+    let width = wide.to_u64() * 16
+    let height = high.to_u64() * 16
+    let crop = transfuse.media.Crop { left: 0, top: 0, width, height }
+    if r.flag()? {
+        let mono = chroma is .Mono
+        let unit_x = if mono { 1u64 } else { 1u64 << chroma.shift_x() }
+        let unit_y = (if mono { 1u64 } else { 1u64 << chroma.shift_y() }) * (if frame_mbs_only { 1 } else { 2 })
+        let left = r.ue()?.to_u64() * unit_x
+        let right = r.ue()?.to_u64() * unit_x
+        let top = r.ue()?.to_u64() * unit_y
+        let bottom = r.ue()?.to_u64() * unit_y
+        if left + right >= width || top + bottom >= height { fail .Malformed { what: "frame cropping" } }
+        crop = transfuse.media.Crop { left, top, width: width - left - right, height: height - top - bottom }
+    }
+
+    let reorder_frames: Option<u32> = .None
+    let max_dec_buffering: Option<u32> = .None
+    if r.flag()? && skip_vui(mut r)? {
+        reorder_frames = .Some(r.ue()?)
+        max_dec_buffering = .Some(r.ue()?)
+    }
+
+    Sps {
+        id, profile, constraints, level, chroma, separate_planes, luma_bits, chroma_bits, lossless, scaling, frame_num_bits,
+        poc_type, poc_lsb_bits, delta_poc_always_zero, offset_non_ref, offset_top_to_bottom, poc_cycle, max_ref_frames,
+        gaps_allowed, mbs_wide: wide.to_u64(), mbs_high: high.to_u64(), frame_mbs_only, mbaff, direct_8x8_inference, crop,
+        reorder_frames, max_dec_buffering,
+    }
+}
+
+/// The profiles whose sequence parameter sets carry the chroma format, bit depths and scaling lists.
+priv fn has_chroma_format(profile: u32) -> bool {
+    let high = profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44
+    high || profile == 83 || profile == 86 || profile == 118 || profile == 128 || profile == 134 || profile == 135 || profile == 138 || profile == 139
+}
+
+/// Skips `vui_parameters` (E.1.1) up to `max_num_reorder_frames`. Returns whether that is present.
+priv fn skip_vui(mut r: transfuse.bits.Reader) -> bool fails { transfuse.media.Error } {
+    if r.flag()? && r.u(8)? == 255 { r.u(32)? }
+    if r.flag()? { r.flag()? }
+    if r.flag()? {
+        r.u(4)?
+        if r.flag()? { r.u(24)? }
+    }
+    if r.flag()? { r.ue()?; r.ue()? }
+    if r.flag()? { r.u(32)?; r.u(32)?; r.flag()? }
+    let nal_hrd = r.flag()?
+    if nal_hrd { skip_hrd(mut r)? }
+    let vcl_hrd = r.flag()?
+    if vcl_hrd { skip_hrd(mut r)? }
+    if nal_hrd || vcl_hrd { r.flag()? }
+    r.flag()?
+    if !r.flag()? { return false }
+    r.flag()?
+    for _ in 0..4u32 { r.ue()? }
+    true
+}
+
+/// `hrd_parameters` (E.1.2).
+priv fn skip_hrd(mut r: transfuse.bits.Reader) fails { transfuse.media.Error } {
+    let count = r.ue_max(31, "cpb_cnt_minus1")? + 1
+    r.u(8)?
+    for _ in 0..count { r.ue()?; r.ue()?; r.flag()? }
+    let _ = r.u(20)?
+}
+
+/// The entry of a parameter set table, or `None` when `id` was never sent.
+priv fn find_sps(sps: [Option<Sps>], id: u32) -> Option<view Sps> {
+    if id.to_u64() >= sps.len() { return .None }
+    if sps[id.to_u64()] is .Some(s) { .Some(s) } else { .None }
+}
+
+/// Parses `pic_parameter_set_rbsp` (7.3.2.2). The number of 8x8 scaling lists depends on the
+/// sequence parameter set it names; without one the stream is taken not to be 4:4:4.
+pub fn parse_pps(payload: [u8], sps: [Option<Sps>]) -> Pps fails { transfuse.media.Error } {
+    let r = transfuse.bits.Reader.new(payload)
+    let id = r.ue_max(255, "pic_parameter_set_id")?
+    let sps_id = r.ue_max(31, "seq_parameter_set_id")?
+    let cabac = r.flag()?
+    let bottom_poc = r.flag()?
+    let slice_groups = 1 + r.ue_max(7, "num_slice_groups_minus1")?
+    if slice_groups > 1 { skip_slice_groups(mut r, slice_groups)? }
+    let l0 = 1 + r.ue_max(31, "num_ref_idx_l0_default_active_minus1")?
+    let l1 = 1 + r.ue_max(31, "num_ref_idx_l1_default_active_minus1")?
+    let weighted_pred = r.flag()?
+    let weighted_bipred = r.u(2)?
+    if weighted_bipred > 2 { fail .Malformed { what: "weighted_bipred_idc" } }
+    // Down to -(26 + QpBdOffsetY); the slice header checks the sum against the real bit depth.
+    let qp = 26 + se_range(mut r, -62, 25, "pic_init_qp_minus26")?
+    se_range(mut r, -26, 25, "pic_init_qs_minus26")?
+    let cb = se_range(mut r, -12, 12, "chroma_qp_index_offset")?
+    let deblocking_control = r.flag()?
+    let constrained_intra = r.flag()?
+    let redundant_pic_cnt = r.flag()?
+    let cr = cb
+    let transform_8x8 = false
+    let scaling: Vec<ListSyntax> = []
+    if r.more_rbsp_data() {
+        transform_8x8 = r.flag()?
+        if r.flag()? {
+            let full = if find_sps(sps, sps_id) is .Some(s) { s.chroma is .C444 || s.separate_planes } else { false }
+            scaling = scaling_lists(mut r, 6 + (if !transform_8x8 { 0 } else if full { 6 } else { 2 }))?
+        }
+        cr = se_range(mut r, -12, 12, "second_chroma_qp_index_offset")?
+    }
+    Pps {
+        id, sps_id, cabac, bottom_poc, slice_groups, num_ref: [l0, l1], weighted_pred, weighted_bipred, qp,
+        chroma_qp_offset: [cb, cr], deblocking_control, constrained_intra, redundant_pic_cnt, transform_8x8, scaling,
+    }
+}
+
+priv fn skip_slice_groups(mut r: transfuse.bits.Reader, groups: u32) fails { transfuse.media.Error } {
+    let kind = r.ue_max(6, "slice_group_map_type")?
+    if kind == 0 {
+        for _ in 0..groups { r.ue()? }
+    } else if kind == 2 {
+        for _ in 1..groups { r.ue()?; r.ue()? }
+    } else if kind >= 3 && kind <= 5 {
+        r.flag()?
+        let _ = r.ue()?
+    } else if kind == 6 {
+        let units = r.ue_max(MAX_FRAME_MBS - 1, "pic_size_in_map_units_minus1")? + 1
+        let bits = 32 - (groups - 1).leading_zeros()
+        for _ in 0..units { let _ = r.u(bits)? }
+    }
+}
+
+/// Applies the scaling list fall-back rules of table 7-2.
+pub fn resolve_scaling(sps: Sps, pps: Pps) -> ScalingLists {
+    let flat = ScalingLists { l4: [[16; 16]; 6], l8: [[16; 64]; 6] }
+    // Rule set A falls back to the default lists, rule set B to the sequence's.
+    let defaults = flat
+    for i in 0..16u64 {
+        for k in 0..6u64 { defaults.l4[k][ZIGZAG4[i].to_u64()] = if k < 3 { DEFAULT_4X4_INTRA[i] } else { DEFAULT_4X4_INTER[i] } }
+    }
+    for i in 0..64u64 {
+        for k in 0..6u64 { defaults.l8[k][ZIGZAG8[i].to_u64()] = if k % 2 == 0 { DEFAULT_8X8_INTRA[i] } else { DEFAULT_8X8_INTER[i] } }
+    }
+    let seq = if sps.scaling.is_empty() { flat } else { fall_back(sps.scaling, defaults, defaults) }
+    if pps.scaling.is_empty() { return seq }
+    fall_back(pps.scaling, if sps.scaling.is_empty() { defaults } else { seq }, defaults)
+}
+
+/// `start` replaces the absent first list of each kind; later absent lists repeat the previous one of
+/// their kind.
+priv fn fall_back(lists: [ListSyntax], start: ScalingLists, defaults: ScalingLists) -> ScalingLists {
+    let out = start
+    for i in 0..12u64 {
+        let list: ListSyntax = if i < lists.len() { lists[i] } else { .Absent }
+        if i < 6 {
+            match list {
+                .Absent => { if i % 3 != 0 { out.l4[i] = out.l4[i - 1] } },
+                .Default => { out.l4[i] = defaults.l4[i] },
+                .Coded { values } => { for j in 0..16u64 { out.l4[i][ZIGZAG4[j].to_u64()] = values[j] } },
+            }
+        } else {
+            let k = i - 6
+            match list {
+                .Absent => { if k >= 2 { out.l8[k] = out.l8[k - 2] } },
+                .Default => { out.l8[k] = defaults.l8[k] },
+                .Coded { values } => { for j in 0..64u64 { out.l8[k][ZIGZAG8[j].to_u64()] = values[j] } },
+            }
+        }
+    }
+    out
+}
+
+/// Parses `slice_header` (7.3.3) of a NAL unit of type 1 or 5.
+pub fn parse_slice_header(payload: [u8], nal_type: u32, nal_ref_idc: u32, sps: [Option<Sps>], pps: [Option<Pps>]) -> SliceHeader fails { transfuse.media.Error } {
+    if nal_type >= 2 && nal_type <= 4 { fail .Unsupported { what: "data partitioning" } }
+    let r = transfuse.bits.Reader.new(payload)
+    let idr = nal_type == 5
+    if idr && nal_ref_idc == 0 { fail .Malformed { what: "nal_ref_idc of an IDR picture" } }
+    let first = r.ue()?
+    let slice_type = r.ue_max(9, "slice_type")? % 5
+    let kind: SliceKind = match slice_type {
+        0 => .P,
+        1 => .B,
+        2 => .I,
+        _ => { fail .Unsupported { what: "SP and SI slices" } },
+    }
+    let pps_id = r.ue_max(255, "pic_parameter_set_id")?
+    if pps_id.to_u64() >= pps.len() { fail .Malformed { what: "missing picture parameter set" } }
+    let .Some(p) = pps[pps_id.to_u64()] else { fail .Malformed { what: "missing picture parameter set" } }
+    let .Some(s) = find_sps(sps, p.sps_id) else { fail .Malformed { what: "missing sequence parameter set" } }
+    if s.separate_planes { fail .Unsupported { what: "separate colour planes" } }
+    if p.slice_groups > 1 { fail .Unsupported { what: "slice groups" } }
+
+    let frame_num = r.u(s.frame_num_bits)?
+    let structure: Structure = .Frame
+    if !s.frame_mbs_only && r.flag()? { structure = if r.flag()? { .Bottom } else { .Top } }
+    let is_frame = structure is .Frame
+    let mbaff = s.mbaff && is_frame
+    let pic_mbs = s.mbs_wide * (if is_frame { s.mbs_high } else { s.mbs_high / 2 })
+    let first_mb = if mbaff { first.to_u64() * 2 } else { first.to_u64() }
+    if first_mb >= pic_mbs { fail .Malformed { what: "first_mb_in_slice" } }
+    let idr_pic_id = if idr { r.ue_max(65535, "idr_pic_id")? } else { 0 }
+
+    let poc_lsb = 0u32
+    let delta_poc_bottom = 0i32
+    let delta_poc: [i32; 2] = [0, 0]
+    if s.poc_type == 0 {
+        poc_lsb = r.u(s.poc_lsb_bits)?
+        if p.bottom_poc && is_frame { delta_poc_bottom = r.se()? }
+    } else if s.poc_type == 1 && !s.delta_poc_always_zero {
+        delta_poc[0] = r.se()?
+        if p.bottom_poc && is_frame { delta_poc[1] = r.se()? }
+    }
+    let redundant_pic_cnt = if p.redundant_pic_cnt { r.ue_max(127, "redundant_pic_cnt")? } else { 0 }
+
+    let is_b = kind is .B
+    let direct_spatial = if is_b { r.flag()? } else { false }
+    let num_ref: [u32; 2] = [0, 0]
+    if !(kind is .I) {
+        num_ref = [p.num_ref[0], if is_b { p.num_ref[1] } else { 0 }]
+        if r.flag()? {
+            num_ref[0] = 1 + r.ue_max(31, "num_ref_idx_l0_active_minus1")?
+            if is_b { num_ref[1] = 1 + r.ue_max(31, "num_ref_idx_l1_active_minus1")? }
+        }
+        let most = if is_frame { 16u32 } else { 32 }
+        if num_ref[0] > most || num_ref[1] > most { fail .Malformed { what: "active reference count" } }
+    }
+    let ref_changes: [Vec<RefChange>; 2] = [[], []]
+    if num_ref[0] > 0 { ref_changes[0] = parse_ref_changes(mut r, num_ref[0])? }
+    if num_ref[1] > 0 { ref_changes[1] = parse_ref_changes(mut r, num_ref[1])? }
+    let weights: Option<WeightTable> = .None
+    if (p.weighted_pred && kind is .P) || (p.weighted_bipred == 1 && is_b) {
+        weights = .Some(parse_weights(mut r, num_ref, !(s.chroma is .Mono))?)
+    }
+
+    let no_output_of_prior_pics = false
+    let long_term_idr = false
+    let adaptive_marking = false
+    let mmco: Vec<Mmco> = []
+    if nal_ref_idc != 0 {
+        if idr {
+            no_output_of_prior_pics = r.flag()?
+            long_term_idr = r.flag()?
+        } else {
+            adaptive_marking = r.flag()?
+            if adaptive_marking { mmco = parse_mmco(mut r)? }
+        }
+    }
+
+    let cabac_init_idc = if p.cabac && !(kind is .I) { r.ue_max(2, "cabac_init_idc")? } else { 0 }
+    let qp = p.qp + se_range(mut r, -200, 200, "slice_qp_delta")?
+    if qp < -6 * (s.luma_bits.to_i32() - 8) || qp > 51 { fail .Malformed { what: "slice_qp_delta" } }
+    let deblock_mode = 0u32
+    let alpha_offset = 0i32
+    let beta_offset = 0i32
+    if p.deblocking_control {
+        deblock_mode = r.ue_max(2, "disable_deblocking_filter_idc")?
+        if deblock_mode != 1 {
+            alpha_offset = 2 * se_range(mut r, -6, 6, "slice_alpha_c0_offset_div2")?
+            beta_offset = 2 * se_range(mut r, -6, 6, "slice_beta_offset_div2")?
+        }
+    }
+    SliceHeader {
+        nal_ref_idc, idr, first_mb: first_mb.to_u32(), kind, pps_id, frame_num, structure, mbaff, idr_pic_id, poc_lsb,
+        delta_poc_bottom, delta_poc, redundant_pic_cnt, direct_spatial, num_ref, ref_changes, weights, no_output_of_prior_pics,
+        long_term_idr, adaptive_marking, mmco, cabac_init_idc, qp, deblock_mode, alpha_offset, beta_offset, data_pos: r.pos,
+    }
+}
+
+/// `ref_pic_list_modification` for one list (7.3.3.1).
+priv fn parse_ref_changes(mut r: transfuse.bits.Reader, active: u32) -> Vec<RefChange> fails { transfuse.media.Error } {
+    let changes: Vec<RefChange> = []
+    if !r.flag()? { return changes }
+    // One more pass than there can be commands reads the end marker.
+    for _ in 0..=active {
+        let op = r.ue_max(3, "modification_of_pic_nums_idc")?
+        if op == 3 { return changes }
+        if op == 2 {
+            changes.push(.LongTerm { pic_num: r.ue_max(65535, "long_term_pic_num")? })
+        } else {
+            let diff = 1 + r.ue_max((1 << 17) - 1, "abs_diff_pic_num_minus1")?
+            changes.push(if op == 0 { .Sub { diff } } else { .Add { diff } })
+        }
+    }
+    fail .Malformed { what: "too many reference list modifications" }
+}
+
+/// `pred_weight_table` (7.3.3.2).
+priv fn parse_weights(mut r: transfuse.bits.Reader, num_ref: [u32; 2], has_chroma: bool) -> WeightTable fails { transfuse.media.Error } {
+    let luma_denom = r.ue_max(7, "luma_log2_weight_denom")?
+    let chroma_denom = if has_chroma { r.ue_max(7, "chroma_log2_weight_denom")? } else { 0 }
+    let lists: [Vec<Weight>; 2] = [[], []]
+    for list in 0..2u64 {
+        for _ in 0..num_ref[list] {
+            let c = (1u32 << chroma_denom).to_i32()
+            let w = Weight { w: [(1u32 << luma_denom).to_i32(), c, c], o: [0, 0, 0] }
+            if r.flag()? {
+                w.w[0] = se_range(mut r, -128, 127, "luma_weight")?
+                w.o[0] = se_range(mut r, -128, 127, "luma_offset")?
+            }
+            if has_chroma && r.flag()? {
+                for j in 1..3u64 {
+                    w.w[j] = se_range(mut r, -128, 127, "chroma_weight")?
+                    w.o[j] = se_range(mut r, -128, 127, "chroma_offset")?
+                }
+            }
+            lists[list].push(w)
+        }
+    }
+    WeightTable { luma_denom, chroma_denom, lists }
+}
+
+/// The memory management control operations of `dec_ref_pic_marking` (7.3.3.3).
+priv fn parse_mmco(mut r: transfuse.bits.Reader) -> Vec<Mmco> fails { transfuse.media.Error } {
+    let ops: Vec<Mmco> = []
+    // Every field of a full buffer can be named twice, plus operations 4 to 6.
+    for _ in 0..70u32 {
+        let op = r.ue_max(6, "memory_management_control_operation")?
+        if op == 0 { return ops }
+        ops.push(match op {
+            1 => .UnmarkShort { diff: mmco_diff(mut r)? },
+            2 => .UnmarkLong { pic_num: r.ue_max(31, "long_term_pic_num")? },
+            3 => {
+                let diff = mmco_diff(mut r)?
+                .ShortToLong { diff, idx: r.ue_max(15, "long_term_frame_idx")? }
+            },
+            4 => .MaxLongIdx { plus1: r.ue_max(16, "max_long_term_frame_idx_plus1")? },
+            5 => .UnmarkAll,
+            _ => .CurrentToLong { idx: r.ue_max(15, "long_term_frame_idx")? },
+        })
+    }
+    fail .Malformed { what: "too many memory management control operations" }
+}
+
+priv fn mmco_diff(mut r: transfuse.bits.Reader) -> u32 fails { transfuse.media.Error } {
+    1 + r.ue_max((1 << 17) - 1, "difference_of_pic_nums_minus1")?
+}
+
+/// Whether two slices belong to the same primary coded picture (7.4.1.2.4).
+pub fn same_picture(a: SliceHeader, b: SliceHeader, sps: Sps) -> bool {
+    if a.frame_num != b.frame_num || a.pps_id != b.pps_id || a.structure != b.structure || a.idr != b.idr { return false }
+    if a.nal_ref_idc != b.nal_ref_idc && (a.nal_ref_idc == 0 || b.nal_ref_idc == 0) { return false }
+    if a.idr && a.idr_pic_id != b.idr_pic_id { return false }
+    if sps.poc_type == 0 { return a.poc_lsb == b.poc_lsb && a.delta_poc_bottom == b.delta_poc_bottom }
+    sps.poc_type == 2 || a.delta_poc == b.delta_poc
+}

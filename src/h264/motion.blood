@@ -1,0 +1,340 @@
+namespace transfuse.h264
+
+pub fn Motion.new() -> Motion {
+    Motion { fields: false, mvs: [[], []], refs: [[], []], pics: [[], []], field: [] }
+}
+
+/// Sizes the arrays for a whole frame and marks every macroblock as having no motion. Call it once
+/// per frame: the second field of a frame adds to what the first left.
+pub fn Motion.reset(mut m: Motion, sps: Sps) {
+    let mbs = sps.mbs_wide * sps.mbs_high
+    m.fields = false
+    for l in 0..2u64 {
+        refill(mut m.mvs[l], mbs * 16, ZERO)
+        refill(mut m.refs[l], mbs * 4, -1)
+        refill(mut m.pics[l], mbs * 4, -1)
+    }
+    refill(mut m.field, mbs, false)
+}
+
+/// Where the macroblocks of a picture start in its frame's `Motion`.
+pub fn Motion.first_mb(target: RefPic, sps: Sps) -> u64 {
+    if target.structure is .Bottom { sps.mbs_wide * (sps.mbs_high / 2) } else { 0 }
+}
+
+/// Whether the arrays hold a picture of `mbs` macroblocks. Substitutes for missing pictures are empty.
+priv fn holds_picture(m: Motion, mbs: u64) -> bool {
+    m.field.len() == mbs
+        && m.mvs[0].len() == mbs * 16 && m.mvs[1].len() == mbs * 16
+        && m.refs[0].len() == mbs * 4 && m.refs[1].len() == mbs * 4
+        && m.pics[0].len() == mbs * 4 && m.pics[1].len() == mbs * 4
+}
+
+priv fn refill<T: std.Copy>(mut v: Vec<T>, len: u64, move x: T) {
+    if v.len() != len { v = Vec.filled(len, move x); return }
+    for i in 0..len { v[i] = x }
+}
+
+priv const ZERO: Mv = Mv { x: 0, y: 0 }
+
+/// A neighbouring partition as one list sees it (8.4.1.3.2). `mv` is zero unless `ref` is an index.
+@derive(Copy)
+priv struct Near { mv: Mv, ref: i32 }
+
+/// `Near.ref` of a partition that is available but intra or predicted from the other list.
+priv const UNUSED: i32 = -1
+/// `Near.ref` of a partition outside the slice or not yet decoded.
+priv const ABSENT: i32 = -2
+priv const NOTHING: Near = Near { mv: ZERO, ref: ABSENT }
+
+/// Motion array indices of the macroblocks around the current one, `NONE` where not available.
+@derive(Copy)
+priv struct Around { a: u64, b: u64, c: u64, d: u64 }
+
+priv const NONE: u64 = 0xffff_ffff_ffff
+
+/// What the macroblocks of one slice share.
+@derive(Copy)
+priv struct SliceMotion {
+    spatial: bool
+    /// `RefPic.id` by list and `ref_idx`, -1 past the end.
+    ids: [[i32; 32]; 2]
+    /// `DistScaleFactor` by list 0 index (8-198), or `UNSCALED`.
+    scale: [i32; 32]
+    /// `RefPicList1[0]` is a short-term reference.
+    short_term: bool
+    col: Colocated
+}
+
+priv const UNSCALED: i32 = 0x7fff_ffff
+
+/// Derives the motion of every macroblock of a picture (8.4.1).
+@overflow(wrap)
+pub fn derive_motion(p: PictureSyntax, slices: [Slice], sps: Sps, target: RefPic, frames: [Frame], mut m: Motion) {
+    let total = sps.mbs_wide * sps.mbs_high
+    if !holds_picture(m, total) { m.reset(sps) }
+    let field = !(target.structure is .Frame)
+    m.fields = field
+    let wide = sps.mbs_wide
+    let high = if field { sps.mbs_high / 2 } else { sps.mbs_high }
+    let base = Motion.first_mb(target, sps)
+    let current = NONE
+    let s = no_slice()
+    for y in 0..high {
+        for x in 0..wide {
+            let addr = y * wide + x
+            let at = base + addr
+            m.field[at] = field
+            if addr >= p.mbs.len() || !(p.mbs[addr].kind is .Inter) { store_none(mut m, at); continue }
+            let slice = p.mbs[addr].slice.to_u64()
+            if slice != current {
+                if slice >= slices.len() { store_none(mut m, at); continue }
+                s = slice_motion(slices[slice], sps, target, frames, m)
+                current = slice
+            }
+            let n = around(p.mbs, addr, x, wide, base)
+            derive_mb(p, addr, n, s, sps, frames, mut m, at)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn around(mbs: [Mb], addr: u64, x: u64, wide: u64, base: u64) -> Around {
+    let slice = mbs[addr].slice
+    let up = addr >= wide
+    Around {
+        a: if x > 0 && in_slice(mbs, addr - 1, slice) { base + addr - 1 } else { NONE },
+        b: if up && in_slice(mbs, addr - wide, slice) { base + addr - wide } else { NONE },
+        c: if up && x + 1 < wide && in_slice(mbs, addr - wide + 1, slice) { base + addr - wide + 1 } else { NONE },
+        d: if up && x > 0 && in_slice(mbs, addr - wide - 1, slice) { base + addr - wide - 1 } else { NONE },
+    }
+}
+
+@inline(always)
+priv fn in_slice(mbs: [Mb], at: u64, slice: u16) -> bool { mbs[at].slice == slice && !(mbs[at].kind is .Missing) }
+
+/// The motion of 4x4 block `(x, y)` of macroblock `at`, or `NOTHING` if `at` is `NONE`.
+@inline(always) @overflow(wrap)
+priv fn block_of(m: Motion, l: u64, at: u64, x: u64, y: u64) -> Near {
+    if at == NONE { return NOTHING }
+    Near { mv: m.mvs[l][at * 16 + y * 4 + x], ref: m.refs[l][at * 4 + (y >> 1) * 2 + (x >> 1)].to_i32() }
+}
+
+@inline @overflow(wrap)
+priv fn derive_mb(p: PictureSyntax, addr: u64, n: Around, s: SliceMotion, sps: Sps, frames: [Frame], mut m: Motion, at: u64) {
+    if p.mbs[addr].skip && p.mbs[addr].direct == 0 {
+        let mv = skip_vector(m, n)
+        store_whole(mut m, 0, at, mv, 0, s.ids[0][0])
+        store_whole(mut m, 1, at, ZERO, UNUSED, -1)
+        return
+    }
+    let direct = Direct { refs: [[UNUSED; 4]; 2], mvs: [[ZERO; 16]; 2] }
+    let quads = p.mbs[addr].direct
+    if quads != 0 {
+        let mb = at - (if s.col.bottom { sps.mbs_wide * (sps.mbs_high / 2) } else { 0 })
+        if s.spatial {
+            spatial_direct(m, n, s, sps, frames, mb, quads, mut direct)
+        } else {
+            temporal_direct(m, s, sps, frames, mb, quads, mut direct)
+        }
+        if quads == 15 {
+            for l in 0..2u64 { store_blocks(mut m, l, at, direct.mvs[l], direct.refs[l], s.ids[l]) }
+            return
+        }
+    }
+    let next = p.mbs[addr].mvds_at.to_u64()
+    for l in 0..2u64 {
+        if p.mbs[addr].part is .P16x16 {
+            let ref = p.mbs[addr].refs[l][0].to_i32()
+            if ref < 0 { store_whole(mut m, l, at, ZERO, UNUSED, -1); continue }
+            let mv = add(median_whole(m, n, l, ref), mvd(p.mvds, next))
+            next += 1
+            store_whole(mut m, l, at, mv, ref, s.ids[l][(ref & 31).to_u64()])
+        } else {
+            let g = Grid.around(m, n, l)
+            next = partitions(mut g, p.mbs[addr], p.mvds, next, l, direct)
+            g.store(mut m, l, at, s.ids[l])
+        }
+    }
+}
+
+@inline(always)
+priv fn mvd(mvds: [Mv], at: u64) -> Mv { if at < mvds.len() { mvds[at] } else { ZERO } }
+
+@inline(always) @overflow(wrap)
+priv fn add(a: Mv, b: Mv) -> Mv { Mv { x: a.x + b.x, y: a.y + b.y } }
+
+@inline(always)
+priv fn mid(a: i16, b: i16, c: i16) -> i16 {
+    std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c))
+}
+
+/// 8.4.1.3.1, with D already standing in for a missing C.
+@inline(always)
+priv fn median(a: Near, b: Near, c: Near, ref: i32) -> Mv {
+    if b.ref == ABSENT && c.ref == ABSENT && a.ref != ABSENT { return a.mv }
+    let ea = a.ref == ref
+    let eb = b.ref == ref
+    let ec = c.ref == ref
+    if ea && !eb && !ec { return a.mv }
+    if eb && !ea && !ec { return b.mv }
+    if ec && !ea && !eb { return c.mv }
+    Mv { x: mid(a.mv.x, b.mv.x, c.mv.x), y: mid(a.mv.y, b.mv.y, c.mv.y) }
+}
+
+/// Neighbour C of the whole macroblock, or D where C is missing.
+@inline(always)
+priv fn corner(m: Motion, n: Around, l: u64) -> Near {
+    if n.c != NONE { block_of(m, l, n.c, 0, 3) } else { block_of(m, l, n.d, 3, 3) }
+}
+
+@inline(always)
+priv fn median_whole(m: Motion, n: Around, l: u64, ref: i32) -> Mv {
+    median(block_of(m, l, n.a, 3, 0), block_of(m, l, n.b, 0, 3), corner(m, n, l), ref)
+}
+
+/// `mvL0` of a P_Skip macroblock (8.4.1.1).
+@inline
+priv fn skip_vector(m: Motion, n: Around) -> Mv {
+    if n.a == NONE || n.b == NONE { return ZERO }
+    let a = block_of(m, 0, n.a, 3, 0)
+    let b = block_of(m, 0, n.b, 0, 3)
+    if (a.ref == 0 && a.mv == ZERO) || (b.ref == 0 && b.mv == ZERO) { return ZERO }
+    median(a, b, corner(m, n, 0), 0)
+}
+
+/// One list's motion for the current macroblock and the blocks around it, eight cells to a row:
+/// block `(x, y)` is cell `(y + 1) * 8 + x + 1`. Blocks not decoded yet are `ABSENT`.
+priv struct Grid { cells: [Near; 48] }
+
+@inline @overflow(wrap)
+priv fn Grid.around(m: Motion, n: Around, l: u64) -> Grid {
+    let g = Grid { cells: [NOTHING; 48] }
+    for i in 0..4u64 {
+        g.cells[1 + i] = block_of(m, l, n.b, i, 3)
+        g.cells[8 + i * 8] = block_of(m, l, n.a, 3, i)
+    }
+    g.cells[0] = block_of(m, l, n.d, 3, 3)
+    g.cells[5] = block_of(m, l, n.c, 0, 3)
+    g
+}
+
+@inline(always) @overflow(wrap)
+priv fn cell(x: u64, y: u64) -> u64 { y * 8 + x + 9 }
+
+/// The prediction for the partition `w` blocks wide at block `(x, y)`.
+@inline(always) @overflow(wrap)
+priv fn Grid.median(g: Grid, x: u64, y: u64, w: u64, ref: i32) -> Mv {
+    let at = cell(x, y)
+    median(g.cells[at - 1], g.cells[at - 8], g.corner(at, w), ref)
+}
+
+@inline(always) @overflow(wrap)
+priv fn Grid.corner(g: Grid, at: u64, w: u64) -> Near {
+    let c = g.cells[at - 8 + w]
+    if c.ref == ABSENT { g.cells[at - 9] } else { c }
+}
+
+@inline(always) @overflow(wrap)
+priv fn Grid.fill(mut g: Grid, x: u64, y: u64, w: u64, h: u64, mv: Mv, ref: i32) {
+    for j in y..y + h {
+        for i in x..x + w { g.cells[cell(i, j)] = Near { mv, ref } }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn Grid.store(g: Grid, mut m: Motion, l: u64, at: u64, ids: [i32; 32]) {
+    for y in 0..4u64 {
+        for x in 0..4u64 { m.mvs[l][at * 16 + y * 4 + x] = g.cells[cell(x, y)].mv }
+    }
+    for q in 0..4u64 {
+        let ref = g.cells[cell((q & 1) * 2, q & 2)].ref
+        m.refs[l][at * 4 + q] = ref.to_i8()
+        m.pics[l][at * 4 + q] = id_of(ids, ref)
+    }
+}
+
+/// Predicts one list's partitions in decoding order and returns the index of the next difference.
+@overflow(wrap)
+priv fn partitions(mut g: Grid, mb: Mb, mvds: [Mv], first: u64, l: u64, direct: Direct) -> u64 {
+    let next = first
+    match mb.part {
+        .P16x8 => {
+            for i in 0..2u64 {
+                let ref = mb.refs[l][i * 2].to_i32()
+                if ref < 0 { g.fill(0, i * 2, 4, 2, ZERO, UNUSED); continue }
+                let near = if i == 0 { g.cells[cell(0, 0) - 8] } else { g.cells[cell(0, 2) - 1] }
+                let mv = if near.ref == ref { near.mv } else { g.median(0, i * 2, 4, ref) }
+                g.fill(0, i * 2, 4, 2, add(mv, mvd(mvds, next)), ref)
+                next += 1
+            }
+        },
+        .P8x16 => {
+            for i in 0..2u64 {
+                let ref = mb.refs[l][i].to_i32()
+                if ref < 0 { g.fill(i * 2, 0, 2, 4, ZERO, UNUSED); continue }
+                let near = if i == 0 { g.cells[cell(0, 0) - 1] } else { g.corner(cell(2, 0), 2) }
+                let mv = if near.ref == ref { near.mv } else { g.median(i * 2, 0, 2, ref) }
+                g.fill(i * 2, 0, 2, 4, add(mv, mvd(mvds, next)), ref)
+                next += 1
+            }
+        },
+        .P16x16 | .P8x8 => {
+            for q in 0..4u64 {
+                let x = (q & 1) * 2
+                let y = q & 2
+                if ((mb.direct >> q.to_u8()) & 1) != 0 {
+                    for i in 0..4u64 {
+                        let bx = x + (i & 1)
+                        let by = y + (i >> 1)
+                        g.cells[cell(bx, by)] = Near { mv: direct.mvs[l][by * 4 + bx], ref: direct.refs[l][q] }
+                    }
+                    continue
+                }
+                let ref = mb.refs[l][q].to_i32()
+                if ref < 0 { g.fill(x, y, 2, 2, ZERO, UNUSED); continue }
+                let w = if mb.sub[q] is .S8x8 | .S8x4 { 2u64 } else { 1 }
+                let h = if mb.sub[q] is .S8x8 | .S4x8 { 2u64 } else { 1 }
+                let by = y
+                while by < y + 2 {
+                    let bx = x
+                    while bx < x + 2 {
+                        g.fill(bx, by, w, h, add(g.median(bx, by, w, ref), mvd(mvds, next)), ref)
+                        next += 1
+                        bx += w
+                    }
+                    by += h
+                }
+            }
+        },
+    }
+    next
+}
+
+@inline(always)
+priv fn id_of(ids: [i32; 32], ref: i32) -> i32 { if ref < 0 { -1 } else { ids[(ref & 31).to_u64()] } }
+
+priv fn store_none(mut m: Motion, at: u64) {
+    store_whole(mut m, 0, at, ZERO, UNUSED, -1)
+    store_whole(mut m, 1, at, ZERO, UNUSED, -1)
+}
+
+@inline @overflow(wrap)
+priv fn store_whole(mut m: Motion, l: u64, at: u64, mv: Mv, ref: i32, id: i32) {
+    let mvs = m.mvs[l].slice_mut(at * 16, at * 16 + 16)
+    for i in 0..16u64 { mvs[i] = mv }
+    let refs = m.refs[l].slice_mut(at * 4, at * 4 + 4)
+    for i in 0..4u64 { refs[i] = ref.to_i8() }
+    let pics = m.pics[l].slice_mut(at * 4, at * 4 + 4)
+    for i in 0..4u64 { pics[i] = id }
+}
+
+@inline @overflow(wrap)
+priv fn store_blocks(mut m: Motion, l: u64, at: u64, from: [Mv; 16], from_refs: [i32; 4], ids: [i32; 32]) {
+    let mvs = m.mvs[l].slice_mut(at * 16, at * 16 + 16)
+    for i in 0..16u64 { mvs[i] = from[i] }
+    let refs = m.refs[l].slice_mut(at * 4, at * 4 + 4)
+    for i in 0..4u64 { refs[i] = from_refs[i].to_i8() }
+    let pics = m.pics[l].slice_mut(at * 4, at * 4 + 4)
+    for i in 0..4u64 { pics[i] = id_of(ids, from_refs[i]) }
+}

@@ -122,8 +122,12 @@ pub struct RefPic {
 pub struct SliceRefs { pub lists: [Vec<RefPic>; 2] }
 
 /// Motion of a decoded picture, kept for deblocking and for later pictures' direct prediction.
-/// `mvs[list][mb * 16 + raster]`; `refs` and `pics` are `[list][mb * 4 + quadrant]`.
+/// `mvs[list][mb * 16 + raster]`; `refs` and `pics` are `[list][mb * 4 + quadrant]`. Vectors of an
+/// unused list are zero. In a frame decoded as two fields the bottom field's macroblocks follow the
+/// top field's; see `Motion.first_mb`.
 pub struct Motion {
+    /// Decoded as two field pictures.
+    pub fields: bool
     pub mvs: [Vec<Mv>; 2]
     /// `ref_idx`, or -1.
     pub refs: [Vec<i8>; 2]
