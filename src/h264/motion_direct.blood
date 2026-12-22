@@ -16,6 +16,21 @@ priv enum ColShape {
     Mbaff,
     /// The current picture is a frame, `colPic` a field.
     Field,
+    /// Frame or field macroblocks of an MBAFF frame, `colPic` another.
+    FrameMbInMbaff, FieldMbInMbaff,
+    /// Frame or field macroblocks of an MBAFF frame, `colPic` a field.
+    FrameMbInField, FieldMbInField,
+}
+
+/// The macroblocks a `SliceMotion` describes. Those of an MBAFF frame differ in their references.
+@derive(Copy, Eq)
+priv enum MbSet {
+    /// Every macroblock of a picture that isn't an MBAFF frame.
+    All,
+    /// Frame macroblocks of an MBAFF frame.
+    FrameMbs,
+    /// Field macroblocks of an MBAFF frame by parity.
+    TopMbs, BottomMbs,
 }
 
 /// The picture that holds the co-located macroblocks.
@@ -27,8 +42,10 @@ priv struct Colocated {
     here: bool
     /// Index of its first macroblock in `Motion`.
     base: u64
-    /// The current picture is a bottom field.
+    /// The current picture or field macroblock belongs to a bottom field.
     bottom: bool
+    /// The bottom field of `RefPicList1[0]` is at least as near in output order as its top field.
+    near_bottom: bool
 }
 
 /// `vertMvScale`.
@@ -47,36 +64,51 @@ priv const CORNERS: [u64; 4] = [0, 3, 12, 15]
 priv fn no_slice() -> SliceMotion {
     SliceMotion {
         spatial: true, ids: [[-1; 32]; 2], scale: [UNSCALED; 32], short_term: false,
-        col: Colocated { shape: .Nothing, slot: 0, here: false, base: 0, bottom: false },
+        col: Colocated { shape: .Nothing, slot: 0, here: false, base: 0, bottom: false, near_bottom: false },
     }
 }
 
 /// `m` is the motion of the frame being decoded: a second field may refer to the first.
 @overflow(wrap)
-priv fn slice_motion(slice: Slice, sps: Sps, target: RefPic, frames: [Frame], m: Motion) -> SliceMotion {
+priv fn slice_motion(slice: Slice, set: MbSet, sps: Sps, target: RefPic, frames: [Frame], m: Motion) -> SliceMotion {
     let s = no_slice()
     s.spatial = slice.header.direct_spatial
-    s.col.bottom = target.structure is .Bottom
+    let field_mbs = set is .TopMbs | .BottomMbs
+    s.col.bottom = target.structure is .Bottom || set is .BottomMbs
+    let same = if s.col.bottom { 1u64 } else { 0 }
     for l in 0..2u64 {
-        for i in 0..std.num.min(slice.refs.lists[l].len(), 32) { s.ids[l][i] = slice.refs.lists[l][i].id }
+        let list = slice.refs.lists[l].view_of()
+        if field_mbs {
+            for i in 0..std.num.min(list.len() * 2, 32) { s.ids[l][i] = list[i >> 1].id + 1 + (same ^ (i & 1)).to_i32() }
+        } else {
+            for i in 0..std.num.min(list.len(), 32) { s.ids[l][i] = list[i].id }
+        }
     }
     if !(slice.header.kind is .B) || slice.refs.lists[1].len() == 0 { return s }
     let first = slice.refs.lists[1][0]
     s.short_term = !first.long_term
-    for i in 0..std.num.min(slice.refs.lists[0].len(), 32) {
-        s.scale[i] = dist_scale(target.poc, slice.refs.lists[0][i], first.poc)
+    let list = slice.refs.lists[0].view_of()
+    if field_mbs {
+        for i in 0..std.num.min(list.len() * 2, 32) {
+            let pic0 = list[i >> 1]
+            s.scale[i] = dist_scale(target.field_poc[same], pic0.field_poc[same ^ (i & 1)], first.field_poc[same], pic0.long_term)
+        }
+    } else {
+        for i in 0..std.num.min(list.len(), 32) { s.scale[i] = dist_scale(target.poc, list[i].poc, first.poc, list[i].long_term) }
     }
     s.col.slot = first.slot.to_u64()
     s.col.here = first.slot == target.slot
     if s.col.here {
-        s.col.shape = col_shape(m, sps, target, first)
+        s.col.shape = col_shape(m, set, sps, target)
     } else if s.col.slot < frames.len() {
-        s.col.shape = col_shape(frames[s.col.slot].motion, sps, target, first)
+        s.col.shape = col_shape(frames[s.col.slot].motion, set, sps, target)
     }
-    let bottom = if s.col.shape is .Field {
-        distance(first.field_poc[0], target.poc) >= distance(first.field_poc[1], target.poc)
-    } else {
-        s.col.shape is .Same && first.structure is .Bottom
+    s.col.near_bottom = distance(first.field_poc[0], target.poc) >= distance(first.field_poc[1], target.poc)
+    let bottom = match s.col.shape {
+        .Field | .FrameMbInField => s.col.near_bottom,
+        .FieldMbInField => s.col.bottom,
+        .Same => first.structure is .Bottom,
+        .Nothing | .Frame | .Mbaff | .FrameMbInMbaff | .FieldMbInMbaff => false,
     }
     s.col.base = if bottom { sps.mbs_wide * (sps.mbs_high / 2) } else { 0 }
     s
@@ -85,19 +117,25 @@ priv fn slice_motion(slice: Slice, sps: Sps, target: RefPic, frames: [Frame], m:
 @inline @overflow(wrap)
 priv fn distance(a: i32, b: i32) -> i64 { std.num.max(a, b).to_i64() - std.num.min(a, b).to_i64() }
 
-priv fn col_shape(col: Motion, sps: Sps, target: RefPic, first: RefPic) -> ColShape {
+priv fn col_shape(col: Motion, set: MbSet, sps: Sps, target: RefPic) -> ColShape {
     if !holds_picture(col, sps.mbs_wide * sps.mbs_high) { return .Nothing }
-    if target.structure is .Frame { return if col.fields { .Field } else { .Same } }
-    if col.fields { return .Same }
-    if sps.mbaff { .Mbaff } else { .Frame }
+    match set {
+        .FrameMbs => if col.fields { .FrameMbInField } else { .FrameMbInMbaff },
+        .TopMbs | .BottomMbs => if col.fields { .FieldMbInField } else { .FieldMbInMbaff },
+        .All => {
+            if target.structure is .Frame { return if col.fields { .Field } else { .Same } }
+            if col.fields { return .Same }
+            if sps.mbaff { .Mbaff } else { .Frame }
+        },
+    }
 }
 
 /// `DistScaleFactor` (8-197, 8-198, 8-201, 8-202), or `UNSCALED` where the vector is used as it is.
 @overflow(wrap)
-priv fn dist_scale(current: i32, pic0: RefPic, pic1: i32) -> i32 {
-    let td = std.num.clamp(pic1.to_i64() - pic0.poc.to_i64(), -128, 127).to_i32()
-    if pic0.long_term || td == 0 { return UNSCALED }
-    let tb = std.num.clamp(current.to_i64() - pic0.poc.to_i64(), -128, 127).to_i32()
+priv fn dist_scale(current: i32, pic0: i32, pic1: i32, long_term: bool) -> i32 {
+    let td = std.num.clamp(pic1.to_i64() - pic0.to_i64(), -128, 127).to_i32()
+    if long_term || td == 0 { return UNSCALED }
+    let tb = std.num.clamp(current.to_i64() - pic0.to_i64(), -128, 127).to_i32()
     let tx = (16384 + std.num.max(td, -td) / 2) / td
     std.num.clamp((tb * tx + 32) >> 6, -1024, 1023)
 }
@@ -110,10 +148,13 @@ priv fn colocated(m: Motion, s: SliceMotion, sps: Sps, frames: [Frame], mb: u64,
     else { col_block(frames[s.col.slot].motion, s.col, sps.mbs_wide, mb, raster) }
 }
 
-/// Table 8-8.
-@overflow(wrap)
-priv fn col_block(col: Motion, c: Colocated, wide: u64, mb: u64, raster: u64) -> ColBlock {
-    let y = raster >> 2
+/// A block of `colPic`: macroblock index in its `Motion`, block row, and `vertMvScale`.
+@derive(Copy)
+priv struct ColPlace { at: u64, row: u64, vert: VertScale }
+
+/// Table 8-8 for macroblock `mb` and block row `y` of the current picture.
+@inline(never) @overflow(wrap)
+priv fn col_place(col: Motion, c: Colocated, wide: u64, mb: u64, y: u64) -> ColPlace {
     let at = c.base + mb
     let row = y
     let vert = VertScale.OneToOne
@@ -139,13 +180,40 @@ priv fn col_block(col: Motion, c: Colocated, wide: u64, mb: u64, raster: u64) ->
             row = 2 * ((mb / wide) & 1) + (y >> 1)
             vert = .FieldToFrame
         },
+        .FrameMbInMbaff => {
+            if mb < col.field.len() && col.field[mb] {
+                at = (mb & ~1u64) + (if c.near_bottom { 1 } else { 0 })
+                row = 2 * (mb & 1) + (y >> 1)
+                vert = .FieldToFrame
+            }
+        },
+        .FieldMbInMbaff => {
+            if mb < col.field.len() && !col.field[mb] {
+                at = (mb & ~1u64) + (y >> 1)
+                row = (2 * y) & 3
+                vert = .FrameToField
+            }
+        },
+        .FrameMbInField => {
+            at = c.base + (mb >> 1)
+            row = 2 * (mb & 1) + (y >> 1)
+            vert = .FieldToFrame
+        },
+        .FieldMbInField => { at = c.base + (mb >> 1) },
     }
-    if at >= col.field.len() { return COL_INTRA }
+    ColPlace { at, row, vert }
+}
+
+@overflow(wrap)
+priv fn col_block(col: Motion, c: Colocated, wide: u64, mb: u64, raster: u64) -> ColBlock {
+    let y = raster >> 2
+    let p = if c.shape is .Same { ColPlace { at: c.base + mb, row: y, vert: .OneToOne } } else { col_place(col, c, wide, mb, y) }
+    if p.at >= col.field.len() { return COL_INTRA }
     let x = raster & 3
-    let q = at * 4 + (row & 2) + (x >> 1)
+    let q = p.at * 4 + (p.row & 2) + (x >> 1)
     let l = if col.refs[0][q] >= 0 { 0u64 } else { 1 }
     if col.refs[l][q] < 0 { return COL_INTRA }
-    ColBlock { mv: col.mvs[l][at * 16 + row * 4 + x], ref: col.refs[l][q].to_i32(), pic: col.pics[l][q], vert }
+    ColBlock { mv: col.mvs[l][p.at * 16 + p.row * 4 + x], ref: col.refs[l][q].to_i32(), pic: col.pics[l][q], vert: p.vert }
 }
 
 /// The lower index, where negative means none (8-187).
@@ -154,19 +222,17 @@ priv fn min_positive(a: i32, b: i32) -> i32 {
     if a >= 0 && b >= 0 { std.num.min(a, b) } else { std.num.max(a, b) }
 }
 
-/// 8.4.1.2.2. Neighbours are the macroblock's own, whichever quadrants are direct.
+/// 8.4.1.2.2. `near` holds the macroblock's own neighbours, whichever quadrants are direct.
 @overflow(wrap)
-priv fn spatial_direct(m: Motion, n: Around, s: SliceMotion, sps: Sps, frames: [Frame], mb: u64, quads: u8, mut out: Direct) {
+priv fn spatial_direct(m: Motion, near: [Trio; 2], s: SliceMotion, sps: Sps, frames: [Frame], mb: u64, quads: u8, mut out: Direct) {
     let refs = [UNUSED; 2]
     let mvs = [ZERO; 2]
     for l in 0..2u64 {
-        let a = block_of(m, l, n.a, 3, 0)
-        let b = block_of(m, l, n.b, 0, 3)
-        let c = corner(m, n, l)
-        let ref = min_positive(a.ref, min_positive(b.ref, c.ref))
+        let n = near[l]
+        let ref = min_positive(n.a.ref, min_positive(n.b.ref, n.c.ref))
         if ref >= 0 {
             refs[l] = ref
-            mvs[l] = median(a, b, c, ref)
+            mvs[l] = median(n.a, n.b, n.c, ref)
         }
     }
     if refs[0] < 0 && refs[1] < 0 { refs = [0, 0] }
@@ -214,21 +280,28 @@ priv fn temporal_direct(m: Motion, s: SliceMotion, sps: Sps, frames: [Frame], mb
         let ref = if c.ref < 0 { 0 } else { map_to_list0(c, s) }
         out.refs[0][q] = ref
         out.refs[1][q] = 0
+        let k = s.scale[(ref & 31).to_u64()]
+        let pair = temporal_pair(c, k)
         for i in 0..4u64 {
             let at = first + (i & 1) + (i >> 1) * 4
-            if i > 0 && !sps.direct_8x8_inference { c = colocated(m, s, sps, frames, mb, at) }
-            let mv = match c.vert {
-                .OneToOne => c.mv,
-                .FrameToField => Mv { x: c.mv.x, y: c.mv.y / 2 },
-                .FieldToFrame => Mv { x: c.mv.x, y: c.mv.y * 2 },
-            }
-            let k = s.scale[(ref & 31).to_u64()]
-            if k == UNSCALED { out.mvs[0][at] = mv; out.mvs[1][at] = ZERO; continue }
-            let mv0 = Mv { x: scaled(k, mv.x), y: scaled(k, mv.y) }
-            out.mvs[0][at] = mv0
-            out.mvs[1][at] = Mv { x: mv0.x - mv.x, y: mv0.y - mv.y }
+            if i > 0 && !sps.direct_8x8_inference { pair = temporal_pair(colocated(m, s, sps, frames, mb, at), k) }
+            out.mvs[0][at] = pair[0]
+            out.mvs[1][at] = pair[1]
         }
     }
+}
+
+/// `mvL0` and `mvL1` from a co-located block and `DistScaleFactor` (8-193 to 8-200).
+@inline(always) @overflow(wrap)
+priv fn temporal_pair(c: ColBlock, k: i32) -> [Mv; 2] {
+    let y = match c.vert {
+        .OneToOne => c.mv.y,
+        .FrameToField => c.mv.y / 2,
+        .FieldToFrame => c.mv.y * 2,
+    }
+    if k == UNSCALED { return [Mv { x: c.mv.x, y }, ZERO] }
+    let mv0 = Mv { x: scaled(k, c.mv.x), y: scaled(k, y) }
+    [mv0, Mv { x: mv0.x - c.mv.x, y: mv0.y - y }]
 }
 
 @inline(always) @overflow(wrap)

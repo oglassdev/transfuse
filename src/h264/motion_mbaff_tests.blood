@@ -1,0 +1,177 @@
+namespace transfuse.h264
+
+priv fn mbaff_sps(wide: u64, high: u64) -> Sps { Sps { frame_mbs_only: false, mbaff: true, ..sps_of(wide, high, true) } }
+
+priv fn in_field(mb: Mb) -> Mb { Mb { field: true, ..mb } }
+
+priv fn mbaff_motion(p: PictureSyntax, move s: Slice, frames: [Frame]) -> Motion {
+    motion_of(p, [move s], mbaff_sps(p.mbs_wide, p.mbs_high), RefPic { field_poc: [4, 5], ..ref_frame(4, 4) }, frames)
+}
+
+test "a field macroblock halves the vectors of frame neighbours and doubles their references" {
+    let p = syntax_of(2, 2)
+    push(mut p, whole(0, -1), [mv(8, 8)])
+    push(mut p, whole(1, -1), [mv(4, -7)])
+    push(mut p, in_field(whole(1, -1)), [mv(1, 1)])
+    push(mut p, in_field(Mb { kind: .Inter, part: .P16x8, refs: [[0, 0, 2, 2], [-1; 4]] }), [mv(0, 0), mv(0, 0)])
+    let m = mbaff_motion(p, p_slice(), [])
+    assert !m.fields
+    assert [m.field[i] for i in 0..4u64] == [false, false, true, true]
+    assert m.mvs[0][16] == mv(4, -7)
+    assert m.mvs[0][32] == mv(9, 5)
+    // An odd index is the field of the other parity.
+    assert m.pics[0][8] == 6
+    // The lower half lies beside the bottom macroblock of the pair, (4, -7) with reference 1.
+    assert quads(m, 0, 3) == [mv(8, 4), mv(8, 4), mv(4, -3), mv(4, -3)]
+    assert refs(m, 0, 3) == [0i8, 0, 2, 2]
+    assert [m.pics[0][12 + q] for q in 0..4u64] == [6, 6, 10, 10]
+}
+
+test "a frame macroblock doubles the vectors of field neighbours and halves their references" {
+    let p = syntax_of(2, 2)
+    push(mut p, in_field(whole(1, -1)), [mv(8, 3)])
+    push(mut p, in_field(whole(2, -1)), [mv(-6, 5)])
+    push(mut p, Mb { kind: .Inter, part: .P16x8, refs: [[0, 0, 1, 1], [-1; 4]] }, [mv(1, 0), mv(0, 0)])
+    push(mut p, skipped(), [])
+    let m = mbaff_motion(p, p_slice(), [])
+    // For the lower half A is in the top field and D, one row up, in the bottom field.
+    assert quads(m, 0, 2) == [mv(9, 6), mv(9, 6), mv(-6, 10), mv(-6, 10)]
+    assert m.mvs[0][48] == mv(8, 6)
+    assert m.pics[0][12] == 4
+}
+
+/// The vectors of the P_Skip field pair at the lower right. Neighbour A is `(10, 20) + d`, B is
+/// (10, 20) with reference 0 and D is (2, 6) with reference 1, all of them frame macroblocks.
+priv fn field_skips(d: Mv) -> [Mv; 2] {
+    let p = syntax_of(2, 4)
+    push(mut p, whole(0, -1), [mv(0, 0)])
+    push(mut p, whole(1, -1), [mv(2, 6)])
+    push(mut p, whole(0, -1), [mv(0, 0)])
+    push(mut p, whole(0, -1), [mv(10, 20)])
+    push(mut p, whole(0, -1), [d])
+    push(mut p, whole(0, -1), [mv(0, 0)])
+    push(mut p, in_field(skipped()), [])
+    push(mut p, in_field(skipped()), [])
+    let m = mbaff_motion(p, p_slice(), [])
+    [m.mvs[0][96], m.mvs[0][112]]
+}
+
+test "P_Skip in a field pair judges scaled neighbours" {
+    assert field_skips(mv(-4, -25)) == [mv(6, 3), mv(6, 3)]
+    // (0, 1) halves to a still vector.
+    assert field_skips(mv(-10, -19)) == [mv(0, 0), mv(0, 0)]
+}
+
+/// Beside a pair of (8, 8) frame macroblocks with list 0 reference `ref`, pair 1 is B_Skip.
+priv fn mbaff_spatial(field: bool, ref: i8, move col: Motion) -> Motion {
+    let p = syntax_of(2, 2)
+    push(mut p, whole(ref, -1), [mv(8, 8)])
+    push(mut p, whole(ref, -1), [mv(0, 0)])
+    push(mut p, Mb { field, ..direct16() }, [])
+    push(mut p, Mb { field, ..direct16() }, [])
+    let s = slice_of(.B, true, [ref_frame(1, 0), ref_frame(3, 2)], [RefPic { field_poc: [8, 3], ..ref_frame(2, 3) }])
+    mbaff_motion(p, move s, pool(move col))
+}
+
+test "spatial direct in field macroblocks" {
+    let still = mv(0, 0)
+    let far = mbaff_spatial(true, 1, blank(mbaff_sps(2, 2)))
+    assert refs(far, 0, 2) == [2i8, 2, 2, 2]
+    assert refs(far, 1, 2) == [-1i8, -1, -1, -1]
+    assert quads(far, 0, 2) == [mv(8, 4) for _ in 0..4u64]
+
+    let fields = blank(mbaff_sps(2, 2))
+    for mb in [2u64, 3] { fields.field[mb] = true }
+    set_quad(mut fields, 0, 2, 0, 0, 5, mv(1, 1))
+    let same = mbaff_spatial(true, 0, move fields)
+    assert quads(same, 0, 2) == [still, mv(8, 4), mv(8, 4), mv(8, 4)]
+    // Macroblock 3's own neighbour B lies outside the pair, so only A counts.
+    assert quads(same, 0, 3) == [mv(8, 4) for _ in 0..4u64]
+
+    // The lower half of a field macroblock is co-located with the pair's bottom frame macroblock.
+    let whole_frame = blank(mbaff_sps(2, 2))
+    set_quad(mut whole_frame, 0, 3, 2, 0, 4, mv(0, -1))
+    let mixed = mbaff_spatial(true, 0, move whole_frame)
+    for mb in [2u64, 3] { assert quads(mixed, 0, mb) == [mv(8, 4), mv(8, 4), still, mv(8, 4)] }
+}
+
+test "spatial direct in frame macroblocks over a field pair" {
+    // The bottom field is nearer. Its lower half covers macroblock 3.
+    let col = blank(mbaff_sps(2, 2))
+    for mb in [2u64, 3] { col.field[mb] = true }
+    set_quad(mut col, 0, 3, 3, 0, 6, mv(1, 1))
+    let m = mbaff_spatial(false, 0, move col)
+    assert quads(m, 0, 2) == [mv(8, 8) for _ in 0..4u64]
+    assert quads(m, 0, 3) == [mv(8, 8), mv(0, 0), mv(8, 8), mv(0, 0)]
+}
+
+/// One pair of B_Skip macroblocks under temporal direct prediction. Frame 1 is the older reference.
+priv fn mbaff_temporal(field: bool, move col: Motion) -> Motion {
+    let p = syntax_of(1, 2)
+    push(mut p, Mb { field, ..direct16() }, [])
+    push(mut p, Mb { field, ..direct16() }, [])
+    let list0: Vec<RefPic> = [RefPic { field_poc: [20, 21], ..ref_frame(3, 20) }, RefPic { field_poc: [0, 1], ..ref_frame(1, 0) }]
+    mbaff_motion(p, slice_of(.B, false, list0, [RefPic { field_poc: [8, 9], ..ref_frame(2, 8) }]), pool(move col))
+}
+
+test "temporal direct in field macroblocks over frame macroblocks" {
+    let col = blank(mbaff_sps(1, 2))
+    set_quad(mut col, 0, 0, 0, 0, 4, mv(16, -9))
+    let m = mbaff_temporal(true, move col)
+    for mb in [0u64, 1] {
+        assert refs(m, 0, mb) == [2i8, 0, 0, 0]
+        assert m.mvs[0][mb * 16] == mv(8, -2)
+        assert m.mvs[1][mb * 16] == mv(-8, 2)
+    }
+    // Each keeps its own parity.
+    assert m.pics[0][0] == 5
+    assert m.pics[0][4] == 6
+    assert m.pics[1][0] == 9
+    assert m.pics[1][4] == 10
+}
+
+test "temporal direct in field macroblocks over field macroblocks and field pictures" {
+    for pictures in [false, true] {
+        let col = blank(mbaff_sps(1, 2))
+        col.fields = pictures
+        for mb in [0u64, 1] { col.field[mb] = true }
+        // The bottom field refers to the older frame's top field: distances 5 and 9.
+        set_quad(mut col, 0, 1, 1, 1, 5, mv(16, 16))
+        let m = mbaff_temporal(true, move col)
+        assert refs(m, 0, 0) == [0i8, 0, 0, 0]
+        assert refs(m, 0, 1) == [0i8, 3, 0, 0]
+        assert m.pics[0][5] == 5
+        assert m.mvs[0][18] == mv(9, 9)
+        assert m.mvs[1][18] == mv(-7, -7)
+    }
+}
+
+test "temporal direct in frame macroblocks over field macroblocks and field pictures" {
+    for pictures in [false, true] {
+        let col = blank(mbaff_sps(1, 2))
+        col.fields = pictures
+        for mb in [0u64, 1] { col.field[mb] = true }
+        // The top field is nearer, and its lower half covers macroblock 1.
+        set_quad(mut col, 0, 0, 2, 0, 6, mv(16, 4))
+        let m = mbaff_temporal(false, move col)
+        assert refs(m, 0, 0) == [0i8, 0, 0, 0]
+        assert refs(m, 0, 1) == [1i8, 0, 1, 0]
+        assert quads(m, 0, 1) == [mv(8, 4), mv(0, 0), mv(8, 4), mv(0, 0)]
+        assert quads(m, 1, 1) == [mv(-8, -4), mv(0, 0), mv(-8, -4), mv(0, 0)]
+    }
+}
+
+test "temporal direct in a bottom field with a co-located MBAFF frame" {
+    for field in [false, true] {
+        let col = blank(mbaff_sps(1, 2))
+        for mb in [0u64, 1] { col.field[mb] = field }
+        // Frame macroblocks: the field's lower half covers macroblock 1. Field macroblocks: 1 is the bottom field.
+        set_quad(mut col, 0, 1, 2, 0, if field { 6 } else { 4 }, mv(4, -7))
+        let p = syntax_of(1, 1)
+        push(mut p, direct16(), [])
+        let s = slice_of(.B, false, [ref_field(1, 0, false), RefPic { long_term: true, ..ref_field(1, 0, true) }], [ref_field(2, 8, true)])
+        let m = motion_of(p, [s], mbaff_sps(1, 2), ref_field(4, 4, true), pool(move col))
+        assert refs(m, 0, 1) == [0i8, 0, 1, 0]
+        assert quads(m, 0, 1) == [mv(0, 0), mv(0, 0), mv(4, if field { -7 } else { -3 }), mv(0, 0)]
+    }
+}

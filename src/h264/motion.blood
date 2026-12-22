@@ -45,6 +45,10 @@ priv struct Near { mv: Mv, ref: i32 }
 priv const UNUSED: i32 = -1
 /// `Near.ref` of a partition outside the slice or not yet decoded.
 priv const ABSENT: i32 = -2
+/// Neighbours A, B and C of a whole macroblock, D already standing in for a missing C.
+@derive(Copy)
+priv struct Trio { a: Near, b: Near, c: Near }
+
 priv const NOTHING: Near = Near { mv: ZERO, ref: ABSENT }
 
 /// Motion array indices of the macroblocks around the current one, `NONE` where not available.
@@ -53,7 +57,7 @@ priv struct Around { a: u64, b: u64, c: u64, d: u64 }
 
 priv const NONE: u64 = 0xffff_ffff_ffff
 
-/// What the macroblocks of one slice share.
+/// What the macroblocks of one slice, or one `MbSet` of it, share.
 @derive(Copy)
 priv struct SliceMotion {
     spatial: bool
@@ -73,6 +77,7 @@ priv const UNSCALED: i32 = 0x7fff_ffff
 pub fn derive_motion(p: PictureSyntax, slices: [Slice], sps: Sps, target: RefPic, frames: [Frame], mut m: Motion) {
     let total = sps.mbs_wide * sps.mbs_high
     if !holds_picture(m, total) { m.reset(sps) }
+    if sps.mbaff && target.structure is .Frame { derive_mbaff(p, slices, sps, target, frames, mut m); return }
     let field = !(target.structure is .Frame)
     m.fields = field
     let wide = sps.mbs_wide
@@ -89,7 +94,7 @@ pub fn derive_motion(p: PictureSyntax, slices: [Slice], sps: Sps, target: RefPic
             let slice = p.mbs[addr].slice.to_u64()
             if slice != current {
                 if slice >= slices.len() { store_none(mut m, at); continue }
-                s = slice_motion(slices[slice], sps, target, frames, m)
+                s = slice_motion(slices[slice], .All, sps, target, frames, m)
                 current = slice
             }
             let n = around(p.mbs, addr, x, wide, base)
@@ -123,7 +128,9 @@ priv fn block_of(m: Motion, l: u64, at: u64, x: u64, y: u64) -> Near {
 @inline @overflow(wrap)
 priv fn derive_mb(p: PictureSyntax, addr: u64, n: Around, s: SliceMotion, sps: Sps, frames: [Frame], mut m: Motion, at: u64) {
     if p.mbs[addr].skip && p.mbs[addr].direct == 0 {
-        let mv = skip_vector(m, n)
+        let a = block_of(m, 0, n.a, 3, 0)
+        let b = block_of(m, 0, n.b, 0, 3)
+        let mv = if skips_still(a, b) { ZERO } else { median(a, b, corner(m, n, 0), 0) }
         store_whole(mut m, 0, at, mv, 0, s.ids[0][0])
         store_whole(mut m, 1, at, ZERO, UNUSED, -1)
         return
@@ -131,23 +138,20 @@ priv fn derive_mb(p: PictureSyntax, addr: u64, n: Around, s: SliceMotion, sps: S
     let direct = Direct { refs: [[UNUSED; 4]; 2], mvs: [[ZERO; 16]; 2] }
     let quads = p.mbs[addr].direct
     if quads != 0 {
-        let mb = at - (if s.col.bottom { sps.mbs_wide * (sps.mbs_high / 2) } else { 0 })
         if s.spatial {
-            spatial_direct(m, n, s, sps, frames, mb, quads, mut direct)
+            spatial_direct(m, [trio(m, n, 0), trio(m, n, 1)], s, sps, frames, addr, quads, mut direct)
         } else {
-            temporal_direct(m, s, sps, frames, mb, quads, mut direct)
+            temporal_direct(m, s, sps, frames, addr, quads, mut direct)
         }
-        if quads == 15 {
-            for l in 0..2u64 { store_blocks(mut m, l, at, direct.mvs[l], direct.refs[l], s.ids[l]) }
-            return
-        }
+        if quads == 15 { store_direct(mut m, at, direct, s); return }
     }
     let next = p.mbs[addr].mvds_at.to_u64()
     for l in 0..2u64 {
         if p.mbs[addr].part is .P16x16 {
             let ref = p.mbs[addr].refs[l][0].to_i32()
             if ref < 0 { store_whole(mut m, l, at, ZERO, UNUSED, -1); continue }
-            let mv = add(median_whole(m, n, l, ref), mvd(p.mvds, next))
+            let near = trio(m, n, l)
+            let mv = add(median(near.a, near.b, near.c, ref), mvd(p.mvds, next))
             next += 1
             store_whole(mut m, l, at, mv, ref, s.ids[l][(ref & 31).to_u64()])
         } else {
@@ -155,6 +159,89 @@ priv fn derive_mb(p: PictureSyntax, addr: u64, n: Around, s: SliceMotion, sps: S
             next = partitions(mut g, p.mbs[addr], p.mvds, next, l, direct)
             g.store(mut m, l, at, s.ids[l])
         }
+    }
+}
+
+/// Every macroblock of an MBAFF frame.
+@overflow(wrap)
+priv fn derive_mbaff(p: PictureSyntax, slices: [Slice], sps: Sps, target: RefPic, frames: [Frame], mut m: Motion) {
+    m.fields = false
+    let current = NONE
+    let sets = [no_slice(); 3]
+    for at in 0..sps.mbs_wide * sps.mbs_high {
+        m.field[at] = at < p.mbs.len() && p.mbs[at].field
+        if at >= p.mbs.len() || !(p.mbs[at].kind is .Inter) { store_none(mut m, at); continue }
+        let slice = p.mbs[at].slice.to_u64()
+        if slice != current {
+            if slice >= slices.len() { store_none(mut m, at); continue }
+            sets = [
+                slice_motion(slices[slice], .FrameMbs, sps, target, frames, m),
+                slice_motion(slices[slice], .TopMbs, sps, target, frames, m),
+                slice_motion(slices[slice], .BottomMbs, sps, target, frames, m),
+            ]
+            current = slice
+        }
+        let set = if p.mbs[at].field { 1 + (at & 1) } else { 0 }
+        derive_mbaff_mb(p, at, sets[set], sps, frames, mut m)
+    }
+}
+
+/// `derive_mb` for macroblock `at` of an MBAFF frame, whose neighbours may be of the other kind.
+@overflow(wrap)
+priv fn derive_mbaff_mb(p: PictureSyntax, at: u64, s: SliceMotion, sps: Sps, frames: [Frame], mut m: Motion) {
+    let n = PairNeighbours.of(p.mbs, sps.mbs_wide, at, p.mbs[at].field, .Some(p.mbs[at].slice))
+    if p.mbs[at].skip && p.mbs[at].direct == 0 {
+        let near = mbaff_trio(m, n, 0)
+        let mv = if skips_still(near.a, near.b) { ZERO } else { median(near.a, near.b, near.c, 0) }
+        store_whole(mut m, 0, at, mv, 0, s.ids[0][0])
+        store_whole(mut m, 1, at, ZERO, UNUSED, -1)
+        return
+    }
+    let direct = Direct { refs: [[UNUSED; 4]; 2], mvs: [[ZERO; 16]; 2] }
+    let quads = p.mbs[at].direct
+    if quads != 0 {
+        if s.spatial {
+            spatial_direct(m, [mbaff_trio(m, n, 0), mbaff_trio(m, n, 1)], s, sps, frames, at, quads, mut direct)
+        } else {
+            temporal_direct(m, s, sps, frames, at, quads, mut direct)
+        }
+        if quads == 15 { store_direct(mut m, at, direct, s); return }
+    }
+    let next = p.mbs[at].mvds_at.to_u64()
+    for l in 0..2u64 {
+        let g = Grid.around_mbaff(m, n, l)
+        if p.mbs[at].part is .P16x16 {
+            let ref = p.mbs[at].refs[l][0].to_i32()
+            if ref < 0 { store_whole(mut m, l, at, ZERO, UNUSED, -1); continue }
+            let mv = add(g.median(0, 0, 4, ref), mvd(p.mvds, next))
+            next += 1
+            store_whole(mut m, l, at, mv, ref, s.ids[l][(ref & 31).to_u64()])
+        } else {
+            next = partitions(mut g, p.mbs[at], p.mvds, next, l, direct)
+            g.store(mut m, l, at, s.ids[l])
+        }
+    }
+}
+
+/// The motion of the 4x4 block covering luma location `(x, y)` relative to the macroblock of `n`, in
+/// that macroblock's units (8-217 to 8-220).
+@overflow(wrap)
+priv fn mbaff_near(m: Motion, n: PairNeighbours, l: u64, x: i32, y: i32) -> Near {
+    let place = n.at(x, y, 16, 16)
+    if place.mb == NO_MB { return NOTHING }
+    let v = block_of(m, l, place.mb, ((x & 15) >> 2).to_u64(), place.y >> 2)
+    if v.ref < 0 || m.field[place.mb] == n.field { return v }
+    if n.field { Near { mv: Mv { x: v.mv.x, y: v.mv.y / 2 }, ref: v.ref * 2 } }
+    else { Near { mv: Mv { x: v.mv.x, y: v.mv.y * 2 }, ref: v.ref >> 1 } }
+}
+
+@inline
+priv fn mbaff_trio(m: Motion, n: PairNeighbours, l: u64) -> Trio {
+    let c = mbaff_near(m, n, l, 16, -1)
+    Trio {
+        a: mbaff_near(m, n, l, -1, 0),
+        b: mbaff_near(m, n, l, 0, -1),
+        c: if c.ref == ABSENT { mbaff_near(m, n, l, -1, -1) } else { c },
     }
 }
 
@@ -189,33 +276,47 @@ priv fn corner(m: Motion, n: Around, l: u64) -> Near {
 }
 
 @inline(always)
-priv fn median_whole(m: Motion, n: Around, l: u64, ref: i32) -> Mv {
-    median(block_of(m, l, n.a, 3, 0), block_of(m, l, n.b, 0, 3), corner(m, n, l), ref)
+priv fn trio(m: Motion, n: Around, l: u64) -> Trio {
+    Trio { a: block_of(m, l, n.a, 3, 0), b: block_of(m, l, n.b, 0, 3), c: corner(m, n, l) }
 }
 
-/// `mvL0` of a P_Skip macroblock (8.4.1.1).
-@inline
-priv fn skip_vector(m: Motion, n: Around) -> Mv {
-    if n.a == NONE || n.b == NONE { return ZERO }
-    let a = block_of(m, 0, n.a, 3, 0)
-    let b = block_of(m, 0, n.b, 0, 3)
-    if (a.ref == 0 && a.mv == ZERO) || (b.ref == 0 && b.mv == ZERO) { return ZERO }
-    median(a, b, corner(m, n, 0), 0)
+/// Whether neighbours A and B make a P_Skip macroblock's vector zero (8.4.1.1).
+@inline(always)
+priv fn skips_still(a: Near, b: Near) -> bool {
+    a.ref == ABSENT || b.ref == ABSENT || (a.ref == 0 && a.mv == ZERO) || (b.ref == 0 && b.mv == ZERO)
 }
 
 /// One list's motion for the current macroblock and the blocks around it, eight cells to a row:
 /// block `(x, y)` is cell `(y + 1) * 8 + x + 1`. Blocks not decoded yet are `ABSENT`.
-priv struct Grid { cells: [Near; 48] }
+priv struct Grid {
+    cells: [Near; 48]
+    /// In MBAFF frames neighbour D of a block at the left edge isn't always neighbour A of the block
+    /// above. Column 6 of the block's row holds it then.
+    mbaff: bool
+}
 
 @inline @overflow(wrap)
 priv fn Grid.around(m: Motion, n: Around, l: u64) -> Grid {
-    let g = Grid { cells: [NOTHING; 48] }
+    let g = Grid { cells: [NOTHING; 48], mbaff: false }
     for i in 0..4u64 {
         g.cells[1 + i] = block_of(m, l, n.b, i, 3)
         g.cells[8 + i * 8] = block_of(m, l, n.a, 3, i)
     }
     g.cells[0] = block_of(m, l, n.d, 3, 3)
     g.cells[5] = block_of(m, l, n.c, 0, 3)
+    g
+}
+
+@overflow(wrap)
+priv fn Grid.around_mbaff(m: Motion, n: PairNeighbours, l: u64) -> Grid {
+    let g = Grid { cells: [NOTHING; 48], mbaff: true }
+    for i in 0..4u64 {
+        let x = i.to_i32() * 4
+        g.cells[1 + i] = mbaff_near(m, n, l, x, -1)
+        g.cells[8 + i * 8] = mbaff_near(m, n, l, -1, x)
+        g.cells[14 + i * 8] = mbaff_near(m, n, l, -1, x - 1)
+    }
+    g.cells[5] = mbaff_near(m, n, l, 16, -1)
     g
 }
 
@@ -232,7 +333,8 @@ priv fn Grid.median(g: Grid, x: u64, y: u64, w: u64, ref: i32) -> Mv {
 @inline(always) @overflow(wrap)
 priv fn Grid.corner(g: Grid, at: u64, w: u64) -> Near {
     let c = g.cells[at - 8 + w]
-    if c.ref == ABSENT { g.cells[at - 9] } else { c }
+    if c.ref != ABSENT { return c }
+    if g.mbaff && (at & 7) == 1 { g.cells[at + 5] } else { g.cells[at - 9] }
 }
 
 @inline(always) @overflow(wrap)
@@ -327,6 +429,11 @@ priv fn store_whole(mut m: Motion, l: u64, at: u64, mv: Mv, ref: i32, id: i32) {
     for i in 0..4u64 { refs[i] = ref.to_i8() }
     let pics = m.pics[l].slice_mut(at * 4, at * 4 + 4)
     for i in 0..4u64 { pics[i] = id }
+}
+
+@inline
+priv fn store_direct(mut m: Motion, at: u64, d: Direct, s: SliceMotion) {
+    for l in 0..2u64 { store_blocks(mut m, l, at, d.mvs[l], d.refs[l], s.ids[l]) }
 }
 
 @inline @overflow(wrap)
