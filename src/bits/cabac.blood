@@ -60,9 +60,18 @@ priv const NEXT: [u8; 256] = [
 @overflow(wrap)
 pub fn Cabac.start(data: [u8], at: u64) -> Cabac {
     let c = Cabac { data, next: at, value: 0, range: 510, extra: 0 }
+    c.restart(at)
+    c
+}
+
+/// Starts again at byte `at` of the same data, as after PCM samples.
+@overflow(wrap)
+pub fn Cabac.restart(mut c: Cabac, at: u64) {
+    c.next = at
+    c.value = 0
+    c.range = 510
     for _ in 0..5u64 { c.value = (c.value << 8) | c.byte_at(c.next); c.next += 1 }
     c.extra = 31
-    c
 }
 
 @inline(always) @overflow(wrap)
@@ -121,6 +130,15 @@ pub fn Cabac.bypass_bits(mut c: Cabac, n: u32) -> u32 {
     let v = 0u32
     for _ in 0..n { v = (v << 1) | c.bypass() }
     v
+}
+
+/// The k-th order Exp-Golomb code in bypass bins (H.264 9.3.2.3, H.265 9.3.3.5), cut off below 2^22.
+@inline(never) @overflow(wrap)
+pub fn Cabac.exp_golomb(mut c: Cabac, k: u32) -> u32 {
+    let base = 0u32
+    let k = k
+    while k < 21 && c.bypass() != 0 { base += 1 << k; k += 1 }
+    base + c.bypass_bits(k)
 }
 
 /// `DecodeTerminate`. After a 1, `bit_pos` is where unarithmetic data resumes.

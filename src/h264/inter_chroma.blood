@@ -1,0 +1,36 @@
+namespace transfuse.h264
+
+/// Writes the prediction of a `w` by `h` chroma block at eighth-sample position `(x, y)` of a plane
+/// to `dst[to..]` (8.4.2.2.2).
+@overflow(wrap)
+priv fn chroma_block(src: [i16], p: transfuse.media.Plane, x: i32, y: i32, w: u64, h: u64, bits: u32, mut dst: [i16], to: u64) {
+    let fx = x & 7
+    let fy = y & 7
+    if is_inside(p, x >> 3, y >> 3, w + 1, h + 1) {
+        let at = p.at + (y >> 3).to_u64() * p.stride + (x >> 3).to_u64()
+        return chroma_wide(src, at, p.stride, fx, fy, w, h, mut dst, to)
+    }
+    if p.width == 0 || p.height == 0 { return }
+    let pad = [0i16; 704]
+    pad_block(src, p, x >> 3, y >> 3, w + 1, h + 1, mut pad)
+    chroma_wide(pad, 0, PAD_STRIDE, fx, fy, w, h, mut dst, to)
+}
+
+/// Any bit depth (8-270).
+@overflow(wrap)
+priv fn chroma_wide(src: [i16], at: u64, stride: u64, fx: i32, fy: i32, w: u64, h: u64, mut dst: [i16], to: u64) {
+    for y in 0..h {
+        let row = at + y * stride
+        let d = to + y * PRED_STRIDE
+        chroma_row(src[row..row + w + 1], src[row + stride..row + stride + w + 1], fx, fy, mut dst[d..d + w])
+    }
+}
+
+@inline @overflow(wrap)
+priv fn chroma_row(a: [i16], b: [i16], fx: i32, fy: i32, mut d: [i16]) {
+    for i in 0..d.len() {
+        let top = (8 - fx) * a[i].to_i32() + fx * a[i + 1].to_i32()
+        let low = (8 - fx) * b[i].to_i32() + fx * b[i + 1].to_i32()
+        d[i] = (((8 - fy) * top + fy * low + 32) >> 6).to_i16()
+    }
+}

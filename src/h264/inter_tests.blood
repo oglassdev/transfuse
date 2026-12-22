@@ -1,0 +1,386 @@
+namespace transfuse.h264
+
+/// A reference picture sample by its place in the frame or field, clamped into it (8-239, 8-240).
+@overflow(wrap)
+fn sample_at(f: Frame, s: Structure, p: u64, x: i32, y: i32) -> i32 {
+    let plane = f.picture.layout.planes[p]
+    let step = if s is .Frame { 1i32 } else { 2 }
+    let cx = std.num.clamp(x, 0, plane.width.to_i32() - 1)
+    let cy = std.num.clamp(y, 0, plane.height.to_i32() / step - 1) * step + (if s is .Bottom { 1 } else { 0 })
+    f.picture.samples[plane.at + cy.to_u64() * plane.stride + cx.to_u64()].to_i32()
+}
+
+const TAPS: [i32; 6] = [1, -5, 20, 20, -5, 1]
+
+fn clip(v: i32, bits: u32) -> i32 { std.num.clamp(v, 0, (1i32 << bits.to_i32()) - 1) }
+fn mean(a: i32, b: i32) -> i32 { (a + b + 1) >> 1 }
+
+fn b1(f: Frame, s: Structure, p: u64, x: i32, y: i32) -> i32 {
+    let v = 0i32
+    for k in 0..6u64 { v += TAPS[k] * sample_at(f, s, p, x - 2 + k.to_i32(), y) }
+    v
+}
+fn h1(f: Frame, s: Structure, p: u64, x: i32, y: i32) -> i32 {
+    let v = 0i32
+    for k in 0..6u64 { v += TAPS[k] * sample_at(f, s, p, x, y - 2 + k.to_i32()) }
+    v
+}
+fn j1(f: Frame, s: Structure, p: u64, x: i32, y: i32) -> i32 {
+    let v = 0i32
+    for k in 0..6u64 { v += TAPS[k] * b1(f, s, p, x, y - 2 + k.to_i32()) }
+    v
+}
+
+/// 8.4.2.2.1 for the sample at quarter position `(x, y)`, following table 8-12.
+fn spec_luma(f: Frame, s: Structure, p: u64, bits: u32, qx: i32, qy: i32) -> i32 {
+    let x = qx >> 2
+    let y = qy >> 2
+    let b = clip((b1(f, s, p, x, y) + 16) >> 5, bits)
+    let h = clip((h1(f, s, p, x, y) + 16) >> 5, bits)
+    let t = clip((b1(f, s, p, x, y + 1) + 16) >> 5, bits)
+    let m = clip((h1(f, s, p, x + 1, y) + 16) >> 5, bits)
+    let at = (qx & 3) * 4 + (qy & 3)
+    if at == 0 { return sample_at(f, s, p, x, y) }
+    if at == 1 { return mean(sample_at(f, s, p, x, y), h) }
+    if at == 2 { return h }
+    if at == 3 { return mean(sample_at(f, s, p, x, y + 1), h) }
+    if at == 4 { return mean(sample_at(f, s, p, x, y), b) }
+    if at == 5 { return mean(b, h) }
+    if at == 7 { return mean(h, t) }
+    if at == 8 { return b }
+    if at == 12 { return mean(sample_at(f, s, p, x + 1, y), b) }
+    if at == 13 { return mean(b, m) }
+    if at == 15 { return mean(m, t) }
+    let j = clip((j1(f, s, p, x, y) + 512) >> 10, bits)
+    if at == 6 { return mean(h, j) }
+    if at == 9 { return mean(b, j) }
+    if at == 10 { return j }
+    if at == 11 { return mean(j, t) }
+    mean(j, m)
+}
+
+/// (8-270) at eighth position `(x, y)`.
+fn spec_chroma(f: Frame, s: Structure, p: u64, ex: i32, ey: i32) -> i32 {
+    let x = ex >> 3
+    let y = ey >> 3
+    let fx = ex & 7
+    let fy = ey & 7
+    ((8 - fx) * (8 - fy) * sample_at(f, s, p, x, y) + fx * (8 - fy) * sample_at(f, s, p, x + 1, y)
+        + (8 - fx) * fy * sample_at(f, s, p, x, y + 1) + fx * fy * sample_at(f, s, p, x + 1, y + 1) + 32) >> 6
+}
+
+/// The picture and slice a macroblock is predicted in.
+struct Scene {
+    frames: Vec<Frame>
+    slice: Slice
+    pps: Pps
+    target: RefPic
+    motion: Motion
+    mb: Mb
+    mb_x: u64
+    mb_y: u64
+}
+
+/// One sample of plane `p` at macroblock position `(px, py)`, straight from 8.4.2.
+fn spec_sample(c: Scene, p: u64, px: u64, py: u64) -> i32 {
+    let f = c.frames[0].picture.layout.format
+    let sx = if p == 0 { 0u64 } else { f.chroma.shift_x() }
+    let sy = if p == 0 { 0u64 } else { f.chroma.shift_y() }
+    let lx = px << sx
+    let ly = py << sy
+    let bits = if p == 0 { f.luma_bits } else { f.chroma_bits }
+    let mbaff = c.mb.field && c.target.structure is .Frame
+    let bottom = if mbaff { c.mb_y % 2 == 1 } else { c.target.structure is .Bottom }
+    let my = if mbaff { c.mb_y / 2 } else { c.mb_y }
+    let used = [false; 2]
+    let pred = [0i32; 2]
+    let poc = [0i32; 2]
+    let long = false
+    let idx = [0u64; 2]
+    for l in 0..2u64 {
+        let r = c.motion.refs[l][(ly / 8) * 2 + lx / 8]
+        if r < 0 { continue }
+        used[l] = true
+        idx[l] = if mbaff { r.to_u64() / 2 } else { r.to_u64() }
+        let pic = c.slice.refs.lists[l][idx[l]]
+        let s = pic.structure
+        poc[l] = pic.poc
+        if mbaff {
+            let other = r % 2 == 1
+            s = if bottom != other { .Bottom } else { .Top }
+            poc[l] = pic.field_poc[if bottom != other { 1u64 } else { 0 }]
+        }
+        long = long || pic.long_term
+        let mv = c.motion.mvs[l][(ly / 4) * 4 + lx / 4]
+        let vx = mv.x.to_i32()
+        let vy = mv.y.to_i32()
+        let x = (c.mb_x * (16 >> sx) + px).to_i32()
+        let y = (my * (16 >> sy) + py).to_i32()
+        let frame = pic.slot.to_u64()
+        pred[l] = if p == 0 || f.chroma is .C444 { spec_luma(c.frames[frame], s, p, bits, x * 4 + vx, y * 4 + vy) }
+            else if f.chroma is .C422 { spec_chroma(c.frames[frame], s, p, x * 8 + vx, y * 8 + vy * 2) }
+            else {
+                if s is .Top { if bottom { vy += 2 } }
+                if s is .Bottom { if !bottom { vy -= 2 } }
+                spec_chroma(c.frames[frame], s, p, x * 8 + vx, y * 8 + vy)
+            }
+    }
+    let both = used[0] && used[1]
+    let one = if used[0] { 0u64 } else { 1 }
+    let explicit = if c.slice.header.kind is .P { c.pps.weighted_pred } else { c.pps.weighted_bipred == 1 }
+    if both && !explicit && c.pps.weighted_bipred == 2 {
+        let cur = if mbaff { c.target.field_poc[if bottom { 1u64 } else { 0 }] } else { c.target.poc }
+        let w1 = 32i32
+        if poc[0] != poc[1] && !long {
+            let tb = std.num.clamp(cur - poc[0], -128, 127)
+            let td = std.num.clamp(poc[1] - poc[0], -128, 127)
+            let tx = (16384 + (if td < 0 { -(td / 2) } else { td / 2 })) / td
+            let scale = std.num.clamp((tb * tx + 32) >> 6, -1024, 1023)
+            if (scale >> 2) >= -64 && (scale >> 2) <= 128 { w1 = scale >> 2 }
+        }
+        return clip((pred[0] * (64 - w1) + pred[1] * w1 + 32) >> 6, bits)
+    }
+    if !explicit { return if both { mean(pred[0], pred[1]) } else { pred[one] } }
+    let .Some(t) = c.slice.header.weights else { return -1 }
+    let log2 = (if p == 0 { t.luma_denom } else { t.chroma_denom }).to_i32()
+    let scale = 1i32 << (bits.to_i32() - 8)
+    if both {
+        let a = t.lists[0][idx[0]]
+        let b = t.lists[1][idx[1]]
+        let sum = pred[0] * a.w[p] + pred[1] * b.w[p] + (1 << log2)
+        return clip((sum >> (log2 + 1)) + ((a.o[p] * scale + b.o[p] * scale + 1) >> 1), bits)
+    }
+    let w = t.lists[one][idx[one]]
+    if log2 >= 1 { return clip(((pred[one] * w.w[p] + (1 << (log2 - 1))) >> log2) + w.o[p] * scale, bits) }
+    clip(pred[one] * w.w[p] + w.o[p] * scale, bits)
+}
+
+/// Even seeds give noise with many extreme samples, odd ones the pattern that drives `j1` to its limits.
+fn noise(f: transfuse.media.Format, seed: u64) -> Frame {
+    let r = std.rand.seeded(seed)
+    let pic = transfuse.media.Picture.new(f, transfuse.media.Crop { left: 0, top: 0, width: f.width, height: f.height })
+    let high = [true, false, true, true, false, true]
+    for p in 0..3u64 {
+        let plane = pic.layout.planes[p]
+        let max = (1u64 << (if p == 0 { f.luma_bits } else { f.chroma_bits }).to_u64()) - 1
+        for y in 0..plane.height {
+            for x in 0..plane.width {
+                let pick = r.below(4)
+                let v = if pick == 0 { 0 } else if pick == 1 { max } else { r.below(max + 1) }
+                if seed % 2 == 1 && r.below(200) != 0 { v = if high[x % 6] == high[y % 6] { max } else { 0 } }
+                pic.samples[plane.at + y * plane.stride + x] = v.to_i16()
+            }
+        }
+    }
+    Frame { picture: pic, motion: Motion.new() }
+}
+
+fn a_pps() -> Pps {
+    Pps {
+        id: 0, sps_id: 0, cabac: true, bottom_poc: false, slice_groups: 1, num_ref: [1, 1], weighted_pred: false, weighted_bipred: 0,
+        qp: 26, chroma_qp_offset: [0, 0], deblocking_control: false, constrained_intra: false, redundant_pic_cnt: false,
+        transform_8x8: false, scaling: [],
+    }
+}
+
+fn a_header(kind: SliceKind, structure: Structure) -> SliceHeader {
+    SliceHeader {
+        nal_ref_idc: 1, idr: false, first_mb: 0, kind, pps_id: 0, frame_num: 0, structure, mbaff: false, idr_pic_id: 0,
+        poc_lsb: 0, delta_poc_bottom: 0, delta_poc: [0, 0], redundant_pic_cnt: 0, direct_spatial: true, num_ref: [4, 4],
+        ref_changes: [[], []], weights: .None, no_output_of_prior_pics: false, long_term_idr: false, adaptive_marking: false,
+        mmco: [], cabac_init_idc: 0, qp: 26, deblock_mode: 0, alpha_offset: 0, beta_offset: 0, data_pos: 0,
+    }
+}
+
+const WIDTH: u64 = 48
+const HEIGHT: u64 = 64
+
+/// Two reference frames, four entries per list, and an empty macroblock.
+fn a_scene(f: transfuse.media.Format, kind: SliceKind, structure: Structure, mut r: std.rand.Rng) -> Scene {
+    let lists: [Vec<RefPic>; 2] = [[], []]
+    for l in 0..2u64 {
+        for i in 0..4u64 {
+            let top = r.range_i32(-300, 300)
+            let s: Structure = if structure is .Frame { .Frame } else if r.below(2) == 0 { .Top } else { .Bottom }
+            let near = r.range_i32(-9, 9)
+            lists[l].push(RefPic {
+                slot: r.below(2).to_u16(), structure: s, id: i.to_i32() * 4, long_term: r.below(8) == 0,
+                poc: if i < 3 { near } else { top }, field_poc: [near, near + 1],
+            })
+        }
+    }
+    let motion = Motion.new()
+    for l in 0..2u64 {
+        motion.mvs[l] = Vec.filled(16, Mv { x: 0, y: 0 })
+        motion.refs[l] = Vec.filled(4, -1i8)
+        motion.pics[l] = Vec.filled(4, -1i32)
+    }
+    Scene {
+        frames: [noise(f, r.below(1000) * 2), noise(f, r.below(1000) * 2 + 1)],
+        slice: Slice { header: a_header(kind, structure), refs: SliceRefs { lists: move lists } },
+        pps: a_pps(),
+        target: RefPic { slot: 2, structure, id: 100, long_term: false, poc: 2, field_poc: [2, 3] },
+        motion, mb: Mb { kind: .Inter }, mb_x: 0, mb_y: 0,
+    }
+}
+
+/// Predicts the macroblock and compares every sample, and that nothing around it was written.
+fn matches_spec(c: Scene) -> bool {
+    let f = c.frames[0].picture.layout.format
+    let scratch: Vec<i16> = Vec.filled(32 * 60, -7i16)
+    let at: [u64; 3] = [32 + 4, 32 * 18 + 4, 32 * 40 + 2]
+    predict_inter(c.frames, c.slice, c.pps, c.motion, c.target, c.mb, 0, c.mb_x, c.mb_y, mut scratch, at)
+    let planes = if f.chroma is .Mono { 1u64 } else { 3 }
+    let written = 0u64
+    for p in 0..planes {
+        let w = if p == 0 { 16u64 } else { 16 >> f.chroma.shift_x() }
+        let h = if p == 0 { 16u64 } else { 16 >> f.chroma.shift_y() }
+        for y in 0..h {
+            for x in 0..w {
+                let got = scratch[at[p] + y * 32 + x].to_i32()
+                let want = spec_sample(c, p, x, y)
+                if got != want {
+                    dbg("plane $p ($x, $y): $got, not $want")
+                    return false
+                }
+            }
+        }
+        written += w * h
+    }
+    let kept = 0u64
+    for v in scratch { if v == -7 { kept += 1 } }
+    kept == 32 * 60 - written
+}
+
+fn a_format(chroma: transfuse.media.Chroma, bits: u32) -> transfuse.media.Format {
+    transfuse.media.Format { width: WIDTH, height: HEIGHT, chroma, luma_bits: bits, chroma_bits: bits }
+}
+
+fn set_motion(mut m: Motion, l: u64, x4: u64, y4: u64, w4: u64, h4: u64, mv: Mv) {
+    for y in y4..y4 + h4 { for x in x4..x4 + w4 { m.mvs[l][y * 4 + x] = mv } }
+}
+
+/// Fills in partitions at random with vectors from `pick`.
+fn random_motion(mut c: Scene, mut r: std.rand.Rng, far: bool) {
+    let parts: [Part; 4] = [.P16x16, .P16x8, .P8x16, .P8x8]
+    let subs: [SubPart; 4] = [.S8x8, .S8x4, .S4x8, .S4x4]
+    let limit = if c.mb.field && c.target.structure is .Frame { 8u64 } else { 4 }
+    c.mb.part = parts[r.below(4)]
+    c.mb.direct = if r.below(3) == 0 { r.below(16).to_u8() } else { 0 }
+    if !(c.mb.part is .P8x8) { c.mb.direct = 0 }
+    let few = r.below(2) == 0
+    let pool = [random_mv(mut r, far), random_mv(mut r, far)]
+    let modes = [0u64; 4]
+    let refs = [[0i8; 4]; 2]
+    for q in 0..4u64 {
+        c.mb.sub[q] = if c.mb.part is .P8x8 { subs[r.below(4)] } else { .S8x8 }
+        modes[q] = if c.slice.header.kind is .P { 0 } else { r.below(3) }
+        for l in 0..2u64 { refs[l][q] = r.below(if few { 1 } else { limit }).to_i8() }
+        if few { modes[q] = modes[0] }
+    }
+    for q in 0..4u64 {
+        let from = match c.mb.part { .P16x16 => 0u64, .P16x8 => q & 2, .P8x16 => q & 1, .P8x8 => q }
+        for l in 0..2u64 {
+            let used = modes[from] == 2 || modes[from] == l
+            c.motion.refs[l][q] = if used { refs[l][from] } else { -1 }
+        }
+    }
+    for l in 0..2u64 {
+        for b in 0..16u64 {
+            let x = b % 4
+            let y = b / 4
+            let q = (y / 2) * 2 + x / 2
+            let first = match c.mb.part {
+                .P16x16 => 0u64, .P16x8 => (y / 2) * 8, .P8x16 => (x / 2) * 2,
+                .P8x8 => {
+                    let direct = (c.mb.direct >> q.to_u8()) & 1 != 0
+                    if direct { b } else {
+                        match c.mb.sub[q] { .S8x8 => (y / 2) * 8 + (x / 2) * 2, .S8x4 => y * 4 + (x / 2) * 2, .S4x8 => (y / 2) * 8 + x, .S4x4 => b }
+                    }
+                },
+            }
+            if first == b { c.motion.mvs[l][b] = if few { pool[r.below(2)] } else { random_mv(mut r, far) } }
+            else { c.motion.mvs[l][b] = c.motion.mvs[l][first] }
+        }
+        for b in 0..16u64 { if c.motion.refs[l][(b / 8) * 2 + (b % 4) / 2] < 0 { c.motion.mvs[l][b] = Mv { x: 0, y: 0 } } }
+    }
+}
+
+fn random_mv(mut r: std.rand.Rng, far: bool) -> Mv {
+    let reach = if far { 32767i32 } else { 140 }
+    Mv { x: r.range_i32(-reach - 1, reach).to_i16(), y: r.range_i32(-reach - 1, reach).to_i16() }
+}
+
+fn random_weights(mut r: std.rand.Rng) -> WeightTable {
+    let t = WeightTable { luma_denom: r.below(8).to_u32(), chroma_denom: r.below(8).to_u32(), lists: [[], []] }
+    for l in 0..2u64 {
+        for _ in 0..4u64 {
+            let e = Weight { w: [1i32 << t.luma_denom.to_i32(), 1i32 << t.chroma_denom.to_i32(), 1i32 << t.chroma_denom.to_i32()], o: [0; 3] }
+            for p in 0..3u64 {
+                if r.below(3) != 0 { e.w[p] = r.range_i32(-128, 127); e.o[p] = r.range_i32(-128, 127) }
+            }
+            t.lists[l].push(e)
+        }
+    }
+    t
+}
+
+test "every quarter position and partition shape matches the specification" {
+    let chromas: [transfuse.media.Chroma; 4] = [.C420, .C422, .C444, .Mono]
+    let depths: [u32; 5] = [8, 9, 10, 12, 14]
+    let r = std.rand.seeded(1)
+    for bits in depths {
+        for chroma in chromas {
+            let c = a_scene(a_format(chroma, bits), .P, .Frame, mut r)
+            c.mb_x = 1
+            c.mb_y = 1
+            for pos in 0..64u64 {
+                // The macroblock's own place, across the left and top edges, or across the right and bottom ones.
+                let place = r.below(3).to_i32() - 1
+                for shape in 0..4u64 {
+                    let parts: [Part; 4] = [.P16x16, .P16x8, .P8x16, .P8x8]
+                    let subs: [SubPart; 4] = [.S8x8, .S8x4, .S4x8, .S4x4]
+                    c.mb.part = parts[shape]
+                    for q in 0..4u64 {
+                        c.motion.refs[0][q] = 0
+                        if shape == 3 { c.mb.sub[q] = subs[(pos + q) % 4] } else { c.mb.sub[q] = .S8x8 }
+                    }
+                    for b in 0..16u64 {
+                        // Vectors differ between any two partitions by whole samples only.
+                        let q = (b / 8) * 2 + (b % 4) / 2
+                        let n = match shape { 0 => 0u64, 1 => b / 8, 2 => (b % 4) / 2, _ => {
+                            q * 4 + (match c.mb.sub[q] { .S8x8 => 0u64, .S8x4 => (b / 4) % 2, .S4x8 => b % 2, .S4x4 => ((b / 4) % 2) * 2 + b % 2 })
+                        } }
+                        let x = (pos % 8).to_i32() + (n.to_i32() % 3) * 8 + place * 80
+                        let y = (pos / 8).to_i32() + (n.to_i32() % 5) * 8 + place * 120
+                        c.motion.mvs[0][b] = Mv { x: x.to_i16(), y: y.to_i16() }
+                    }
+                    assert matches_spec(c)
+                }
+            }
+        }
+    }
+}
+
+test "random partitions, lists, weights and structures match the specification" (seed: u64) {
+    let r = std.rand.seeded(seed + 77)
+    let chromas: [transfuse.media.Chroma; 4] = [.C420, .C420, .C422, .C444]
+    let depths: [u32; 4] = [8, 8, 10, 14]
+    for round in 0..12u64 {
+        let structures: [Structure; 4] = [.Frame, .Frame, .Top, .Bottom]
+        let structure = structures[r.below(4)]
+        let kind: SliceKind = if r.below(4) == 0 { .P } else { .B }
+        let c = a_scene(a_format(chromas[r.below(4)], depths[r.below(4)]), kind, structure, mut r)
+        c.pps.weighted_pred = r.below(2) == 0
+        c.pps.weighted_bipred = (round % 3).to_u32()
+        c.slice.header.weights = .Some(random_weights(mut r))
+        for _ in 0..40u64 {
+            c.mb.field = !(structure is .Frame) || r.below(4) == 0
+            c.mb_x = r.below(3)
+            c.mb_y = r.below(if structure is .Frame { 4 } else { 2 })
+            let far = r.below(8) == 0
+            random_motion(mut c, mut r, far)
+            assert matches_spec(c)
+        }
+    }
+}

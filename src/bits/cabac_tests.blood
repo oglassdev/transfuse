@@ -1,0 +1,152 @@
+namespace transfuse.bits
+
+/// The informative encoder of H.264 9.3.4.
+pub struct CabacEncoder {
+    pub bytes: Vec<u8>
+    bits: u64
+    low: u32
+    range: u32
+    outstanding: u32
+    first: bool
+}
+
+pub fn CabacEncoder.new() -> CabacEncoder {
+    CabacEncoder { bytes: [], bits: 0, low: 0, range: 510, outstanding: 0, first: true }
+}
+
+pub fn CabacEncoder.write_bit(mut e: CabacEncoder, bit: u32) {
+    if e.bits % 8 == 0 { e.bytes.push(0) }
+    let at = e.bits / 8
+    e.bytes[at] = e.bytes[at] | (bit << (7 - (e.bits % 8).to_u32())).to_u8()
+    e.bits += 1
+}
+
+fn CabacEncoder.put(mut e: CabacEncoder, bit: u32) {
+    if e.first { e.first = false } else { e.write_bit(bit) }
+    while e.outstanding > 0 { e.write_bit(1 - bit); e.outstanding -= 1 }
+}
+
+fn CabacEncoder.renorm(mut e: CabacEncoder) {
+    while e.range < 256 {
+        if e.low < 256 { e.put(0) }
+        else if e.low >= 512 { e.low -= 512; e.put(1) }
+        else { e.low -= 256; e.outstanding += 1 }
+        e.range = e.range * 2
+        e.low = e.low * 2
+    }
+}
+
+pub fn CabacEncoder.bin(mut e: CabacEncoder, mut state: u8, bin: u32) {
+    let s = state.to_u32()
+    let lps = RANGE_LPS[((s >> 1) * 4 + ((e.range >> 6) & 3)).to_u64()].to_u32()
+    e.range -= lps
+    if bin != (s & 1) { e.low += e.range; e.range = lps }
+    state = NEXT[(s * 2 + bin).to_u64()]
+    e.renorm()
+}
+
+pub fn CabacEncoder.bypass(mut e: CabacEncoder, bin: u32) {
+    e.low = e.low * 2
+    if bin != 0 { e.low += e.range }
+    if e.low >= 1024 { e.low -= 1024; e.put(1) }
+    else if e.low < 512 { e.put(0) }
+    else { e.low -= 512; e.outstanding += 1 }
+}
+
+/// A terminating bin of 1 also flushes, ending with the stop bit, and aligns.
+pub fn CabacEncoder.terminate(mut e: CabacEncoder, bin: u32) {
+    e.range -= 2
+    if bin == 0 { e.renorm(); return }
+    e.low += e.range
+    e.range = 2
+    e.renorm()
+    e.put((e.low >> 9) & 1)
+    e.write_bit((e.low >> 8) & 1)
+    e.write_bit(1)
+    while e.bits % 8 != 0 { e.write_bit(0) }
+}
+
+/// Starts a new arithmetic codeword at the byte position reached.
+pub fn CabacEncoder.restart(mut e: CabacEncoder) {
+    e.low = 0
+    e.range = 510
+    e.outstanding = 0
+    e.first = true
+}
+
+/// A small generator of repeatable test data.
+pub fn next_random(mut x: u64) -> u64 {
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x >> 11
+}
+
+test "cabac engine decodes what the 9.3.4 encoder wrote" {
+    // Skewed and even bins over several contexts, mixed with bypass and terminate bins, then PCM
+    // bytes and a second codeword.
+    let seed = 0x9e3779b97f4a7c15u64
+    let kinds: Vec<u32> = []
+    let bins: Vec<u32> = []
+    for i in 0..20000u64 {
+        let r = next_random(mut seed)
+        let kind = (r % 10).to_u32()
+        kinds.push(kind)
+        bins.push(if kind == 9 { 0 } else if kind == 8 { ((r >> 8) & 1).to_u32() } else if (r >> 8) % 128 < 1 << kind { 1 } else { 0 })
+    }
+    let e = CabacEncoder.new()
+    for part in 0..2u64 {
+        let states = [30u8; 8]
+        for i in 0..bins.len() {
+            if kinds[i] == 9 { e.terminate(0) } else if kinds[i] == 8 { e.bypass(bins[i]) } else { e.bin(mut states[kinds[i].to_u64()], bins[i]) }
+        }
+        e.terminate(1)
+        if part == 0 {
+            e.bytes.push(0xab)
+            e.bytes.push(0)
+            e.bits += 16
+            e.restart()
+        }
+    }
+
+    let c = Cabac.start(e.bytes, 0)
+    for part in 0..2u64 {
+        let states = [30u8; 8]
+        let wrong = 0u64
+        for i in 0..bins.len() {
+            let got = if kinds[i] == 9 { if c.terminate() { 1u32 } else { 0u32 } } else if kinds[i] == 8 { c.bypass() } else { c.bin(mut states[kinds[i].to_u64()]) }
+            if got != bins[i] { wrong += 1 }
+        }
+        assert wrong == 0
+        assert c.terminate()
+        assert !c.overrun()
+        let at = (c.bit_pos() + 7) / 8
+        if part == 0 {
+            assert e.bytes[at] == 0xab
+            c.restart(at + 2)
+        } else {
+            assert at == e.bytes.len()
+        }
+    }
+}
+
+test "cabac bypass runs and Exp-Golomb codes" {
+    let e = CabacEncoder.new()
+    for i in 0..32u32 { e.bypass((0xdeadbeefu32 >> (31 - i)) & 1) }
+    // 40 as EG3: 1 (8), 1 (16), 0, then 40 - 24 = 16 in 5 bits.
+    for b in [1u32, 1, 0, 1, 0, 0, 0, 0] { e.bypass(b) }
+    e.terminate(1)
+    let c = Cabac.start(e.bytes, 0)
+    assert c.bypass_bits(32) == 0xdeadbeef
+    assert c.exp_golomb(3) == 40
+    assert c.terminate()
+}
+
+test "cabac reads past the end end in an overrun" {
+    let ones = [255u8; 16]
+    let c = Cabac.start(ones, 0)
+    let _ = c.exp_golomb(0)
+    assert !c.overrun()
+    for _ in 0..200u64 { let _ = c.bypass() }
+    assert c.overrun()
+}

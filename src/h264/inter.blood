@@ -1,0 +1,306 @@
+namespace transfuse.h264
+
+/// Samples from one row of `scratch` to the next, for every plane.
+pub const PRED_STRIDE: u64 = 32
+
+/// Bounds of a block whose samples share one motion, in luma samples inside the macroblock.
+@derive(Copy)
+priv struct Region { x: u64, y: u64, w: u64, h: u64 }
+
+/// What all blocks of a macroblock share.
+@derive(Copy)
+priv struct MbPlace {
+    /// Luma position in the frame or field that the macroblock is predicted from.
+    x: i32
+    y: i32
+    /// A field macroblock of an MBAFF frame: reference indices count fields (8.4.2.1).
+    mbaff_field: bool
+    /// Belongs to the bottom field. Only meaningful for field macroblocks.
+    bottom: bool
+    /// `PicOrderCnt( currPicOrField )`.
+    poc: i32
+    weighting: Weighting
+}
+
+@derive(Copy, Eq)
+priv enum Weighting { Default, Explicit, Implicit }
+
+/// A reference frame or field, and the vector into it.
+@derive(Copy)
+priv struct Source { slot: u64, structure: Structure, poc: i32, long_term: bool, mv: Mv }
+
+/// Writes the inter prediction of macroblock `mb`, plane `p` at `scratch[at[p]..]` with rows
+/// `PRED_STRIDE` apart (8.4.2). `mb_addr` is the macroblock's place in `motion`, which for a bottom
+/// field starts at `Motion.first_mb`. `mb_x` and `mb_y` count macroblocks in the picture; in an
+/// MBAFF frame `mb_y` is `2 * pair row`, plus 1 for the pair's bottom macroblock.
+@overflow(wrap)
+pub fn predict_inter(
+    frames: [Frame], slice: Slice, pps: Pps, motion: Motion, target: RefPic, mb: Mb,
+    mb_addr: u64, mb_x: u64, mb_y: u64, mut scratch: [i16], at: [u64; 3],
+) {
+    let mbaff_field = mb.field && target.structure is .Frame
+    let bottom = if mbaff_field { (mb_y & 1) == 1 } else { target.structure is .Bottom }
+    let place = MbPlace {
+        x: (mb_x * 16).to_i32(),
+        y: ((if mbaff_field { mb_y >> 1 } else { mb_y }) * 16).to_i32(),
+        mbaff_field, bottom,
+        poc: if mbaff_field { target.field_poc[if bottom { 1u64 } else { 0 }] } else { target.poc },
+        weighting: Weighting.of(slice.header, pps),
+    }
+    let m0 = motion.mvs[0][mb_addr * 16..mb_addr * 16 + 16]
+    let m1 = motion.mvs[1][mb_addr * 16..mb_addr * 16 + 16]
+    let r0 = motion.refs[0][mb_addr * 4..mb_addr * 4 + 4]
+    let r1 = motion.refs[1][mb_addr * 4..mb_addr * 4 + 4]
+    let blocks = split(mb, m0, m1, r0, r1)
+    for i in 0..blocks.len {
+        let r = blocks.items[i]
+        let quad = (r.y >> 3) * 2 + (r.x >> 3)
+        let raster = r.y + (r.x >> 2)
+        let i0 = r0[quad].to_i32()
+        let i1 = r1[quad].to_i32()
+        predict_region(frames, slice, place, r, i0, i1, m0[raster], m1[raster], mut scratch, at)
+    }
+}
+
+/// `split`'s result: at most one region per 4x4 block.
+@derive(Copy)
+priv struct Regions { len: u64, items: [Region; 16] }
+
+@inline(always) @overflow(wrap)
+priv fn Regions.add(mut s: Regions, x: u64, y: u64, w: u64, h: u64) {
+    s.items[s.len & 15] = Region { x, y, w, h }
+    s.len += 1
+}
+
+/// Divides the macroblock into blocks of equal motion, joining partitions that turn out to move together.
+@overflow(wrap)
+priv fn split(mb: Mb, m0: [Mv], m1: [Mv], r0: [i8], r1: [i8]) -> Regions {
+    let out = Regions { len: 0, items: [Region { x: 0, y: 0, w: 0, h: 0 }; 16] }
+    match mb.part {
+        .P16x16 => { out.add(0, 0, 16, 16); return out },
+        .P16x8 => { out.add(0, 0, 16, 8); out.add(0, 8, 16, 8); return out },
+        .P8x16 => { out.add(0, 0, 8, 16); out.add(8, 0, 8, 16); return out },
+        .P8x8 => {},
+    }
+    let whole = [true; 4]
+    for q in 0..4u64 {
+        if !(mb.sub[q] is .S8x8) || ((mb.direct >> q.to_u8()) & 1) != 0 {
+            let b = (q >> 1) * 8 + (q & 1) * 2
+            whole[q] = same_mv(m0, m1, b, b + 1) && same_mv(m0, m1, b, b + 4) && same_mv(m0, m1, b, b + 5)
+        }
+    }
+    if whole[0] && whole[1] && whole[2] && whole[3] {
+        let across = r0[0] == r0[1] && r1[0] == r1[1] && r0[2] == r0[3] && r1[2] == r1[3]
+            && same_mv(m0, m1, 0, 2) && same_mv(m0, m1, 8, 10)
+        let down = r0[0] == r0[2] && r1[0] == r1[2] && r0[1] == r0[3] && r1[1] == r1[3]
+            && same_mv(m0, m1, 0, 8) && same_mv(m0, m1, 2, 10)
+        if across && down { out.add(0, 0, 16, 16); return out }
+        if across { out.add(0, 0, 16, 8); out.add(0, 8, 16, 8); return out }
+        if down { out.add(0, 0, 8, 16); out.add(8, 0, 8, 16); return out }
+    }
+    for q in 0..4u64 {
+        let x = (q & 1) * 8
+        let y = (q >> 1) * 8
+        if whole[q] { out.add(x, y, 8, 8); continue }
+        let b = y + (x >> 2)
+        if same_mv(m0, m1, b, b + 1) && same_mv(m0, m1, b + 4, b + 5) {
+            out.add(x, y, 8, 4); out.add(x, y + 4, 8, 4)
+        } else if same_mv(m0, m1, b, b + 4) && same_mv(m0, m1, b + 1, b + 5) {
+            out.add(x, y, 4, 8); out.add(x + 4, y, 4, 8)
+        } else {
+            for i in 0..4u64 { out.add(x + (i & 1) * 4, y + (i >> 1) * 4, 4, 4) }
+        }
+    }
+    out
+}
+
+@inline(always)
+priv fn same_mv(m0: [Mv], m1: [Mv], a: u64, b: u64) -> bool {
+    m0[a].x == m0[b].x && m0[a].y == m0[b].y && m1[a].x == m1[b].x && m1[a].y == m1[b].y
+}
+
+/// Predicts every plane of one region from one or both lists.
+@overflow(wrap)
+priv fn predict_region(
+    frames: [Frame], slice: Slice, place: MbPlace, r: Region, i0: i32, i1: i32, mv0: Mv, mv1: Mv,
+    mut scratch: [i16], at: [u64; 3],
+) {
+    let s0 = source(slice.refs.lists[0], place, i0, mv0)
+    let s1 = source(slice.refs.lists[1], place, i1, mv1)
+    let first = s0
+    if s0 is .None { first = s1 }
+    let .Some(a) = first else { return }
+    let f = frames[a.slot].picture.layout.format
+    let planes = if f.chroma is .Mono { 1u64 } else { 3 }
+    let both = !(s0 is .None) && !(s1 is .None)
+    let implicit = 32
+    if both && place.weighting is .Implicit {
+        if s0 is .Some(p0) { if s1 is .Some(p1) { implicit = implicit_weight(place.poc, p0, p1) } }
+    }
+    for p in 0..planes {
+        let sx = if p == 0 { 0 } else { f.chroma.shift_x() }
+        let sy = if p == 0 { 0 } else { f.chroma.shift_y() }
+        let to = at[p] + (r.y >> sy) * PRED_STRIDE + (r.x >> sx)
+        let w = r.w >> sx
+        let h = r.h >> sy
+        let max = (1i32 << (if p == 0 { f.luma_bits } else { f.chroma_bits }).to_i32()) - 1
+        fetch(frames[a.slot], place, a, p, r, mut scratch, to)
+        if both {
+            let other = [0i16; 512]
+            if s1 is .Some(b) { fetch(frames[b.slot], place, b, p, r, mut other, 0) }
+            match place.weighting {
+                .Default => average(mut scratch, to, other, w, h),
+                .Implicit => {
+                    if implicit == 32 { average(mut scratch, to, other, w, h) }
+                    else { weight_two(mut scratch, to, other, w, h, [64 - implicit, implicit], 5, 0, max) }
+                },
+                .Explicit => {
+                    let e0 = explicit(slice.header, place, 0, i0, p, f)
+                    let e1 = explicit(slice.header, place, 1, i1, p, f)
+                    let plain = 1 << e0.log2
+                    if e0.w == plain && e1.w == plain && e0.o == 0 && e1.o == 0 { average(mut scratch, to, other, w, h) }
+                    else { weight_two(mut scratch, to, other, w, h, [e0.w, e1.w], e0.log2, (e0.o + e1.o + 1) >> 1, max) }
+                },
+            }
+        } else if place.weighting is .Explicit {
+            let list = if s0 is .None { 1u64 } else { 0 }
+            let e = explicit(slice.header, place, list, if list == 0 { i0 } else { i1 }, p, f)
+            if e.w != (1 << e.log2) || e.o != 0 { weight_one(mut scratch, to, w, h, e.w, e.log2, e.o, max) }
+        }
+    }
+}
+
+/// 8.4.2.1. `.None` when the list isn't used.
+@inline @overflow(wrap)
+priv fn source(list: [RefPic], place: MbPlace, idx: i32, mv: Mv) -> Option<Source> {
+    if idx < 0 { return .None }
+    let i = (if place.mbaff_field { idx >> 1 } else { idx }).to_u64()
+    if i >= list.len() { return .None }
+    let pic = list[i]
+    if !place.mbaff_field {
+        return .Some(Source { slot: pic.slot.to_u64(), structure: pic.structure, poc: pic.poc, long_term: pic.long_term, mv })
+    }
+    let bottom = place.bottom != ((idx & 1) == 1)
+    .Some(Source {
+        slot: pic.slot.to_u64(), structure: if bottom { .Bottom } else { .Top },
+        poc: pic.field_poc[if bottom { 1u64 } else { 0 }], long_term: pic.long_term, mv,
+    })
+}
+
+/// Interpolates one plane of a region into `dst[to..]` (8.4.2.2).
+@inline @overflow(wrap)
+priv fn fetch(frame: Frame, place: MbPlace, s: Source, p: u64, r: Region, mut dst: [i16], to: u64) {
+    let layout = frame.picture.layout
+    let f = layout.format
+    let plane = field_plane(layout.planes[p], s.structure)
+    let mx = s.mv.x.to_i32()
+    let my = s.mv.y.to_i32()
+    let x = place.x + r.x.to_i32()
+    let y = place.y + r.y.to_i32()
+    if p == 0 || f.chroma is .C444 {
+        let bits = if p == 0 { f.luma_bits } else { f.chroma_bits }
+        return luma_block(frame.picture.samples, plane, x * 4 + mx, y * 4 + my, r.w, r.h, bits, mut dst, to)
+    }
+    let half = f.chroma is .C420
+    // Table 8-10: fields of opposite parity are half a luma row apart.
+    if half && place.bottom && s.structure is .Top { my += 2 }
+    if half && !place.bottom && s.structure is .Bottom { my -= 2 }
+    let cy = if half { y * 4 + my } else { (y * 4 + my) * 2 }
+    chroma_block(frame.picture.samples, plane, x * 4 + mx, cy, r.w >> 1, if half { r.h >> 1 } else { r.h }, f.chroma_bits, mut dst, to)
+}
+
+/// The rows of `p` that belong to a frame or to one of its fields.
+@inline @overflow(wrap)
+priv fn field_plane(p: transfuse.media.Plane, s: Structure) -> transfuse.media.Plane {
+    match s {
+        .Frame => p,
+        .Top => transfuse.media.Plane { at: p.at, stride: p.stride * 2, width: p.width, height: p.height / 2 },
+        .Bottom => transfuse.media.Plane { at: p.at + p.stride, stride: p.stride * 2, width: p.width, height: p.height / 2 },
+    }
+}
+
+priv fn Weighting.of(h: SliceHeader, pps: Pps) -> Weighting {
+    match h.kind {
+        .P => if pps.weighted_pred { .Explicit } else { .Default },
+        .B => if pps.weighted_bipred == 1 { .Explicit } else if pps.weighted_bipred == 2 { .Implicit } else { .Default },
+        .I => .Default,
+    }
+}
+
+/// Weight, `logWD` and scaled offset of one reference and plane.
+@derive(Copy)
+priv struct Explicit { w: i32, log2: i32, o: i32 }
+
+/// (8-284) to (8-297).
+@inline @overflow(wrap)
+priv fn explicit(h: SliceHeader, place: MbPlace, list: u64, idx: i32, p: u64, f: transfuse.media.Format) -> Explicit {
+    let i = (if place.mbaff_field { idx >> 1 } else { idx }).to_u64()
+    if h.weights is .Some(t) {
+        let log2 = (if p == 0 { t.luma_denom } else { t.chroma_denom }).to_i32()
+        let bits = if p == 0 { f.luma_bits } else { f.chroma_bits }
+        if i < t.lists[list].len() {
+            let e = t.lists[list][i]
+            return Explicit { w: e.w[p], log2, o: e.o[p] << (bits.to_i32() - 8) }
+        }
+        return Explicit { w: 1 << log2, log2, o: 0 }
+    }
+    Explicit { w: 1, log2: 0, o: 0 }
+}
+
+/// `w1C` of implicit weighting; `w0C` is the rest of 64 (8-280 to 8-283).
+@overflow(wrap)
+priv fn implicit_weight(poc: i32, p0: Source, p1: Source) -> i32 {
+    let td = std.num.clamp(p1.poc - p0.poc, -128, 127)
+    if td == 0 || p0.long_term || p1.long_term { return 32 }
+    let tb = std.num.clamp(poc - p0.poc, -128, 127)
+    let half = td / 2
+    let tx = (16384 + (if half < 0 { -half } else { half })) / td
+    let w = std.num.clamp((tb * tx + 32) >> 6, -1024, 1023) >> 2
+    if w < -64 || w > 128 { 32 } else { w }
+}
+
+/// Averages `other`, with rows `PRED_STRIDE` apart, into `dst` (8-273).
+@overflow(wrap)
+priv fn average(mut dst: [i16], to: u64, other: [i16], w: u64, h: u64) {
+    for y in 0..h {
+        let d = to + y * PRED_STRIDE
+        average_row(mut dst[d..d + w], other[y * PRED_STRIDE..y * PRED_STRIDE + w])
+    }
+}
+
+@inline @overflow(wrap)
+priv fn average_row(mut d: [i16], o: [i16]) {
+    for x in 0..d.len() { d[x] = ((d[x].to_i32() + o[x].to_i32() + 1) >> 1).to_i16() }
+}
+
+/// (8-274) and (8-275).
+@overflow(wrap)
+priv fn weight_one(mut dst: [i16], to: u64, w: u64, h: u64, weight: i32, log2: i32, offset: i32, max: i32) {
+    for y in 0..h {
+        let d = to + y * PRED_STRIDE
+        weight_row(mut dst[d..d + w], weight, log2, offset, max)
+    }
+}
+
+@inline @overflow(wrap)
+priv fn weight_row(mut d: [i16], weight: i32, log2: i32, offset: i32, max: i32) {
+    let round = if log2 >= 1 { 1 << (log2 - 1) } else { 0 }
+    for x in 0..d.len() { d[x] = std.num.clamp(((d[x].to_i32() * weight + round) >> log2) + offset, 0, max).to_i16() }
+}
+
+/// (8-276), with `dst` holding the list 0 prediction.
+@overflow(wrap)
+priv fn weight_two(mut dst: [i16], to: u64, other: [i16], w: u64, h: u64, weights: [i32; 2], log2: i32, offset: i32, max: i32) {
+    for y in 0..h {
+        let d = to + y * PRED_STRIDE
+        blend_row(mut dst[d..d + w], other[y * PRED_STRIDE..y * PRED_STRIDE + w], weights, log2, offset, max)
+    }
+}
+
+@inline @overflow(wrap)
+priv fn blend_row(mut d: [i16], o: [i16], weights: [i32; 2], log2: i32, offset: i32, max: i32) {
+    for x in 0..d.len() {
+        let sum = d[x].to_i32() * weights[0] + o[x].to_i32() * weights[1] + (1 << log2)
+        d[x] = std.num.clamp((sum >> (log2 + 1)) + offset, 0, max).to_i16()
+    }
+}

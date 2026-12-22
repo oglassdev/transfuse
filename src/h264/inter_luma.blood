@@ -1,0 +1,137 @@
+namespace transfuse.h264
+
+/// Row distance of the buffer that holds blocks reaching outside the picture: 21 rows of
+/// up to 21 samples, and room for whole vector loads, in 704 samples.
+priv const PAD_STRIDE: u64 = 32
+
+/// Copies `w` by `h` samples from `(x, y)`, each coordinate clamped into the plane (8-239, 8-240).
+@cold @overflow(wrap)
+priv fn pad_block(src: [i16], p: transfuse.media.Plane, x: i32, y: i32, w: u64, h: u64, mut out: [i16]) {
+    let right = p.width.to_i32() - 1
+    let bottom = p.height.to_i32() - 1
+    for j in 0..h {
+        let row = p.at + std.num.clamp(y + j.to_i32(), 0, bottom).to_u64() * p.stride
+        let s = src[row..row + p.width]
+        for i in 0..w { out[j * PAD_STRIDE + i] = s[std.num.clamp(x + i.to_i32(), 0, right).to_u64()] }
+    }
+}
+
+/// Whether columns `x..x + w` and rows `y..y + h` are all inside the plane.
+@inline(always) @overflow(wrap)
+priv fn is_inside(p: transfuse.media.Plane, x: i32, y: i32, w: u64, h: u64) -> bool {
+    x >= 0 && y >= 0 && x.to_i64() + w.to_i64() <= p.width.to_i64() && y.to_i64() + h.to_i64() <= p.height.to_i64()
+}
+
+/// Writes the prediction of a `w` by `h` block at quarter-sample position `(x, y)` of a plane to
+/// `dst[to..]` (8.4.2.2.1).
+@overflow(wrap)
+priv fn luma_block(src: [i16], p: transfuse.media.Plane, x: i32, y: i32, w: u64, h: u64, bits: u32, mut dst: [i16], to: u64) {
+    let fx = (x & 3).to_u64()
+    let fy = (y & 3).to_u64()
+    if is_inside(p, (x >> 2) - 2, (y >> 2) - 2, w + 5, h + 5) {
+        let at = p.at + (y >> 2).to_u64() * p.stride + (x >> 2).to_u64()
+        return luma_wide(src, at, p.stride, fx, fy, w, h, bits, mut dst, to)
+    }
+    if p.width == 0 || p.height == 0 { return }
+    let pad = [0i16; 704]
+    pad_block(src, p, (x >> 2) - 2, (y >> 2) - 2, w + 5, h + 5, mut pad)
+    luma_wide(pad, 2 * PAD_STRIDE + 2, PAD_STRIDE, fx, fy, w, h, bits, mut dst, to)
+}
+
+/// Any bit depth. Every position of table 8-12 is one of the full, `b`, `h` and `j` samples, or the
+/// average of two.
+@overflow(wrap)
+priv fn luma_wide(src: [i16], at: u64, stride: u64, fx: u64, fy: u64, w: u64, h: u64, bits: u32, mut dst: [i16], to: u64) {
+    let max = (1i32 << bits.to_i32()) - 1
+    // Positions with a fraction of 3 lean towards the next row or column.
+    let below = if fy == 3 { at + stride } else { at }
+    let right = if fx == 3 { 1u64 } else { 0 }
+    let second = false
+    if (fx == 0 && fy != 2) || (fy == 0 && fx != 2) {
+        for y in 0..h {
+            let row = below + right + y * stride
+            let d = to + y * PRED_STRIDE
+            copy_row(src[row..row + w], mut dst[d..d + w])
+        }
+        second = true
+    }
+    if fx != 0 && fy != 2 {
+        for y in 0..h {
+            let row = below + y * stride
+            let d = to + y * PRED_STRIDE
+            across_row(src[row - 2..row + w + 3], max, second, mut dst[d..d + w])
+        }
+        second = true
+    }
+    if fy != 0 && fx != 2 {
+        for y in 0..h {
+            let row = at + right + (y - 2) * stride
+            let d = to + y * PRED_STRIDE
+            down_row(src[row..row + 5 * stride + w], stride, max, second, mut dst[d..d + w])
+        }
+        second = true
+    }
+    if (fx == 2 && fy != 0) || (fy == 2 && fx != 0) {
+        let mid = [0i32; 336]
+        for y in 0..h + 5 {
+            let row = at + (y - 2) * stride
+            let s = src[row - 2..row + w + 3]
+            for i in 0..w {
+                mid[y * 16 + i] = tap6(s[i].to_i32(), s[i + 1].to_i32(), s[i + 2].to_i32(), s[i + 3].to_i32(), s[i + 4].to_i32(), s[i + 5].to_i32())
+            }
+        }
+        for y in 0..h {
+            let d = to + y * PRED_STRIDE
+            centre_row(mid[y * 16..y * 16 + 80 + w], max, second, mut dst[d..d + w])
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn copy_row(s: [i16], mut d: [i16]) {
+    for i in 0..d.len() { d[i] = s[i] }
+}
+
+/// `b` samples (8-243), averaged into the row if `second`. `s` starts two samples to the left.
+@inline @overflow(wrap)
+priv fn across_row(s: [i16], max: i32, second: bool, mut d: [i16]) {
+    for i in 0..d.len() {
+        let v = tap6(s[i].to_i32(), s[i + 1].to_i32(), s[i + 2].to_i32(), s[i + 3].to_i32(), s[i + 4].to_i32(), s[i + 5].to_i32())
+        d[i] = merge(d[i], std.num.clamp((v + 16) >> 5, 0, max), second)
+    }
+}
+
+/// `h` samples (8-244). `s` starts two rows above.
+@inline @overflow(wrap)
+priv fn down_row(s: [i16], stride: u64, max: i32, second: bool, mut d: [i16]) {
+    let n = d.len()
+    let r0 = s[0..n]
+    let r1 = s[stride..stride + n]
+    let r2 = s[2 * stride..2 * stride + n]
+    let r3 = s[3 * stride..3 * stride + n]
+    let r4 = s[4 * stride..4 * stride + n]
+    let r5 = s[5 * stride..5 * stride + n]
+    for i in 0..n {
+        let v = tap6(r0[i].to_i32(), r1[i].to_i32(), r2[i].to_i32(), r3[i].to_i32(), r4[i].to_i32(), r5[i].to_i32())
+        d[i] = merge(d[i], std.num.clamp((v + 16) >> 5, 0, max), second)
+    }
+}
+
+/// `j` samples (8-247) from rows of `b1`, 16 apart.
+@inline @overflow(wrap)
+priv fn centre_row(s: [i32], max: i32, second: bool, mut d: [i16]) {
+    for i in 0..d.len() {
+        let v = tap6(s[i], s[i + 16], s[i + 32], s[i + 48], s[i + 64], s[i + 80])
+        d[i] = merge(d[i], std.num.clamp((v + 512) >> 10, 0, max), second)
+    }
+}
+
+/// (8-241).
+@inline(always) @overflow(wrap)
+priv fn tap6(e: i32, f: i32, g: i32, h: i32, i: i32, j: i32) -> i32 { e + j - 5 * (f + i) + 20 * (g + h) }
+
+/// The new sample, or its average with the one before it.
+@inline(always) @overflow(wrap)
+priv fn merge(old: i16, new: i32, second: bool) -> i16 {
+    (if second { (old.to_i32() + new + 1) >> 1 } else { new }).to_i16()
+}
