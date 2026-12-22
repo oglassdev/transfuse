@@ -85,6 +85,21 @@ test "a batch never reuses a slot" {
     assert slots == [0, 1, 2, 3, 0, 1]
 }
 
+test "pictures with the same order count come out in decoding order whatever their slots" {
+    let d = Dpb.new()
+    let out: Vec<Action> = []
+    let slots: Vec<u16> = []
+    for h in [picture_header(19, 0, []), picture_header(19, 0, []), picture_header(1, 0, [])] {
+        // The last picture gets the slot that the first gave up.
+        if slots.len() == 2 { d.start_batch() }
+        slots.push(d.begin(small_sps(), h, mut out).slot)
+        d.finish(mut out)
+    }
+    d.flush(mut out)
+    assert slots == [0, 1, 0]
+    assert out == [.Output { slot: 0 }, .Output { slot: 1 }, .Output { slot: 0 }]
+}
+
 test "a missing reference becomes a grey picture in the right list position" {
     let d = Dpb.new()
     let out: Vec<Action> = []

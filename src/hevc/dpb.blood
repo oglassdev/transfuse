@@ -12,6 +12,9 @@ struct Entry {
     latency: u32
     /// Free since before the current batch.
     rested: bool
+    /// Counts up in decoding order. Damaged streams can repeat an order count, and slot numbers depend on the
+    /// batches, so this decides between equals.
+    number: u64 = 0
 }
 
 priv fn Entry.is_free(e: Entry) -> bool { e.marking is .Unused && !e.waiting }
@@ -33,6 +36,8 @@ pub struct Target { pub slot: u16, pub poc: i32, pub skip: bool }
 /// order (C.5.2). It only deals in slot numbers, so it can run ahead of decoding.
 pub struct Dpb {
     priv entries: Vec<Entry>
+    /// The `number` of the next entry.
+    priv next: u64
     /// `PicOrderCntVal` of the previous picture that anchors order counts.
     priv anchor: i32
     /// No picture was decoded since the start of the stream or an end of sequence.
@@ -53,7 +58,7 @@ struct OutputLimits { buffering: u32, reorder: u32, latency: Option<u32> }
 
 pub fn Dpb.new() -> Dpb {
     Dpb {
-        entries: [], anchor: 0, fresh: true, started: false, drop_rasl: false, current: .None, output_current: false,
+        entries: [], next: 0, anchor: 0, fresh: true, started: false, drop_rasl: false, current: .None, output_current: false,
         limits: OutputLimits { buffering: 1, reorder: 0, latency: .None }, format: .None, sets: [[], [], []],
     }
 }
@@ -71,7 +76,10 @@ pub fn Dpb.end_sequence(mut d: Dpb) { d.fresh = true }
 priv fn Dpb.bump(mut d: Dpb, mut out: Vec<Action>) -> bool {
     let best: Option<u64> = .None
     for i in 0..d.entries.len() {
-        if d.entries[i].waiting && (if best is .Some(b) { d.entries[i].poc < d.entries[b].poc } else { true }) { best = .Some(i) }
+        let e = d.entries[i]
+        if !e.waiting { continue }
+        let first = if best is .Some(b) { e.poc < d.entries[b].poc || (e.poc == d.entries[b].poc && e.number < d.entries[b].number) } else { true }
+        if first { best = .Some(i) }
     }
     let .Some(b) = best else { return false }
     d.entries[b].waiting = false
@@ -96,7 +104,9 @@ priv fn Dpb.used_slots(d: Dpb) -> u32 {
     n
 }
 
-priv fn Dpb.take_slot(mut d: Dpb, e: Entry) -> u16 {
+priv fn Dpb.take_slot(mut d: Dpb, entry: Entry) -> u16 {
+    let e = Entry { number: d.next, ..entry }
+    d.next += 1
     for i in 0..d.entries.len() {
         if d.entries[i].rested { d.entries[i] = e; return i.to_u16() }
     }
@@ -104,13 +114,15 @@ priv fn Dpb.take_slot(mut d: Dpb, e: Entry) -> u16 {
     (d.entries.len() - 1).to_u16()
 }
 
-/// The slot of the reference picture whose order count matches `poc` under `mask`.
+/// The slot of the first reference picture in decoding order whose order count matches `poc` under `mask`.
 priv fn Dpb.find(d: Dpb, poc: i32, mask: i32, any: bool) -> Option<u64> {
+    let found: Option<u64> = .None
     for i in 0..d.entries.len() {
         let e = d.entries[i]
-        if (e.marking is .ShortTerm || (any && e.marking is .LongTerm)) && (e.poc & mask) == (poc & mask) { return .Some(i) }
+        let matches = (e.marking is .ShortTerm || (any && e.marking is .LongTerm)) && (e.poc & mask) == (poc & mask)
+        if matches && (if found is .Some(f) { e.number < d.entries[f].number } else { true }) { found = .Some(i) }
     }
-    .None
+    found
 }
 
 /// The reference picture set (8.3.2), after which only its members are still references. Pictures the

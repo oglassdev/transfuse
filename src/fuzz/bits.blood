@@ -33,7 +33,7 @@ pub fn replace_codes(payload: [u8], at: u64, values: [u32]) -> Option<Vec<u8>> {
 /// Where the picture width, followed by the height, is coded in a sequence parameter set payload.
 pub fn size_position(codec: transfuse.Codec, payload: [u8]) -> Option<u64> {
     try { .Some(match codec { .H264 => h264_size(payload)?, .Hevc => hevc_size(payload)? }) } catch {
-        .Malformed { .. } | .Truncated { .. } | .Unsupported { .. } => .None,
+        transfuse.media.Error.Malformed { .. } | transfuse.media.Error.Truncated { .. } | transfuse.media.Error.Unsupported { .. } => .None,
     }
 }
 
