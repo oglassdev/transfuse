@@ -122,9 +122,7 @@ pub fn recon_row(ctx: ReconContext, row: u64, mut chunk: [i16]) {
             grey(mut s, shape)
         } else {
             let id = ctx.slices[slice].header.pps_id.to_u64()
-            let pps = if id < ctx.pps.len() { ctx.pps[id] } else { NO_PPS }
-            let scales = if id < ctx.scales.len() { ctx.scales[id] } else { NO_SCALES }
-            if pps is .Some(p) && scales is .Some(sc) {
+            if id < ctx.pps.len() && id < ctx.scales.len() && ctx.pps[id] is .Some(p) && ctx.scales[id] is .Some(sc) {
                 let near = Edges { left: false, top: false, top_left: false, top_right: false }
                 if mb.kind is .Inter {
                     predict_inter(ctx.frames, ctx.slices[slice], p, ctx.motion, ctx.target, mb, motion_from + x, x, row, mut s, PLANE_AT)
@@ -149,15 +147,12 @@ pub fn recon_row(ctx: ReconContext, row: u64, mut chunk: [i16]) {
             let w = shape.width[p]
             let from = PLANE_AT[p]
             let to = g.at[p] + x * w
-            for y in 0..shape.height[p] { store_row(mut chunk, to + y * g.stride[p], s, from + y * STRIDE, w) }
+            for y in 0..shape.height[p] { put_row(mut chunk, to + y * g.stride[p], s, from + y * STRIDE, w) }
         }
         store_below(s, shape, lines, (first + x) * words)
         progress[row * PROGRESS_STEP].store(x + 1, .Release)
     }
 }
-
-priv const NO_PPS: Option<Pps> = .None
-priv const NO_SCALES: Option<Scales> = .None
 
 /// The size of a macroblock in each plane, and the largest sample value.
 @derive(Copy)
@@ -184,19 +179,10 @@ priv fn usable(n: Mb, slice: u16, only_intra: bool) -> bool {
 /// Fills every plane and its neighbours with mid-grey.
 priv fn grey(mut s: [i16], shape: Shape) {
     for p in 0..shape.planes {
-        fill_block(mut s, PLANE_AT[p] - STRIDE - 1, 25, 17, 1 << (shape.bits[p] - 1).to_i32())
+        let v = 1 << (shape.bits[p] - 1).to_i32()
+        fill_block(mut s, PLANE_AT[p] - STRIDE - 1, 16, 17, v)
+        fill_block(mut s, PLANE_AT[p] - STRIDE + 8, 16, 17, v)
     }
-}
-
-@inline(always) @overflow(wrap)
-priv fn store_row(mut dst: [i16], to: u64, src: [i16], from: u64, w: u64) {
-    if w == 16 { store_n(mut dst, to, src, from, 16) } else { store_n(mut dst, to, src, from, 8) }
-}
-
-@inline(always) @overflow(wrap)
-priv fn store_n(mut dst: [i16], to: u64, src: [i16], from: u64, w: u64) {
-    let r = src[from..from + w]
-    for x in 0..w { dst[to + x] = r[x] }
 }
 
 /// Moves the last macroblock's right column to where the next one looks for its left neighbour.
@@ -204,13 +190,24 @@ priv fn store_n(mut dst: [i16], to: u64, src: [i16], from: u64, w: u64) {
 priv fn shift_left(mut s: [i16], shape: Shape) {
     for p in 0..shape.planes {
         let from = PLANE_AT[p] - 1
-        for y in 0..shape.height[p] { s[from + y * STRIDE] = s[from + y * STRIDE + shape.width[p]] }
+        if shape.width[p] == 16 { shift_column(mut s[from..from + 15 * STRIDE + 17], 16, 16) }
+        else if shape.height[p] == 16 { shift_column(mut s[from..from + 15 * STRIDE + 9], 8, 16) }
+        else { shift_column(mut s[from..from + 7 * STRIDE + 9], 8, 8) }
     }
 }
 
 @inline(always) @overflow(wrap)
-priv fn unpack(mut s: [i16], at: u64, v: u64) {
-    for i in 0..4u64 { s[at + i] = ((v >> (16 * i)) & 0x7fff).to_i16() }
+priv fn shift_column(mut d: [i16], w: u64, h: u64) {
+    for y in 0..h { d[y * STRIDE] = d[y * STRIDE + w] }
+}
+
+/// Loads eight samples from two words.
+@inline(always) @overflow(wrap)
+priv fn unpack(mut s: [i16], at: u64, lines: [std.sync.Atomic<u64>], from: u64) {
+    let b = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut b, 0, lines[from].load(.Relaxed))
+    std.bytes.store_u64_le_slice(mut b, 8, lines[from + 1].load(.Relaxed))
+    std.simd.i16x8.store_slice(std.simd.i16x8.load(b, 0), mut s, at)
 }
 
 /// Loads the samples above a macroblock whose upper neighbour's lines are at `at`. Also takes the
@@ -222,8 +219,11 @@ priv fn load_above(mut s: [i16], shape: Shape, lines: [std.sync.Atomic<u64>], at
         let to = PLANE_AT[p] - STRIDE
         let n = shape.width[p] / 4
         if corner { s[to - 1] = ((lines[from + n - 1 - words].load(.Relaxed) >> 48) & 0x7fff).to_i16() }
-        for i in 0..n { unpack(mut s, to + 4 * i, lines[from + i].load(.Relaxed)) }
-        if right && n == 4 { for i in 0..2u64 { unpack(mut s, to + 16 + 4 * i, lines[from + words + i].load(.Relaxed)) } }
+        unpack(mut s, to, lines, from)
+        if n == 4 {
+            unpack(mut s, to + 8, lines, from + 2)
+            if right { unpack(mut s, to + 16, lines, from + words) }
+        }
         from += n
     }
 }
@@ -234,32 +234,32 @@ priv fn store_below(s: [i16], shape: Shape, lines: [std.sync.Atomic<u64>], at: u
     let to = at
     for p in 0..shape.planes {
         let from = PLANE_AT[p] + (shape.height[p] - 1) * STRIDE
-        for i in 0..shape.width[p] / 4 {
-            let r = s[from + 4 * i..from + 4 * i + 4]
-            lines[to + i].store(r[0].to_u64() | (r[1].to_u64() << 16) | (r[2].to_u64() << 32) | (r[3].to_u64() << 48), .Relaxed)
+        for i in 0..shape.width[p] / 8 {
+            let b = [0u8; 16]
+            std.simd.i16x8.store(std.simd.i16x8.load_slice(s, from + 8 * i), mut b, 0)
+            lines[to + 2 * i].store(std.bytes.load_u64_le(b, 0), .Relaxed)
+            lines[to + 2 * i + 1].store(std.bytes.load_u64_le(b, 8), .Relaxed)
         }
         to += shape.width[p] / 4
     }
 }
 
 /// Where each residual block of a macroblock starts in its levels, by `block` number.
-struct Blocks { mask: [u32; 3], at: [u32; 96] }
+struct Blocks { mask: [u32; 3], at: [u16; 96] }
 
 @inline(always) @overflow(wrap)
-priv fn Blocks.of(levels: [i32]) -> Blocks {
-    let b = Blocks { mask: [0; 3], at: [0; 96] }
+priv fn Blocks.index(mut b: Blocks, levels: [i32]) {
     let i = 0u64
     while i < levels.len() {
         let h = levels[i]
         let block = (h & 127).to_u64()
         let count = ((h >> 8) & 0xffff).to_u64()
-        if block < 96 && count > 0 && i + count < levels.len() {
+        if block < 96 && count > 0 && i + count < levels.len() && i < 0xffff {
             b.mask[block >> 5] |= 1u32 << (block & 31).to_u32()
-            b.at[block] = i.to_u32()
+            b.at[block] = i.to_u16()
         }
         i += count + 1
     }
-    b
 }
 
 @inline(always) @overflow(wrap)
@@ -278,7 +278,9 @@ priv fn recon_mb(mut s: [i16], mb: Mb, all: [i32], scales: Scales, pps: Pps, sha
     let from = std.num.min(mb.levels_at.to_u64(), all.len())
     let levels = all[from..std.num.min(from + mb.levels_len.to_u64(), all.len())]
     if mb.kind is .Pcm { store_pcm(mut s, levels, shape); return }
-    let b = Blocks.of(levels)
+    if levels.is_empty() && mb.kind is .Inter { return }
+    let b = Blocks { mask: [0; 3], at: [0; 96] }
+    b.index(levels)
     let depth = 6 * (shape.bits[0].to_i32() - 8)
     let qp = [std.num.clamp(mb.qp.to_i32() + depth, 0, 87).to_u64(), 0, 0]
     for p in 1..shape.planes { qp[p] = chroma_qp(mb.qp.to_i32(), pps.chroma_qp_offset[p - 1], shape.bits[p]) }
@@ -356,7 +358,9 @@ priv fn recon_luma(mut s: [i16], mb: Mb, b: Blocks, levels: [i32], scales: Scale
                 } else if c.len() == 1 && position_of(c[0]) == 0 {
                     add_dc(mut s, o, 8, q.apply(level_of(c[0]), 0), max)
                 } else {
-                    add8(mut s, o, q.block8(c), max)
+                    let d = [0i32; 64]
+                    q.block8(c, mut d)
+                    add8(mut s, o, d, max)
                 }
             }
         }
@@ -378,7 +382,7 @@ priv fn recon_luma(mut s: [i16], mb: Mb, b: Blocks, levels: [i32], scales: Scale
             } else if c.len() == 1 && position_of(c[0]) == 0 {
                 add_dc(mut s, o, 4, q.apply(level_of(c[0]), 0), max)
             } else {
-                add4(mut s, o, q.block4(c), max)
+                add4(mut s, o, q.block4(c, 0), max)
             }
         }
     }
@@ -400,9 +404,7 @@ priv fn Edges.inside(m: Edges, bx: u64, by: u64, last: u64, decoded: bool) -> Ed
 @inline(always) @overflow(wrap)
 priv fn add_ac(mut s: [i16], at: u64, b: Blocks, levels: [i32], p: u64, n: u64, dc: i32, q: Dequant, max: i32) {
     if b.has(p, n) {
-        let d = q.block4(b.coeffs(levels, p, n))
-        d[0] = dc
-        add4(mut s, at, d, max)
+        add4(mut s, at, q.block4(b.coeffs(levels, p, n), dc), max)
     } else if dc != 0 {
         add_dc(mut s, at, 4, dc, max)
     }

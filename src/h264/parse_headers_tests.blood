@@ -24,14 +24,14 @@ test "h264 truncated and dangling headers fail" {
     for n in 0..8u64 {
         let failed = try { let _ = parse_sps(CABAST3_SPS[..n])?; false } catch {
             transfuse.media.Error.Truncated { .. } => true,
-            _ => false,
+            transfuse.media.Error.Malformed { .. } | transfuse.media.Error.Unsupported { .. } => false,
         }
         assert failed
     }
     let none: Vec<Option<Pps>> = [.None]
     let dangling = try { let _ = parse_slice_header(CABAST3_SLICE, 5, 1, [], none)?; false } catch {
         transfuse.media.Error.Malformed { .. } => true,
-        _ => false,
+        transfuse.media.Error.Truncated { .. } | transfuse.media.Error.Unsupported { .. } => false,
     }
     assert dangling
 }

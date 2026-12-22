@@ -42,10 +42,23 @@ priv fn filter_edge(r: [i16; 34], near: Edges) -> [i16; 34] {
     e
 }
 
+/// Copies `n` samples; `n` is 4, 8 or 16.
 @inline(always) @overflow(wrap)
-priv fn put_row(mut s: [i16], at: u64, src: [i16], from: u64, n: u64) {
-    let r = src[from..from + n]
-    for x in 0..n { s[at + x] = r[x] }
+fn put_row(mut s: [i16], at: u64, src: [i16], from: u64, n: u64) {
+    if n == 16 { std.simd.i16x16.store_slice(std.simd.i16x16.load_slice(src, from), mut s, at) }
+    else if n == 8 { std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(src, from), mut s, at) }
+    else { let r = src[from..from + 4]; put4(mut s[at..at + 4], [r[0], r[1], r[2], r[3]]) }
+}
+
+@inline(always)
+fn put4(mut d: [i16], v: [i16; 4]) { for i in 0..4u64 { d[i] = v[i] } }
+
+/// Sets `n` samples to `v`; `n` is 4, 8 or 16.
+@inline(always) @overflow(wrap)
+priv fn fill_row(mut s: [i16], at: u64, n: u64, v: i16) {
+    if n == 16 { std.simd.i16x16.store_slice(std.simd.i16x16.splat(v), mut s, at) }
+    else if n == 8 { std.simd.i16x8.store_slice(std.simd.i16x8.splat(v), mut s, at) }
+    else { put4(mut s[at..at + 4], [v; 4]) }
 }
 
 /// Predicts an `n` by `n` block from its edge line (8.3.1.2, 8.3.2.2). Each directional mode's rows
@@ -56,7 +69,7 @@ priv fn predict_block(mut s: [i16], at: u64, n: u64, mode: u8, e: [i16; 34], nea
     match mode {
         0 => { for y in 0..n { put_row(mut s, at + y * STRIDE, e, n + 2, n) }; return }
         1 => {
-            for y in 0..n { for x in 0..n { s[at + y * STRIDE + x] = e[n - y] } }
+            for y in 0..n { fill_row(mut s, at + y * STRIDE, n, e[n - y]) }
             return
         }
         2 => {
@@ -128,13 +141,13 @@ fn predict8(mut s: [i16], at: u64, mode: u8, near: Edges, bits: u32) {
 
 @inline(always) @overflow(wrap)
 fn fill_block(mut s: [i16], at: u64, w: u64, h: u64, v: i32) {
-    for y in 0..h { let o = at + y * STRIDE; for x in o..o + w { s[x] = v.to_i16() } }
+    for y in 0..h { fill_row(mut s, at + y * STRIDE, w, v.to_i16()) }
 }
 
 @inline(always) @overflow(wrap)
 priv fn predict_vertical(mut s: [i16], at: u64, w: u64, h: u64) {
     let top = [0i16; 16]
-    for x in 0..w { top[x] = s[at - STRIDE + x] }
+    put_row(mut top, 0, s, at - STRIDE, w)
     for y in 0..h { put_row(mut s, at + y * STRIDE, top, 0, w) }
 }
 
@@ -142,8 +155,7 @@ priv fn predict_vertical(mut s: [i16], at: u64, w: u64, h: u64) {
 priv fn predict_horizontal(mut s: [i16], at: u64, w: u64, h: u64) {
     for y in 0..h {
         let o = at + y * STRIDE
-        let v = s[o - 1]
-        for x in o..o + w { s[x] = v }
+        fill_row(mut s, o, w, s[o - 1])
     }
 }
 
@@ -163,12 +175,23 @@ priv fn predict_plane(mut s: [i16], at: u64, w: u64, h: u64, max: i32) {
     let b = slope(s, at - STRIDE, 1, w)
     let c = slope(s, at - 1, STRIDE, h)
     let a = 16 * (s[at - 1 + (h - 1) * STRIDE].to_i32() + s[at - STRIDE + w - 1].to_i32())
-    let line = a + 16 - b * (w / 2 - 1).to_i32() - c * (h / 2 - 1).to_i32()
+    let line = std.simd.i32x8.splat(a + 16 - b * (w / 2 - 1).to_i32() - c * (h / 2 - 1).to_i32())
+        + std.simd.i32x8.from_array([0, b, 2 * b, 3 * b, 4 * b, 5 * b, 6 * b, 7 * b])
+    let right = std.simd.i32x8.splat(8 * b)
+    let down = std.simd.i32x8.splat(c)
     for y in 0..h {
-        let o = at + y * STRIDE
-        for x in 0..w { s[o + x] = std.num.clamp((line + b * x.to_i32()) >> 5, 0, max).to_i16() }
-        line += c
+        put_plane8(mut s, at + y * STRIDE, line, max)
+        if w == 16 { put_plane8(mut s, at + y * STRIDE + 8, line + right, max) }
+        line = line + down
     }
+}
+
+@inline(always) @overflow(wrap)
+priv fn put_plane8(mut s: [i16], at: u64, line: simd<i32, 8>, max: i32) {
+    let v = std.simd.i32x8.to_array(std.simd.i32x8.clamp(line >> std.simd.i32x8.splat(5), 0, max))
+    std.simd.i16x8.store_slice(std.simd.i16x8.from_array([
+        v[0].to_i16(), v[1].to_i16(), v[2].to_i16(), v[3].to_i16(), v[4].to_i16(), v[5].to_i16(), v[6].to_i16(), v[7].to_i16(),
+    ]), mut s, at)
 }
 
 @inline(always) @overflow(wrap)

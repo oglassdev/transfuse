@@ -80,6 +80,7 @@ priv fn check_blocks(n: u64, bits: u32, mut noise: Noise) needs { std.test.Asser
     let max = (1 << bits.to_i32()) - 1
     let lists = sloped_lists()
     let scales = Scales.build(lists)
+    let checked = 0u64
     for trial in 0..300u64 {
         let qp = noise.below(52 + 6 * (bits.to_u64() - 8))
         let list = noise.below(6)
@@ -91,13 +92,17 @@ priv fn check_blocks(n: u64, bits: u32, mut noise: Noise) needs { std.test.Asser
             let v = noise.level(reach)
             if v != 0 && c[p] == 0 { c[p] = v; packed.push(pack_level(v, p.to_u32())) }
         }
+        let want = spec_residual(c, n, if n == 4 { lists.l4[list][0..16] } else { lists.l8[list][0..64] }, qp)
+        // Valid streams keep residuals in 16 bits.
+        if want.any({ r => r < -32768 || r > 32767 }) { continue }
+        checked += 1
         let s = [0i16; 1632]
         for i in 0..1632u64 { s[i] = noise.below(max.to_u64() + 1).to_i16() }
         let before = s
         let at = 3 * STRIDE + 5
-        if n == 4 { add4(mut s, at, scales.dequant4(list, qp).block4(packed), max) }
-        else { add8(mut s, at, scales.dequant8(list, qp).block8(packed), max) }
-        let want = spec_residual(c, n, if n == 4 { lists.l4[list][0..16] } else { lists.l8[list][0..64] }, qp)
+        let d8 = [0i32; 64]
+        if n == 4 { add4(mut s, at, scales.dequant4(list, qp).block4(packed, 0), max) }
+        else { scales.dequant8(list, qp).block8(packed, mut d8); add8(mut s, at, d8, max) }
         let same = true
         for i in 0..1632u64 {
             let (dy, dx) = (i / STRIDE, i % STRIDE)
@@ -114,6 +119,7 @@ priv fn check_blocks(n: u64, bits: u32, mut noise: Noise) needs { std.test.Asser
             assert same
         }
     }
+    assert checked > 100
 }
 
 test "4x4 residuals match the specification's equations" {

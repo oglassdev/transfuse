@@ -139,7 +139,7 @@ priv fn Decoder.plan_slice(mut d: Decoder, nal: [u8], nal_type: u32, ref_idc: u3
     if !d.open {
         if d.planned >= BATCH_PICTURES || d.planned_bytes >= BATCH_BYTES { return .RunFirst }
         let format = format_of(sps)
-        if d.format is .Some(old) && old != format && !h.idr { fail .Malformed { what: "picture format change without an IDR picture" } }
+        if !h.idr && (d.format ?? format) != format { fail .Malformed { what: "picture format change without an IDR picture" } }
         d.format = .Some(format)
         if d.planned == d.jobs.len() { d.jobs.push(Job.new()) }
         let job = std.Vec.replace(mut d.jobs, d.planned, Job.new()) ?? Job.new()
@@ -219,9 +219,9 @@ priv fn Decoder.build_scales(mut d: Decoder) {
 
 priv fn parse_jobs(mut jobs: [Job], sps: [Option<Sps>], pps: [Option<Pps>]) needs { std.tasks.Tasks } {
     std.tasks.par_for_chunks_mut(mut jobs, 1) { _, mut one =>
-        for i in 0..one.len() {
-            let parsed = try parse_job(mut one[i], sps, pps)
-            one[i].failure = parsed.err()
+        for job in mut one {
+            let parsed = try parse_job(mut job, sps, pps)
+            job.failure = parsed.err()
         }
     }
 }

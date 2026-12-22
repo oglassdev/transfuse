@@ -75,26 +75,32 @@ fn Dequant.apply(q: Dequant, level: i32, position: u64) -> i32 {
     (((level * q.factors[position]) << q.up) + q.round) >> q.down
 }
 
-/// Scales packed coefficients into a transposed 4x4 block.
+/// Scales packed coefficients into the rows of a transposed 4x4 block, two rows to a vector. Building
+/// them in registers saves the stall of reading single stores back as vectors.
 @inline(always) @overflow(wrap)
-fn Dequant.block4(q: Dequant, coeffs: [i32]) -> [i32; 16] {
-    let d = [0i32; 16]
+fn Dequant.block4(q: Dequant, coeffs: [i32], dc: i32) -> [simd<i32, 8>; 2] {
+    let low = std.simd.i32x8.from_array([0, 4, 8, 12, 1, 5, 9, 13])
+    let high = std.simd.i32x8.from_array([2, 6, 10, 14, 3, 7, 11, 15])
+    let zero = std.simd.i32x8.splat(0)
+    let a = std.simd.i32x8.from_array([dc, 0, 0, 0, 0, 0, 0, 0])
+    let b = zero
     for c in coeffs {
         let p = position_of(c) & 15
-        d[((p & 3) << 2) | (p >> 2)] = q.apply(level_of(c), p)
+        let v = std.simd.i32x8.splat(q.apply(level_of(c), p))
+        let at = std.simd.i32x8.splat(p.to_i32())
+        a = std.simd.i32x8.select(low == at, v, a)
+        b = std.simd.i32x8.select(high == at, v, b)
     }
-    d
+    [a, b]
 }
 
-/// Scales packed coefficients into a transposed 8x8 block.
+/// The 8x8 counterpart of `block4`.
 @inline(always) @overflow(wrap)
-fn Dequant.block8(q: Dequant, coeffs: [i32]) -> [i32; 64] {
-    let d = [0i32; 64]
+fn Dequant.block8(q: Dequant, coeffs: [i32], mut d: [i32; 64]) {
     for c in coeffs {
         let p = position_of(c) & 63
         d[((p & 7) << 3) | (p >> 3)] = q.apply(level_of(c), p)
     }
-    d
 }
 
 /// One pass of the 4x4 inverse transform (8.5.12.2) over four columns.
@@ -122,23 +128,44 @@ priv fn transpose4(v: [simd<i32, 4>; 4]) -> [simd<i32, 4>; 4] {
     ]
 }
 
-/// Inverse transforms the scaled block `d`, which is transposed, and adds it to the prediction at `at`.
-@inline @overflow(wrap)
-fn add4(mut s: [i16], at: u64, d: [i32; 16], max: i32) {
+/// Inverse transforms the scaled block `d` and adds it to the prediction at `at`.
+@inline(always) @overflow(wrap)
+fn add4(mut s: [i16], at: u64, d: [simd<i32, 8>; 2], max: i32) {
+    let a = std.simd.i32x8.to_array(d[0])
+    let b = std.simd.i32x8.to_array(d[1])
     let v = pass4([
-        std.simd.i32x4.load_slice(d, 0), std.simd.i32x4.load_slice(d, 4),
-        std.simd.i32x4.load_slice(d, 8), std.simd.i32x4.load_slice(d, 12),
+        std.simd.i32x4.from_array([a[0], a[1], a[2], a[3]]), std.simd.i32x4.from_array([a[4], a[5], a[6], a[7]]),
+        std.simd.i32x4.from_array([b[0], b[1], b[2], b[3]]), std.simd.i32x4.from_array([b[4], b[5], b[6], b[7]]),
     ])
     let h = pass4(transpose4(v))
+    let r = [0i32; 16]
     let half = std.simd.i32x4.splat(32)
     let six = std.simd.i32x4.splat(6)
-    for y in 0..4u64 {
-        let o = at + y * STRIDE
-        let p = s[o..o + 4]
-        let pred = std.simd.i32x4.from_array([p[0].to_i32(), p[1].to_i32(), p[2].to_i32(), p[3].to_i32()])
-        let sum = std.simd.i32x4.to_array(std.simd.i32x4.clamp(pred + ((h[y] + half) >> six), 0, max))
-        for x in 0..4u64 { s[o + x] = sum[x].to_i16() }
-    }
+    for y in 0..4u64 { std.simd.i32x4.store_slice((h[y] + half) >> six, mut r, 4 * y) }
+    let narrow = std.simd.i16x16.from_array([
+        r[0].to_i16(), r[1].to_i16(), r[2].to_i16(), r[3].to_i16(), r[4].to_i16(), r[5].to_i16(), r[6].to_i16(), r[7].to_i16(),
+        r[8].to_i16(), r[9].to_i16(), r[10].to_i16(), r[11].to_i16(), r[12].to_i16(), r[13].to_i16(), r[14].to_i16(), r[15].to_i16(),
+    ])
+    add_square4(mut s, at, narrow, max)
+}
+
+/// Adds 4x4 residuals. The sums saturate, which the clipping hides.
+@inline(always) @overflow(wrap)
+priv fn add_square4(mut s: [i16], at: u64, r: simd<i16, 16>, max: i32) {
+    let a = s[at..at + 4]
+    let b = s[at + STRIDE..at + STRIDE + 4]
+    let c = s[at + 2 * STRIDE..at + 2 * STRIDE + 4]
+    let d = s[at + 3 * STRIDE..at + 3 * STRIDE + 4]
+    let pred = std.simd.i16x16.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], d[0], d[1], d[2], d[3]])
+    let sum = std.simd.i16x16.sat_add(pred, r)
+    let v = std.simd.i16x16.to_array(std.simd.i16x16.min(std.simd.i16x16.max(sum, std.simd.i16x16.splat(0)), std.simd.i16x16.splat(max.to_i16())))
+    for y in 0..4u64 { put4(mut s[at + y * STRIDE..at + y * STRIDE + 4], [v[4 * y], v[4 * y + 1], v[4 * y + 2], v[4 * y + 3]]) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn add_row8(mut s: [i16], at: u64, r: simd<i16, 8>, max: i32) {
+    let sum = std.simd.i16x8.sat_add(std.simd.i16x8.load_slice(s, at), r)
+    std.simd.i16x8.store_slice(std.simd.i16x8.min(std.simd.i16x8.max(sum, std.simd.i16x8.splat(0)), std.simd.i16x8.splat(max.to_i16())), mut s, at)
 }
 
 /// One pass of the 8x8 inverse transform (8.5.13.2) over eight columns.
@@ -234,7 +261,7 @@ priv fn transpose8(v: [simd<i32, 8>; 8]) -> [simd<i32, 8>; 8] {
 
 /// The 8x8 counterpart of `add4`.
 @inline(never) @overflow(wrap)
-fn add8(mut s: [i16], at: u64, d: [i32; 64], max: i32) {
+fn add8(mut s: [i16], at: u64, d: [i32], max: i32) {
     let v = pass8([
         std.simd.i32x8.load_slice(d, 0), std.simd.i32x8.load_slice(d, 8),
         std.simd.i32x8.load_slice(d, 16), std.simd.i32x8.load_slice(d, 24),
@@ -245,24 +272,20 @@ fn add8(mut s: [i16], at: u64, d: [i32; 64], max: i32) {
     let half = std.simd.i32x8.splat(32)
     let six = std.simd.i32x8.splat(6)
     for y in 0..8u64 {
-        let o = at + y * STRIDE
-        let pred = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(s, o))
-        let r = std.simd.i32x8.to_array(std.simd.i32x8.clamp(pred + ((m[y] + half) >> six), 0, max))
-        std.simd.i16x8.store_slice(std.simd.i16x8.from_array([
+        let r = std.simd.i32x8.to_array((m[y] + half) >> six)
+        add_row8(mut s, at + y * STRIDE, std.simd.i16x8.from_array([
             r[0].to_i16(), r[1].to_i16(), r[2].to_i16(), r[3].to_i16(),
             r[4].to_i16(), r[5].to_i16(), r[6].to_i16(), r[7].to_i16(),
-        ]), mut s, o)
+        ]), max)
     }
 }
 
 /// `add4` or `add8` for a block with only its DC coefficient, where every residual is the same.
 @inline(always) @overflow(wrap)
 fn add_dc(mut s: [i16], at: u64, n: u64, dc: i32, max: i32) {
-    let r = (dc + 32) >> 6
-    for y in 0..n {
-        let o = at + y * STRIDE
-        for x in o..o + n { s[x] = std.num.clamp(s[x].to_i32() + r, 0, max).to_i16() }
-    }
+    let r = std.num.clamp((dc + 32) >> 6, -max, max).to_i16()
+    if n == 4 { add_square4(mut s, at, std.simd.i16x16.splat(r), max); return }
+    for y in 0..n { add_row8(mut s, at + y * STRIDE, std.simd.i16x8.splat(r), max) }
 }
 
 /// Inverse transform and scaling of the Intra 16x16 DC block (8.5.10). In and out are raster order.

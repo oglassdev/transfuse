@@ -211,9 +211,9 @@ priv fn Entry.older(a: Entry, b: Entry, frame_num: u32) -> bool {
 }
 
 priv fn Dpb.forget_references(mut d: Dpb) {
-    for i in 0..d.entries.len() {
-        d.entries[i].short = 0
-        d.entries[i].long = 0
+    for e in mut d.entries {
+        e.short = 0
+        e.long = 0
     }
 }
 
