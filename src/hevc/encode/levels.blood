@@ -1,0 +1,46 @@
+namespace transfuse.hevc.encode
+
+/// A row of tables A.8 and A.9: `general_level_idc`, `MaxLumaPs`, `MaxLumaSr`, and by tier, Main and High,
+/// `MaxBR` and `MaxCPB`.
+@derive(Copy)
+priv struct LevelLimits { idc: u32, samples: u64, speed: u64, rates: [u64; 2], buffers: [u64; 2] }
+
+priv const LEVELS: [LevelLimits; 13] = [
+    LevelLimits { idc: 30, samples: 36864, speed: 552960, rates: [128, 0], buffers: [350, 0] },
+    LevelLimits { idc: 60, samples: 122880, speed: 3686400, rates: [1500, 0], buffers: [1500, 0] },
+    LevelLimits { idc: 63, samples: 245760, speed: 7372800, rates: [3000, 0], buffers: [3000, 0] },
+    LevelLimits { idc: 90, samples: 552960, speed: 16588800, rates: [6000, 0], buffers: [6000, 0] },
+    LevelLimits { idc: 93, samples: 983040, speed: 33177600, rates: [10000, 0], buffers: [10000, 0] },
+    LevelLimits { idc: 120, samples: 2228224, speed: 66846720, rates: [12000, 30000], buffers: [12000, 30000] },
+    LevelLimits { idc: 123, samples: 2228224, speed: 133693440, rates: [20000, 50000], buffers: [20000, 50000] },
+    LevelLimits { idc: 150, samples: 8912896, speed: 267386880, rates: [25000, 100000], buffers: [25000, 100000] },
+    LevelLimits { idc: 153, samples: 8912896, speed: 534773760, rates: [40000, 160000], buffers: [40000, 160000] },
+    LevelLimits { idc: 156, samples: 8912896, speed: 1069547520, rates: [60000, 240000], buffers: [60000, 240000] },
+    LevelLimits { idc: 180, samples: 35651584, speed: 1069547520, rates: [60000, 240000], buffers: [60000, 240000] },
+    LevelLimits { idc: 183, samples: 35651584, speed: 2139095040, rates: [120000, 480000], buffers: [120000, 480000] },
+    LevelLimits { idc: 186, samples: 35651584, speed: 4278190080, rates: [240000, 800000], buffers: [240000, 800000] },
+]
+
+/// A level and tier. `samples` is the level's `MaxLumaPs`.
+@derive(Copy)
+struct Level { idc: u32, high_tier: bool, samples: u64 }
+
+/// The lowest level for the picture size, speed and bitrate, or the highest. The High tier only where the
+/// Main tier of the same level doesn't allow the bitrate.
+fn level_of(o: transfuse.h264.encode.EncodeOptions) -> Level {
+    let coded = transfuse.h264.encode.coded_format(o.format)
+    let samples = coded.width * coded.height
+    let rate = o.format.rate
+    let speed = (samples * rate[0].to_u64() + rate[1].to_u64() - 1) / rate[1].to_u64()
+    let needed = o.needed_limit()
+    for l in LEVELS {
+        if samples > l.samples || speed > l.speed { continue }
+        for tier in 0..2u64 {
+            // `BrVclFactor` and `CpbVclFactor` of the Main and Main 10 profiles are 1000.
+            if needed.bits_per_second <= 1000.0 * l.rates[tier].to_f64() && needed.bits <= 1000.0 * l.buffers[tier].to_f64() {
+                return Level { idc: l.idc, high_tier: tier == 1, samples: l.samples }
+            }
+        }
+    }
+    Level { idc: LEVELS[12].idc, high_tier: true, samples: LEVELS[12].samples }
+}

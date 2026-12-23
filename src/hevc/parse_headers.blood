@@ -12,9 +12,10 @@ priv fn signed(mut r: transfuse.bits.Reader, low: i32, high: i32, what: str) -> 
 
 // Parameter sets.
 
-/// `profile_tier_level(1, sub_layers)` (7.3.3), as `[general_profile_idc, general_level_idc]`.
-priv fn profile_tier_level(mut r: transfuse.bits.Reader, sub_layers: u32) -> [u32; 2] fails { transfuse.media.Error } {
-    let profile = r.u(8)? & 31
+/// `profile_tier_level(1, sub_layers)` (7.3.3), as `[general_profile_idc, general_level_idc, general_tier_flag]`.
+priv fn profile_tier_level(mut r: transfuse.bits.Reader, sub_layers: u32) -> [u32; 3] fails { transfuse.media.Error } {
+    let first = r.u(8)?
+    let profile = first & 31
     let compatible = r.u(32)?
     if profile == 0 {
         for i in 1..32u32 { if (compatible >> (31 - i)) & 1 == 1 { profile = i; break } }
@@ -30,7 +31,7 @@ priv fn profile_tier_level(mut r: transfuse.bits.Reader, sub_layers: u32) -> [u3
             if present[i] & 1 != 0 { let _ = r.u(8)? }
         }
     }
-    [profile, level]
+    [profile, level, (first >> 5) & 1]
 }
 
 /// Default lists for sizes above 4x4 (table 7-6), intra then inter, in up-right diagonal order.
@@ -180,17 +181,23 @@ priv fn short_term_set(mut r: transfuse.bits.Reader, sets: [ShortTermSet], in_sl
     ShortTermSet { before, after }
 }
 
-/// `hrd_parameters(1, sub_layers)` (E.2.2): nothing here affects decoding.
-priv fn skip_hrd(mut r: transfuse.bits.Reader, sub_layers: u32) fails { transfuse.media.Error } {
+/// `hrd_parameters(1, sub_layers)` (E.2.2), of which the highest sub-layer counts.
+priv fn parse_hrd(mut r: transfuse.bits.Reader, sub_layers: u32) -> Option<transfuse.media.Hrd> fails { transfuse.media.Error } {
     let nal = r.flag()?
     let vcl = r.flag()?
     let sub_pic = false
+    let h = transfuse.media.Hrd { bits_per_second: 0, bits: 0, initial_delay_len: 0, removal_delay_len: 0, output_delay_len: 0 }
+    let rate_shift = 6u64
+    let size_shift = 4u64
     if nal || vcl {
         sub_pic = r.flag()?
         if sub_pic { let _ = r.u(19)? }
-        let _ = r.u(8)?
+        rate_shift += r.u(4)?.to_u64()
+        size_shift += r.u(4)?.to_u64()
         if sub_pic { let _ = r.u(4)? }
-        let _ = r.u(15)?
+        h.initial_delay_len = r.u(5)? + 1
+        h.removal_delay_len = r.u(5)? + 1
+        h.output_delay_len = r.u(5)? + 1
     }
     for _ in 0..=sub_layers {
         let fixed_general = r.flag()?
@@ -198,15 +205,19 @@ priv fn skip_hrd(mut r: transfuse.bits.Reader, sub_layers: u32) fails { transfus
         let low_delay = false
         if fixed { let _ = r.ue()? } else { low_delay = r.flag()? }
         let count = if low_delay { 1 } else { r.ue_max(31, "cpb_cnt_minus1")? + 1 }
-        for _ in 0..count * ((if nal { 1u32 } else { 0 }) + (if vcl { 1u32 } else { 0 })) {
-            for _ in 0..(if sub_pic { 4u32 } else { 2 }) { let _ = r.ue()? }
+        for i in 0..count * ((if nal { 1u32 } else { 0 }) + (if vcl { 1u32 } else { 0 })) {
+            let rate = (r.ue()?.to_u64() + 1) << rate_shift
+            let size = (r.ue()?.to_u64() + 1) << size_shift
+            if sub_pic { for _ in 0..2u32 { let _ = r.ue()? } }
             let _ = r.u(1)?
+            if i == 0 { h.bits_per_second = rate; h.bits = size }
         }
     }
+    if nal || vcl { .Some(h) } else { .None }
 }
 
 /// `vui_parameters()` (E.2.1): read for what the picture's users need and to reach the extensions after it.
-priv fn parse_vui(mut r: transfuse.bits.Reader, sub_layers: u32, mut frame_rate: Option<[u32; 2]>, mut signal: transfuse.media.Signal) fails { transfuse.media.Error } {
+priv fn parse_vui(mut r: transfuse.bits.Reader, sub_layers: u32, mut frame_rate: Option<[u32; 2]>, mut signal: transfuse.media.Signal, mut hrd: Option<transfuse.media.Hrd>) fails { transfuse.media.Error } {
     signal = transfuse.media.Signal.parse(mut r)?
     let _ = r.u(3)?
     if r.flag()? { for _ in 0..4u32 { let _ = r.ue()? } }
@@ -215,7 +226,7 @@ priv fn parse_vui(mut r: transfuse.bits.Reader, sub_layers: u32, mut frame_rate:
         let scale = r.u(32)?
         if ticks > 0 && scale > 0 { frame_rate = .Some([scale, ticks]) }
         if r.flag()? { let _ = r.ue()? }
-        if r.flag()? { skip_hrd(mut r, sub_layers)? }
+        if r.flag()? { hrd = parse_hrd(mut r, sub_layers)? }
     }
     if r.flag()? {
         let _ = r.u(3)?
@@ -318,7 +329,8 @@ pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
     let strong_intra_smoothing = r.flag()?
     let frame_rate: Option<[u32; 2]> = .None
     let signal = transfuse.media.Signal {}
-    if r.flag()? { parse_vui(mut r, sub_layers, mut frame_rate, mut signal)? }
+    let hrd: Option<transfuse.media.Hrd> = .None
+    if r.flag()? { parse_vui(mut r, sub_layers, mut frame_rate, mut signal, mut hrd)? }
 
     // Flags of sps_extension_present_flag: range, multilayer, 3D, screen content, 4 reserved.
     let extensions = if r.flag()? && (ptl[0] == 0 || ptl[0] > 3) { r.u(8)? } else { 0 }
@@ -346,7 +358,7 @@ pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
     let no_boundary_filter = screen && r.flag()?
 
     Sps {
-        id, profile: ptl[0], level: ptl[1], chroma, separate_planes, width, height, crop,
+        id, profile: ptl[0], level: ptl[1], high_tier: ptl[2] == 1, chroma, separate_planes, width, height, crop,
         luma_bits, chroma_bits, poc_lsb_bits, max_dec_buffering, max_reorder, max_latency_plus1,
         log2_min_cb, log2_ctb, log2_min_tb, log2_max_tb, max_transform_depth_inter, max_transform_depth_intra,
         scaling_enabled, scaling: lists.expand(), amp, sao, pcm, short_term_sets, long_term_refs, long_term_table,
@@ -362,7 +374,7 @@ pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
         bypass_alignment: range & 1 != 0,
         ctbs_wide: (width + (1u64 << log2_ctb) - 1) >> log2_ctb,
         ctbs_high: (height + (1u64 << log2_ctb) - 1) >> log2_ctb,
-        frame_rate, signal, current_ref, palette, palette_start, mv_resolution, no_boundary_filter,
+        frame_rate, signal, hrd, current_ref, palette, palette_start, mv_resolution, no_boundary_filter,
     }
 }
 

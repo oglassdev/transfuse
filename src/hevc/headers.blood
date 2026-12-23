@@ -26,6 +26,8 @@ pub struct Sps {
     pub id: u32
     pub profile: u32
     pub level: u32
+    /// `general_tier_flag`.
+    pub high_tier: bool = false
     pub chroma: transfuse.media.Chroma
     /// `separate_colour_plane_flag`; `chroma` is then `.Mono` (ChromaArrayType 0).
     pub separate_planes: bool
@@ -75,6 +77,7 @@ pub struct Sps {
     /// Frames per second from the VUI timing, as a fraction, if present.
     pub frame_rate: Option<[u32; 2]> = .None
     /// From the VUI.
+    pub hrd: Option<transfuse.media.Hrd> = .None
     pub signal: transfuse.media.Signal = transfuse.media.Signal {}
     // Screen content coding extension.
     /// `sps_curr_pic_ref_enabled_flag`.

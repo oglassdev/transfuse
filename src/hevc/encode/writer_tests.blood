@@ -101,6 +101,8 @@ test "HEVC sequence parameter sets survive a round trip" {
     }
     check_sps(deep)?
     check_sps(transfuse.hevc.Sps { signal, ..deep })?
+    let hrd = transfuse.media.Hrd { bits_per_second: 1_200_000, bits: 600_000, initial_delay_len: 17, removal_delay_len: 9, output_delay_len: 6 }
+    check_sps(transfuse.hevc.Sps { hrd: .Some(hrd), ..s.clone() })?
     let cropped = transfuse.hevc.Sps { crop: transfuse.media.Crop { left: 4, top: 2, width: 1900, height: 1070 }, ..s }
     check_sps(cropped)?
 }

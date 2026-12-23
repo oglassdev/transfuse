@@ -28,6 +28,8 @@ pub struct EncodeRequest {
     maxrate: Option<u64>,
     @cli.Command(value_name: "KBIT", help: "The decoder's buffer for --maxrate (default: one second)")
     bufsize: Option<u64>,
+    @cli.Command(help: "Describe the buffer and every picture's times in the stream, for hardware and broadcast. Costs about 10 bytes per picture")
+    hrd: bool,
     @cli.Command(short: "q", value_name: "QP", help: "The same quantiser for all P pictures, 0 to 51, instead of constant quality. For H.264, 0 is lossless")
     qp: Option<u64>,
     @cli.Command(default: "ssim", help: "The measure of quality to optimise for")
@@ -81,15 +83,22 @@ priv fn encode_file(r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys
     if r.codec is .Hevc && !(format.chroma is .C420) { fail .Unsupported { what: "encoding H.265 other than 4:2:0" } }
     r.override_signal(mut format.signal)?
     let limit = buffer_limit(r)?
+    if r.hrd && limit.is_none() { fail .Unsupported { what: "--hrd without --maxrate" } }
     let options = transfuse.h264.encode.EncodeOptions {
-        format, rate: rate_mode(r)?, limit, tune: r.tune, refs: r.refs.map({ move n => std.num.clamp(n, 1, 16).to_u32() }), max_b: r.b_frames,
+        format, rate: rate_mode(r)?, limit, hrd: r.hrd, tune: r.tune, refs: r.refs.map({ move n => std.num.clamp(n, 1, 16).to_u32() }), max_b: r.b_frames,
         effort: std.num.min(r.effort, 5).to_u32(), max_key: std.num.max(r.keyint, 1), min_key: r.min_keyint, scene_cuts: !r.no_scenecut,
     }
     let keep = !r.recon.is_none()
     match r.codec {
         .H264 => {
             let encoder = transfuse.h264.encode.Encoder.new(options)
-            if twice { encoder.follow(first_pass(r, options)?) }
+            if twice {
+                let first = transfuse.h264.encode.Encoder.new(transfuse.h264.encode.EncodeOptions { draft: true, ..options })
+                first_pass(r) { move picture, mut out =>
+                    if move picture is .Some(p) { first.push<std.tasks.NoError>(move p, mut out) { _ => {} } } else { first.finish<std.tasks.NoError>(mut out) { _ => {} } }
+                }?
+                encoder.follow(first.learned())
+            }
             encode_with(mut input, file, r.output, fd) { move picture, mut out =>
                 if move picture is .Some(p) {
                     encoder.push<std.tasks.NoError>(move p, mut out) { p => if keep { sink.put_or_exit(p, shown) } }
@@ -97,12 +106,17 @@ priv fn encode_file(r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys
                     encoder.finish<std.tasks.NoError>(mut out) { p => if keep { sink.put_or_exit(p, shown) } }
                 }
             }?
-            if encoder.missed() > 0 { complain("${encoder.missed()} pictures are too large for --maxrate and --bufsize even at the lowest quality") }
+            warn_of(encoder.missed())
         },
         .Hevc => {
-            if twice { fail .Unsupported { what: "--passes 2 for H.265" } }
-            if !limit.is_none() { fail .Unsupported { what: "--maxrate or --bufsize for H.265" } }
             let encoder = transfuse.hevc.encode.Encoder.new(options)
+            if twice {
+                let first = transfuse.hevc.encode.Encoder.new(transfuse.h264.encode.EncodeOptions { draft: true, ..options })
+                first_pass(r) { move picture, mut out =>
+                    if move picture is .Some(p) { first.push<std.tasks.NoError>(move p, mut out) { _ => {} } } else { first.finish<std.tasks.NoError>(mut out) { _ => {} } }
+                }?
+                encoder.follow(first.learned())
+            }
             encode_with(mut input, file, r.output, fd) { move picture, mut out =>
                 if move picture is .Some(p) {
                     encoder.push<std.tasks.NoError>(move p, mut out) { p => if keep { sink.put_or_exit(p, shown) } }
@@ -110,23 +124,27 @@ priv fn encode_file(r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys
                     encoder.finish<std.tasks.NoError>(mut out) { p => if keep { sink.put_or_exit(p, shown) } }
                 }
             }?
+            warn_of(encoder.missed())
         },
     }
 }
 
-/// Encodes the whole file only to learn what its pictures need. What is wrong with it will show again.
-priv fn first_pass(r: EncodeRequest, o: transfuse.h264.encode.EncodeOptions) -> Vec<transfuse.h264.encode.RateStep> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
+priv fn warn_of(missed: u64) needs { std.sys.Stdio } {
+    if missed > 0 { complain("$missed pictures are too large for --maxrate and --bufsize even at the lowest quality") }
+}
+
+/// Hands every picture of the file to `encode`, then the end of the video. What is wrong with the file will
+/// show again when it is encoded for good.
+priv fn first_pass(r: EncodeRequest, encode: |move Option<transfuse.media.Picture>, mut Vec<u8>| -> () from {}) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
     let file = std.sys.Fs.open(r.file, .Read)?
     defer std.sys.Fs.close_quiet(move file)
     let input = Input.open(file, raw_format(r)?, frame_rate(r)?)?
-    let encoder = transfuse.h264.encode.Encoder.new(transfuse.h264.encode.EncodeOptions { draft: true, ..o })
     let out: Vec<u8> = []
     let _: Option<()> = try input.pictures(file) { move picture =>
-        encoder.push<std.tasks.NoError>(move picture, mut out) { _ => {} }
+        encode(.Some(move picture), mut out)
         out.clear()
     }
-    encoder.finish<std.tasks.NoError>(mut out) { _ => {} }
-    encoder.learned()
+    encode(.None, mut out)
 }
 
 /// Writes what `encode` makes of every picture, then of the end of the video.
@@ -193,11 +211,11 @@ priv fn buffer_limit(r: EncodeRequest) -> Option<transfuse.h264.encode.BufferLim
     if !r.qp.is_none() { fail .Unsupported { what: "--maxrate or --bufsize with --qp" } }
     let rate = r.maxrate ?? r.bitrate ?? fail .Unsupported { what: "--bufsize without --maxrate or --bitrate" }
     let size = r.bufsize ?? rate
-    if rate == 0 || size == 0 || rate > MOST_KILOBITS || size > MOST_KILOBITS { fail .Unsupported { what: "--maxrate or --bufsize that is 0 or above $MOST_KILOBITS" } }
+    // What the highest levels allow.
+    let most = match r.codec { .H264 => 1_000_000u64, .Hevc => 800_000 }
+    if rate == 0 || size == 0 || std.num.max(rate, size) > most { fail .Unsupported { what: "--maxrate or --bufsize that is 0 or above $most" } }
     .Some(transfuse.h264.encode.BufferLimit { bits_per_second: 1000.0 * rate.to_f64(), bits: 1000.0 * size.to_f64() })
 }
-/// What the highest level of H.264 allows.
-priv const MOST_KILOBITS: u64 = 1_000_000
 
 priv fn one_if(b: bool) -> u32 { if b { 1 } else { 0 } }
 

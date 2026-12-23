@@ -13,12 +13,17 @@ pub enum Expected {
 /// How to encode a clip, with the options `transfuse encode` has.
 @derive(Copy)
 pub struct Recipe {
+    /// What to encode to.
+    pub codec: transfuse.Codec
     /// Size and rate to give for raw video. YUV4MPEG2 files have their own.
     pub raw: Option<transfuse.h264.encode.VideoFormat>
     /// The format is filled in once the file is open.
     pub options: transfuse.h264.encode.EncodeOptions
+    /// Encode twice, the second time with as many more or fewer entries of what the first pass learned.
+    pub first_pass: Option<i64>
     /// Used instead of what the file says.
     pub signal: Option<transfuse.media.Signal>
+    pub rate: Option<[u32; 2]>
     pub expected: Expected
     /// The file is a stream of this codec instead of a video file.
     pub stream: Option<transfuse.Codec>
@@ -27,25 +32,28 @@ pub struct Recipe {
 priv const NO_FORMAT: transfuse.h264.encode.VideoFormat = transfuse.h264.encode.VideoFormat { width: 0, height: 0, rate: [25, 1] }
 
 /// The names that YUV4MPEG2 headers and `--samples` have for sample formats.
-priv const SAMPLES: [str; 6] = ["420", "420jpeg", "420mpeg2", "420paldv", "420p10", "420p10"]
+priv const SAMPLES: [str; 14] = ["420", "420", "420jpeg", "420mpeg2", "420paldv", "420p10", "420p10", "422", "422p10", "444", "444", "444p10", "mono", "mono10"]
 
 /// A video file of a few pictures as a header and one part per picture, and how to encode it.
-pub fn make_clip(mut rng: std.rand.Rng) -> (Recipe, Vec<Vec<u8>>) {
-    let (width, height) = clip_size(mut rng)
+pub fn make_clip(codec: transfuse.Codec, mut rng: std.rand.Rng) -> (Recipe, Vec<Vec<u8>>) {
+    let (width, height) = if rng.below(3) == 0 { edge_size(mut rng) } else { clip_size(mut rng) }
     let area = std.num.max(width * height, 64)
-    let budget = [20_000u64, 100_000, 400_000][rng.below(3)]
+    let budget = match codec { .H264 => [20_000u64, 100_000, 400_000], .Hevc => [15_000u64, 40_000, 100_000] }[rng.below(3)]
     let count = std.num.min(1 + rng.below(40), 1 + budget / area)
     // Enough pictures for the numbers in slice headers to wrap.
     if area <= 1024 && rng.below(8) == 0 { count = 130 + rng.below(170) }
-    let rates: [[u32; 2]; 9] = [[25, 1], [25, 1], [30000, 1001], [60, 1], [1, 1], [1, 1000], [1000, 1], [0x7fff_ffff, 1], [1, 0xffff_ffff]]
-    let samples = SAMPLES[rng.below(SAMPLES.len())]
+    // The HEVC encoder refuses all but the first ones.
+    let samples = SAMPLES[rng.below(if codec is .Hevc && rng.below(20) > 0 { 7 } else { SAMPLES.len() })]
     let (chroma, bits) = transfuse.h264.encode.sample_format(samples) ?? (transfuse.media.Chroma.C420, 8u32)
-    let format = transfuse.h264.encode.VideoFormat { width, height, chroma, bits, rate: if rng.below(50) == 0 { [0xffff_ffff, 1] } else { rates[rng.below(9)] } }
-    let options = random_options(mut rng)
-    let refused = format.rate[0] > 0x7fff_ffff || width == 0 || height == 0 || (!(chroma is .Mono) && (width % (1 << chroma.shift_x()) != 0 || height % (1 << chroma.shift_y()) != 0))
-    let expected: Expected = if refused { .Error } else { .Pictures { count } }
+    let format = transfuse.h264.encode.VideoFormat { width, height, chroma, bits, rate: if rng.below(50) == 0 { [0xffff_ffff, 1] } else { random_rate(mut rng) } }
+    let options = random_options(codec, mut rng)
+    let refused_size = (codec is .Hevc && !(chroma is .C420)) || width == 0 || height == 0 || (!(chroma is .Mono) && (width % (1 << chroma.shift_x()) != 0 || height % (1 << chroma.shift_y()) != 0))
+    let expected: Expected = if refused_size || format.rate[0] > 0x7fff_ffff { .Error } else { .Pictures { count } }
 
     let raw = rng.below(3) == 0
+    // Raw video always has it given.
+    let rate: Option<[u32; 2]> = if raw || rng.below(4) > 0 { .None } else { .Some(random_rate(mut rng)) }
+    if rate is .Some(_) && format.rate[0] > 0x7fff_ffff { format.rate = [25, 1]; expected = if refused_size { .Error } else { .Pictures { count } } }
     let parts: Vec<Vec<u8>> = [if raw { std.bytes.of_str("") } else { y4m_header(format, samples, mut rng) }]
     let mark = if raw { "" } else { ["FRAME\n", "FRAME\n", "FRAME Ip\n"][rng.below(3)] }
     for p in film(format, count, mut rng) {
@@ -54,15 +62,25 @@ pub fn make_clip(mut rng: std.rand.Rng) -> (Recipe, Vec<Vec<u8>>) {
         parts.push(move part)
     }
     if rng.below(5) == 0 { expected = harm(mut parts, raw, mut rng) }
-    (Recipe { raw: if raw { .Some(format) } else { .None }, options, signal: random_signal(width, height, mut rng), expected, stream: .None }, move parts)
+    let twice = codec is .H264 && options.rate is .Bitrate { .. } && rng.below(3) == 0
+    let first_pass: Option<i64> = if !twice { .None } else if rng.below(4) > 0 { .Some(0) } else { .Some(rng.range_i64(-6, 7)) }
+    (Recipe { codec, first_pass, raw: if raw { .Some(format) } else { .None }, options, signal: random_signal(width, height, mut rng), rate, expected, stream: .None }, move parts)
+}
+
+priv fn random_rate(mut rng: std.rand.Rng) -> [u32; 2] {
+    [[25u32, 1], [25, 1], [30000, 1001], [60, 1], [1, 1], [1, 1000], [1000, 1], [0x7fff_ffff, 1], [1, 0xffff_ffff]][rng.below(9)]
 }
 
 /// How to encode what is in a stream.
-pub fn transcoding(codec: transfuse.Codec, mut rng: std.rand.Rng) -> Recipe {
-    Recipe { raw: .None, options: random_options(mut rng), signal: .None, expected: .Any, stream: .Some(codec) }
+pub fn transcoding(from: transfuse.Codec, to: transfuse.Codec, mut rng: std.rand.Rng) -> Recipe {
+    Recipe { codec: to, raw: .None, options: random_options(to, mut rng), first_pass: .None, signal: random_signal(16, 16, mut rng), rate: if rng.below(4) > 0 { .None } else { .Some(random_rate(mut rng)) }, expected: .Any, stream: .Some(from) }
 }
 
 priv fn even(most: u64, mut rng: std.rand.Rng) -> u64 { 2 + 2 * rng.below(most / 2) }
+
+/// Sizes just below, at and above those of blocks and trees.
+priv fn edge_size(mut rng: std.rand.Rng) -> (u64, u64) { (edge_side(mut rng), edge_side(mut rng)) }
+priv fn edge_side(mut rng: std.rand.Rng) -> u64 { [8u64, 16, 32, 48, 64, 64, 64, 80, 128, 128, 192][rng.below(11)] + 2 * rng.below(8) - 6 }
 
 priv fn clip_size(mut rng: std.rand.Rng) -> (u64, u64) {
     match rng.below(40) {
@@ -81,7 +99,7 @@ priv fn clip_size(mut rng: std.rand.Rng) -> (u64, u64) {
     }
 }
 
-priv fn random_options(mut rng: std.rand.Rng) -> transfuse.h264.encode.EncodeOptions {
+priv fn random_options(codec: transfuse.Codec, mut rng: std.rand.Rng) -> transfuse.h264.encode.EncodeOptions {
     let rate: transfuse.h264.encode.RateMode = match rng.below(8) {
         0 | 1 => .Constant { qp: rng.below(52).to_i32() },
         2 => .Constant { qp: [0i32, 1, 50, 51][rng.below(4)] },
@@ -90,8 +108,13 @@ priv fn random_options(mut rng: std.rand.Rng) -> transfuse.h264.encode.EncodeOpt
         6 => .Bitrate { bits_per_second: 1000.0 * (1u64 << rng.below(20)).to_f64() },
         _ => .Bitrate { bits_per_second: [1.0e3f64, 1.0e8, 1.8e22][rng.below(3)] },
     }
+    if codec is .H264 && rng.below(5) == 0 { rate = .Lossless }
+    // For tiny pictures, from far too little to more than they need, with buffers of a few pictures to seconds.
+    let most = 1000.0 * (4u64 << rng.below(10)).to_f64()
+    let limited = codec is .H264 && !(rate is .Constant { .. } | .Lossless) && rng.below(3) == 0
+    let limit: Option<transfuse.h264.encode.BufferLimit> = if limited { .Some(transfuse.h264.encode.BufferLimit { bits_per_second: most, bits: most * std.f64.exp2(rng.below(9).to_f64() - 6.0) }) } else { .None }
     transfuse.h264.encode.EncodeOptions {
-        format: NO_FORMAT, rate, tune: if rng.below(2) == 0 { .Psnr } else { .Ssim },
+        format: NO_FORMAT, rate, limit, tune: if rng.below(2) == 0 { .Psnr } else { .Ssim },
         refs: if rng.below(3) == 0 { .None } else { .Some(1 + rng.below(16).to_u32()) },
         max_b: if rng.below(3) == 0 { .None } else { .Some(rng.below(17)) }, effort: rng.below(6).to_u32(),
         max_key: if rng.below(4) == 0 { 1 + rng.below(30) } else { 250 }, min_key: if rng.below(4) == 0 { .Some(rng.below(40)) } else { .None },
@@ -117,24 +140,28 @@ priv fn signal_arguments(s: transfuse.media.Signal) -> str {
 
 priv fn samples_of(f: transfuse.h264.encode.VideoFormat) -> str {
     let chroma = match f.chroma { .Mono => "mono", .C420 => "420", .C422 => "422", .C444 => "444" }
-    if f.bits > 8 { "${chroma}p${f.bits}" } else { chroma }
+    if f.bits == 8 { chroma } else if f.chroma is .Mono { "$chroma${f.bits}" } else { "${chroma}p${f.bits}" }
 }
 
 /// The arguments of `transfuse encode` for a recipe.
 pub fn Recipe.arguments(r: Recipe) -> str {
     let o = r.options
     let rate = match o.rate {
-        .Constant { qp } => "--qp $qp",
+        // The program takes 0 for lossless.
+        .Constant { qp } => if qp == 0 && r.codec is .H264 { "--qp 1 (but 0, lossy)" } else { "--qp $qp" },
         .Lossless => "--qp 0",
         .Crf { crf } => "--crf $crf",
         .Bitrate { bits_per_second } => "--bitrate ${(bits_per_second / 1000.0).to_u64()}",
     }
     let size = if r.raw is .Some(f) { "--size ${f.width}x${f.height} --rate ${f.rate[0]}/${f.rate[1]} --samples ${samples_of(f)} " } else { "" }
+    let rate_given = if r.rate is .Some(f) { "--rate ${f[0]}/${f[1]} " } else { "" }
+    let limit = if o.limit is .Some(l) { " --maxrate ${(l.bits_per_second / 1000.0).to_u64()} --bufsize ${std.f64.max(l.bits / 1000.0, 1.0).to_u64()}" } else { "" }
+    let passes = if r.first_pass is .Some(_) { " --passes 2" } else { "" }
     let run = if o.max_b is .Some(n) { " --b-frames $n" } else { "" }
     let refs = if o.refs is .Some(n) { " --refs $n" } else { "" }
     let keys = " --keyint ${o.max_key}${if o.min_key is .Some(n) { " --min-keyint $n" } else { "" }}${if o.scene_cuts { "" } else { " --no-scenecut" }}"
     let signal = if r.signal is .Some(s) { signal_arguments(s) } else { "" }
-    "$size$rate --tune ${if o.tune is .Psnr { "psnr" } else { "ssim" }}$refs$run$keys$signal --effort ${o.effort}"
+    "--codec ${match r.codec { .H264 => "h264", .Hevc => "hevc" }} $size$rate_given$rate$limit$passes --tune ${if o.tune is .Psnr { "psnr" } else { "ssim" }}$refs$run$keys$signal --effort ${o.effort}"
 }
 
 priv fn y4m_header(f: transfuse.h264.encode.VideoFormat, samples: str, mut rng: std.rand.Rng) -> Vec<u8> {

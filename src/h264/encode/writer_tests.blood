@@ -95,6 +95,8 @@ test "sequence parameter sets survive a round trip" {
     s.max_dec_buffering = .None
     s.crop = transfuse.media.Crop { left: 2, top: 4, width: 1910, height: 1078 }
     check_sps(s)?
+    s.hrd = .Some(transfuse.media.Hrd { bits_per_second: 1_200_000, bits: 600_000, initial_delay_len: 17, removal_delay_len: 9, output_delay_len: 6 })
+    check_sps(s)?
     s.frame_rate = .Some([50, 2])
     s.profile = 77
     s.constraints = 2

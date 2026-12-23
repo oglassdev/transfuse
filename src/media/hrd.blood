@@ -1,0 +1,19 @@
+namespace transfuse.media
+
+/// What `hrd_parameters()` of both codecs says about the decoder's buffer: its first schedule, for all NAL
+/// units if given.
+@derive(Copy, Eq)
+pub struct Hrd {
+    pub bits_per_second: u64
+    pub bits: u64
+    /// Lengths of the fields that give times, in SEI messages.
+    pub initial_delay_len: u32
+    pub removal_delay_len: u32
+    pub output_delay_len: u32
+}
+
+/// The time that fills the buffer, in units of 1/90000 s.
+pub fn Hrd.window(h: Hrd) -> u64 { std.f64.clamp(h.bits.to_f64() * 90000.0 / h.bits_per_second.to_f64(), 1.0, 4294967295.0).to_u64() }
+
+/// The bits that `v` takes, from 1 to 32.
+pub fn field_len(v: u64) -> u32 { std.num.clamp(64 - v.leading_zeros(), 1, 32).to_u32() }

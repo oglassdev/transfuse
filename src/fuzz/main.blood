@@ -3,7 +3,7 @@ namespace transfuse.fuzz
 @derive(cli.Command)
 @cli.Command(name: "fuzz", about: "Decodes damaged conformance streams and encodes generated pictures. Nothing may trap, hang or take much memory, and our decoder and FFmpeg must show exactly what the encoder kept")
 pub struct Cli {
-    @cli.Command(positional: true, value_name: "FILTER", help: "Only streams whose codec/name contains one of these, ignoring case, and the encoder only with the filter `encode`")
+    @cli.Command(positional: true, value_name: "FILTER", help: "Only streams whose codec/name contains one of these, ignoring case, such as h264, hevc/scc or cabac, and encoders only for encode, encode/h264 or encode/hevc")
     pub filters: Vec<str>
     @cli.Command(default: "50", value_name: "N", help: "How long to look for failures")
     pub seconds: u64
@@ -17,12 +17,14 @@ pub struct Cli {
     pub threads: str
     @cli.Command(short: "j", value_name: "N", help: "Processes at once (default: up to 8, fewer when memory is short)")
     pub jobs: Option<u64>
-    @cli.Command(default: "10", value_name: "SECONDS", help: "Time limit per case")
+    @cli.Command(default: "20", value_name: "SECONDS", help: "Time limit per case")
     pub timeout: u64
-    @cli.Command(default: "1000", value_name: "MB", help: "Peak memory limit per case, or 0 for none, which a build with --tsan or --asan needs")
+    @cli.Command(default: "1700", value_name: "MB", help: "Peak memory limit per case, or 0 for none, which a build with --tsan or --asan needs")
     pub memory: u64
     @cli.Command(default: "corpus", value_name: "DIR", help: "Folder with the conformance streams")
     pub corpus: str
+    @cli.Command(default: "refs/conformance", value_name: "DIR", help: "Folder with more streams: scc, rext and h264-extra from ITU-T, and partitions, planes-h264 and planes-hevc, made from other streams")
+    pub official: str
     @cli.Command(default: "out/fuzz-found", value_name: "DIR", help: "Where to put the files that fail")
     pub out: str
     @cli.Command(default: "1", value_name: "N", help: "Let FFmpeg check one in N encoded streams, or 0 for none")
@@ -46,10 +48,18 @@ pub fn main() -> u8 {
 
 priv fn run_all(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let everything = transfuse.conform.find_streams(c.corpus)?
+    for e in transfuse.conform.find_extras(c.official) {
+        everything.push(transfuse.conform.Stream { codec: e.stream.codec, path: e.stream.path.clone(), name: "${e.set}/${e.stream.name}" })
+    }
+    for (set, codec) in [("partitions", transfuse.Codec.H264), ("planes-h264", .H264), ("planes-hevc", .Hevc)] {
+        for e in std.sys.Fs.list("${c.official}/$set") ?? [] {
+            everything.push(transfuse.conform.Stream { codec, path: "${c.official}/$set/${e.name}", name: "$set/${e.name}" })
+        }
+    }
     let filters = [std.text.lower(f) for f in c.filters]
     let streams = [s.clone() for s in everything if is_wanted(s, filters)]
-    let supply = Supply { encode: filters.is_empty() || filters.contains("encode"), streams: move streams, everything: move everything, seed: c.seed }
-    if supply.streams.is_empty() && !supply.encode { fail std.sys.io(.Invalid, "no stream matches") }
+    let supply = Supply { encoders: encoders_in(filters), streams: move streams, everything: move everything, seed: c.seed }
+    if supply.streams.is_empty() && supply.encoders.is_empty() { fail std.sys.io(.Invalid, "no stream matches") }
     if c.file is .Some(path) {
         let number = c.case_number ?? 0
         let one = supply.case(number)?
@@ -73,7 +83,7 @@ priv fn run_all(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process
     let threads = [w.parse_u64() ?? 0 for w in c.threads.split(",")]
     for t in threads { if t < 1 || t > 64 { fail std.sys.io(.Invalid, "--threads") } }
     std.sys.Fs.make_dir_all(c.out)?
-    let selection = ["--seed", "${c.seed}", "--corpus", c.corpus.clone(), "--out", c.out.clone()].to_vec()
+    let selection = ["--seed", "${c.seed}", "--corpus", c.corpus.clone(), "--official", c.official.clone(), "--out", c.out.clone()].to_vec()
     for f in c.filters { selection.push(f.clone()) }
     let setup = Setup { program: std.sys.Process.self_path()?, selection, timeout_ns: c.timeout * 1_000_000_000, limit_mb: c.memory }
     let jobs = std.num.max(1, c.jobs ?? std.num.min(transfuse.conform.default_jobs(), 8))
@@ -94,10 +104,10 @@ priv fn run_all(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process
         let f = found[i]
         let one = supply.case(f.number)?
         let source = one.source.clone()
-        let kind = match one.job { .Decode { codec } => transfuse.conform.codec_name(codec), .Encode { .. } => "encode" }
+        let kind = match one.job { .Decode { codec, .. } => transfuse.conform.codec_name(codec), .Encode { recipe } => "encode-${transfuse.conform.codec_name(recipe.codec)}" }
         let path = "${c.out}/$kind-seed${c.seed}-case${f.number}.${if one.job is .Decode { .. } { "bin" } else { "video" }}"
         let command = match one.job {
-            .Decode { .. } => "out/transfuse decode $path -o /dev/null -t ${f.threads}",
+            .Decode { conceal, .. } => "out/transfuse decode $path -o /dev/null -t ${f.threads}${if conceal { "" } else { " --strict" }}",
             .Encode { recipe } => "out/transfuse encode $path -o $path.h264 ${recipe.arguments()} -t ${f.threads}",
         }
         let counts = if f.kind == DEPENDS { [threads[0], f.threads].to_vec() } else { [f.threads].to_vec() }
@@ -109,6 +119,11 @@ priv fn run_all(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process
         std.sys.Stdio.write_out("  just fuzz${std.text.join(chosen, "")} --seed ${c.seed} --case-number ${f.number} -t $runs\n  $command$note\n")?
     }
     if found.is_empty() { 0 } else { 1 }
+}
+
+priv fn encoders_in(filters: [str]) -> Vec<transfuse.Codec> {
+    let wants = filters.any({ f => f == "encode" })
+    [c for c in [transfuse.Codec.H264, .Hevc] if filters.is_empty() || wants || filters.any({ f => f == "encode/${transfuse.conform.codec_name(c)}" })]
 }
 
 priv fn is_wanted(s: transfuse.conform.Stream, filters: [str]) -> bool {

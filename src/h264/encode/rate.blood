@@ -188,6 +188,13 @@ fn RateControl.planned(mut r: RateControl, step: RateStep, qp: f64, room: i32) {
     r.in_flight.push(InFlight { kind: step.kind, cost, qp, room })
 }
 
+/// Raises a picture's QP and its offsets so that every macroblock's QP grows by `by`, up to 51.
+pub fn raise_qps(mut qp: i32, mut offsets: Vec<i8>, by: i32) {
+    let old = qp
+    qp = std.num.min(old + by, 51)
+    for o in mut offsets { o = (std.num.min(old + o.to_i32() + by, 51) - qp).to_i8() }
+}
+
 /// How much to raise the QP of the oldest planned picture that hasn't been reported, because its `bits`
 /// aren't in the buffer in time. 0 if they are or if there is no higher QP.
 fn RateControl.raise(mut r: RateControl, bits: f64) -> i32 {
@@ -197,6 +204,12 @@ fn RateControl.raise(mut r: RateControl, bits: f64) -> i32 {
     let more = std.num.min(std.f64.ceil(6.0 * std.f64.log2(bits / b.level) + 0.5).to_i32(), f.room)
     r.in_flight[0] = InFlight { qp: f.qp + more.to_f64(), room: f.room - more, ..f }
     more
+}
+
+/// How long the buffer has been filling when the oldest picture that hasn't been reported is taken out.
+fn RateControl.buffered_seconds(r: RateControl) -> f64 {
+    let .Some(b) = r.buffer else { return 0.0 }
+    b.level / (b.refill * r.frame_rate)
 }
 
 /// Learns from the oldest planned picture that hasn't been reported.

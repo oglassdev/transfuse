@@ -1,0 +1,20 @@
+namespace transfuse.hevc.encode
+
+priv fn level_and_tier(o: transfuse.h264.encode.EncodeOptions) -> (u32, bool) {
+    let (sps, _) = parameter_sets(o)
+    let written = write_sps(sps)
+    let read = transfuse.hevc.parse_sps(transfuse.bits.unescape(written[6..]).bytes) ?? sps
+    (read.level, read.high_tier)
+}
+
+test "the level and tier allow the bitrate and the buffer" {
+    let o = transfuse.h264.encode.EncodeOptions { format: transfuse.h264.encode.VideoFormat { width: 1920, height: 1080, rate: [30, 1] } }
+    assert level_and_tier(o) == (120, false)
+    assert level_and_tier(transfuse.h264.encode.EncodeOptions { rate: .Bitrate { bits_per_second: 12_000_000.0 }, ..o }) == (120, false)
+    assert level_and_tier(transfuse.h264.encode.EncodeOptions { rate: .Bitrate { bits_per_second: 12_100_000.0 }, ..o }) == (120, true)
+    let limit = transfuse.h264.encode.BufferLimit { bits_per_second: 8_000_000.0, bits: 31_000_000.0 }
+    assert level_and_tier(transfuse.h264.encode.EncodeOptions { limit: .Some(limit), ..o }) == (123, true)
+    // Below level 4 there is only the Main tier.
+    let small = transfuse.h264.encode.EncodeOptions { format: transfuse.h264.encode.VideoFormat { width: 640, height: 360, rate: [30, 1] }, rate: .Bitrate { bits_per_second: 11_000_000.0 } }
+    assert level_and_tier(small) == (120, false)
+}

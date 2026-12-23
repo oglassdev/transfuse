@@ -47,7 +47,7 @@ priv fn describe_hevc(data: [u8], nals: [transfuse.bits.NalSpan]) -> str fails {
         counts[((data[n.from] >> 1) & 63).to_u64()] += 1
     }
     let s = first_hevc_sps(data, nals)?
-    "codec: H.265\nprofile: ${hevc_profile(s.profile)}\nlevel: ${s.level / 30}.${s.level % 30 / 3}\nlayers: $layers\n${format_lines(s.shown_format(), s.crop, s.frame_rate)}${signal_lines(s.signal)}${count_line(counts, .Hevc)}"
+    "codec: H.265\nprofile: ${hevc_profile(s.profile)}\nlevel: ${s.level / 30}.${s.level % 30 / 3}${if s.high_tier { ", High tier" } else { "" }}\nlayers: $layers\n${format_lines(s.shown_format(), s.crop, s.frame_rate)}${signal_lines(s.signal)}${count_line(counts, .Hevc)}"
 }
 
 priv fn format_lines(f: transfuse.media.Format, crop: transfuse.media.Crop, rate: Option<[u32; 2]>) -> str {

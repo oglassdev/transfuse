@@ -50,10 +50,10 @@ build:
 
 # Decode damaged streams and encode generated pictures for about a minute, looking for traps, hangs,
 # runaway memory and streams that decode to something else than the encoder kept, e.g. `just fuzz`,
-# `just fuzz encode`, `just fuzz hevc --seed 7 --seconds 600`. Run `just build` first.
+# `just fuzz encode/hevc`, `just fuzz hevc --seed 7 --seconds 600`. Run `just build` first.
 [positional-arguments]
 @fuzz *args:
-    out/fuzz --corpus "{{shared}}/corpus" "$@"
+    out/fuzz --corpus "{{shared}}/corpus" --official "{{shared}}/refs/conformance" "$@"
 
 # Download the official H.264 and HEVC conformance streams into corpus/
 corpus:

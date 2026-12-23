@@ -20,6 +20,7 @@ pub struct Encoder {
     /// The first `begun` are planned and don't depend on each other.
     jobs: Vec<PictureJob>
     begun: u64
+    clock: transfuse.h264.encode.PictureClock
 }
 
 /// What all pictures share.
@@ -36,14 +37,18 @@ priv struct Source { frame: u64, picture: transfuse.media.Picture }
 /// Most pictures coded at the same time.
 priv const AT_ONCE: u64 = 8
 
+/// The effort of coding a first pass.
+priv const DRAFT_EFFORT: u32 = 1
+
 pub fn Encoder.new(options: transfuse.h264.encode.EncodeOptions) -> Encoder {
     let (sps, pps) = parameter_sets(options)
     let geometry = transfuse.hevc.Geometry.of(sps, pps)
     let weighted = transfuse.hevc.Pps { id: 1, weighted_pred: true, ..pps.clone() }
+    let clock = transfuse.h264.encode.PictureClock.new(sps.max_reorder.to_u64())
     Encoder {
         lookahead: transfuse.h264.encode.Lookahead.new(planning(options)), order: SliceOrder.new(ref_frames(options)),
-        setup: Setup { sps: move sps, pps: [move pps, move weighted], geometry: move geometry, effort: Effort.of(options.effort) },
-        dpb: transfuse.hevc.Dpb.new(), sources: [], pushed: 0, pool: [], motions: [], weighted: ref_frames(options), planes: [], jobs: [], begun: 0,
+        setup: Setup { sps: move sps, pps: [move pps, move weighted], geometry: move geometry, effort: Effort.of(if options.draft { std.num.min(options.effort, DRAFT_EFFORT) } else { options.effort }) },
+        dpb: transfuse.hevc.Dpb.new(), sources: [], pushed: 0, pool: [], motions: [], weighted: ref_frames(options), planes: [], jobs: [], begun: 0, clock: move clock,
     }
 }
 
@@ -67,6 +72,15 @@ pub fn Encoder.finish<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse.medi
     e.dpb.flush(mut actions)
     e.act<E>(actions, emit)?
 }
+
+/// What a second encoder needs to spread its bits, once this one has finished.
+pub fn Encoder.learned(e: Encoder) -> Vec<transfuse.h264.encode.RateStep> { e.lookahead.learned() }
+
+/// Spreads bits by what the first encoder learned from the same video with the same options, `draft` aside.
+pub fn Encoder.follow(mut e: Encoder, move learned: Vec<transfuse.h264.encode.RateStep>) { e.lookahead.follow(move learned) }
+
+/// The number of pictures that arrive too late for the buffer limit, whatever their quality.
+pub fn Encoder.missed(e: Encoder) -> u64 { e.lookahead.missed() }
 
 /// References are never missing, so the only actions are outputs.
 priv fn Encoder.act<E>(e: Encoder, actions: [transfuse.hevc.Action], emit: |transfuse.media.Picture| -> () from {} fails E) fails E {
@@ -119,13 +133,25 @@ priv fn Encoder.code_begun<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse
     for i in 0..count { e.apply_weights(i) }
     e.code_together(count)
     for i in 0..count {
+        let before = out.len()
         if transfuse.hevc.is_idr(e.jobs[i].slices[0].header.nal_type) {
             out.push_bytes(write_vps(e.setup.sps))
             out.push_bytes(write_sps(e.setup.sps))
             for pps in e.setup.pps { out.push_bytes(write_pps(pps)) }
         }
+        let kind = e.jobs[i].slices[0].header.nal_type
+        // Pictures that no other refers to have type 0.
+        let times = e.clock.next(e.jobs[i].frame, transfuse.hevc.is_idr(kind), kind != 0)
+        if e.setup.sps.hrd is .Some(hrd) { out.push_bytes(write_timing(hrd, times, e.lookahead.initial_delay(hrd))) }
+        let sets = out.len() - before
+        loop {
+            let more = e.lookahead.raise(8 * (sets + e.jobs[i].stream.len()))
+            if more == 0 { break }
+            transfuse.h264.encode.raise_qps(mut e.jobs[i].slices[0].header.qp, mut e.jobs[i].qp_offsets, more)
+            e.jobs[i].code(e.setup, e.pool.view_of(), e.motions.view_of(), e.planes.view_of())
+        }
         out.push_bytes(e.jobs[i].stream)
-        e.lookahead.report(8 * e.jobs[i].stream.len())
+        e.lookahead.report(8 * (sets + e.jobs[i].stream.len()))
         e.act<E>(e.jobs[i].before, emit)?
         e.keep(i)
         e.act<E>(e.jobs[i].after, emit)?

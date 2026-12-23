@@ -55,6 +55,7 @@ pub struct Sps {
     /// Frames per second from the VUI timing, as a fraction, if present.
     pub frame_rate: Option<[u32; 2]> = .None
     /// From the VUI.
+    pub hrd: Option<transfuse.media.Hrd> = .None
     pub signal: transfuse.media.Signal = transfuse.media.Signal {}
 }
 

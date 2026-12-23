@@ -42,6 +42,13 @@ pub fn BitWriter.finish(move w: BitWriter) -> Vec<u8> {
     w.bytes
 }
 
+/// The payload of an SEI message, which has trailing bits only if it doesn't end with a byte.
+pub fn BitWriter.into_payload(move w: BitWriter) -> Vec<u8> { if w.count == 0 { w.bytes } else { w.finish() } }
+
+/// The lowest `n` bits of `v`.
+@overflow(wrap)
+pub fn BitWriter.long(mut w: BitWriter, n: u32, v: u64) { w.u(n, (v & 0xffff_ffff).to_u32()) }
+
 /// Fills up the last byte with copies of `bit`, as before CABAC slice data, and returns the bytes.
 pub fn BitWriter.into_aligned(move w: BitWriter, bit: u32) -> Vec<u8> {
     w.align(bit)
@@ -132,7 +139,7 @@ pub fn write_sps(sps: transfuse.h264.Sps) -> Vec<u8> {
     }
 
     let restricted = !sps.reorder_frames.is_none() || !sps.max_dec_buffering.is_none()
-    let vui = restricted || !sps.frame_rate.is_none() || sps.signal != transfuse.media.Signal {}
+    let vui = restricted || !sps.frame_rate.is_none() || !sps.hrd.is_none() || sps.signal != transfuse.media.Signal {}
     w.flag(vui)
     if vui { put_vui(mut w, sps, restricted) }
     nal(7, 3, w.finish())
@@ -151,8 +158,22 @@ priv fn put_vui(mut w: BitWriter, sps: transfuse.h264.Sps, restricted: bool) {
     } else {
         w.flag(false)
     }
-    // No HRD parameters, no picture structure information.
-    w.u(3, 0)
+    w.flag(sps.hrd is .Some(_))
+    if sps.hrd is .Some(h) {
+        // hrd_parameters() (E.1.2) with one schedule.
+        w.ue(0)
+        w.u(8, 0)
+        w.schedule(h)
+        w.u(5, h.initial_delay_len - 1)
+        w.u(5, h.removal_delay_len - 1)
+        w.u(5, h.output_delay_len - 1)
+        w.u(5, 0)
+    }
+    // None for slices alone.
+    w.flag(false)
+    if sps.hrd is .Some(_) { w.flag(false) }
+    // No picture structure information.
+    w.flag(false)
     w.flag(restricted)
     if restricted {
         // Vectors may cross picture edges, and sizes are not limited further than the level does.

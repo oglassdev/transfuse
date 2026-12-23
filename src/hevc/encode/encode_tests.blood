@@ -95,3 +95,52 @@ test "later pictures cost less than the first when the scene only moves" {
         assert encode_and_check(o, moving_scenes(FORMAT, 5)).len() < 4 * encode_and_check(o, moving_scenes(FORMAT, 1)).len()
     }
 }
+
+/// Bits of every picture, parameter sets before it included.
+priv fn picture_sizes(stream: [u8]) -> Vec<f64> {
+    let sizes: Vec<f64> = []
+    let from = 0u64
+    for n in transfuse.bits.split_annexb(stream) {
+        if (stream[n.from] >> 1) & 63 > 31 { continue }
+        sizes.push(8.0 * (n.to - from).to_f64())
+        from = n.to
+    }
+    sizes
+}
+
+test "every picture reaches the decoder's buffer in time" {
+    provide { std.tasks.PoolTasks } {
+        let pictures = moving_scenes(FORMAT, 24)
+        // Room for much of the first picture, and for little more than one picture.
+        for bits in [40_000.0f64, 14_000.0] {
+            let limit = transfuse.h264.encode.BufferLimit { bits_per_second: 250_000.0, bits }
+            let o = transfuse.h264.encode.EncodeOptions { format: FORMAT, rate: .Crf { crf: 12.0 }, limit: .Some(limit), effort: 0, max_key: 15 }
+            let sizes = picture_sizes(encode_and_check(o, pictures))
+            assert sizes.len() == 24
+            let level = transfuse.h264.encode.FIRST_LEVEL * bits
+            for size in sizes {
+                assert size <= level
+                level = std.f64.min(level - size + 10_000.0, bits)
+            }
+        }
+    }
+}
+
+test "a second pass meets the bitrate" {
+    provide { std.tasks.PoolTasks } {
+        let pictures = moving_scenes(FORMAT, 50)
+        let o = transfuse.h264.encode.EncodeOptions { format: FORMAT, rate: .Bitrate { bits_per_second: 200_000.0 }, effort: 0 }
+        let first = Encoder.new(transfuse.h264.encode.EncodeOptions { draft: true, ..o })
+        let second = Encoder.new(o)
+        let stream: Vec<u8> = []
+        for p in pictures { first.push<std.tasks.NoError>(p.clone(), mut stream) { _ => {} } }
+        first.finish<std.tasks.NoError>(mut stream) { _ => {} }
+        assert first.learned().len() == 50
+        stream.clear()
+        second.follow(first.learned())
+        for p in pictures { second.push<std.tasks.NoError>(p.clone(), mut stream) { _ => {} } }
+        second.finish<std.tasks.NoError>(mut stream) { _ => {} }
+        let bits = 8 * stream.len()
+        assert bits > 380_000 && bits < 420_000
+    }
+}

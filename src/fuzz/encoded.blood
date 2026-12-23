@@ -13,6 +13,12 @@ pub struct Encoded {
     pub faults: Vec<Fault>
     /// Bits per sample.
     bits: u32
+    /// What `stream` is.
+    codec: transfuse.Codec
+    /// What FFmpeg puts after a monochrome picture: grey chroma planes.
+    grey: Vec<u8>
+    /// Pictures the encoder couldn't make small enough for the limit on the buffer.
+    missed: u64
 }
 
 priv fn Encoded.wrong(mut e: Encoded, kind: str, details: str) { e.faults.push(Fault { kind: kind.clone(), details: details.clone() }) }
@@ -20,7 +26,7 @@ priv fn Encoded.wrong(mut e: Encoded, kind: str, details: str) { e.faults.push(F
 /// Encodes a clip like `transfuse encode` does, and checks the stream with our decoder. After an error in
 /// the file, the pictures before it must still make a good stream.
 pub fn encode_clip(r: Recipe, parts: [Vec<u8>]) -> Encoded needs { std.tasks.Tasks } {
-    let e = Encoded { outcome: "", stream: [], shown: [], faults: [], bits: 8 }
+    let e = Encoded { outcome: "", stream: [], shown: [], faults: [], bits: 8, codec: r.codec, grey: [], missed: 0 }
     let (read, error) = e.encode(r, parts)
     e.outcome = "$read ${hash_bytes(0, e.stream)} ${error ?? "encoded"}"
     match r.expected {
@@ -47,7 +53,8 @@ priv fn Encoded.check_quality(mut e: Encoded, qp: i32, parts: [Vec<u8>]) {
         // Behind the frame's header line.
         let source = source[source.len() - std.num.min(shown.len(), source.len())..]
         let error = squared_error(shown, source, e.bits)
-        if error > bound { e.wrong("a picture is far from its source", "picture $i: mean squared error $error at QP $qp") }
+        // A few samples can all be unlucky.
+        if error > bound * (if shown.len() < 256 { 4.0 } else { 1.0 }) { e.wrong("a picture is far from its source", "picture $i: mean squared error $error at QP $qp") }
     }
 }
 
@@ -67,71 +74,171 @@ priv fn squared_error(a: [u8], b: [u8], bits: u32) -> f64 {
 priv fn Encoded.encode(mut e: Encoded, r: Recipe, parts: [Vec<u8>]) -> (u64, Option<str>) needs { std.tasks.Tasks } {
     let file: Vec<u8> = []
     for p in parts { file.push_bytes(p) }
-    let read = 0u64
     let stream: Vec<u8> = []
     let shown: Vec<std.bytes.Bytes> = []
     let signal = transfuse.media.Signal {}
-    let sources: Vec<u64> = []
+    let rate = [0u32; 2]
+    let sources: Vec<std.bytes.Bytes> = []
     let error: Option<str> = provide { std.sys.MemFs } {
         try {
             std.sys.Fs.write("clip", file)?
             let fd = std.sys.Fs.open("clip", .Read)?
             defer std.sys.Fs.close_quiet(move fd)
-            let input = transfuse.Input.open(fd, r.raw, .None)?
+            let input = transfuse.Input.open(fd, r.raw, r.rate)?
             let format = input.format
             e.bits = format.bits
+            e.grey = grey_chroma(format)
             if r.signal is .Some(s) { format.signal = s }
             signal = format.signal
-            let encoder = transfuse.h264.encode.Encoder.new(transfuse.h264.encode.EncodeOptions { format, ..r.options })
-            let failure: Option<str> = try {
-                input.pictures(fd) { move picture =>
-                    let seen = raw_bytes(picture)
-                    if r.expected is .Pictures { .. } && read + 1 < parts.len() {
-                        let source = parts[read + 1].view_of()
-                        if seen.view_of() != source[source.len() - std.num.min(seen.len(), source.len())..] { e.wrong("a picture was read wrongly", "picture $read") }
+            rate = format.rate
+            if r.codec is .Hevc && !(format.chroma is .C420) { fail transfuse.media.Error.Unsupported { what: "encoding H.265 other than 4:2:0" } }
+            let options = transfuse.h264.encode.EncodeOptions { format, ..r.options }
+            match r.codec {
+                .H264 => {
+                    let encoder = transfuse.h264.encode.Encoder.new(options)
+                    if r.first_pass is .Some(change) { encoder.follow(first_pass(r, options, change)?) }
+                    let failure = every_picture(mut input, fd) { move picture =>
+                        sources.push(raw_bytes(picture))
+                        encoder.push<std.tasks.NoError>(move picture, mut stream) { p => shown.push(raw_bytes(p)) }
                     }
-                    sources.push(hash_bytes(0, seen))
-                    read += 1
-                    encoder.push<std.tasks.NoError>(move picture, mut stream) { p => shown.push(raw_bytes(p)) }
-                }?
-                .None
-            } catch {
-                std.sys.IoError { kind, .. } => .Some("file: ${kind.message()}"),
-                x => .Some(x.message()),
+                    encoder.finish<std.tasks.NoError>(mut stream) { p => shown.push(raw_bytes(p)) }
+                    e.missed = encoder.missed()
+                    failure
+                },
+                .Hevc => {
+                    let encoder = transfuse.hevc.encode.Encoder.new(options)
+                    let failure = every_picture(mut input, fd) { move picture =>
+                        sources.push(raw_bytes(picture))
+                        encoder.push<std.tasks.NoError>(move picture, mut stream) { p => shown.push(raw_bytes(p)) }
+                    }
+                    encoder.finish<std.tasks.NoError>(mut stream) { p => shown.push(raw_bytes(p)) }
+                    failure
+                },
             }
-            encoder.finish<std.tasks.NoError>(mut stream) { p => shown.push(raw_bytes(p)) }
-            failure
         } catch {
             std.sys.IoError { kind, .. } => .Some("file: ${kind.message()}"),
             x => .Some(x.message()),
         }
     }
-    e.check_signal(signal, stream)
+    if r.expected is .Pictures { .. } {
+        for i in 0..std.num.min(sources.len(), parts.len() - 1) {
+            let source = parts[i + 1].view_of()
+            // Behind the frame's header line.
+            if sources[i].view_of() != source[source.len() - std.num.min(sources[i].len(), source.len())..] { e.wrong("a picture was read wrongly", "picture $i"); break }
+        }
+    }
+    if r.options.rate is .Lossless && [hash_bytes(0, s) for s in sources] != [hash_bytes(0, s) for s in shown] { e.wrong("a lossless picture differs from its source", "${sources.len()} pictures") }
+    e.check_signal(signal, rate, stream)
+    if r.options.limit is .Some(limit) { e.check_buffer(limit, rate, stream) }
     if r.stream is .Some(codec) { e.check_sources(codec, file, sources) }
     e.stream = move stream
     e.shown = move shown
-    (read, error)
+    (sources.len(), error)
+}
+
+priv fn grey_chroma(f: transfuse.h264.encode.VideoFormat) -> Vec<u8> {
+    if !(f.chroma is .Mono) { return [] }
+    let samples = 2 * ((f.width + 1) / 2) * ((f.height + 1) / 2)
+    if f.bits == 8 { return Vec.filled(samples, 128u8) }
+    let half = 1u32 << (f.bits - 1)
+    let out: Vec<u8> = []
+    for _ in 0..samples {
+        out.push((half & 255).to_u8())
+        out.push((half >> 8).to_u8())
+    }
+    out
+}
+
+/// What a first pass over the file `clip` learns, with some entries missing or added if `change` isn't 0.
+priv fn first_pass(r: Recipe, options: transfuse.h264.encode.EncodeOptions, change: i64) -> Vec<transfuse.h264.encode.RateStep> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
+    let fd = std.sys.Fs.open("clip", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let input = transfuse.Input.open(fd, r.raw, r.rate)?
+    let encoder = transfuse.h264.encode.Encoder.new(transfuse.h264.encode.EncodeOptions { draft: true, ..options })
+    let out: Vec<u8> = []
+    let _ = every_picture(mut input, fd) { move picture => encoder.push<std.tasks.NoError>(move picture, mut out) { _ => {} } }
+    encoder.finish<std.tasks.NoError>(mut out) { _ => {} }
+    let learned = encoder.learned()
+    if change < 0 { learned.truncate(learned.len().saturating_sub((-change).to_u64())) }
+    if !learned.is_empty() { for i in 0..change { learned.push(learned[i.to_u64() % learned.len()]) } }
+    learned
+}
+
+/// Returns the error in the file, if there is one, after the pictures before it.
+priv fn every_picture(mut input: transfuse.Input, fd: std.os.Fd, each: |move transfuse.media.Picture| -> () from {}) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        input.pictures(fd) { move picture => each(move picture) }?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("file: ${kind.message()}"),
+        x => .Some(x.message()),
+    }
+}
+
+/// A decoder's buffer that fills at the limit's rate must hold each picture by the time it is decoded (C.1),
+/// unless the encoder says that it doesn't.
+priv fn Encoded.check_buffer(mut e: Encoded, limit: transfuse.h264.encode.BufferLimit, rate: [u32; 2], stream: [u8]) {
+    let level = 0.9 * limit.bits
+    let from = 0u64
+    let number = 0u64
+    let late: Option<str> = .None
+    for n in transfuse.bits.split_annexb(stream) {
+        // Every picture is one slice, with parameter sets before it at most.
+        if !((stream[n.from] & 31) is 1 | 5) { continue }
+        let size = 8.0 * (n.to - from).to_f64()
+        if size > level * 1.000001 && late.is_none() { late = .Some("picture $number has $size bits, but only $level are there") }
+        level = std.f64.min(level - size + limit.bits_per_second * rate[1].to_f64() / rate[0].to_f64(), limit.bits)
+        from = n.to
+        number += 1
+    }
+    if late is .Some(what) { if e.missed == 0 { e.wrong("a decoder's buffer runs empty", what) } } else if e.missed > 0 { e.wrong("pictures said to be too large fit", "${e.missed}") }
 }
 
 /// The encoder must have been given what the input stream shows. An error may have kept back the rest.
-priv fn Encoded.check_sources(mut e: Encoded, codec: transfuse.Codec, file: [u8], sources: [u64]) needs { std.tasks.Tasks } {
+priv fn Encoded.check_sources(mut e: Encoded, codec: transfuse.Codec, file: [u8], sources: [std.bytes.Bytes]) needs { std.tasks.Tasks } {
     let decoded: Vec<u64> = []
-    let _ = match codec {
-        .H264 => (try transfuse.h264.decode<std.tasks.NoError>(file) { p => decoded.push(hash_bytes(0, raw_bytes(p))) }).is_ok(),
-        .Hevc => (try transfuse.hevc.decode<std.tasks.NoError>(file) { p => decoded.push(hash_bytes(0, raw_bytes(p))) }).is_ok(),
-    }
-    if decoded.len() < sources.len() || decoded[..sources.len()] != sources[..] { e.wrong("a picture was read wrongly", "${sources.len()} of ${decoded.len()}") }
+    let _ = decode_all(codec, file) { p => decoded.push(hash_bytes(0, raw_bytes(p))) }
+    let given = [hash_bytes(0, s) for s in sources]
+    if decoded.len() < given.len() || decoded[..given.len()] != given[..] { e.wrong("a picture was read wrongly", "${sources.len()} of ${decoded.len()}") }
 }
 
-/// The stream must describe its samples as asked.
-priv fn Encoded.check_signal(mut e: Encoded, wanted: transfuse.media.Signal, stream: [u8]) {
+/// Returns why decoding failed, if it did.
+pub fn decode_all(codec: transfuse.Codec, data: [u8], show: |transfuse.media.Picture| -> () from {}) -> Option<str> needs { std.tasks.Tasks } {
+    try {
+        match codec {
+            .H264 => transfuse.h264.decode<std.tasks.NoError>(data) { p => show(p) }?,
+            .Hevc => transfuse.hevc.decode<std.tasks.NoError>(data) { p => show(p) }?,
+        }
+        .None
+    } catch { e => .Some(e.message()) }
+}
+
+/// The stream must describe its samples and frame rate as asked.
+priv fn Encoded.check_signal(mut e: Encoded, wanted: transfuse.media.Signal, rate: [u32; 2], stream: [u8]) {
     for n in transfuse.bits.split_annexb(stream) {
-        if stream[n.from] & 31 != 7 { continue }
-        let have = try transfuse.h264.parse_sps(transfuse.bits.unescape(stream[n.from + 1..n.to]).bytes)
+        let kind = if e.codec is .H264 { stream[n.from] & 31 } else { stream[n.from] >> 1 }
+        if kind != (if e.codec is .H264 { 7 } else { 33 }) { continue }
+        let have: Option<(transfuse.media.Signal, Option<[u32; 2]>, transfuse.media.Chroma)> = try {
+            match e.codec {
+                .H264 => {
+                    let s = transfuse.h264.parse_sps(transfuse.bits.unescape(stream[n.from + 1..n.to]).bytes)?
+                    (s.signal, s.frame_rate, s.chroma)
+                },
+                .Hevc => {
+                    let s = transfuse.hevc.parse_sps(transfuse.bits.unescape(stream[n.from + 2..n.to]).bytes)?
+                    (s.signal, s.frame_rate, s.chroma)
+                },
+            }
+        }
+        let (signal, speed, chroma) = have ?? (transfuse.media.Signal {}, .None, .C420)
         // RGB is only allowed at 4:4:4.
         let written = wanted
-        if wanted.matrix == 0 { written.matrix = transfuse.media.UNSPECIFIED }
-        if have is .Ok(sps) && sps.signal == written { return }
+        if wanted.matrix == 0 && !(chroma is .C444) { written.matrix = transfuse.media.UNSPECIFIED }
+        let speed = speed ?? [0, 1]
+        // Our H.264 parser leaves out rates below 1 in 2^31.
+        let tiny = rate[1] > 0x7fff_ffff
+        if !tiny && speed[0].to_u64() * rate[1].to_u64() != rate[0].to_u64() * speed[1].to_u64() { e.wrong("the frame rate is wrong", "${speed[0]}/${speed[1]}, not ${rate[0]}/${rate[1]}") }
+        if signal == written { return }
         e.wrong("the signal is described wrongly", "${wanted.aspect[0]}:${wanted.aspect[1]}, colour ${wanted.primaries} ${wanted.transfer} ${wanted.matrix}")
         return
     }
@@ -148,13 +255,10 @@ priv fn Encoded.check_decoder(mut e: Encoded) needs { std.tasks.Tasks } {
     if e.stream.is_empty() { return }
     let count = 0u64
     let first: Option<str> = .None
-    let error: Option<str> = try {
-        transfuse.h264.decode<std.tasks.NoError>(e.stream) { p =>
-            if count < e.shown.len() && first.is_none() { first = difference(e.shown[count], raw_bytes(p), count) }
-            count += 1
-        }?
-        .None
-    } catch { x => .Some(x.message()) }
+    let error = decode_all(e.codec, e.stream) { p =>
+        if count < e.shown.len() && first.is_none() { first = difference(e.shown[count], raw_bytes(p), count) }
+        count += 1
+    }
     if error is .Some(what) { e.wrong("our decoder refuses the stream", what) }
     if first is .Some(what) { e.wrong("our decoder shows something else", what) }
     if count != e.shown.len() { e.wrong("our decoder shows a wrong number of pictures", "$count, not ${e.shown.len()}") }
@@ -172,19 +276,22 @@ pub fn Encoded.check_ffmpeg(mut e: Encoded, path: str) needs { std.sys.Fs, std.s
     if e.stream.is_empty() { return }
     std.sys.Fs.write(path, e.stream)?
     defer std.sys.Fs.remove(path) ?? ()
+    let format = match e.codec { .H264 => "h264", .Hevc => "hevc" }
     let cmd = std.sys.command("ffmpeg")
-    for a in ["-nostdin", "-v", "warning", "-threads", "1", "-f", "h264", "-i", path.clone(), "-fps_mode", "passthrough", "-noautoscale", "-f", "rawvideo", "-"] { cmd.args.push(a.clone()) }
+    for a in ["-nostdin", "-v", "warning", "-threads", "1", "-probesize", "100M", "-analyzeduration", "100M", "-f", format.clone(), "-i", path.clone(), "-fps_mode", "passthrough", "-noautoscale", "-f", "rawvideo", "-"] { cmd.args.push(a.clone()) }
     let run = std.sys.run_bytes(cmd, 0)?
     // Other parts of FFmpeg warn of things like low frame rates.
-    let log = [l.clone() for l in std.text.from_utf8_lossy(run.stderr).lines() if l.starts_with("[h264 @")]
+    let log = [l.clone() for l in std.text.from_utf8_lossy(run.stderr).lines() if l.starts_with("[$format @")]
     if !log.is_empty() || !(run.status is .Code { code: 0 }) { e.wrong("FFmpeg complains", std.text.join(log, "\n")) }
     let at = 0u64
     for i in 0..e.shown.len() {
-        let to = std.num.min(at + e.shown[i].len(), run.stdout.len())
-        if difference(e.shown[i], run.stdout[at..to], i) is .Some(what) {
+        let middle = std.num.min(at + e.shown[i].len(), run.stdout.len())
+        let to = std.num.min(middle + e.grey.len(), run.stdout.len())
+        if difference(e.shown[i], run.stdout[at..middle], i) is .Some(what) {
             e.wrong("FFmpeg shows something else", what)
             return
         }
+        if e.grey.view_of() != run.stdout[middle..to] { e.wrong("FFmpeg shows something else", "picture $i: chroma that isn't grey") }
         at = to
     }
     if at != run.stdout.len() { e.wrong("FFmpeg shows too many pictures", "${run.stdout.len() - at} more bytes") }

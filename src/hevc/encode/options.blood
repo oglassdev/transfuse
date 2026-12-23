@@ -4,7 +4,7 @@ namespace transfuse.hevc.encode
 fn ref_frames(o: transfuse.h264.encode.EncodeOptions) -> u64 {
     let coded = transfuse.h264.encode.coded_format(o.format)
     let samples = coded.width * coded.height
-    let most = level_for(samples, o.format.rate)[1]
+    let most = level_of(o).samples
     // `MaxDpbSize` (A.4.2).
     let places = if samples * 4 <= most { 16u64 } else if samples * 2 <= most { 12 } else if samples * 4 <= most * 3 { 8 } else { 6 }
     std.num.clamp((o.refs ?? Effort.of(o.effort).ref_frames).to_u64(), 1, places - 1)
@@ -18,7 +18,7 @@ priv const PYRAMID: u64 = 4
 fn planning(o: transfuse.h264.encode.EncodeOptions) -> transfuse.h264.encode.LookaheadOptions {
     let coded = transfuse.h264.encode.coded_format(o.format)
     transfuse.h264.encode.LookaheadOptions {
-        mbs_wide: coded.width / 16, mbs_high: coded.height / 16, frame_rate: o.format.rate[0].to_f64() / o.format.rate[1].to_f64(), rate: o.rate,
+        mbs_wide: coded.width / 16, mbs_high: coded.height / 16, frame_rate: o.format.rate[0].to_f64() / o.format.rate[1].to_f64(), rate: o.rate, limit: o.kept_limit(),
         max_b: longest_run(o), pyramid: PYRAMID, refs: ref_frames(o), least_qp: -6 * (coded.luma_bits.to_i32() - 8), max_key: o.max_key, min_key: std.num.clamp(o.min_key ?? o.max_key / 10, 1, o.max_key), scene_cuts: o.scene_cuts,
         // Larger blocks and longer pyramids than H.264's make it pay to spend more on what others refer to.
         pb_ratio: 1.5,
@@ -31,12 +31,13 @@ fn planning(o: transfuse.h264.encode.EncodeOptions) -> transfuse.h264.encode.Loo
 fn parameter_sets(o: transfuse.h264.encode.EncodeOptions) -> (transfuse.hevc.Sps, transfuse.hevc.Pps) {
     let coded = transfuse.h264.encode.coded_format(o.format)
     let refs = ref_frames(o)
+    let level = level_of(o)
     let log2_ctb = 6u32
     let reordered = if longest_run(o) == 0 || refs < 2 { 0 } else { std.num.min(refs - 1, PYRAMID + 1) }
     // RGB is only allowed at 4:4:4.
     let signal = transfuse.media.Signal { matrix: if o.format.signal.matrix == 0 { transfuse.media.UNSPECIFIED } else { o.format.signal.matrix }, ..o.format.signal }
     let sps = transfuse.hevc.Sps {
-        id: 0, profile: if o.format.bits > 8 { 2 } else { 1 }, level: level_for(coded.width * coded.height, o.format.rate)[0].to_u32(), chroma: .C420, separate_planes: false,
+        id: 0, profile: if o.format.bits > 8 { 2 } else { 1 }, level: level.idc, high_tier: level.high_tier, chroma: .C420, separate_planes: false,
         width: coded.width, height: coded.height, crop: transfuse.media.Crop { left: 0, top: 0, width: o.format.width, height: o.format.height },
         luma_bits: coded.luma_bits, chroma_bits: coded.chroma_bits, poc_lsb_bits: 8, max_dec_buffering: refs.to_u32() + 1, max_reorder: reordered.to_u32(), max_latency_plus1: 0,
         log2_min_cb: 3, log2_ctb, log2_min_tb: 2, log2_max_tb: 5, max_transform_depth_inter: 2, max_transform_depth_intra: 1,
@@ -45,7 +46,7 @@ fn parameter_sets(o: transfuse.h264.encode.EncodeOptions) -> (transfuse.hevc.Sps
         transform_skip_rotation: false, transform_skip_context: false, implicit_rdpcm: false, explicit_rdpcm: false, extended_precision: false,
         intra_smoothing_disabled: false, high_precision_offsets: false, persistent_rice: false, bypass_alignment: false,
         ctbs_wide: (coded.width + (1 << log2_ctb.to_u64()) - 1) >> log2_ctb.to_u64(), ctbs_high: (coded.height + (1 << log2_ctb.to_u64()) - 1) >> log2_ctb.to_u64(),
-        frame_rate: .Some(o.format.rate), signal,
+        frame_rate: .Some(o.format.rate), signal, hrd: o.hrd_of(1, longest_run(o), reordered),
     }
     let pps = transfuse.hevc.Pps {
         id: 0, sps_id: 0, dependent_slices: false, output_flag_present: false, extra_slice_header_bits: 0, sign_hiding: true, cabac_init_present: false,
@@ -59,18 +60,4 @@ fn parameter_sets(o: transfuse.h264.encode.EncodeOptions) -> (transfuse.hevc.Sps
         cross_component: false, chroma_qp_offsets: [], chroma_qp_offset_depth: 0, log2_sao_scale_luma: 0, log2_sao_scale_chroma: 0,
     }
     (move sps, move pps)
-}
-
-/// `general_level_idc`, `MaxLumaPs` and `MaxLumaSr` (tables A.8 and A.9).
-priv const LEVELS: [[u64; 3]; 13] = [
-    [30, 36864, 552960], [60, 122880, 3686400], [63, 245760, 7372800], [90, 552960, 16588800], [93, 983040, 33177600],
-    [120, 2228224, 66846720], [123, 2228224, 133693440], [150, 8912896, 267386880], [153, 8912896, 534773760], [156, 8912896, 1069547520],
-    [180, 35651584, 1069547520], [183, 35651584, 2139095040], [186, 35651584, 4278190080],
-]
-
-/// The row of the lowest level for the picture size and speed, or of the highest.
-priv fn level_for(samples: u64, rate: [u32; 2]) -> [u64; 3] {
-    let speed = (samples * rate[0].to_u64() + rate[1].to_u64() - 1) / rate[1].to_u64()
-    for l in LEVELS { if samples <= l[1] && speed <= l[2] { return l } }
-    LEVELS[12]
 }

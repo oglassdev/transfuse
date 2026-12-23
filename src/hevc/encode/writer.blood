@@ -4,6 +4,7 @@ namespace transfuse.hevc.encode
 priv const NAL_VPS: u32 = 32
 priv const NAL_SPS: u32 = 33
 priv const NAL_PPS: u32 = 34
+priv const NAL_PREFIX_SEI: u32 = 39
 
 /// The start of a NAL unit in the byte stream format: a four-byte start code and the header (7.3.1.2).
 priv fn nal_start(kind: u32, temporal_id: u32, len: u64) -> Vec<u8> {
@@ -21,9 +22,11 @@ priv fn parameter_nal(kind: u32, move w: transfuse.h264.encode.BitWriter) -> Vec
     out
 }
 
-/// `profile_tier_level(1, 0)` (7.3.3) in the Main tier, for progressive frames.
+/// `profile_tier_level(1, 0)` (7.3.3) for progressive frames.
 priv fn put_profile(mut w: transfuse.h264.encode.BitWriter, sps: transfuse.hevc.Sps) {
-    w.u(8, sps.profile)
+    w.u(2, 0)
+    w.flag(sps.high_tier)
+    w.u(5, sps.profile)
     // A Main stream is a Main 10 stream, and a still picture is both (A.3).
     let compatible = 1u32 << (31 - sps.profile)
     if sps.profile == 1 || sps.profile == 3 { compatible |= (1 << 30) | (1 << 29) }
@@ -135,11 +138,49 @@ priv fn put_vui(mut w: transfuse.h264.encode.BitWriter, sps: transfuse.hevc.Sps)
     if sps.frame_rate is .Some(rate) {
         w.u(32, rate[1])
         w.u(32, rate[0])
-        // Timing isn't proportional to order counts; no HRD parameters.
-        w.u(2, 0)
+        // Timing isn't proportional to order counts.
+        w.flag(false)
+        w.flag(sps.hrd is .Some(_))
+        if sps.hrd is .Some(h) {
+            // hrd_parameters(1, 0) (E.2.2) with one schedule for all NAL units, none for slices alone.
+            w.u(2, 0b10)
+            w.flag(false)
+            w.u(8, 0)
+            w.u(5, h.initial_delay_len - 1)
+            w.u(5, h.removal_delay_len - 1)
+            w.u(5, h.output_delay_len - 1)
+            // Every picture is shown for one tick.
+            w.flag(true)
+            w.ue(0)
+            w.ue(0)
+            w.schedule(h)
+        }
     }
     // No bitstream restrictions.
     w.flag(false)
+}
+
+/// The supplemental enhancement information with a picture's times: a buffering period message (D.2.2) if
+/// one starts, with `delay` from `initial_delay`, and a picture timing message (D.2.3).
+pub fn write_timing(h: transfuse.media.Hrd, t: transfuse.h264.encode.PictureTimes, delay: u64) -> Vec<u8> {
+    let rbsp: Vec<u8> = []
+    if t.starts_period {
+        let w = transfuse.h264.encode.BitWriter.new()
+        w.ue(0)
+        w.u(2, 0)
+        w.long(h.removal_delay_len, t.since_kept.saturating_sub(1))
+        w.long(h.initial_delay_len, delay)
+        w.long(h.initial_delay_len, h.window() - delay)
+        transfuse.h264.encode.push_message(mut rbsp, 0, move w)
+    }
+    let w = transfuse.h264.encode.BitWriter.new()
+    w.long(h.removal_delay_len, t.since_start.saturating_sub(1))
+    w.long(h.output_delay_len, t.until_shown)
+    transfuse.h264.encode.push_message(mut rbsp, 1, move w)
+    rbsp.push(0x80)
+    let out = nal_start(NAL_PREFIX_SEI, 0, rbsp.len())
+    transfuse.h264.encode.push_escaped(mut out, rbsp)
+    out
 }
 
 /// `st_ref_pic_set(index)` (7.3.7), coded on its own.
