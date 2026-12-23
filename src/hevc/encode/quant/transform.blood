@@ -30,8 +30,7 @@ priv fn fold(mut r: [simd<i16, 8>; 32], half: u64) -> [simd<i16, 16>; 8] {
     odd
 }
 
-/// By row of the 32-point matrix and pair of columns below 16: both entries, repeated over a vector. Vectors made from entries
-/// one by one took half the time of a transform.
+/// By row of the 32-point matrix and pair of columns below 16: both entries, repeated over a vector.
 priv const FACTORS: [i16; 4096] = factors()
 
 @overflow(wrap)

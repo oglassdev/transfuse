@@ -2,8 +2,8 @@ namespace transfuse.hevc.encode
 
 // Within a sub-block the levels are chosen one after another, from the highest scan position down, each by its own error and
 // bits with the contexts that the ones before leave. What dropping the first of them saves, and the parity that sign hiding
-// needs, are settled after that. A path has two bits for each scan position: 0 for a level of 0, 1 for the rounded magnitude,
-// 2 for one less, 3 for one more. Costs are in 1/256 bit, relative to rounding every coefficient to nearest without a cost.
+// needs, are settled after that. The code of a level is 0 for none, 1 for the rounded magnitude, 2 for one less and 3 for one
+// more. Costs are in 1/256 bit, relative to rounding every coefficient to nearest without a cost.
 
 /// The sub-block being searched, by scan position where there may be a level.
 struct SubBlock {
@@ -20,38 +20,41 @@ struct SubBlock {
     lost: f32
     /// Squared error of one step in 1/256 bit.
     weight: f32
-    /// Some sub-block with levels came before, and the DC's doesn't come next: a single level at position 0 needs no flag.
-    implied: bool
 }
 
 /// The first contexts of the greater1 flags and the greater2 flag of a sub-block.
 @derive(Copy)
 struct LevelContexts { greater1: u64, greater2: u64 }
 
-/// The levels chosen for a sub-block by scan position.
-struct Choice {
-    path: u32
-    /// Positions with levels, a bit each.
+/// Levels for a sub-block.
+@derive(Copy)
+struct LevelPath {
+    /// Two bits for each scan position.
+    codes: u32
+    /// Positions with levels, a bit each, and those with a magnitude above 1.
     kept: u32
-    /// Those with an odd magnitude.
-    odds: u32
-    /// Those with a magnitude above 1, and those that would have one with `other`.
     large: u32
+}
+const NO_LEVELS: LevelPath = LevelPath { codes: 0, kept: 0, large: 0 }
+
+/// The best level of each position of a sub-block, and the next best of the other parity.
+struct LevelOptions {
+    best: LevelPath
+    /// Positions where the best has an odd magnitude, a bit each, and those where `other` has one above 1.
+    odds: u32
     other_large: u32
-    /// Of the chosen level.
+    /// Of the best.
     cost: [f32; 16]
-    /// More for the next best level of the other parity, and its two bits.
+    /// More for the other, and its code.
     swap: [f32; 16]
     other: [u8; 16]
 }
-
-@inline
-fn Choice.new() -> Choice { Choice { path: 0, kept: 0, odds: 0, large: 0, other_large: 0, cost: [0.0; 16], swap: [0.0; 16], other: [0; 16] } }
+const NO_OPTIONS: LevelOptions = LevelOptions { best: NO_LEVELS, odds: 0, other_large: 0, cost: [0.0; 16], swap: [0.0; 16], other: [0; 16] }
 
 /// Chooses the levels of a sub-block that is coded, with flags priced by `row`.
 @inline(never) @overflow(wrap)
-fn ResidualCosts.choose(c: ResidualCosts, s: SubBlock, set: LevelContexts, row: FlagRow, mut k: Choice) {
-    let (path, kept, odds, large, other_large) = (0u32, 0u32, 0u32, 0u32, 0u32)
+fn ResidualCosts.choose(c: ResidualCosts, s: SubBlock, set: LevelContexts, row: FlagRow, mut k: LevelOptions) {
+    let (codes, kept, evens, large, other_large) = (0u32, 0u32, 0u32, 0u32, 0u32)
     let state = 0u64
     let count = 0u32
     let left = s.sig
@@ -79,7 +82,7 @@ fn ResidualCosts.choose(c: ResidualCosts, s: SubBlock, set: LevelContexts, row: 
             k.cost[n] = std.num.min(one, zero)
             k.swap[n] = swap
             k.other[n] = other.to_u8()
-            path |= keep << (2 * at)
+            codes |= keep << (2 * at)
             kept |= keep << at
             count += keep
             if state < 2 { state += keep.to_u64() }
@@ -121,23 +124,23 @@ fn ResidualCosts.choose(c: ResidualCosts, s: SubBlock, set: LevelContexts, row: 
         if other != 0 && magnitude(top, other) > 1 { other_large |= 1u32 << at }
         if code == 0 { continue }
         let m = magnitude(top, code)
-        path |= code << (2 * at)
+        codes |= code << (2 * at)
         kept |= 1u32 << at
-        odds |= ((m & 1) ^ 1) << at
+        evens |= ((m & 1) ^ 1) << at
         if m > 1 { large |= 1u32 << at }
         state = to
         count += 1
     }
-    k.path = path
-    k.kept = kept
-    k.odds = kept & ~odds
-    k.large = large
+    k.best = LevelPath { codes, kept, large }
+    k.odds = kept & ~evens
     k.other_large = other_large
 }
 
-/// The cost of the choice where flags are coded for all positions, once its parity suits.
+/// Takes the best levels and returns what they cost where flags are coded for all positions. `implied` says that a single
+/// level at position 0 needs no flag.
 @inline(always) @overflow(wrap)
-fn Choice.whole(mut k: Choice, s: SubBlock, row: FlagRow, hiding: bool) -> f32 {
+fn LevelOptions.take_all(k: LevelOptions, s: SubBlock, row: FlagRow, hiding: bool, implied: bool, mut p: LevelPath) -> f32 {
+    p = k.best
     let sum = row.below[16]
     let left = s.sig
     while left != 0 {
@@ -145,49 +148,53 @@ fn Choice.whole(mut k: Choice, s: SubBlock, row: FlagRow, hiding: bool) -> f32 {
         left &= left - 1
         sum += k.cost[n]
     }
-    if hiding { sum += k.hide(s, s.sig) }
-    if k.kept == 1 && s.implied { sum -= row.below[1] + row.more[0] }
+    if hiding { sum += k.hide_sign(s, s.sig, mut p) }
+    if p.kept == 1 && implied { sum -= row.below[1] + row.more[0] }
     sum
 }
 
-/// Drops the levels before the best one to start with, and returns the cost where that is the block's last coefficient.
+/// Takes the best levels from the best one to start with on, and returns what they cost where that is the block's last
+/// coefficient, or infinity if there are none.
 @inline(always) @overflow(wrap)
-fn Choice.start(mut k: Choice, c: ResidualCosts, b: BlockKind, s: SubBlock, row: FlagRow, hiding: bool) -> f32 {
-    if k.kept == 0 { return std.f32.INFINITY }
+fn LevelOptions.take_last(k: LevelOptions, c: ResidualCosts, b: BlockKind, s: SubBlock, row: FlagRow, mut p: LevelPath) -> f32 {
+    p = k.best
+    if p.kept == 0 { return std.f32.INFINITY }
     let below = 0.0f32
     let above = s.lost
     let best = std.f32.INFINITY
     let first = 0u32
-    let lowest = k.kept.trailing_zeros()
+    let lowest = p.kept.trailing_zeros()
     let left = s.sig
     while left != 0 {
         let at = left.trailing_zeros()
         let n = at.to_u64() & 15
         left &= left - 1
         above -= s.zero[n]
-        if ((k.kept >> at) & 1) != 0 {
+        if ((p.kept >> at) & 1) != 0 {
             let cell = s.cells[n].to_u64()
             let enter = c.last_bits(b, cell >> b.log2, cell & ((1u64 << b.log2) - 1)) + row.below[n]
             let cost = above + below + enter + k.cost[n] - row.more[n]
-            if hiding && at - lowest > 3 { cost -= 128.0 }
+            // Hiding a sign saves a bit, but half the time a level has to change for it.
+            if b.sign_hiding && at - lowest > 3 { cost -= 128.0 }
             if cost < best { best = cost; first = at }
         }
         below += k.cost[n]
     }
     let keep = (2u32 << first) - 1
-    if hiding && first - lowest > 3 { best += 128.0 }
-    k.kept &= keep
-    k.path &= (((1u64 << (2 * first + 2)) - 1) & 0xffff_ffff).to_u32()
-    if hiding { best += k.hide(s, s.sig & keep) }
+    if b.sign_hiding && first - lowest > 3 { best += 128.0 }
+    p.kept &= keep
+    p.codes &= (((1u64 << (2 * first + 2)) - 1) & 0xffff_ffff).to_u32()
+    if b.sign_hiding { best += k.hide_sign(s, s.sig & keep, mut p) }
     best
 }
 
-/// Makes the parity match the sign it hides, the cheapest way, and returns what that costs less the bit it saves.
+/// Makes the parity match the sign it hides, the cheapest way, and returns what that costs less the bit it saves. Only
+/// levels at the positions in `sig` can change.
 @inline(always) @overflow(wrap)
-priv fn Choice.hide(mut k: Choice, s: SubBlock, sig: u32) -> f32 {
-    if k.kept == 0 || !hides_sign(k.kept) { return 0.0 }
-    let odd = (k.odds & k.kept).popcount() & 1
-    if odd == (s.negative >> k.kept.trailing_zeros()) & 1 { return -256.0 }
+priv fn LevelOptions.hide_sign(k: LevelOptions, s: SubBlock, sig: u32, mut p: LevelPath) -> f32 {
+    if p.kept == 0 || !hides_sign(p.kept) { return 0.0 }
+    let odd = (k.odds & p.kept).popcount() & 1
+    if odd == (s.negative >> p.kept.trailing_zeros()) & 1 { return -256.0 }
     let best = std.f32.INFINITY
     let chosen = 0u32
     let left = sig
@@ -198,7 +205,7 @@ priv fn Choice.hide(mut k: Choice, s: SubBlock, sig: u32) -> f32 {
         let bit = 1u32 << at
         let cost = k.swap[n] - 256.0
         if cost >= best { continue }
-        let kept = if k.other[n] == 0 { k.kept & ~bit } else { k.kept | bit }
+        let kept = if k.other[n] == 0 { p.kept & ~bit } else { p.kept | bit }
         if hides_sign(kept) {
             if (odd ^ 1) != (s.negative >> kept.trailing_zeros()) & 1 { continue }
         } else {
@@ -212,13 +219,21 @@ priv fn Choice.hide(mut k: Choice, s: SubBlock, sig: u32) -> f32 {
     if best == std.f32.INFINITY { return best }
     let n = chosen.to_u64() & 15
     let bit = 1u32 << chosen
-    k.path = (k.path & ~(3u32 << (2 * chosen))) | (k.other[n].to_u32() << (2 * chosen))
-    k.kept = if k.other[n] == 0 { k.kept & ~bit } else { k.kept | bit }
-    k.large = (k.large & ~bit) | (k.other_large & bit)
+    p.codes = (p.codes & ~(3u32 << (2 * chosen))) | (k.other[n].to_u32() << (2 * chosen))
+    p.kept = if k.other[n] == 0 { p.kept & ~bit } else { p.kept | bit }
+    p.large = (p.large & ~bit) | (k.other_large & bit)
     best
 }
 
-/// The magnitude that a code of a path stands for.
+/// Whether one of the first eight levels is larger than 1.
+@inline(always) @overflow(wrap)
+fn LevelPath.has_greater1(p: LevelPath) -> bool {
+    let first = p.kept
+    while first.popcount() > 8 { first &= first - 1 }
+    (first & p.large) != 0
+}
+
+/// The magnitude that a code stands for.
 @inline(always) @overflow(wrap)
 priv fn magnitude(top: u32, code: u32) -> u32 { if code == 3 { top + 1 } else { top + 1 - code } }
 
@@ -233,12 +248,4 @@ priv fn ResidualCosts.level_bits(c: ResidualCosts, set: LevelContexts, state: u6
     if state > 2 { return (flag[1] + remaining_bits(m - 2, rice), more) }
     let second = c.bins[set.greater2 & 255]
     (flag[1] + (if m == 2 { second[0] } else { second[1] + remaining_bits(m - 3, 0) }), more)
-}
-
-/// Whether one of the first eight levels is larger than 1.
-@inline(always) @overflow(wrap)
-fn Choice.has_greater1(k: Choice) -> bool {
-    let first = k.kept
-    while first.popcount() > 8 { first &= first - 1 }
-    (first & k.large) != 0
 }

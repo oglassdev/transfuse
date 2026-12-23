@@ -7,8 +7,9 @@ struct RowFilter {
     /// at the slice QP in luma and chroma.
     lambda: Option<[f32; 2]>
     offsets: OffsetChoice
-    /// The last `HEAD_ROWS` of the row above and the row itself, then without offsets those of this row.
+    /// The row's lines and the `HEAD_ROWS` rows of samples above them.
     part: Vec<i16>
+    /// The last `HEAD_ROWS` of the row above, deblocked but without offsets.
     bottom: Vec<i16>
     /// The line above the row before offsets, and room for `sao_row`.
     line: Vec<i16>

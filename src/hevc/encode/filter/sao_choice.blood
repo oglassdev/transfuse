@@ -1,8 +1,5 @@
 namespace transfuse.hevc.encode
 
-/// Everything known about one coding tree block before its neighbours' choices.
-struct SaoBlockWork { stats: [SaoStats; 3], options: SaoOptions }
-
 /// Chooses the offsets of a picture row by row.
 struct OffsetChoice {
     /// Contexts as if the rows were coded so far.
@@ -26,19 +23,19 @@ fn OffsetChoice.choose(mut o: OffsetChoice, ctx: transfuse.hevc.FilterContext, y
     let wide = ctx.sps.ctbs_wide
     std.mem.swap(mut o.row, mut o.above)
     o.row.clear()
-    let on = [true, !(ctx.layout.format.chroma is .Mono)]
-    let params = CodeParams { sao: on, ..CodeParams.of(ctx.sps, ctx.pps, ctx.slices[0].header) }
+    let has_chroma = !(ctx.layout.format.chroma is .Mono)
+    let params = CodeParams { sao: [true, has_chroma], ..CodeParams.of(ctx.sps, ctx.pps, ctx.slices[0].header) }
     let stats = [NO_STATS.clone(), NO_STATS.clone(), NO_STATS.clone()]
     for x in 0..wide {
         gather_stats(ctx, x, y, source, part, first_row, mut stats)
-        let work = SaoBlockWork { stats: stats.clone(), options: block_options(ctx.layout.format, lambda, lambda_scale(ctx, y * wide + x), stats) }
+        let options = block_options(ctx.layout.format, lambda, lambda_scale(ctx, y * wide + x), stats)
         let left: Option<[transfuse.hevc.Sao; 3]> = if x > 0 { .Some(o.row[x - 1]) } else { .None }
         let top: Option<[transfuse.hevc.Sao; 3]> = if y > 0 { .Some(o.above[x]) } else { .None }
         o.running.bits = 0
         let best: [transfuse.hevc.Sao; 3] = [.Off; 3]
         let best_cost = std.f32.INFINITY
         for i in 0..CHOICES {
-            let .Some((sao, error)) = work.choice(i, on, left, top) else { continue }
+            let .Some((sao, error)) = options.choice(i, stats, has_chroma, left, top) else { continue }
             let coded = o.running.clone()
             put_sao(mut coded, params, sao, left, top)
             let cost = error + coded.bits.to_f32() / 256.0
@@ -52,31 +49,27 @@ fn OffsetChoice.choose(mut o: OffsetChoice, ctx: transfuse.hevc.FilterContext, y
 /// No offsets, those for luma, for chroma or for both, and those of the block to the left or above.
 priv const CHOICES: u64 = 6
 
-/// Choice `i` for a block, if it has that one, and the change in squared error in bits.
+/// Choice `i` for the block with these `stats`, if it has that one, and the change in squared error in bits.
 @inline
-priv fn SaoBlockWork.choice(
-    w: SaoBlockWork, i: u64, on: [bool; 2], left: Option<[transfuse.hevc.Sao; 3]>, top: Option<[transfuse.hevc.Sao; 3]>,
+priv fn SaoOptions.choice(
+    o: SaoOptions, i: u64, stats: [SaoStats; 3], has_chroma: bool, left: Option<[transfuse.hevc.Sao; 3]>, top: Option<[transfuse.hevc.Sao; 3]>,
 ) -> Option<([transfuse.hevc.Sao; 3], f32)> {
-    let luma = w.options.luma
-    let chroma = w.options.chroma
-    let per_error = w.options.per_error
     let sao: [transfuse.hevc.Sao; 3] = [.Off; 3]
     let error = 0f32
     if i > 3 {
         let .Some(theirs) = if i == 4 { left } else { top } else { return .None }
-        for c in 0..3u64 { error += error_change(w.stats[c], theirs[c]).to_f32() * per_error[std.num.min(c, 1)] }
+        for c in 0..3u64 { error += error_change(stats[c], theirs[c]).to_f32() * o.per_error[std.num.min(c, 1)] }
         return .Some((theirs, error))
     }
     if i & 1 != 0 {
-        if !on[0] { return .None }
-        sao[0] = luma.sao[0]
-        error = luma.change[0].to_f32() * per_error[0]
+        sao[0] = o.luma.sao[0]
+        error = o.luma.change[0].to_f32() * o.per_error[0]
     }
     if i & 2 != 0 {
-        if !on[1] { return .None }
-        sao[1] = chroma.sao[0]
-        sao[2] = chroma.sao[1]
-        error += (chroma.change[0] + chroma.change[1]).to_f32() * per_error[1]
+        if !has_chroma { return .None }
+        sao[1] = o.chroma.sao[0]
+        sao[2] = o.chroma.sao[1]
+        error += (o.chroma.change[0] + o.chroma.change[1]).to_f32() * o.per_error[1]
     }
     .Some((sao, error))
 }

@@ -109,12 +109,12 @@ priv fn Quantizer.pick(q: Quantizer, mut t: QuantScratch, b: TbSpec, kind: Block
     // The squared size of a step in samples, and coefficients in steps before the norms.
     let step = b.scale() * (1u32 << b.bits).to_f32() / 8192.0
     let per = 1.0 / step
-    let norm = 5u64
+    let norms: Option<u64> = .None
     let dropped = 0.0f32
     if skip {
         for i in 0..16u64 { t.x[i] = t.residual[(i & 3) * 4 + (i >> 2)].to_f32() }
     } else {
-        norm = if b.is_dst() { 4 } else { (b.log2 - 2).to_u64() }
+        norms = .Some(if b.is_dst() { DST_NORMS } else { (b.log2 - 2).to_u64() })
         // The inverse divides by `2^(27 - bits)`.
         per = (1u32 << (27 - b.bits + first_shift(b.log2, b.bits).to_u32())).to_f32() / b.scale()
         dropped = forward(t.residual, b.log2, b.is_dst(), b.bits, per, mut t.mid, mut t.x)
@@ -122,7 +122,7 @@ priv fn Quantizer.pick(q: Quantizer, mut t: QuantScratch, b: TbSpec, kind: Block
     }
     let weight = step * step * 256.0 / std.num.max(q.lambda, 0.001)
     let (level_bits, last_bits) = if b.plane > 0 { (0.0f32, 0.0f32) } else { (LEVEL_BITS, LAST_BITS) }
-    let r = t.quantise(kind, norm, per, level_bits / weight)
+    let r = t.quantise(kind, norms, per, level_bits / weight)
     let energy = (r.energy + dropped) * weight
     if !r.any || (r.least + dropped) * weight + flags + last_bits >= std.num.min(energy, limit) { return Picked { energy, cost: std.f32.INFINITY } }
     Picked { energy, cost: q.costs.search(mut t, kind, weight) + (r.error + dropped) * weight }

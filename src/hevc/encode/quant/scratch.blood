@@ -10,29 +10,32 @@ struct QuantScratch {
     l: [f32; 1024]
     /// Nonzero levels of each sub-block in scan order, a bit per scan position.
     sig: [u16; 64]
-    /// The levels chosen for each sub-block, as in `Choice`.
+    /// The levels chosen for each sub-block, as in `LevelPath.codes`.
     paths: [u32; 64]
-    /// By `log2 - 2` and cell: what undoes the norms of the transform's rows. The DST's come last.
-    priv norms: [[f32; 1024]; 5]
     t: transfuse.hevc.TransformScratch
 }
 
-@overflow(wrap)
 fn QuantScratch.new() -> QuantScratch {
-    let t = QuantScratch {
-        residual: [0; 1024], mid: [0; 1024], x: [0.0; 1024], l: [0.0; 1024], sig: [0; 64], paths: [0; 64], norms: [[0.0; 1024]; 5],
-        t: transfuse.hevc.TransformScratch.new(),
-    }
+    QuantScratch { residual: [0; 1024], mid: [0; 1024], x: [0.0; 1024], l: [0.0; 1024], sig: [0; 64], paths: [0; 64], t: transfuse.hevc.TransformScratch.new() }
+}
+
+/// By `log2 - 2` and cell, 1024 apart: what undoes the norms of the transform's rows. The last are for the DST.
+priv const NORMS: [f32; 5120] = norms()
+const DST_NORMS: u64 = 4
+
+@overflow(wrap)
+priv fn norms() -> [f32; 5120] {
+    let t = [0.0f32; 5120]
     for k in 0..5u64 {
-        let n = if k == 4 { 4u64 } else { 4u64 << k }
+        let n = if k == DST_NORMS { 4u64 } else { 4u64 << k }
         let squares = [0.0f32; 32]
         for i in 0..n {
             for j in 0..n {
-                let m = if k == 4 { transfuse.hevc.DST[(i / 2) * 8 + 2 * j + i % 2] } else { entry(i * (32 / n), std.num.min(j, n - 1 - j)) }
+                let m = if k == DST_NORMS { transfuse.hevc.DST[(i / 2) * 8 + 2 * j + i % 2] } else { entry(i * (32 / n), std.num.min(j, n - 1 - j)) }
                 squares[i] += (m.to_i32() * m.to_i32()).to_f32()
             }
         }
-        for i in 0..n { for j in 0..n { t.norms[k][i * n + j] = 1.0 / (squares[i] * squares[j]) } }
+        for i in 0..n { for j in 0..n { t[k * 1024 + i * n + j] = 1.0 / (squares[i] * squares[j]) } }
     }
     t
 }
@@ -48,9 +51,9 @@ struct Rounded {
 }
 
 /// Divides the first `n * n` cells of `x` by the quantiser step, rounds, and marks the nonzero levels in `sig`.
-/// Errors are in squared steps, and so is `level`, what a level costs at least.
+/// `norms` says which of `NORMS` to apply first, if any. Errors are in squared steps, and so is `level`, what a level costs at least.
 @inline(always) @overflow(wrap)
-fn QuantScratch.quantise(mut t: QuantScratch, b: BlockKind, norm: u64, per: f32, level: f32) -> Rounded {
+fn QuantScratch.quantise(mut t: QuantScratch, b: BlockKind, norms: Option<u64>, per: f32, level: f32) -> Rounded {
     // Adding and subtracting this rounds to nearest.
     let whole = std.simd.f32x8.splat(12582912.0)
     let factor = std.simd.f32x8.splat(per)
@@ -59,13 +62,16 @@ fn QuantScratch.quantise(mut t: QuantScratch, b: BlockKind, norm: u64, per: f32,
     let energy = none
     let least = none
     let floor = std.simd.f32x8.splat(level)
+    let scaled = norms is .Some(_)
+    let first = 1024 * std.num.min(norms ?? 0, DST_NORMS)
+    let factors = NORMS[first..first + 1024]
     // By `y << 3 | x` of the sub-block, a bit per `x << 2 | y` in it.
     let masks = [0u16; 64]
     let all = 0u32
     let n = 1u64 << b.log2
     for i in 0..n * n / 8 {
         let x = std.simd.f32x8.load_slice(t.x, 8 * i) * factor
-        if norm < 5 { x = x * std.simd.f32x8.load_slice(t.norms[norm], 8 * i) }
+        if scaled { x = x * std.simd.f32x8.load_slice(factors, 8 * i) }
         let u = std.simd.f32x8.abs(x)
         let l = (u + whole) - whole
         std.simd.f32x8.store_slice(x, mut t.x, 8 * i)
