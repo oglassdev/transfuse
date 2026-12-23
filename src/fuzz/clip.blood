@@ -20,6 +20,8 @@ pub struct Recipe {
     /// Used instead of what the file says.
     pub signal: Option<transfuse.media.Signal>
     pub expected: Expected
+    /// The file is a stream of this codec instead of a video file.
+    pub stream: Option<transfuse.Codec>
 }
 
 priv const NO_FORMAT: transfuse.h264.encode.VideoFormat = transfuse.h264.encode.VideoFormat { width: 0, height: 0, rate: [25, 1] }
@@ -52,7 +54,12 @@ pub fn make_clip(mut rng: std.rand.Rng) -> (Recipe, Vec<Vec<u8>>) {
         parts.push(move part)
     }
     if rng.below(5) == 0 { expected = harm(mut parts, raw, mut rng) }
-    (Recipe { raw: if raw { .Some(format) } else { .None }, options, signal: random_signal(width, height, mut rng), expected }, move parts)
+    (Recipe { raw: if raw { .Some(format) } else { .None }, options, signal: random_signal(width, height, mut rng), expected, stream: .None }, move parts)
+}
+
+/// How to encode what is in a stream.
+pub fn transcoding(codec: transfuse.Codec, mut rng: std.rand.Rng) -> Recipe {
+    Recipe { raw: .None, options: random_options(mut rng), signal: .None, expected: .Any, stream: .Some(codec) }
 }
 
 priv fn even(most: u64, mut rng: std.rand.Rng) -> u64 { 2 + 2 * rng.below(most / 2) }

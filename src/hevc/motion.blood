@@ -168,7 +168,7 @@ priv fn neighbour(units: [MotionUnit], s: MotionScope, x: i32, y: i32) -> Motion
     units[(y * s.wide + x - s.first).to_u64()]
 }
 
-priv fn pu_motion(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [MotionUnit], pu: Pu, b: PredBlock) -> MotionUnit {
+fn pu_motion(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [MotionUnit], pu: Pu, b: PredBlock) -> MotionUnit {
     if pu.merge {
         let u = merge(units, s, sm, col, pu, b)
         if sm.screen { for x in 0..2u64 { if u.refs[x] >= 0 && sm.is_whole(x, u.refs[x].to_u64()) { u.mvs[x] = whole_mv(u.mvs[x], Mv { x: 0, y: 0 }) } } }
@@ -235,7 +235,7 @@ priv const COMBINED_L0: [u8; 12] = [0, 1, 0, 2, 1, 2, 0, 3, 1, 3, 2, 3]
 priv const COMBINED_L1: [u8; 12] = [1, 0, 2, 0, 2, 1, 3, 0, 3, 1, 3, 2]
 
 /// Merge mode (8.5.3.2.2). Builds the candidate list only up to `merge_idx`.
-fn merge(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [MotionUnit], pu: Pu, block: PredBlock) -> MotionUnit {
+priv fn merge(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [MotionUnit], pu: Pu, block: PredBlock) -> MotionUnit {
     let level = sm.merge_level
     let b = block
     let second = pu.part == 1

@@ -32,6 +32,7 @@ pub struct Supply {
 pub fn Supply.case(s: Supply, number: u64) -> Case needs { std.sys.Fs } fails { std.sys.IoError } {
     let rng = std.rand.seeded(std.rand.splitmix_word(s.seed, number))
     if s.encode && (s.streams.is_empty() || number % 3 == 2) {
+        if !s.everything.is_empty() && rng.below(6) == 0 { return s.transcoding_case(mut rng)? }
         let (recipe, parts) = make_clip(mut rng)
         return Case { job: .Encode { recipe }, source: "generated pictures", parts: move parts }
     }
@@ -42,6 +43,32 @@ pub fn Supply.case(s: Supply, number: u64) -> Case needs { std.sys.Fs } fails { 
     let donor = Units.split(stream.codec, std.sys.Fs.read(s.everything[others[rng.below(others.len())]].path)?)
     units.damage(donor, mut rng)
     Case { job: .Decode { codec: stream.codec }, source: stream.name.clone(), parts: units.parts() }
+}
+
+/// The start of a stream of small pictures to encode again, half the time damaged.
+priv fn Supply.transcoding_case(s: Supply, mut rng: std.rand.Rng) -> Case needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop {
+        let stream = s.everything[rng.below(s.everything.len())]
+        let data = std.sys.Fs.read(stream.path)?
+        if data.len() >= 300_000 && rng.below(20) > 0 { continue }
+        let units = Units.split(stream.codec, data)
+        units.shorten(mut rng)
+        units.list.truncate(40)
+        if rng.below(2) == 0 {
+            let donor = Units.split(stream.codec, data)
+            units.damage(donor, mut rng)
+        }
+        if is_long(units, stream.codec) { continue }
+        return Case { job: .Encode { recipe: transcoding(stream.codec, mut rng) }, source: stream.name.clone(), parts: units.parts() }
+    }
+}
+
+/// Whether as many pictures as there are NAL units take too long to encode for a case.
+priv fn is_long(units: Units, codec: transfuse.Codec) -> bool {
+    let data: Vec<u8> = []
+    for p in units.parts() { data.push_bytes(p) }
+    let format = try transfuse.stream_format(data, transfuse.bits.split_annexb(data), codec)
+    if format is .Ok(f) { f.width * f.height * units.list.len() > 10_000_000 } else { false }
 }
 
 /// What decoding gave: the pictures and the error, if any, as text two runs can compare.

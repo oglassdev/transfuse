@@ -6,7 +6,7 @@ pub enum SampleRange { Tv, Pc }
 /// The options of the `encode` command.
 @derive(cli.Command)
 pub struct EncodeRequest {
-    @cli.Command(positional: true, value_name: "FILE", help: "YUV4MPEG2 file, or raw planar video with --size and --rate")
+    @cli.Command(positional: true, value_name: "FILE", help: "H.264 or H.265 stream, YUV4MPEG2 file, or raw planar video with --size")
     file: str,
     @cli.Command(short: "o", value_name: "OUT", help: "Output file, or - for standard output")
     output: str,
@@ -14,7 +14,7 @@ pub struct EncodeRequest {
     codec: VideoCodec,
     @cli.Command(short: "s", value_name: "WxH", help: "Picture size of raw video")
     size: Option<str>,
-    @cli.Command(short: "r", value_name: "FPS", help: "Frame rate of raw video, such as 25 or 30000/1001")
+    @cli.Command(short: "r", value_name: "FPS", help: "Frame rate, such as 25 or 30000/1001, instead of the input's; without either, 25")
     rate: Option<str>,
     @cli.Command(default: "420", value_name: "NAME", help: "Sample format of raw video: 420 or 420p10. Samples of 10 bits take two bytes, the lower one first")
     samples: str,
@@ -57,9 +57,9 @@ pub struct EncodeRequest {
 }
 
 priv fn encode_file(r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
-    let input = std.sys.Fs.open(r.file, .Read)?
-    defer std.sys.Fs.close_quiet(move input)
-    let reader = transfuse.h264.encode.VideoReader.open(input, raw_format(r)?)?
+    let file = std.sys.Fs.open(r.file, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let input = Input.open(file, raw_format(r)?, frame_rate(r)?)?
     let fd = if r.output == "-" { std.os.from_raw(1) } else { std.sys.Fs.open(r.output, .Truncate)? }
     defer std.sys.Fs.close_quiet(move fd)
     let shown = std.sys.Fs.open(r.recon ?? "/dev/null", .Truncate)?
@@ -67,34 +67,70 @@ priv fn encode_file(r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys
     let sink = Sink {
         codec: match r.codec { .H264 => .H264, .Hevc => .Hevc }, format: .Yuv, raw: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), frames: 0, name: (r.recon ?? "").clone(),
     }
-    let keep = !r.recon.is_none()
-
-    let format = reader.format
+    let format = input.format
+    if r.codec is .Hevc && !(format.chroma is .C420) { fail .Unsupported { what: "encoding H.265 other than 4:2:0" } }
     r.override_signal(mut format.signal)?
     let options = transfuse.h264.encode.EncodeOptions {
         format, rate: rate_mode(r)?, tune: r.tune, refs: r.refs.map({ move n => std.num.clamp(n, 1, 16).to_u32() }), max_b: r.b_frames,
         effort: std.num.min(r.effort, 5).to_u32(), max_key: std.num.max(r.keyint, 1), min_key: r.min_keyint, scene_cuts: !r.no_scenecut,
     }
-    let out: Vec<u8> = []
-    if r.codec is .Hevc {
-        if !(format.chroma is .C420) { fail .Unsupported { what: "encoding H.265 other than 4:2:0" } }
-        let encoder = transfuse.hevc.encode.Encoder.new(options)
-        while reader.next(input)? is .Some(picture) {
-            encoder.push<std.tasks.NoError>(move picture, mut out) { p => if keep { sink.put_or_exit(p, shown) } }
-            std.sys.Fs.write_all(fd, out)?
-            out.clear()
-        }
-        encoder.finish<std.tasks.NoError>(mut out) { p => if keep { sink.put_or_exit(p, shown) } }
-    } else {
-        let encoder = transfuse.h264.encode.Encoder.new(options)
-        while reader.next(input)? is .Some(picture) {
-            encoder.push<std.tasks.NoError>(move picture, mut out) { p => if keep { sink.put_or_exit(p, shown) } }
-            std.sys.Fs.write_all(fd, out)?
-            out.clear()
-        }
-        encoder.finish<std.tasks.NoError>(mut out) { p => if keep { sink.put_or_exit(p, shown) } }
+    let keep = !r.recon.is_none()
+    match r.codec {
+        .H264 => {
+            let encoder = transfuse.h264.encode.Encoder.new(options)
+            encode_with(mut input, file, r.output, fd) { move picture, mut out =>
+                if move picture is .Some(p) {
+                    encoder.push<std.tasks.NoError>(move p, mut out) { p => if keep { sink.put_or_exit(p, shown) } }
+                } else {
+                    encoder.finish<std.tasks.NoError>(mut out) { p => if keep { sink.put_or_exit(p, shown) } }
+                }
+            }?
+        },
+        .Hevc => {
+            let encoder = transfuse.hevc.encode.Encoder.new(options)
+            encode_with(mut input, file, r.output, fd) { move picture, mut out =>
+                if move picture is .Some(p) {
+                    encoder.push<std.tasks.NoError>(move p, mut out) { p => if keep { sink.put_or_exit(p, shown) } }
+                } else {
+                    encoder.finish<std.tasks.NoError>(mut out) { p => if keep { sink.put_or_exit(p, shown) } }
+                }
+            }?
+        },
     }
+}
+
+/// Writes what `encode` makes of every picture, then of the end of the video.
+priv fn encode_with(
+    mut input: Input, file: std.os.Fd, name: str, fd: std.os.Fd, encode: |move Option<transfuse.media.Picture>, mut Vec<u8>| -> () from {}
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { transfuse.media.Error, std.sys.IoError } {
+    let out: Vec<u8> = []
+    let unread: Option<std.sys.IoError> = .None
+    let broken: Option<transfuse.media.Error> = .None
+    try {
+        input.pictures(file) { move picture =>
+            encode(.Some(move picture), mut out)
+            write_or_exit(fd, out, name)
+            out.clear()
+        }?
+    } catch {
+        std.sys.IoError { kind, path } => unread = .Some(std.sys.IoError { kind, path: path.clone() }),
+        e => broken = .Some(move e),
+    }
+    // What came before an error in the input still makes a good stream.
+    encode(.None, mut out)
     std.sys.Fs.write_all(fd, out)?
+    if unread is .Some(e) { fail e.clone() }
+    if broken is .Some(e) { fail e.clone() }
+}
+
+/// See `Sink.put_or_exit`.
+priv fn write_or_exit(fd: std.os.Fd, data: [u8], name: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    try { std.sys.Fs.write_all(fd, data)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .BrokenPipe) { complain("$name: ${kind.message()}") }
+            std.sys.Process.exit(1)
+        },
+    }
 }
 
 /// Puts what the options say over what the input says.
@@ -125,10 +161,14 @@ priv fn one_if(b: bool) -> u32 { if b { 1 } else { 0 } }
 priv fn raw_format(r: EncodeRequest) -> Option<transfuse.h264.encode.VideoFormat> fails { transfuse.media.Error } {
     let .Some(size) = r.size else { return .None }
     let .Some((width, height)) = pair_of(size, "x") else { fail .Unsupported { what: "--size that isn't WxH" } }
-    let given = r.rate ?? "25"
-    let .Some((num, den)) = pair_of(if given.contains("/") { given.clone() } else { "$given/1" }, "/") else { fail .Unsupported { what: "--rate" } }
     let .Some((chroma, bits)) = transfuse.h264.encode.sample_format(r.samples) else { fail .Unsupported { what: "--samples" } }
-    .Some(transfuse.h264.encode.VideoFormat { width, height, chroma, bits, rate: [num.to_u32(), den.to_u32()] })
+    .Some(transfuse.h264.encode.VideoFormat { width, height, chroma, bits, rate: DEFAULT_RATE })
+}
+
+priv fn frame_rate(r: EncodeRequest) -> Option<[u32; 2]> fails { transfuse.media.Error } {
+    let .Some(given) = r.rate else { return .None }
+    let .Some((num, den)) = pair_of(if given.contains("/") { given.clone() } else { "$given/1" }, "/") else { fail .Unsupported { what: "--rate" } }
+    .Some([num.to_u32(), den.to_u32()])
 }
 
 priv fn pair_of(s: str, mark: str) -> Option<(u64, u64)> {

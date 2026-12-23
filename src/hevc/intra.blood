@@ -44,7 +44,7 @@ pub fn predict_intra(b: IntraBlock, line: [i16; 160], mut dst: [i16], at: u64, s
 }
 
 @inline(always) @overflow(wrap)
-priv fn predict_from(b: IntraBlock, p: [i16; 160], mut dst: [i16], at: u64, stride: u64) {
+fn predict_from(b: IntraBlock, p: [i16; 160], mut dst: [i16], at: u64, stride: u64) {
     if b.mode == 0 { planar(p, b.log2, b.bits, mut dst, at, stride) }
     else if b.mode == 1 { dc(p, b, mut dst, at, stride) }
     else { angular(p, b, mut dst, at, stride) }
@@ -55,7 +55,7 @@ priv fn magnitude(v: i32) -> i32 { std.num.max(v, -v) }
 
 /// `filterFlag` of 8.4.4.2.3.
 @inline @overflow(wrap)
-priv fn needs_smoothing(log2: u32, mode: u8) -> bool {
+fn needs_smoothing(log2: u32, mode: u8) -> bool {
     if mode == 1 || log2 < 3 { return false }
     let m = mode.to_i32()
     let distance = std.num.min(magnitude(m - 26), magnitude(m - 10))
@@ -64,7 +64,7 @@ priv fn needs_smoothing(log2: u32, mode: u8) -> bool {
 
 /// The filtering process of neighbouring samples (8.4.4.2.3).
 @overflow(wrap)
-priv fn smooth_neighbours(p: [i16; 160], b: IntraBlock, mut out: [i16; 160]) {
+fn smooth_neighbours(p: [i16; 160], b: IntraBlock, mut out: [i16; 160]) {
     let n = 1u64 << b.log2
     let from = CORNER - 2 * n
     let to = CORNER + 2 * n

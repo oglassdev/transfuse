@@ -71,46 +71,56 @@ priv fn Encoded.encode(mut e: Encoded, r: Recipe, parts: [Vec<u8>]) -> (u64, Opt
     let stream: Vec<u8> = []
     let shown: Vec<std.bytes.Bytes> = []
     let signal = transfuse.media.Signal {}
+    let sources: Vec<u64> = []
     let error: Option<str> = provide { std.sys.MemFs } {
         try {
             std.sys.Fs.write("clip", file)?
             let fd = std.sys.Fs.open("clip", .Read)?
             defer std.sys.Fs.close_quiet(move fd)
-            let reader = transfuse.h264.encode.VideoReader.open(fd, r.raw)?
-            let format = reader.format
+            let input = transfuse.Input.open(fd, r.raw, .None)?
+            let format = input.format
             e.bits = format.bits
             if r.signal is .Some(s) { format.signal = s }
             signal = format.signal
             let encoder = transfuse.h264.encode.Encoder.new(transfuse.h264.encode.EncodeOptions { format, ..r.options })
-            let failure: Option<str> = loop {
-                let next = try { reader.next(fd)? } catch {
-                    std.sys.IoError { kind, .. } => break .Some("file: ${kind.message()}"),
-                    transfuse.media.Error.Malformed { what } => break .Some("malformed $what"),
-                    transfuse.media.Error.Truncated { what } => break .Some("truncated $what"),
-                    transfuse.media.Error.Unsupported { what } => break .Some("unsupported $what"),
-                }
-                let .Some(picture) = next else { break .None }
-                if r.expected is .Pictures { .. } && read + 1 < parts.len() {
-                    let source = parts[read + 1].view_of()
+            let failure: Option<str> = try {
+                input.pictures(fd) { move picture =>
                     let seen = raw_bytes(picture)
-                    if seen.view_of() != source[source.len() - std.num.min(seen.len(), source.len())..] { e.wrong("a picture was read wrongly", "picture $read") }
-                }
-                read += 1
-                encoder.push<std.tasks.NoError>(move picture, mut stream) { p => shown.push(raw_bytes(p)) }
+                    if r.expected is .Pictures { .. } && read + 1 < parts.len() {
+                        let source = parts[read + 1].view_of()
+                        if seen.view_of() != source[source.len() - std.num.min(seen.len(), source.len())..] { e.wrong("a picture was read wrongly", "picture $read") }
+                    }
+                    sources.push(hash_bytes(0, seen))
+                    read += 1
+                    encoder.push<std.tasks.NoError>(move picture, mut stream) { p => shown.push(raw_bytes(p)) }
+                }?
+                .None
+            } catch {
+                std.sys.IoError { kind, .. } => .Some("file: ${kind.message()}"),
+                x => .Some(x.message()),
             }
             encoder.finish<std.tasks.NoError>(mut stream) { p => shown.push(raw_bytes(p)) }
             failure
         } catch {
             std.sys.IoError { kind, .. } => .Some("file: ${kind.message()}"),
-            transfuse.media.Error.Malformed { what } => .Some("malformed $what"),
-            transfuse.media.Error.Truncated { what } => .Some("truncated $what"),
-            transfuse.media.Error.Unsupported { what } => .Some("unsupported $what"),
+            x => .Some(x.message()),
         }
     }
     e.check_signal(signal, stream)
+    if r.stream is .Some(codec) { e.check_sources(codec, file, sources) }
     e.stream = move stream
     e.shown = move shown
     (read, error)
+}
+
+/// The encoder must have been given what the input stream shows. An error may have kept back the rest.
+priv fn Encoded.check_sources(mut e: Encoded, codec: transfuse.Codec, file: [u8], sources: [u64]) needs { std.tasks.Tasks } {
+    let decoded: Vec<u64> = []
+    let _ = match codec {
+        .H264 => (try transfuse.h264.decode<std.tasks.NoError>(file) { p => decoded.push(hash_bytes(0, raw_bytes(p))) }).is_ok(),
+        .Hevc => (try transfuse.hevc.decode<std.tasks.NoError>(file) { p => decoded.push(hash_bytes(0, raw_bytes(p))) }).is_ok(),
+    }
+    if decoded.len() < sources.len() || decoded[..sources.len()] != sources[..] { e.wrong("a picture was read wrongly", "${sources.len()} of ${decoded.len()}") }
 }
 
 /// The stream must describe its samples as asked.

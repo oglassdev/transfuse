@@ -74,12 +74,12 @@ priv fn Encoder.advance<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse.me
         let depends = false
         for i in 0..e.begun { for list in plan.refs { depends = depends || list.contains(e.jobs[i].frame) } }
         if depends || e.begun == AT_ONCE { e.code_begun<E>(mut out, emit)? }
-        e.begin(plan)
+        e.begin(move plan)
     }
 }
 
 /// Settles everything about a picture that depends on the ones coded before it.
-priv fn Encoder.begin(mut e: Encoder, plan: transfuse.h264.encode.Plan) {
+priv fn Encoder.begin(mut e: Encoder, move plan: transfuse.h264.encode.Plan) {
     let at = e.sources.find_index { s => s.frame == plan.frame } ?? return
     let Source { picture: source, .. } = e.sources.try_remove(at) ?? return
     let header = e.order.header(e.setup.sps, plan)
@@ -96,6 +96,8 @@ priv fn Encoder.begin(mut e: Encoder, plan: transfuse.h264.encode.Plan) {
     e.jobs[j].slices.push(transfuse.hevc.Slice { header: move header, refs: move refs })
     e.jobs[j].target = target
     e.jobs[j].frame = plan.frame
+    e.jobs[j].qp_offsets = move plan.qp_offsets
+    e.jobs[j].hints = move plan.hints
     e.jobs[j].before = move before
     e.jobs[j].after = move after
     e.begun += 1

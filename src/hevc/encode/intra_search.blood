@@ -1,0 +1,110 @@
+namespace transfuse.hevc.encode
+
+/// The neighbours of one intra block, as gathered and smoothed. Smoothing them once serves every mode.
+@derive(Copy)
+pub struct IntraLines {
+    /// Its mode does not matter.
+    pub block: transfuse.hevc.IntraBlock
+    plain: [i16; 160]
+    smoothed: [i16; 160]
+}
+
+/// `line` is laid out as for `predict_intra`.
+pub fn IntraLines.of(block: transfuse.hevc.IntraBlock, line: [i16; 160]) -> IntraLines {
+    let l = IntraLines { block, plain: line, smoothed: [0; 160] }
+    if block.smooth && block.log2 >= 3 { transfuse.hevc.smooth_neighbours(line, block, mut l.smoothed) }
+    l
+}
+
+/// Does what `predict_intra` does for `mode`.
+pub fn IntraLines.predict(l: IntraLines, mode: u8, mut dst: [i16], at: u64, stride: u64) {
+    let b = transfuse.hevc.IntraBlock { mode, ..l.block }
+    if b.smooth && transfuse.hevc.needs_smoothing(b.log2, mode) { transfuse.hevc.predict_from(b, l.smoothed, mut dst, at, stride) }
+    else { transfuse.hevc.predict_from(b, l.plain, mut dst, at, stride) }
+}
+
+/// The best luma modes of a block by estimated cost, best first: `block_satd` and `mode_bits` by `Lambda.sad`.
+/// Costs past the last mode are `0xffff_ffff`.
+@derive(Copy)
+pub struct IntraRanking { pub modes: [u8; 4], pub costs: [u32; 4] }
+
+/// Estimates above which an intra block isn't worth coding: of the likeliest modes, and of the best mode.
+@derive(Copy)
+pub struct IntraLimit { quick: u32, best: u32 }
+
+/// For blocks that must be intra.
+pub const NO_LIMIT: IntraLimit = IntraLimit { quick: 0xffff_ffff, best: 0xffff_ffff }
+
+/// Against inter prediction whose error and bits cost `inter` in the measure of `IntraRanking`, with or without
+/// chroma. B pictures are less often worth an intra block.
+@overflow(wrap)
+pub fn IntraLimit.beside(inter: u32, b_picture: bool) -> IntraLimit {
+    let (quick, best) = if b_picture { (20u64, 17u64) } else { (26u64, 22u64) }
+    let i = inter.to_u64()
+    IntraLimit { quick: std.num.min((i * quick) >> 4, 0xffff_ffff).to_u32(), best: std.num.min((i * best) >> 4, 0xffff_ffff).to_u32() }
+}
+
+/// Row distance of predictions that are only compared.
+priv const RANK_ROW: u64 = 64
+
+priv struct IntraRanker {
+    source: Samples
+    candidates: [u8; 3]
+    lambda: u32
+    /// By mode.
+    costs: [u32; 35]
+}
+
+@overflow(wrap)
+priv fn IntraRanker.probe(mut r: IntraRanker, l: IntraLines, mode: u8, mut work: [i16; 4096]) {
+    let m = (mode % 35).to_u64()
+    if r.costs[m] != 0xffff_ffff { return }
+    l.predict(mode, mut work, 0, RANK_ROW)
+    let n = 1u64 << l.block.log2.to_u64()
+    r.costs[m] = block_satd(r.source.data, r.source.at, r.source.stride, work, 0, RANK_ROW, n, n) + ((mode_bits(r.candidates, mode) * r.lambda) >> 8)
+}
+
+/// The best modes tried so far, from `first` on.
+@overflow(wrap)
+priv fn IntraRanker.ranking(r: IntraRanker, first: u64) -> IntraRanking {
+    let out = IntraRanking { modes: [0; 4], costs: [0xffff_ffff; 4] }
+    for m in first..35 {
+        let cost = r.costs[m]
+        if cost >= out.costs[3] { continue }
+        let i = 3u64
+        while i > 0 && out.costs[i - 1] > cost {
+            out.costs[i] = out.costs[i - 1]
+            out.modes[i] = out.modes[i - 1]
+            i -= 1
+        }
+        out.costs[i] = cost
+        out.modes[i] = m.to_u8()
+    }
+    out
+}
+
+/// Ranks luma modes: the likeliest first, then every fourth angle, then those around the best angles. Gives up
+/// with `.None` above `limit`. `candidates` are the most probable modes, `lambda` is `Lambda.sad`, and `work` is
+/// overwritten.
+@overflow(wrap)
+pub fn IntraLines.rank(l: IntraLines, source: Samples, candidates: [u8; 3], lambda: u32, limit: IntraLimit, mut work: [i16; 4096]) -> Option<IntraRanking> {
+    let r = IntraRanker { source, candidates, lambda, costs: [0xffff_ffff; 35] }
+    let least = 0xffff_ffffu32
+    for mode in [0u8, 1, 10, 26, candidates[0], candidates[1], candidates[2]] {
+        r.probe(l, mode, mut work)
+        least = std.num.min(least, r.costs[(mode % 35).to_u64()])
+    }
+    if least > limit.quick { return .None }
+    for mode in [2u8, 6, 14, 18, 22, 30, 34] { r.probe(l, mode, mut work) }
+    // Planar and DC say nothing about where to look, so only angles count here.
+    for step in [2u8, 1] {
+        let near = r.ranking(2)
+        for m in near.modes[..step.to_u64() + 1] {
+            if m >= 2 + step { r.probe(l, m - step, mut work) }
+            if m + step <= 34 { r.probe(l, m + step, mut work) }
+        }
+    }
+    let out = r.ranking(0)
+    if out.costs[0] > limit.best { return .None }
+    .Some(out)
+}

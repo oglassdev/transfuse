@@ -4,17 +4,29 @@ namespace transfuse.hevc.encode
 @derive(Copy)
 struct Effort {
     search: SearchEffort
+    part_search: SearchEffort
     ref_frames: u32
     /// Merge candidates and intra modes tried in full, and how far behind the best they may be.
     merge_tries: u64
     merge_margin: u64
     intra_tries: u64
     intra_margin: u64
+    /// Code a searched vector, and a division, in full if its estimate comes this close to the best.
+    search_margin: u64
+    division_margin: u64
+    /// Search for a pair of vectors only if one list costs at most this many 16ths of the other.
+    pair_gap: u64
     /// Settle for a skipped unit worth fewer bits than this.
     skip_worth: f32
+    /// Look further even where skipping is best, and at four intra modes where inter is.
+    doubt_skip: bool
+    doubt_inter: bool
 }
 
 /// The settings of a level from 0, the fastest, to 5, the smallest output.
 fn Effort.of(level: u32) -> Effort {
-    Effort { search: SearchEffort.of(std.num.min(level + 1, 4)), ref_frames: 1, merge_tries: 2, merge_margin: 20, intra_tries: 3, intra_margin: 20, skip_worth: 8.0 }
+    Effort {
+        search: SearchEffort.of(std.num.min(level + 1, 4)), part_search: SearchEffort.of(std.num.min(level, 3)), ref_frames: 4, merge_tries: 3, merge_margin: 20,
+        intra_tries: 3, intra_margin: 20, search_margin: 20, division_margin: 16, pair_gap: 32, skip_worth: 4.0, doubt_skip: false, doubt_inter: false,
+    }
 }

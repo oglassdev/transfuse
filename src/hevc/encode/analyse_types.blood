@@ -19,6 +19,26 @@ pub fn Lambda.of(qp: i32, chroma_qp: i32, bits: u32) -> Lambda {
     Lambda { ssd: l.to_f32(), sad: (std.f64.sqrt(l) * 256.0 + 0.5).to_u32(), chroma: std.f64.exp2((qp - chroma_qp).to_f64() / 3.0).to_f32() }
 }
 
+/// What coding at some luma QP involves.
+@derive(Copy)
+struct Price {
+    lambda: Lambda
+    /// `Qp'` by plane.
+    qps: [i32; 3]
+}
+
+/// By `Qp'Y`.
+fn prices(bits: u32) -> [Price; 64] {
+    let lead = 6 * (bits.to_i32() - 8)
+    let out = [Price { lambda: Lambda { ssd: 0.0, sad: 0, chroma: 0.0 }, qps: [0; 3] }; 64]
+    for i in 0..64u64 {
+        let qp = i.to_i32() - lead
+        let chroma = transfuse.hevc.chroma_qp(qp)
+        out[i] = Price { lambda: Lambda.of(qp, chroma, bits), qps: [qp + lead, chroma + lead, chroma + lead] }
+    }
+    out
+}
+
 /// One coding unit in decoding order. Its transform tree follows from its `Tb` records: an intra unit has
 /// one for every transform block, coded or not, and a node of an inter unit is split exactly if it holds a
 /// block smaller than its own.

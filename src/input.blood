@@ -1,0 +1,74 @@
+namespace transfuse
+
+/// Any video that can be encoded: YUV4MPEG2, raw video, or an H.264 or H.265 stream.
+pub struct Input {
+    pub format: transfuse.h264.encode.VideoFormat
+    priv reader: transfuse.h264.encode.VideoReader
+    /// A whole stream and its codec.
+    priv stream: std.bytes.Bytes
+    priv codec: Option<Codec>
+}
+
+/// `raw` makes a file raw video, unless it starts like YUV4MPEG2. `rate` goes over any other frame rate.
+pub fn Input.open(fd: std.os.Fd, raw: Option<transfuse.h264.encode.VideoFormat>, rate: Option<[u32; 2]>) -> Input needs { std.sys.Fs } fails { std.sys.IoError, transfuse.media.Error } {
+    let reader = transfuse.h264.encode.VideoReader.open(fd, raw)?
+    let format = reader.format
+    let stream = std.bytes.Bytes.new()
+    let codec: Option<Codec> = .None
+    if reader.kind is .Unknown {
+        stream = reader.rest(fd)?
+        let nals = transfuse.bits.split_annexb(stream)
+        let found = detect_codec(stream, nals) ?? fail .Unsupported { what: "input that is neither YUV4MPEG2, H.264 nor H.265, without a --size" }
+        format = stream_format(stream, nals, found)?
+        codec = .Some(found)
+    }
+    if rate is .Some(r) { format.rate = r }
+    format.check()?
+    Input { format, reader: move reader, stream: move stream, codec }
+}
+
+/// Of video that doesn't say.
+const DEFAULT_RATE: [u32; 2] = [25, 1]
+
+/// The format in the first sequence parameter set.
+pub fn stream_format(data: [u8], nals: [transfuse.bits.NalSpan], codec: Codec) -> transfuse.h264.encode.VideoFormat fails { transfuse.media.Error } {
+    let (crop, chroma, luma_bits, chroma_bits, rate, signal) = match codec {
+        .H264 => {
+            let s = first_h264_sps(data, nals)?
+            (s.crop, s.chroma, s.luma_bits, s.chroma_bits, s.frame_rate, s.signal)
+        },
+        .Hevc => {
+            let s = first_hevc_sps(data, nals)?
+            (s.crop, s.chroma, s.luma_bits, s.chroma_bits, s.frame_rate, s.signal)
+        },
+    }
+    if luma_bits != chroma_bits && !(chroma is .Mono) { fail .Unsupported { what: "input with different depths for luma and chroma" } }
+    transfuse.h264.encode.VideoFormat { width: crop.width, height: crop.height, chroma, bits: luma_bits, rate: rate ?? DEFAULT_RATE, signal }
+}
+
+/// Hands every picture to `each` in display order, as an encoder takes it. Pictures before an error in the
+/// file are still handed over.
+pub fn Input.pictures(mut i: Input, fd: std.os.Fd, each: |move transfuse.media.Picture| -> () from {}) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
+    let .Some(codec) = i.codec else {
+        while i.reader.next(fd)? is .Some(p) { each(move p) }
+        return
+    }
+    let format = i.format
+    let refused: Option<transfuse.media.Error> = .None
+    let decoded = match codec {
+        .H264 => try transfuse.h264.decode<std.tasks.NoError>(i.stream) { p => if refused.is_none() { refused = pass_on(p, format, each) } },
+        .Hevc => try transfuse.hevc.decode<std.tasks.NoError>(i.stream) { p => if refused.is_none() { refused = pass_on(p, format, each) } },
+    }
+    if refused is .Some(e) { fail e.clone() }
+    decoded?
+}
+
+/// Returns why the picture can't be encoded with the ones before it, if so.
+priv fn pass_on(p: transfuse.media.Picture, f: transfuse.h264.encode.VideoFormat, each: |move transfuse.media.Picture| -> () from {}) -> Option<transfuse.media.Error> {
+    let have = p.layout.format
+    if p.crop.width != f.width || p.crop.height != f.height || have.chroma != f.chroma || have.luma_bits != f.bits {
+        return .Some(.Unsupported { what: "input whose picture format changes" })
+    }
+    each(transfuse.h264.encode.source_from(p))
+    .None
+}

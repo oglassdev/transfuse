@@ -29,13 +29,43 @@ priv fn encode_and_check(o: transfuse.h264.encode.EncodeOptions, pictures: [tran
 
 /// Not whole coding tree blocks, so cropping and forced splits count too.
 priv const FORMAT: transfuse.h264.encode.VideoFormat = transfuse.h264.encode.VideoFormat { width: 150, height: 86, rate: [25, 1] }
-priv fn moving_scenes(count: u64) -> Vec<transfuse.media.Picture> { [transfuse.h264.encode.moving_scene(FORMAT, t) for t in 0..count] }
+priv fn moving_scenes(f: transfuse.h264.encode.VideoFormat, count: u64) -> Vec<transfuse.media.Picture> { [transfuse.h264.encode.moving_scene(f, t) for t in 0..count] }
 
 test "a decoder shows exactly what the encoder reconstructed" {
     provide { std.tasks.PoolTasks } {
-        let pictures = moving_scenes(8)
+        let pictures = moving_scenes(FORMAT, 8)
         for qp in [4i32, 26, 44] {
             let stream = encode_and_check(transfuse.h264.encode.EncodeOptions { format: FORMAT, rate: .Constant { qp }, max_key: 6 }, pictures)
+            assert stream.len() > 100
+        }
+    }
+}
+
+test "every effort gives streams that decode exactly" {
+    provide { std.tasks.PoolTasks } {
+        let pictures = moving_scenes(FORMAT, 4)
+        for effort in [0u32, 5] {
+            let stream = encode_and_check(transfuse.h264.encode.EncodeOptions { format: FORMAT, effort, refs: .Some(1 + effort) }, pictures)
+            assert stream.len() > 100
+        }
+    }
+}
+
+test "reordered pictures come out in order" {
+    provide { std.tasks.PoolTasks } {
+        // Some of them are references and some are coded together.
+        for refs in [2u32, 4] {
+            let stream = encode_and_check(transfuse.h264.encode.EncodeOptions { format: FORMAT, refs: .Some(refs), max_b: .Some(5), max_key: 9 }, moving_scenes(FORMAT, 12))
+            assert stream.len() > 100
+        }
+    }
+}
+
+test "10-bit pictures decode exactly, down to the lowest QP" {
+    provide { std.tasks.PoolTasks } {
+        let deep = transfuse.h264.encode.VideoFormat { bits: 10, ..FORMAT }
+        for rate in [transfuse.h264.encode.RateMode.Constant { qp: 0 }, .Crf { crf: 24.0 }] {
+            let stream = encode_and_check(transfuse.h264.encode.EncodeOptions { format: deep, rate }, moving_scenes(deep, 5))
             assert stream.len() > 100
         }
     }
@@ -44,6 +74,6 @@ test "a decoder shows exactly what the encoder reconstructed" {
 test "later pictures cost less than the first when the scene only moves" {
     provide { std.tasks.PoolTasks } {
         let o = transfuse.h264.encode.EncodeOptions { format: FORMAT, rate: .Constant { qp: 30 } }
-        assert encode_and_check(o, moving_scenes(5)).len() < 4 * encode_and_check(o, moving_scenes(1)).len()
+        assert encode_and_check(o, moving_scenes(FORMAT, 5)).len() < 4 * encode_and_check(o, moving_scenes(FORMAT, 1)).len()
     }
 }

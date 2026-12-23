@@ -5,6 +5,8 @@ struct PictureJob {
     /// Display number.
     frame: u64
     source: transfuse.media.Picture
+    qp_offsets: Vec<i8>
+    hints: [Vec<transfuse.h264.Mv>; 2]
     /// The only slice.
     slices: Vec<transfuse.hevc.Slice>
     target: transfuse.hevc.Target
@@ -23,7 +25,7 @@ struct PictureJob {
 
 fn PictureJob.new(s: Setup, move source: transfuse.media.Picture, target: transfuse.hevc.Target) -> PictureJob {
     PictureJob {
-        frame: 0, picture: transfuse.media.Picture.new(source.layout.format, source.crop), source: move source, slices: [], target, before: [], after: [],
+        frame: 0, picture: transfuse.media.Picture.new(source.layout.format, source.crop), source: move source, qp_offsets: [], hints: [[], []], slices: [], target, before: [], after: [],
         motion: transfuse.hevc.Motion.new(), rows: [RowJob.new() for _ in 0..s.sps.ctbs_high], syntax: transfuse.hevc.PictureSyntax.new(), cus: [], stream: [],
     }
 }
@@ -37,13 +39,14 @@ fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.media.Picture],
     for i in 0..motions.len() { stored.push(transfuse.hevc.StoredMotion { field: motions[i] }) }
     let motion = transfuse.hevc.slice_motion(j.slices[0], s.pps, j.target.poc, stored, j.motion)
     let none: [transfuse.hevc.MotionUnit] = []
-    let chroma_qp = transfuse.hevc.chroma_qp(h.qp)
     let contexts = transfuse.hevc.Contexts.new(transfuse.hevc.init_type(h.kind, h.cabac_init), h.qp).states
-    let deeper = 6 * (s.sps.luma_bits.to_i32() - 8)
-    let lambda = Lambda.of(h.qp, chroma_qp, s.sps.luma_bits)
+    let slots = [[0u8; 16]; 2]
+    for l in 0..2u64 { for r in 0..std.num.min(j.slices[0].refs.lists[l].len(), 16) { slots[l][r] = j.slices[0].refs.lists[l][r].slot.to_u8() } }
+    let table = prices(s.sps.luma_bits)
     let c = PictureContext {
         sps: s.sps, pps: s.pps, slice: j.slices[0], frames: pool, planes, col: if motion.col_slot == transfuse.hevc.NO_COL { none } else { motions[motion.col_slot].units.view_of() },
-        motion, source: j.source, params: CodeParams.of(s.sps, s.pps, h), lambda, qp: h.qp, qps: [h.qp + deeper, chroma_qp + deeper, chroma_qp + deeper],
+        motion, source: j.source, params: CodeParams.of(s.sps, s.pps, h), slots, prices: table, qp: h.qp, qp_offsets: j.qp_offsets,
+        hints: [j.hints[0], j.hints[1]],
         contexts, effort: s.effort,
     }
     let wide = s.sps.ctbs_wide
@@ -56,6 +59,7 @@ fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.media.Picture],
     for m in move starts { let _ = std.sync.Mutex.into_inner(move m) }
     for m in move edges { let _ = std.sync.Mutex.into_inner(move m) }
 
+    let lambda = c.price(h.qp).lambda
     j.gather(s)
     let rule = SaoRule { lambda: [lambda.ssd, lambda.ssd / lambda.chroma], effort: if s.sps.sao { .Full } else { .Off } }
     let _ = filter_picture(s.sps, s.pps, mut j.slices, mut j.syntax, j.motion, j.source, rule, mut j.picture)
@@ -88,8 +92,9 @@ priv fn PictureJob.gather(mut j: PictureJob, s: Setup) {
         j.syntax.levels.append_copy(row.levels)
         let at = y * size / 4 * units_wide
         transfuse.h264.encode.copy_into(mut j.syntax.units, at, row.units)
-        transfuse.h264.encode.copy_into(mut j.syntax.qps, at, row.qps)
         transfuse.h264.encode.copy_into(mut j.motion.units, at, row.motion.view_of()[units_wide..units_wide + row.units.len()])
         transfuse.h264.encode.copy_into(mut j.picture.samples, (transfuse.media.LEAD_ROWS + y * size) * layout.row, row.samples)
     }
+    let h = j.slices[0].header
+    settle_qps(CodeParams.of(s.sps, s.pps, h), h.qp, units_wide, mut j.cus, j.syntax.tbs, mut j.syntax.qps)
 }
