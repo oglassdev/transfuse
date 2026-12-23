@@ -15,13 +15,13 @@ fn Workbench.try_inter(mut w: Workbench, c: PictureContext, n: Quad, mut best: B
         if !comes_close(merges[i].cost, merges[0].cost, c.effort.merge_margin) { break }
         w.try_skip(c, n, merges[i], mut best)
     }
+    if best.cost < CALM * (n.size * n.size).to_f32() { return }
     let f = Finalists.new(none)
     f.offer(.P2Nx2N, [merges[0], merges[0]], merges[0].cost)
     if c.effort.merge_first {
         f.list[0].coded = true
         best.estimate = merges[0].cost
-        let coded = w.code_guesses(c, whole, [merges[0], merges[0]], mut best)
-        if !coded && best.skip && best.cost < CALM * (n.size * n.size).to_f32() { return }
+        w.code_guesses(c, whole, [merges[0], merges[0]], mut best)
     }
     let found = w.search_guess(c, whole, 0, merges[0..count])
     let known = false
@@ -41,8 +41,8 @@ fn Workbench.try_inter(mut w: Workbench, c: PictureContext, n: Quad, mut best: B
 
 fn is_pair(u: transfuse.hevc.MotionUnit) -> bool { u.refs[0] >= 0 && u.refs[1] >= 0 }
 
-/// Codes a unit as guessed, with its residual. Returns whether there was any where the unit is otherwise the same as a skipped one.
-fn Workbench.code_guesses(mut w: Workbench, c: PictureContext, p: Prospect, g: [Guess; 2], mut best: Best) -> bool {
+/// Codes a unit as guessed, with its residual.
+fn Workbench.code_guesses(mut w: Workbench, c: PictureContext, p: Prospect, g: [Guess; 2], mut best: Best) {
     let from = w.job.marks()
     let cu = new_unit(w.cur, p.n, false)
     cu.part = p.part
@@ -52,9 +52,9 @@ fn Workbench.code_guesses(mut w: Workbench, c: PictureContext, p: Prospect, g: [
         w.job.pus.push(g[i].pu)
     }
     w.code_inter_residual(c, p.n)
-    if whole && g[0].pu.merge && w.job.tbs.len() == from.tbs { w.job.cut(from); return false }
+    // A merged unit without a residual is a skipped one.
+    if whole && g[0].pu.merge && w.job.tbs.len() == from.tbs { w.job.cut(from); return }
     w.consider(c, p.n, from, cu, [g[0].unit, g[1].unit], mut best)
-    true
 }
 
 /// Tries a merge candidate without a residual.

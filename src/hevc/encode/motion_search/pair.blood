@@ -61,7 +61,7 @@ priv fn Fine.offer_pair(mut f: Fine, planes: [RefPlanes], sides: [Side; 2], x: i
 priv fn Fine.best_mate(f: Fine, other: RefPlanes, held: transfuse.hevc.Mv, r: RefPlanes, reach: i32, mut work: SearchWork) -> (i32, i32) {
     let b = f.block
     let (x, y) = other.place(b, held)
-    other.draw_luma(x, y, b.w, b.h, .Single, [], mut work.pred)
+    other.draw_luma(x, y, b.w, b.h, mut work.pred)
     aim(f.src.luma[f.src.from(b)..], work.pred, b.w, b.h, mut work.target)
     // Differences from the target are twice those of the mean.
     let t = Hunt.of(work.target, 0, r, b, SearchGoal { lambda: 2 * f.goal.lambda, ..f.goal }, false)

@@ -4,33 +4,66 @@ namespace transfuse.hevc.encode
 @inline(always) @overflow(wrap)
 fn RefPlanes.at(r: RefPlanes, x: i32, y: i32) -> u64 { (y + PAD_SIDE).to_u64() * r.stride + (x + PAD_SIDE).to_u64() }
 
-/// Predicts a luma block from the place `(x, y)` in quarter samples that `hold` returned. `.Double` takes
-/// the other side from `kept`, `.Keep` writes it. That one has all rows of 16 columns after another; rows of other
-/// blocks are `WORK_ROW` apart.
-@overflow(wrap)
-fn RefPlanes.draw_luma(r: RefPlanes, x: i32, y: i32, w: u64, h: u64, sink: transfuse.hevc.Sink, kept: [i16], mut out: [i16]) {
-    let s = transfuse.hevc.Strip {
-        at: r.at(x >> 2, y >> 2), stride: r.stride, fx: (x & 3).to_u64(), fy: (y & 3).to_u64(), narrow: false, h, bits: r.bits, chroma: false,
-        row: if sink is .Keep { 16 } else { WORK_ROW },
-    }
-    match s.fx {
-        0 => draw_columns(r.full, s, w, sink, kept, mut out),
-        1 => draw_columns(r.raw1, s, w, sink, kept, mut out),
-        2 => draw_columns(r.raw2, s, w, sink, kept, mut out),
-        _ => draw_columns(r.raw3, s, w, sink, kept, mut out),
+/// Two stored positions whose mean is close to the prediction at the place `(x, y)` in quarter samples that `hold`
+/// returned; at half samples both are that one.
+@inline(always) @overflow(wrap)
+priv fn between(x: i32, y: i32) -> [(i32, i32); 2] {
+    let (dx, dy) = (x & 1, y & 1)
+    // Diagonally the two that are filtered in one direction.
+    let turn = if dx & dy != 0 && (x ^ y) & 2 == 0 { -1 } else { 1 }
+    [(x - dx, y - dy * turn), (x + dx, y + dy * turn)]
+}
+
+@inline(always)
+priv fn RefPlanes.stored(r: RefPlanes, x: i32, y: i32) -> [i16] {
+    let at = r.at(x >> 2, y >> 2)
+    match (y & 2) + (x >> 1 & 1) {
+        0 => r.full[at..],
+        1 => r.across[at..],
+        2 => r.down[at..],
+        _ => r.centre[at..],
     }
 }
 
-@overflow(wrap)
-priv fn draw_columns(ref: [i16], s: transfuse.hevc.Strip, w: u64, sink: transfuse.hevc.Sink, kept: [i16], mut out: [i16]) {
-    let none = [0i16; 1]
-    let x = 0u64
-    while x < w {
-        let t = transfuse.hevc.Strip { at: s.at + x, narrow: w - x <= 8, ..s }
-        let to = if sink is .Keep { x * s.h } else { x }
-        let other = if sink is .Double { kept[x * s.h..] } else { kept }
-        if s.fx == 0 { transfuse.hevc.strip_run(ref, t, sink, other, mut none, mut out[to..]) } else { transfuse.hevc.strip_down(ref, t, sink, other, mut out[to..]) }
-        x += 16
+/// Approximates the prediction of a luma block from the place that `hold` returned. Rows of `out` are `WORK_ROW` apart.
+fn RefPlanes.draw_luma(r: RefPlanes, x: i32, y: i32, w: u64, h: u64, mut out: [i16]) {
+    let p = between(x, y)
+    mix(r.stored(p[0].0, p[0].1), r.stored(p[1].0, p[1].1), r.stride, w, h, .Mean, [], mut out)
+}
+
+/// One of two sides for `draw_second`.
+fn RefPlanes.draw_first(r: RefPlanes, x: i32, y: i32, w: u64, h: u64, mut out: [i16]) {
+    let p = between(x, y)
+    mix(r.stored(p[0].0, p[0].1), r.stored(p[1].0, p[1].1), r.stride, w, h, .Sum, [], mut out)
+}
+
+/// The mean of this side and the first.
+fn RefPlanes.draw_second(r: RefPlanes, x: i32, y: i32, w: u64, h: u64, first: [i16], mut out: [i16]) {
+    let p = between(x, y)
+    mix(r.stored(p[0].0, p[0].1), r.stored(p[1].0, p[1].1), r.stride, w, h, .MeanWith, first, mut out)
+}
+
+@derive(Copy, Eq)
+priv enum Mix { Mean, Sum, MeanWith }
+
+@inline(always) @overflow(wrap)
+priv fn mix(a: [i16], b: [i16], stride: u64, w: u64, h: u64, how: Mix, first: [i16], mut out: [i16]) {
+    let wide = (w + 15) & 112
+    for y in 0..h {
+        let p = a[y * stride..y * stride + wide]
+        let q = b[y * stride..y * stride + wide]
+        let f = if how is .MeanWith { first[y * WORK_ROW..y * WORK_ROW + wide] } else { p }
+        let x = 0u64
+        while x + 16 <= wide {
+            let sum = std.simd.i16x16.load_slice(p, x) + std.simd.i16x16.load_slice(q, x)
+            let v = match how {
+                .Mean => (sum + std.simd.i16x16.splat(1)) >> 1,
+                .Sum => sum,
+                .MeanWith => (sum + std.simd.i16x16.load_slice(f, x) + std.simd.i16x16.splat(2)) >> 2,
+            }
+            std.simd.i16x16.store_slice(v, mut out, y * WORK_ROW + x)
+            x += 16
+        }
     }
 }
 

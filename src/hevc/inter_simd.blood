@@ -263,29 +263,6 @@ priv fn strip_kernel(src: [i16], s: Strip, sink: Sink, four: bool, kept: [i16], 
     else { down_rows(t, 16, s, sink, four, false, true, 6, r, kept, mut out) }
 }
 
-/// The second half of `strip_run` for luma: filters down the columns of samples that `.Keep` left with only the
-/// filter across applied. `s.fx` doesn't matter.
-fn strip_down(raw: [i16], s: Strip, sink: Sink, kept: [i16], mut out: [i16]) {
-    match sink {
-        .Keep => strip_down_kernel(raw, s, .Keep, kept, mut out),
-        .Single => strip_down_kernel(raw, s, .Single, kept, mut out),
-        .Double => strip_down_kernel(raw, s, .Double, kept, mut out),
-    }
-}
-
-@inline(always) @overflow(wrap)
-priv fn strip_down_kernel(raw: [i16], s: Strip, sink: Sink, kept: [i16], mut out: [i16]) {
-    let r = Rounding.of(s.bits)
-    if s.fy == 0 {
-        let whole = raw[s.at..s.at + (s.h - 1) * s.stride + 16]
-        for y in 0..s.h { finish(load(whole, y * s.stride), sink, r, kept, y, mut out, y * s.row) }
-        return
-    }
-    let t = Taps.at(raw, s.at - 3 * s.stride, s.stride, s.stride, s.h, false)
-    if s.narrow { down_rows(t, s.stride, s, sink, false, true, true, 6, r, kept, mut out) }
-    else { down_rows(t, s.stride, s, sink, false, false, true, 6, r, kept, mut out) }
-}
-
 /// The first pass where both fractions are set: `rows` rows from `at` into `mid`.
 @inline(always) @overflow(wrap)
 priv fn across_rows(src: [i16], s: Strip, at: u64, rows: u64, four: bool, mut mid: [i16]) {

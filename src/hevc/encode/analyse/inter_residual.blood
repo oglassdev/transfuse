@@ -23,7 +23,7 @@ priv fn Workbench.code_luma_tree(mut w: Workbench, c: PictureContext, price: Pri
     let base = w.job.marks()
     if b.log2 <= c.sps.log2_max_tb {
         let coded = w.code_levels(c, price, b, transfuse.hevc.INTER)
-        whole = price.of(coded)
+        whole = coded.bits()
         if b.log2 >= 3 {
             for y in 0..1u64 << (b.log2 - 3).to_u64() { for x in 0..1u64 << (b.log2 - 3).to_u64() { w.leaves[(((b.y >> 3) + y) * 8 + (b.x >> 3) + x) & 63] = b.log2.to_u8() } }
         }

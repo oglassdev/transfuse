@@ -10,8 +10,7 @@ priv const HALF_SIDE: i32 = 72
 priv const BAND: u64 = 32
 
 /// A reference picture made ready for motion search (8 to 10 bits). The three half
-/// sample positions are stored as rounded predictions. Quarter positions are interpolated when asked for, from
-/// planes that are already filtered across.
+/// sample positions are stored as rounded predictions. Quarter positions are taken for means of two of them.
 struct RefPlanes {
     width: u64
     height: u64
@@ -23,10 +22,6 @@ struct RefPlanes {
     across: Vec<i16>
     down: Vec<i16>
     centre: Vec<i16>
-    /// One, two and three quarters to the right, in the precision that `Sink.Keep` has.
-    raw1: Vec<i16>
-    raw2: Vec<i16>
-    raw3: Vec<i16>
     chroma_bits: u32
     chroma_stride: u64
     /// How chroma is halved. Its planes extend as far past the picture as luma does.
@@ -50,7 +45,6 @@ fn RefPlanes.new(f: transfuse.media.Format) -> RefPlanes {
         width: f.width, height: f.height, bits: f.luma_bits, stride, chroma_bits: f.chroma_bits, chroma_stride, sx, sy,
         cb: Vec.filled(chroma_len, 0i16), cr: Vec.filled(chroma_len, 0i16),
         full: Vec.filled(len, 0i16), across: Vec.filled(len, 0i16), down: Vec.filled(len, 0i16), centre: Vec.filled(len, 0i16),
-        raw1: Vec.filled(len, 0i16), raw2: Vec.filled(len, 0i16), raw3: Vec.filled(len, 0i16),
     }
 }
 
@@ -63,13 +57,9 @@ fn RefPlanes.build(mut r: RefPlanes, p: transfuse.media.Picture) needs { std.tas
         pad_plane(p, 2, PAD >> r.sx, PAD >> r.sy, r.chroma_stride, mut r.cr)
     }
     let bits = r.bits
-    let rows = r.full.len() / stride
-    raw_plane(r.full, stride, bits, 1, mut r.raw1)
-    raw_plane(r.full, stride, bits, 2, mut r.raw2)
-    raw_plane(r.full, stride, bits, 3, mut r.raw3)
-    half_plane(r.raw2, stride, rows, bits, 2, 0, mut r.across)
-    half_plane(r.full, stride, rows, bits, 0, 2, mut r.down)
-    half_plane(r.raw2, stride, rows, bits, 2, 2, mut r.centre)
+    half_plane(r.full, stride, bits, 2, 0, mut r.across)
+    half_plane(r.full, stride, bits, 0, 2, mut r.down)
+    half_plane(r.full, stride, bits, 2, 2, mut r.centre)
 }
 
 /// Copies plane `i` with its edges repeated `beside` samples to the left and right and `above` up and down.
@@ -94,35 +84,20 @@ priv fn padded_row(s: [i16], pad: u64, mut d: [i16]) {
     for i in pad + s.len()..d.len() { d[i] = last }
 }
 
-/// Filters all rows across.
+/// Predicts one of the half sample positions from the full samples.
 @overflow(wrap)
-priv fn raw_plane(full: [i16], stride: u64, bits: u32, fx: u64, mut out: [i16]) needs { std.tasks.Tasks } {
+priv fn half_plane(full: [i16], stride: u64, bits: u32, fx: u64, fy: u64, mut out: [i16]) needs { std.tasks.Tasks } {
     let edge = PAD - HALF_SIDE.to_u64()
+    let rows = full.len() / stride
     std.tasks.par_for_chunks_mut(mut out, BAND * stride) { n, mut band =>
-        let none = [0i16; 1]
-        let x = edge
-        while x + 16 + edge <= stride {
-            let s = transfuse.hevc.Strip { at: n * BAND * stride + x, stride, fx, fy: 0, narrow: false, h: band.len() / stride, bits, chroma: false, row: stride }
-            transfuse.hevc.strip_run(full, s, .Keep, [], mut none, mut band[x..])
-            x += 16
-        }
-    }
-}
-
-/// Predicts a half sample position from the full samples or, unless `fx` is 0, `raw2`.
-@overflow(wrap)
-priv fn half_plane(full: [i16], stride: u64, rows: u64, bits: u32, fx: u64, fy: u64, mut out: [i16]) needs { std.tasks.Tasks } {
-    let edge = PAD - HALF_SIDE.to_u64()
-    std.tasks.par_for_chunks_mut(mut out, BAND * stride) { n, mut band =>
-        let none = [0i16; 1]
+        let mid = [0i16; 1136]
         let from = std.num.max(n * BAND, edge)
         let to = std.num.min(n * BAND + band.len() / stride, rows - edge)
         if from < to {
             let x = edge
             while x + 16 + edge <= stride {
                 let s = transfuse.hevc.Strip { at: from * stride + x, stride, fx, fy, narrow: false, h: to - from, bits, chroma: false, row: stride }
-                if fx == 0 { transfuse.hevc.strip_run(full, s, .Single, [], mut none, mut band[(from - n * BAND) * stride + x..]) }
-                else { transfuse.hevc.strip_down(full, s, .Single, [], mut band[(from - n * BAND) * stride + x..]) }
+                transfuse.hevc.strip_run(full, s, .Single, [], mut mid, mut band[(from - n * BAND) * stride + x..])
                 x += 16
             }
         }

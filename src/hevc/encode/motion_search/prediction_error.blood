@@ -15,7 +15,7 @@ priv fn measured_luma(src: CtuSource, r: RefPlanes, b: SearchBlock, v: transfuse
     let from = src.from(b)
     let (x, y) = r.place(b, v)
     if (x | y) & 1 != 0 {
-        r.draw_luma(x, y, b.w, b.h, .Single, [], mut pred)
+        r.draw_luma(x, y, b.w, b.h, mut pred)
         return satd_shares(src.luma, from, pred, 0, WORK_ROW, b, apart, mut shares)
     }
     let at = r.at(x >> 2, y >> 2)
@@ -78,12 +78,12 @@ priv fn pair_key(sides: [Side; 2]) -> [u64; 2] {
 @overflow(wrap)
 priv fn keep_luma(r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, mut work: SearchWork) {
     let (x, y) = r.place(b, v)
-    r.draw_luma(x, y, b.w, b.h, .Keep, [], mut work.kept)
+    r.draw_first(x, y, b.w, b.h, mut work.kept)
 }
 @overflow(wrap)
 priv fn draw_luma(r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, mut work: SearchWork) {
     let (x, y) = r.place(b, v)
-    r.draw_luma(x, y, b.w, b.h, .Double, work.kept, mut work.pred)
+    r.draw_second(x, y, b.w, b.h, work.kept, mut work.pred)
 }
 
 @overflow(wrap)

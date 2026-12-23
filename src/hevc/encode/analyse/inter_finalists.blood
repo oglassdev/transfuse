@@ -33,7 +33,7 @@ fn Finalists.finish(mut f: Finalists, c: PictureContext, mut w: Workbench, whole
         if g.coded { continue }
         f.list[i].coded = true
         let (_, blocks) = blocks_of(w.cur, whole.n, g.part)
-        let _ = w.code_guesses(c, Prospect { part: g.part, blocks, ..whole }, g.units, mut best)
+        w.code_guesses(c, Prospect { part: g.part, blocks, ..whole }, g.units, mut best)
     }
 }
 

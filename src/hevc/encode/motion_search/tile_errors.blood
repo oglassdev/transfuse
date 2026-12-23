@@ -37,7 +37,7 @@ struct TileSpot { at: u64, known: bool }
 @inline @overflow(wrap)
 fn TileErrors.find(mut t: TileErrors, key: [u64; 2], b: SearchBlock) -> TileSpot {
     let slot = (((key[0] ^ key[1].rotate_left(23)) * 0x9e3779b97f4a7c15u64) >> 32) % SLOTS
-    if t.key[slot] != key { t.key[slot] = key; t.known[slot] = 0 }
+    if t.key[slot][0] != key[0] || t.key[slot][1] != key[1] { t.key[slot] = key; t.known[slot] = 0 }
     let need = tiles_of(b)
     let known = t.known[slot] & need == need
     t.known[slot] = t.known[slot] | need

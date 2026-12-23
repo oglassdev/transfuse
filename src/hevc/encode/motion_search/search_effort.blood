@@ -32,6 +32,6 @@ fn SearchEffort.of(level: u32) -> SearchEffort {
         0 => SearchEffort { pattern: .Diamond, reach: 8, quarter_steps: 0, exact: 1 },
         1 => SearchEffort { pattern: .MultiHexagon { wide_from: 64 }, reach: 16, quarter_steps: 0, exact: 2 },
         2 => SearchEffort { pattern: .MultiHexagon { wide_from: 32 }, reach: 16, quarter_steps: 1, exact: 4 },
-        _ => SearchEffort { pattern: .MultiHexagon { wide_from: 0 }, reach: 16, quarter_steps: 1, exact: 4 },
+        _ => SearchEffort { pattern: .MultiHexagon { wide_from: 0 }, reach: 16, quarter_steps: 2, exact: 4 },
     }
 }

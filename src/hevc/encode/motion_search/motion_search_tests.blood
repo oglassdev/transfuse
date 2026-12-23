@@ -121,7 +121,22 @@ fn block_anywhere(mut r: std.rand.Rng, w: u64, h: u64) -> SearchBlock {
     }
 }
 
-test "errors are those of the decoder's prediction at every fraction, inside and far outside" {
+/// The luma error of a block's motion without anything known about it.
+fn fresh_error(src: CtuSource, planes: [RefPlanes], b: SearchBlock, u: transfuse.hevc.MotionUnit) -> u32 {
+    let seeds = [SearchSeeds.new(), SearchSeeds.new()]
+    let pairs = PairErrors.new()
+    let work = SearchWork.new()
+    motion_error(src, planes, [[0u8; 16], [1u8; 16]], b, u, false, mut seeds, mut pairs, mut work)
+}
+
+/// Whether the search knows a vector's prediction exactly: half samples, or full ones in a pair.
+fn is_stored(u: transfuse.hevc.MotionUnit) -> bool {
+    let bits = 0i16
+    for l in 0..2u64 { if u.refs[l] >= 0 { bits |= u.mvs[l].x | u.mvs[l].y } }
+    bits & (if is_pair(u) { 3 } else { 1 }) == 0
+}
+
+test "errors are those of the decoder's prediction, inside and far outside" {
     provide { std.tasks.PoolTasks } {
         let r = std.rand.seeded(4)
         let work = SearchWork.new()
@@ -155,13 +170,17 @@ test "errors are those of the decoder's prediction at every fraction, inside and
                         u.refs[l] = r.below(2).to_i8()
                     }
                     if i % 3 < 2 { u.refs[i % 3] = -1 }
+                    // Half samples, or full ones for pairs.
+                    let mask = if i % 3 < 2 { -2 } else { -4 }
+                    if r.below(2) == 0 { for l in 0..2u64 { u.mvs[l] = vector(u.mvs[l].x.to_i32() & mask, u.mvs[l].y.to_i32() & mask) } }
                     // Each is a new coding tree block, as `src.y` may have moved.
                     seeds[0].clear()
                     seeds[1].clear()
                     pairs.clear()
                     let want = defined_errors(src, b, decoded_block(mut c, b, u))
-                    assert motion_error(src, planes, slots, b, u, false, mut seeds, mut pairs, mut work) == want[0]
-                    assert motion_error(src, planes, slots, b, u, true, mut seeds, mut pairs, mut work) == want[0] + want[1]
+                    let luma = motion_error(src, planes, slots, b, u, false, mut seeds, mut pairs, mut work)
+                    if is_stored(u) { assert luma == want[0] }
+                    assert motion_error(src, planes, slots, b, u, true, mut seeds, mut pairs, mut work) == luma + want[1]
                 }
             }
         }
@@ -174,7 +193,7 @@ test "a search reports its true cost and never loses to its candidates" (seed: u
     provide { std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed + 9)
         let c = transfuse.hevc.mc_scene(.C420, if r.below(3) == 0 { 10 } else { 8 }, .P, 2 * r.below(20))
-        let planes = planes_from(c.frames[0])
+        let planes = [planes_from(c.frames[0])]
         let cur = transfuse.media.Picture.new(c.layout.format, c.frames[0].crop)
         for i in 0..cur.samples.len() { cur.samples[i] = std.num.clamp(c.frames[0].samples[i].to_i32() + r.range_i32(-9, 9), 0, 255).to_i16() }
         let work = SearchWork.new()
@@ -188,14 +207,13 @@ test "a search reports its true cost and never loses to its candidates" (seed: u
                 b.y = b.y % 64 + src.y
                 let goal = SearchGoal { preds: [short_vector(mut r), short_vector(mut r)], lambda: r.below(4000).to_u32() }
                 let candidates = [short_vector(mut r), short_vector(mut r), vector(-32768, 32767)]
-                let f = search(src, planes, b, goal, effort, candidates, mut seeds, mut work)
-                let error = defined_errors(src, b, decoded_block(mut c, b, one_vector(f.mv)))[0]
+                let f = search(src, planes[0], b, goal, effort, candidates, mut seeds, mut work)
+                let error = fresh_error(src, planes, b, one_vector(f.mv))
                 assert f.cost == error + goal.cost_of(f.mv)
                 let alone = SearchGoal { preds: [goal.preds[f.mvp.to_u64()]; 2], ..goal }
                 assert alone.cost_of(f.mv) == f.cost - error
                 for v in [candidates[0], candidates[1], candidates[2], goal.preds[0], goal.preds[1], vector(0, 0)] {
-                    let other = defined_errors(src, b, decoded_block(mut c, b, one_vector(v)))
-                    assert f.cost <= other[0] + goal.cost_of(v)
+                    assert f.cost <= fresh_error(src, planes, b, one_vector(v)) + goal.cost_of(v)
                 }
             }
         }
@@ -228,7 +246,7 @@ test "a pair search reports the true cost of the mean and never loses to its sta
             let ends = [start, f.mvs]
             for k in 0..2u64 {
                 u.mvs = ends[k]
-                cost[k] = defined_errors(src, b, decoded_block(mut c, b, u))[0] + goals[0].cost_of(u.mvs[0]) + goals[1].cost_of(u.mvs[1])
+                cost[k] = fresh_error(src, planes, b, u) + goals[0].cost_of(u.mvs[0]) + goals[1].cost_of(u.mvs[1])
             }
             assert f.cost == cost[1] && f.cost <= cost[0]
         }
