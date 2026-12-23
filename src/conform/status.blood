@@ -1,0 +1,21 @@
+namespace transfuse.conform
+
+/// `Hash` means that the output isn't FFmpeg's, but every picture matches the hash its stream carries.
+/// `Official` means that FFmpeg's output is different or missing, but ours is the one that ITU-T publishes.
+@derive(Copy, Eq)
+pub enum Status { Exact, Hash, Official, Mismatch, Count, Error, Trap, Timeout, Unsupported, NoReference }
+
+/// The order of the summary.
+pub const STATUSES: [Status; 10] = [.Exact, .Hash, .Official, .Mismatch, .Count, .Error, .Trap, .Timeout, .Unsupported, .NoReference]
+
+pub fn Status.name(s: Status) -> str {
+    match s {
+        .Exact => "exact", .Hash => "hash", .Official => "official", .Mismatch => "mismatch", .Count => "count", .Error => "error",
+        .Trap => "trap", .Timeout => "timeout", .Unsupported => "unsupported", .NoReference => "noref",
+    }
+}
+
+/// Whether the decoder did something wrong, as opposed to refusing a stream or lacking a reference.
+pub fn Status.is_failure(s: Status) -> bool { !(s is .Exact | .Hash | .Official | .Unsupported | .NoReference) }
+
+pub struct Outcome { pub group: str, pub status: Status, pub detail: str, pub note: str }

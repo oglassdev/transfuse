@@ -19,7 +19,7 @@ pub struct Cli {
     pub official: str
     @cli.Command(default: "out/conform.tsv", value_name: "FILE", help: "Table of every result: stream, group, status, detail, FFmpeg's first complaint")
     pub table: str
-    @cli.Command(default: "30", value_name: "SECONDS", help: "Time limit per stream")
+    @cli.Command(default: "30", value_name: "SECONDS", help: "Time limit per run of the decoder")
     pub timeout: u64
     @cli.Command(default: "12", value_name: "N", help: "Failures to print")
     pub show: u64
@@ -56,48 +56,4 @@ priv fn run_all(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process
     std.sys.write_text(c.table, report.table)?
     std.sys.Stdio.write_out(report.summary())?
     if report.failures > 0 { 1 } else { 0 }
-}
-
-/// Every stream of both suites, in name order.
-pub fn find_streams(corpus: str) -> Vec<Stream> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let streams: Vec<Stream> = []
-    for (dir, codec) in [("h264-conformance", transfuse.Codec.H264), ("h264-conformance/FRext", .H264), ("hevc-conformance", .Hevc)] {
-        let names = [e.name.clone() for e in std.sys.Fs.list("$corpus/$dir")? if e.name.contains(".")]
-        names.sort()
-        for name in names { streams.push(Stream { codec, path: "$corpus/$dir/$name", name: name.clone() }) }
-    }
-    streams
-}
-
-priv fn name_matches(name: str, filters: [str]) -> bool {
-    let low = std.text.lower(name)
-    for f in filters { if low.contains(f) { return true } }
-    filters.is_empty()
-}
-
-/// Matches filters against the name first. The group needs FFmpeg's answer, so it comes second.
-priv fn is_wanted(s: Stream, filters: [str], reference_dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
-    if name_matches("${codec_name(s.codec)}/${s.name}", filters) { return true }
-    let r = load_reference(s, reference_dir) ?? return false
-    let t = traits_of(s, r) ?? return false
-    let group = std.text.lower("${codec_name(s.codec)} ${t.group}")
-    for f in filters { if group.contains(f) { return true } }
-    false
-}
-
-/// One job for each 400 MB of available memory beyond the first 2 GB, up to 12.
-pub fn default_jobs() -> u64 needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text("/proc/meminfo") ?? ""
-    for line in text.lines() {
-        if !line.starts_with("MemAvailable:") { continue }
-        let kb = line.replace("MemAvailable:", "").replace("kB", "").trim().parse_u64() ?? 0
-        return std.num.clamp(kb.saturating_sub(2_000_000) / 400_000, 1, 12)
-    }
-    4
-}
-
-priv fn cpu_count() -> u64 needs { std.sys.Fs } {
-    let count = 0u64
-    for line in (std.sys.Fs.read_text("/proc/cpuinfo") ?? "").lines() { if line.starts_with("processor") { count += 1 } }
-    if count == 0 { 4 } else { count }
 }

@@ -60,9 +60,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("clips", nargs="*", type=Path, help="streams to use instead of the generated clips")
     parser.add_argument("--shared", type=Path, default=Path("."), help="checkout with corpus/ and out/bench/")
-    parser.add_argument("--transfuse", type=Path, default=Path("out/transfuse"))
-    parser.add_argument("--threads", type=lambda s: [int(n) for n in s.split(",")], default=[1, 4, 16])
-    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--transfuse", type=Path, default=Path("out/transfuse"), help="decoder to test")
+    parser.add_argument("--threads", type=lambda s: [int(n) for n in s.split(",")], default=[1, 4, 16], help="thread counts, separated by commas")
+    parser.add_argument("--runs", type=int, default=3, help="runs of each program, of which the fastest counts")
     parser.add_argument("--frames", type=int, default=100, help="length of the generated clips")
     options = parser.parse_args()
 

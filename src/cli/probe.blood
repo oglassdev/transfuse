@@ -5,26 +5,11 @@ priv fn probe_file(file: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
     std.sys.Stdio.write_out(describe(data)?)?
 }
 
-/// Describes the stream as `name: value` lines, from its first valid sequence parameter set.
+/// Describes the stream as `name: value` lines, from its first sequence parameter set.
 pub fn describe(data: [u8]) -> str fails { transfuse.media.Error } {
     let nals = transfuse.bits.split_annexb(data)
     match expect_codec(data, nals)? { .H264 => describe_h264(data, nals)?, .Hevc => describe_hevc(data, nals)? }
 }
-
-/// The first sequence parameter set, which must be valid.
-priv fn first_h264_sps(data: [u8], nals: [transfuse.bits.NalSpan]) -> transfuse.h264.Sps fails { transfuse.media.Error } {
-    for n in nals { if data[n.from] & 31 == 7 { return transfuse.h264.parse_sps(transfuse.bits.unescape(data[n.from + 1..n.to]).bytes)? } }
-    fail .Malformed { what: "missing sequence parameter set" }
-}
-/// The same of the base layer.
-priv fn first_hevc_sps(data: [u8], nals: [transfuse.bits.NalSpan]) -> transfuse.hevc.Sps fails { transfuse.media.Error } {
-    for n in nals {
-        if n.to - n.from < 2 || (data[n.from] >> 1) & 63 != 33 || hevc_layer(data, n) != 0 { continue }
-        return transfuse.hevc.parse_sps(transfuse.bits.unescape(data[n.from + 2..n.to]).bytes)?
-    }
-    fail .Malformed { what: "missing sequence parameter set" }
-}
-priv fn hevc_layer(data: [u8], n: transfuse.bits.NalSpan) -> u8 { ((data[n.from] & 1) << 5) | (data[n.from + 1] >> 3) }
 
 priv fn describe_h264(data: [u8], nals: [transfuse.bits.NalSpan]) -> str fails { transfuse.media.Error } {
     let counts: [u64; 64] = [0; 64]

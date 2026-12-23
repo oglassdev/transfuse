@@ -1,0 +1,19 @@
+namespace transfuse
+
+/// The first sequence parameter set, which must be valid.
+pub fn first_h264_sps(data: [u8], nals: [transfuse.bits.NalSpan]) -> transfuse.h264.Sps fails { transfuse.media.Error } {
+    for n in nals { if data[n.from] & 31 == 7 { return transfuse.h264.parse_sps(transfuse.bits.unescape(data[n.from + 1..n.to]).bytes)? } }
+    fail .Malformed { what: "missing sequence parameter set" }
+}
+
+/// The same of the base layer.
+pub fn first_hevc_sps(data: [u8], nals: [transfuse.bits.NalSpan]) -> transfuse.hevc.Sps fails { transfuse.media.Error } {
+    for n in nals {
+        if n.to - n.from < 2 || (data[n.from] >> 1) & 63 != 33 || hevc_layer(data, n) != 0 { continue }
+        return transfuse.hevc.parse_sps(transfuse.bits.unescape(data[n.from + 2..n.to]).bytes)?
+    }
+    fail .Malformed { what: "missing sequence parameter set" }
+}
+
+/// `nuh_layer_id` of a unit of at least two bytes.
+pub fn hevc_layer(data: [u8], n: transfuse.bits.NalSpan) -> u8 { ((data[n.from] & 1) << 5) | (data[n.from + 1] >> 3) }

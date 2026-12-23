@@ -1,0 +1,82 @@
+namespace transfuse.conform
+
+pub struct Setup {
+    /// The decoder program, then arguments that go before `decode`.
+    pub decoder: Vec<str>
+    pub reference_dir: str
+    /// Official conformance packages, if there are any.
+    pub official_dir: str
+    pub timeout_ns: u64
+    /// Threads of the decoder.
+    pub threads: u64
+}
+
+/// What came of running the decoder.
+struct Decoded {
+    status: std.sys.Exit
+    output: Vec<u8>
+    /// The last thing it said, on one line.
+    message: str
+}
+
+/// Decodes `s` as it is, without concealment, to a `format` that the decoder's `-f` takes.
+fn run_decoder(s: Stream, setup: Setup, format: str) -> Decoded needs { std.sys.Process } fails { std.sys.IoError } {
+    run_within(setup, decoder_args(s, setup, format))?
+}
+
+/// The most output to keep of one run.
+priv const MOST_OUTPUT: u64 = 1 << 30
+
+priv fn run_within(setup: Setup, move args: Vec<str>) -> Decoded needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(setup.decoder[0])
+    cmd.args = move args
+    std.sys.timeout(mut cmd, setup.timeout_ns)
+    let run = std.sys.run_bytes(cmd, MOST_OUTPUT)?
+    let lines = std.text.from_utf8_lossy(run.stderr).trim().lines()
+    let message = if lines.is_empty() { "no message" } else { lines[lines.len() - 1].replace("transfuse: ", "").replace("\t", " ") }
+    Decoded { status: run.status, output: move run.stdout, message }
+}
+
+fn Decoded.frames(d: Decoded) -> Vec<FrameSum> { parse_framemd5(std.text.from_utf8_lossy(d.output)) }
+
+/// How the decoder failed, if it did. It exits with 1 after an error it reports itself.
+fn Decoded.failure(d: Decoded) -> Option<(Status, str)> {
+    match d.status {
+        .Code { code: 0 } => .None,
+        .Code { code: 1 } => {
+            let kind = "unsupported stream: "
+            .Some(if d.message.starts_with(kind) { (.Unsupported, d.message.replace(kind, "")) } else { (.Error, d.message.clone()) })
+        },
+        .Code { code } => .Some((.Trap, "exit $code: ${d.message}")),
+        .Signal { number } => .Some((.Trap, "signal $number: ${d.message}")),
+        .Unknown => .Some((.Trap, d.message.clone())),
+    }
+}
+
+/// The verdict when a program couldn't be run to its end.
+fn stopped(e: std.sys.IoError, setup: Setup) -> (Status, str) {
+    match e {
+        std.sys.IoError { kind: .TimedOut, .. } => (.Timeout, "still running after ${setup.timeout_ns / 1_000_000_000} s"),
+        std.sys.IoError { kind, path } => (.Error, "$path: ${kind.message()}"),
+    }
+}
+
+/// Compares the pictures of an H.265 stream with the hashes it carries. Returns their number, and what is
+/// wrong unless all of them have a hash and match it.
+fn verify_hashes(s: Stream, setup: Setup) -> (u64, Option<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let args = [a.clone() for a in setup.decoder[1..]]
+    for a in ["decode", s.path.clone(), "--verify", "-t", "${setup.threads}"] { args.push(a.clone()) }
+    let run = run_within(setup, move args)?
+    if !(run.status is .Code { code: 0 }) { return (0, .Some(run.message.clone())) }
+    // "3 of 4 pictures carry a hash, and all of those match"
+    let words = run.message.split(" ")
+    let hashed = words[0].parse_u64() ?? 0
+    let pictures = (if words.len() > 2 { words[2] } else { "" }).parse_u64() ?? 0
+    (pictures, if hashed == 0 || hashed < pictures { .Some("$hashed of $pictures pictures match a hash") } else { .None })
+}
+
+fn decoder_args(s: Stream, setup: Setup, format: str) -> Vec<str> {
+    let args = [a.clone() for a in setup.decoder[1..]]
+    for a in ["decode", s.path.clone(), "-o", "-", "-f", format.clone(), "-t", "${setup.threads}", "--strict"] { args.push(a.clone()) }
+    args
+}

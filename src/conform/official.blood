@@ -16,12 +16,9 @@ fn official_yuv(s: Stream, dir: str) -> Option<str> needs { std.sys.Fs } {
 /// Compares our output with the official one, for when FFmpeg's isn't the same or can't be used.
 /// `detail` says what came of comparing with FFmpeg.
 fn judge_official(s: Stream, setup: Setup, yuv: str, detail: str) -> (Status, str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command(setup.decoder[0])
-    cmd.args = decoder_args(s, setup, "framemd5")
-    std.sys.timeout(mut cmd, setup.timeout_ns)
-    let run = std.sys.Process.run_status(cmd)?
-    if !(run.status is .Code { code: 0 }) { return (.Error, last_line(run.stderr)) }
-    let ours = parse_framemd5(run.stdout)
+    let run = run_decoder(s, setup, "framemd5")?
+    if run.failure() is .Some((status, problem)) { return (status, problem.clone()) }
+    let ours = run.frames()
     let theirs = sum_frames(yuv, ours)?
     let same = 0u64
     for i in 0..ours.len() { if i < theirs.len() && ours[i].hash == theirs[i].hash { same += 1 } }
@@ -45,84 +42,4 @@ fn sum_frames(yuv: str, ours: [FrameSum]) -> Vec<FrameSum> needs { std.sys.Fs } 
         sums.push(FrameSum { size: frame.len(), hash: std.enc.hex_str(std.crypto.md5(frame)) })
     }
     sums
-}
-
-/// The sets of streams with tools that FFmpeg lacks, each a folder of one folder per stream. The first
-/// two are ITU-T packages. The H.264 ones come with a `framemd5` listing of what FFmpeg makes of an
-/// equivalent stream without the tool.
-priv const EXTRA_SETS: [str; 3] = ["scc", "rext", "h264-extra"]
-
-/// A stream that FFmpeg can't judge itself. `md5` is the published hash of its decoded video, if there
-/// is one, and `frames` the listing.
-pub struct Extra { pub set: str, pub stream: Stream, pub md5: Option<str>, pub frames: Vec<FrameSum> }
-
-pub fn find_extras(dir: str) -> Vec<Extra> needs { std.sys.Fs } {
-    let out: Vec<Extra> = []
-    for set in EXTRA_SETS {
-        let packages = [e.name.clone() for e in std.sys.Fs.list("$dir/$set") ?? []]
-        packages.sort()
-        for package in packages {
-            let names = [e.name.clone() for e in std.sys.Fs.list("$dir/$set/$package") ?? []]
-            let md5: Option<str> = .None
-            for name in names { if name.ends_with(".md5") { md5 = video_md5(std.sys.Fs.read_text("$dir/$set/$package/$name") ?? "") } }
-            let frames: Vec<FrameSum> = []
-            for name in names { if name.ends_with(".framemd5") { frames = parse_framemd5(std.sys.Fs.read_text("$dir/$set/$package/$name") ?? "") } }
-            for name in names {
-                if name.ends_with(".264") {
-                    out.push(Extra { set: set.clone(), stream: Stream { codec: .H264, path: "$dir/$set/$package/$name", name: package.clone() }, md5: .None, frames: frames.clone() })
-                }
-                if !name.ends_with(".bit") && !name.ends_with(".bin") { continue }
-                out.push(Extra { set: set.clone(), stream: Stream { codec: .Hevc, path: "$dir/$set/$package/$name", name: package.clone() }, md5: md5.clone(), frames: [] })
-            }
-        }
-    }
-    out
-}
-
-/// The hash on the line for the video, not the one for the stream.
-fn video_md5(text: str) -> Option<str> {
-    for line in text.lines() {
-        let low = std.text.lower(line.trim())
-        if low.len() < 32 || low.contains(".bit") || low.contains(".bin") { continue }
-        for word in low.replace("=", " ").replace("*", " ").split(" ") {
-            if word.len() == 32 && std.enc.is_lower_hex(word) { return .Some(word.clone()) }
-        }
-    }
-    .None
-}
-
-/// Compares the whole decoded video with its published hash. The hashes in the stream decide when it
-/// is another: some packages have it for a video in another colour format.
-pub fn check_extra(e: Extra, setup: Setup) -> Outcome needs { std.sys.Process } {
-    let (status, detail) = try { judge_extra(e, setup)? } catch {
-        std.sys.IoError { kind: .TimedOut, .. } => (Status.Timeout, "still running after ${setup.timeout_ns / 1_000_000_000} s"),
-        std.sys.IoError { kind, path } => (Status.Error, "$path: ${kind.message()}"),
-    }
-    Outcome { group: "", status, detail, note: "" }
-}
-
-priv fn judge_extra(e: Extra, setup: Setup) -> (Status, str) needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command(setup.decoder[0])
-    cmd.args = decoder_args(e.stream, setup, if e.stream.codec is .H264 { "framemd5" } else { "yuv" })
-    std.sys.timeout(mut cmd, setup.timeout_ns)
-    let run = std.sys.run_bytes(cmd, 1 << 30)?
-    let message = last_line(std.text.from_utf8_lossy(run.stderr))
-    if !(run.status is .Code { code: 0 }) {
-        if run.status is .Code { code: 1 } {
-            return if message.contains("unsupported stream") { (.Unsupported, message.replace("unsupported stream: ", "")) } else { (.Error, message) }
-        }
-        return (.Trap, message)
-    }
-    if e.stream.codec is .H264 {
-        let ours = parse_framemd5(std.text.from_utf8_lossy(run.stdout))
-        if first_mismatch(ours, e.frames) is .Some(i) { return (.Mismatch, "frame $i differs from FFmpeg's of the equivalent stream") }
-        if ours.is_empty() || ours.len() != e.frames.len() { return (.Count, "${ours.len()} frames instead of ${e.frames.len()}, the common ones exact") }
-        return (.Exact, "${ours.len()} frames, against FFmpeg's of the equivalent stream")
-    }
-    if e.md5 is .Some(md5) && std.enc.hex_str(std.crypto.md5(run.stdout)) == md5 { return (.Official, "the video has the published hash") }
-    let detail = if e.md5 is .None { "no published hash" } else { "not the published hash" }
-    let (hashed, pictures, problem) = verify_hashes(e.stream, setup)?
-    if !problem.is_empty() { return (.Mismatch, "$detail; $problem") }
-    if hashed == 0 || hashed < pictures { return (.Mismatch, "$detail; $hashed of $pictures pictures match a hash") }
-    (.Hash, "all $pictures pictures match their hash; $detail")
 }

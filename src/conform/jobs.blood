@@ -1,0 +1,18 @@
+namespace transfuse.conform
+
+/// One job for each 400 MB of available memory beyond the first 2 GB, up to 12.
+pub fn default_jobs() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/meminfo") ?? ""
+    for line in text.lines() {
+        if !line.starts_with("MemAvailable:") { continue }
+        let kb = line.replace("MemAvailable:", "").replace("kB", "").trim().parse_u64() ?? 0
+        return std.num.clamp(kb.saturating_sub(2_000_000) / 400_000, 1, 12)
+    }
+    4
+}
+
+priv fn cpu_count() -> u64 needs { std.sys.Fs } {
+    let count = 0u64
+    for line in (std.sys.Fs.read_text("/proc/cpuinfo") ?? "").lines() { if line.starts_with("processor") { count += 1 } }
+    if count == 0 { 4 } else { count }
+}

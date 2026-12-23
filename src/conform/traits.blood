@@ -1,0 +1,41 @@
+namespace transfuse.conform
+
+/// The profile and feature group of a stream, and the block grid its mismatches are reported in.
+pub struct Traits { pub group: str, pub grid: Option<Grid> }
+
+/// Reads the traits from the first sequence parameter set in the first part of the stream.
+pub fn traits_of(s: Stream, r: Reference) -> Traits needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(s.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    while head.len() < 1 << 18 && std.sys.Fs.read_at(fd, head.len(), 1 << 18, mut head)? > 0 {}
+    let nals = transfuse.bits.split_annexb(head)
+    match s.codec { .H264 => h264_traits(head, nals), .Hevc => hevc_traits(head, nals, r) }
+}
+
+priv fn h264_traits(data: [u8], nals: [transfuse.bits.NalSpan]) -> Traits {
+    let sps = transfuse.first_h264_sps(data, nals) ?? return Traits { group: "unknown", grid: .None }
+    let structure = if sps.frame_mbs_only { "frame" } else if sps.mbaff { "mbaff" } else { "field" }
+    let grid = Grid { size: 16, left: sps.crop.left, top: sps.crop.top }
+    Traits { group: "${transfuse.h264_profile(sps.profile, sps.constraints)} $structure", grid: .Some(grid) }
+}
+
+priv fn hevc_traits(data: [u8], nals: [transfuse.bits.NalSpan], r: Reference) -> Traits {
+    let profile = 0u32
+    let grid: Option<Grid> = .None
+    let first: Option<transfuse.hevc.Sps> = try transfuse.first_hevc_sps(data, nals)
+    if first is .Some(sps) {
+        profile = sps.profile
+        grid = .Some(Grid { size: 1u64 << sps.log2_ctb, left: sps.crop.left, top: sps.crop.top })
+    }
+    let layers = nals.any({ n => n.to - n.from >= 2 && transfuse.hevc_layer(data, n) > 0 })
+    // Early streams leave `general_profile_idc` 0, and some range extension streams claim Main.
+    let plain = PixelLayout { chroma: .C420, bits: 8 }
+    let pixels = r.pixels ?? plain
+    let group = if layers { "MV-HEVC" }
+        else if profile == 4 || !(pixels.chroma is .C420) || pixels.bits > 10 { "RExt" }
+        else if profile == 3 { "Main Still Picture" }
+        else if profile == 2 || pixels.bits > 8 { "Main 10" }
+        else { "Main" }
+    Traits { group, grid }
+}
