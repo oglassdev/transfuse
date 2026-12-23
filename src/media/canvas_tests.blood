@@ -19,6 +19,18 @@ priv fn a_pair(f: Format, crop: Crop, mut r: std.rand.Rng) -> Pair {
 
 priv fn a_format(width: u64, height: u64, chroma: Chroma, bits: u32) -> Format { Format { width, height, chroma, luma_bits: bits, chroma_bits: bits } }
 
+/// Copies the rows of one field over those of the other.
+priv fn repeat_field(mut p: Picture, bottom: bool) {
+    let from: u64 = if bottom { 1 } else { 0 }
+    for plane in p.layout.planes {
+        for pair in 0..plane.height / 2 {
+            let src = plane.at + (2 * pair + from) * plane.stride
+            let dst = plane.at + (2 * pair + 1 - from) * plane.stride
+            for x in 0..plane.width { p.samples[dst + x] = p.samples[src + x] }
+        }
+    }
+}
+
 /// The lines of one field of a plane, or the plane itself.
 priv fn field_of(p: Plane, bottom: Option<bool>) -> Plane {
     let .Some(b) = bottom else { return p }
@@ -73,7 +85,7 @@ test "a canvas writes the same raw video as a picture" {
             let f = a_format(56, 48, chroma, bits)
             let both = a_pair(f, Crop { left: 6, top: 4, width: 44, height: 36 }, mut r)
             for single in [Option<bool>.None, .Some(false), .Some(true)] {
-                if single is .Some(bottom) { both.picture.repeat_field(bottom) }
+                if single is .Some(bottom) { repeat_field(mut both.picture, bottom) }
                 let (want, got) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
                 both.picture.write_raw(mut want)
                 let shown = Decoded { canvas: both.canvas, crop: both.picture.crop, single }
@@ -82,12 +94,13 @@ test "a canvas writes the same raw video as a picture" {
                 assert shown.to_picture().samples == both.picture.samples
                 if !(single is .None) { both = a_pair(f, both.picture.crop, mut r) }
             }
-            both.picture.fill_grey()
             both.canvas.fill_grey()
-            let (want, got) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
-            both.picture.write_raw(mut want)
+            let got = std.bytes.Bytes.new()
             (Decoded { canvas: both.canvas, crop: both.picture.crop }).write_raw(mut got)
-            assert got.view_of() == want.view_of()
+            if bits == 8 { assert got.view_of().all { v => v == 128 } } else {
+                let raw: [u8] = got.view_of()
+                for i in 0..raw.len() / 2 { assert raw[2 * i].to_u32() + 256 * raw[2 * i + 1].to_u32() == 1u32 << (bits - 1) }
+            }
             assert both.canvas.has_lines(Fields { top: true, bottom: true }, 48)
         }
     }

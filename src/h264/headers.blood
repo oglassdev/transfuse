@@ -59,6 +59,11 @@ pub struct Sps {
     pub signal: transfuse.media.Signal = transfuse.media.Signal {}
 }
 
+/// The format that slices are parsed and drawn in.
+pub fn Sps.format(s: Sps) -> transfuse.media.Format {
+    transfuse.media.Format { width: 16 * s.mbs_wide, height: 16 * s.mbs_high, chroma: s.chroma, luma_bits: s.luma_bits, chroma_bits: s.chroma_bits }
+}
+
 /// The format of the pictures that decoding gives. Separate colour planes come together as 4:4:4.
 pub fn Sps.shown_format(s: Sps) -> transfuse.media.Format {
     let chroma: transfuse.media.Chroma = if s.separate_planes { .C444 } else { s.chroma }
@@ -158,8 +163,8 @@ pub struct SliceHeader {
     /// Present for SP slices, whose `kind` is `.P`, and SI slices, whose `kind` is `.I`.
     pub switching: Option<Switching> = .None
     pub pps_id: u32
-    /// `colour_plane_id`.
-    pub colour_plane: u32 = 0
+    /// `colour_plane_id`, if colour planes are separate.
+    pub colour_plane: Option<u32> = .None
     pub frame_num: u32
     pub structure: Structure
     /// This picture is an MBAFF frame.

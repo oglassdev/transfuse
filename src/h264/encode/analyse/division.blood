@@ -47,7 +47,7 @@ priv fn Current.try_division(cur: Current, c: PictureContext, mut w: Workbench, 
             t.mvd_count += 1
         }
     }
-    t.motion = d.motion
+    t.motion = d.motion.clone()
     if moves_like(d.motion, skip.motion) { t.s = skip.s } else { cur.predict(c, mut m, mut t) }
     let q = cur.quantizer(c, w.costs, true)
     // Direct quadrants count as 8x8 since direct_8x8_inference_flag is set.

@@ -22,8 +22,8 @@ pub fn parse_slice_header(payload: [u8], nal_type: u32, nal_ref_idc: u32, sps: [
         fail .Unsupported { what: "SP and SI slices outside the Extended profile" }
     }
 
-    let colour_plane = if s.separate_planes { r.u(2)? } else { 0 }
-    if colour_plane > 2 { fail .Malformed { what: "colour_plane_id" } }
+    let colour_plane: Option<u32> = if s.separate_planes { .Some(r.u(2)?) } else { .None }
+    if (colour_plane ?? 0) > 2 { fail .Malformed { what: "colour_plane_id" } }
     let frame_num = r.u(s.frame_num_bits)?
     let structure: Structure = .Frame
     if !s.frame_mbs_only && r.flag()? { structure = if r.flag()? { .Bottom } else { .Top } }

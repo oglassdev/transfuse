@@ -1,0 +1,74 @@
+namespace transfuse.h264.encode
+
+/// Predicts all planes of a trial from its motion, exactly like the decoder (8.4.2) but from `RefPlanes`, which already
+/// hold what lies between samples and beside the picture.
+fn Current.predict(cur: Current, c: PictureContext, mut m: transfuse.h264.Motion, mut t: Trial) {
+    transfuse.h264.store_direct(mut m, cur.x, t.motion, c.motion)
+    predict_motion(cur, c, t.motion, mut t.s)
+}
+
+/// Predicts the largest parts that move together.
+@overflow(wrap)
+priv fn predict_motion(cur: Current, c: PictureContext, d: transfuse.h264.Direct, mut out: [i16]) {
+    let whole = [moves_as_one(d, 0), moves_as_one(d, 1), moves_as_one(d, 2), moves_as_one(d, 3)]
+    if whole[0] && whole[1] && whole[2] && whole[3] {
+        let across = quads_alike(d, 0, 1) && quads_alike(d, 2, 3)
+        let down = quads_alike(d, 0, 2) && quads_alike(d, 1, 3)
+        if across && down { return predict_part(cur, c, d, WHOLE_PART, mut out) }
+        if across {
+            predict_part(cur, c, d, SearchPart { x: 0, y: 0, w: 16, h: 8 }, mut out)
+            return predict_part(cur, c, d, SearchPart { x: 0, y: 8, w: 16, h: 8 }, mut out)
+        }
+        if down {
+            predict_part(cur, c, d, SearchPart { x: 0, y: 0, w: 8, h: 16 }, mut out)
+            return predict_part(cur, c, d, SearchPart { x: 8, y: 0, w: 8, h: 16 }, mut out)
+        }
+    }
+    for q in 0..4u64 {
+        let (x, y) = ((q & 1) * 8, (q >> 1) * 8)
+        if whole[q] { predict_part(cur, c, d, SearchPart { x, y, w: 8, h: 8 }, mut out); continue }
+        for i in 0..4u64 { predict_part(cur, c, d, SearchPart { x: x + (i & 1) * 4, y: y + (i >> 1) * 4, w: 4, h: 4 }, mut out) }
+    }
+}
+
+/// The first 4x4 block of a quadrant.
+@inline(always) @overflow(wrap)
+priv fn first_block(q: u64) -> u64 { (q >> 1) * 8 + (q & 1) * 2 }
+
+@inline(always) @overflow(wrap)
+priv fn moves_as_one(d: transfuse.h264.Direct, q: u64) -> bool {
+    let b = first_block(q)
+    let same = true
+    for l in 0..2u64 { same = same && d.mvs[l][b + 1] == d.mvs[l][b] && d.mvs[l][b + 4] == d.mvs[l][b] && d.mvs[l][b + 5] == d.mvs[l][b] }
+    same
+}
+
+/// Whether two quadrants that each move as one do so together.
+@inline(always) @overflow(wrap)
+priv fn quads_alike(d: transfuse.h264.Direct, a: u64, b: u64) -> bool {
+    let (i, j) = (first_block(a), first_block(b))
+    d.refs[0][a] == d.refs[0][b] && d.refs[1][a] == d.refs[1][b] && d.mvs[0][i] == d.mvs[0][j] && d.mvs[1][i] == d.mvs[1][j]
+}
+
+@overflow(wrap)
+priv fn predict_part(cur: Current, c: PictureContext, d: transfuse.h264.Direct, part: SearchPart, mut out: [i16]) {
+    let quad = (part.y >> 3) * 2 + (part.x >> 3)
+    let block = part.y + (part.x >> 2)
+    let mixed = false
+    for l in 0..2u64 {
+        if d.refs[l][quad] < 0 { continue }
+        let i = d.refs[l][quad].to_u64()
+        // `plane_of` may name a copy that was weighted before interpolation, which is only near enough for searching.
+        let r: view RefPlanes = c.planes[WEIGHTED + c.slice.refs.lists[l][i].slot.to_u64()]
+        let (x, y) = (cur.x * 16, cur.y * 16)
+        let mv = r.nearest(x, y, d.mvs[l][block])
+        let luma = transfuse.h264.PLANE_AT[0] + part.y * transfuse.h264.PRED_STRIDE + part.x
+        let (px, py) = ((x + part.x).to_i32(), (y + part.y).to_i32())
+        r.luma_to(r.spot(px * 4 + mv.x.to_i32(), py * 4 + mv.y.to_i32()), part.w, part.h, mut out, luma, mixed)
+        let o = r.chroma_offset(part)
+        r.chroma_to(x, y, part, mv.x.to_i32(), mv.y.to_i32(), mut out, transfuse.h264.PLANE_AT[1] + o, transfuse.h264.PLANE_AT[2] + o, mixed)
+        // Only P slices have weights.
+        if l == 0 && c.pps.weighted_pred { transfuse.h264.weight_alone(mut out, c.slice.header, i, c.source.layout.format, [luma, transfuse.h264.PLANE_AT[1] + o, transfuse.h264.PLANE_AT[2] + o], part.w, part.h) }
+        mixed = true
+    }
+}

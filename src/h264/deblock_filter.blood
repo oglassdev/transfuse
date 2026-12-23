@@ -56,7 +56,6 @@ priv fn asr16(v: simd<i16, 16>, n: i16) -> simd<i16, 16> { v >> all16(n) }
 priv fn pick16(m: simd<bool, 16>, t: simd<i16, 16>, f: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.select(m, t, f) }
 
 /// Thresholds for sixteen samples along an edge, scaled to the bit depth (8-456 to 8-459, 8-461, 8-462).
-@derive(Copy)
 priv struct SampleLimits { alpha: simd<i16, 16>, beta: simd<i16, 16>, tc0: simd<i16, 16>, max: i16 }
 
 /// Sixteen samples of one plane, four to a strength.
@@ -105,7 +104,6 @@ priv fn by_halves(a: i16, b: i16) -> simd<i16, 16> { std.simd.i16x16.from_array(
 priv fn filter_max(bits: u32) -> i16 { ((1i32 << bits.to_i32()) - 1).to_i16() }
 
 /// Samples across an edge as columns: `p[0]` and `q[0]` touch it.
-@derive(Copy)
 priv struct EdgeSamples { p: [simd<i16, 16>; 4], q: [simd<i16, 16>; 4] }
 
 /// `filterSamplesFlag` (8-460) apart from bS.

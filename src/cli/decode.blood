@@ -16,7 +16,7 @@ priv fn decode_file(file: str, output: Option<str>, format: OutputFormat, verify
         return
     }
     let damage = match codec {
-        .H264 => transfuse.h264.decode_with<std.tasks.NoError>(data, !strict) { p => sink.put_or_exit(p, fd) }?,
+        .H264 => transfuse.h264.decode_with<std.tasks.NoError>(data, !strict) { p => sink.put_decoded(p, fd) }?,
         .Hevc => transfuse.hevc.decode_with<std.tasks.NoError>(data, !strict) { p => sink.put_decoded(p, fd) }?,
     }
     if damage.message() is .Some(m) { complain(m) }

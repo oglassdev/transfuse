@@ -3,40 +3,23 @@ namespace transfuse.h264
 /// Writes the prediction of a `w` by `h` block at quarter-sample position `(x, y)` of a plane to
 /// `dst[to..]`, with rows `row` apart, or averages it with what is there if `mix` (8.4.2.2.1). `w` is
 /// 4, 8 or a multiple of 16.
-@inline(always) @overflow(wrap)
-priv fn luma_block(src: [i16], p: transfuse.media.Plane, x: i32, y: i32, w: u64, h: u64, bits: u32, mut dst: [i16], to: u64, row: u64, mix: bool) {
-    let ix = x >> 2
-    let iy = y >> 2
-    let j = LumaJob { at: 0, stride: p.stride, fx: (x & 3).to_u64(), fy: (y & 3).to_u64(), h, max: ((1i32 << bits.to_i32()) - 1).to_i16(), to, row, mix }
+@inline @overflow(wrap)
+priv fn luma_block(src: transfuse.media.Canvas, p: transfuse.media.Plane, x: i32, y: i32, w: u64, h: u64, bits: u32, mut dst: [i16], mut pad: [i16], to: u64, row: u64, mix: bool) {
+    let fx = (x & 3).to_u64()
+    let fy = (y & 3).to_u64()
+    if fx + fy == 0 && !mix && w >= 8 && src.copy_block(p, x >> 2, y >> 2, w, h, mut dst, to, row) { return }
     // Samples the filters reach to the left or above, 2 of the 5 extra.
-    let mx = if j.fx == 0 { 0i32 } else { 2 }
-    let my = if j.fy == 0 { 0i32 } else { 2 }
-    if transfuse.mc.is_inside(p, ix - mx, iy - my, w + (if mx == 0 { 0 } else { 5 }), h + (if my == 0 { 0 } else { 5 })) {
-        j.at = p.at + iy.to_u64() * p.stride + ix.to_u64()
-        return luma_run(src, j, w, bits, mut dst)
+    let mx = if fx == 0 { 0i32 } else { 2 }
+    let my = if fy == 0 { 0i32 } else { 2 }
+    let max = ((1i32 << bits.to_i32()) - 1).to_i16()
+    let i = 0u64
+    while i < w {
+        let part = std.num.min(w - i, 16)
+        let off = src.window(p, (x >> 2) + i.to_i32() - mx, (y >> 2) - my, part + (if mx == 0 { 0 } else { 5 }), h + (if my == 0 { 0 } else { 5 }), mut pad, PAD_ROW)
+        let j = LumaJob { at: my.to_u64() * PAD_ROW + mx.to_u64() + off, stride: PAD_ROW, fx, fy, h, max, to: to + i, row, mix }
+        luma_columns(pad, j, part, bits, mut dst)
+        i += 16
     }
-    luma_padded(src, p, ix, iy, j, w, bits, mut dst)
-}
-
-@cold @overflow(wrap)
-priv fn luma_padded(src: [i16], p: transfuse.media.Plane, ix: i32, iy: i32, j: LumaJob, w: u64, bits: u32, mut dst: [i16]) {
-    if p.width == 0 || p.height == 0 { return }
-    let pad = [0i16; 880]
-    let x = 0u64
-    while x < w {
-        let part = std.num.min(w - x, 16)
-        transfuse.mc.pad_block(src, p, ix + x.to_i32() - 2, iy - 2, part + 5, j.h + 5, mut pad)
-        luma_run(pad, LumaJob { at: 2 * transfuse.mc.PAD_STRIDE + 2, stride: transfuse.mc.PAD_STRIDE, to: j.to + x, ..j }, part, bits, mut dst)
-        x += 16
-    }
-}
-
-/// The kernels take up to 16 columns.
-@inline(always) @overflow(wrap)
-priv fn luma_run(src: [i16], j: LumaJob, w: u64, bits: u32, mut dst: [i16]) {
-    if w <= 16 { return luma_columns(src, j, w, bits, mut dst) }
-    let x = 0u64
-    while x < w { luma_columns(src, LumaJob { at: j.at + x, to: j.to + x, ..j }, 16, bits, mut dst); x += 16 }
 }
 
 @inline(always)

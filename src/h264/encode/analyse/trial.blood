@@ -89,9 +89,3 @@ fn Current.finish(cur: Current, c: PictureContext, mut w: Workbench, mut t: Tria
     t.bottom = bottom
     t.cost = if cur.lossless && error > 0 { 0xffff_ffff_ffff_ffff } else { (error << 16) + cur.lambda.ssd * w.frozen.bits }
 }
-
-/// Predicts all planes of a trial from its motion.
-fn Current.predict(cur: Current, c: PictureContext, mut m: transfuse.h264.Motion, mut t: Trial) {
-    transfuse.h264.store_direct(mut m, cur.x, t.motion, c.motion)
-    transfuse.h264.predict_inter(c.frames, c.slice, c.pps, m, c.target, t.mb, cur.x, cur.x, cur.y, mut t.s, transfuse.h264.PLANE_AT)
-}

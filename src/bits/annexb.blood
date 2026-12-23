@@ -76,3 +76,23 @@ pub fn push_escaped(mut out: Vec<u8>, rbsp: [u8]) {
     }
     out.push_bytes(rbsp[from..])
 }
+
+/// The same, into a buffer to use again, without the offsets.
+pub fn unescape_into(nal: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    out.reserve(nal.len())
+    let from = 0u64
+    let scan = 2u64
+    while scan < nal.len() {
+        let three = std.bytes.find_byte(nal, scan, nal.len(), 3)
+        if three >= nal.len() { break }
+        if three >= from + 2 && nal[three - 1] == 0 && nal[three - 2] == 0 {
+            out.push_bytes(nal[from..three])
+            from = three + 1
+            scan = from + 2
+        } else {
+            scan = three + 1
+        }
+    }
+    out.push_bytes(nal[from..])
+}

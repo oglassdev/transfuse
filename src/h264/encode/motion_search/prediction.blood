@@ -29,14 +29,16 @@ fn RefPlanes.spot(r: RefPlanes, x: i32, y: i32) -> Spot {
     }
 }
 
-/// Writes the luma prediction of `w` by `h` samples from `to`, rows `PRED_STRIDE` apart.
+/// Writes the luma prediction of `w` by `h` samples from `to`, rows `PRED_STRIDE` apart. With `mix`, averages it
+/// with what is there.
 @overflow(wrap)
-fn RefPlanes.luma_to(r: RefPlanes, s: Spot, w: u64, h: u64, mut out: [i16], to: u64) {
+fn RefPlanes.luma_to(r: RefPlanes, s: Spot, w: u64, h: u64, mut out: [i16], to: u64, mix: bool = false) {
     for i in 0..h {
         let a = s.a + i * r.row
         let b = s.b + i * r.row
         let v = transfuse.mc.mean16(part_row(r.samples, a, w), part_row(r.samples, b, w))
         let row = to + i * transfuse.h264.PRED_STRIDE
+        if mix { v = transfuse.mc.mean16(v, part_row(out, row, w)) }
         if w == 16 { std.simd.i16x16.store_slice(v, mut out, row) } else { store_part(v, mut out[row..row + w], w) }
     }
 }
@@ -82,19 +84,20 @@ fn RefPlanes.chroma_spot(r: RefPlanes, x: u64, y: u64, part: SearchPart, mx: i32
     ChromaSpot { cb, cr: cb + r.row, stride: 2 * r.row, h: part.h >> 1, fx: (cx & 7).to_i16(), fy: (cy & 7).to_i16() }
 }
 
-/// Writes the chroma prediction of a part of the macroblock at luma position `(x, y)` to `cb` and `cr` in `out`.
+/// Writes the chroma prediction of a part of the macroblock at luma position `(x, y)` to `cb` and `cr` in `out`,
+/// or with `mix` its average with what is there.
 @overflow(wrap)
-fn RefPlanes.chroma_to(r: RefPlanes, x: u64, y: u64, part: SearchPart, mx: i32, my: i32, mut out: [i16], cb: u64, cr: u64) {
+fn RefPlanes.chroma_to(r: RefPlanes, x: u64, y: u64, part: SearchPart, mx: i32, my: i32, mut out: [i16], cb: u64, cr: u64, mix: bool = false) {
     match r.chroma {
         .Mono => {},
         .C444 => {
             let s = r.spot(((x + part.x) * 4).to_i32() + mx, ((y + part.y) * 4).to_i32() + my)
-            r.luma_to(s.in_plane(r, 1), part.w, part.h, mut out, cb)
-            r.luma_to(s.in_plane(r, 2), part.w, part.h, mut out, cr)
+            r.luma_to(s.in_plane(r, 1), part.w, part.h, mut out, cb, mix)
+            r.luma_to(s.in_plane(r, 2), part.w, part.h, mut out, cr, mix)
         },
         _ => {
             let s = r.chroma_spot(x, y, part, mx, my)
-            transfuse.h264.chroma_fast(r.samples, s.cb, s.cr, s.stride, s.fx, s.fy, part.w >> 1, s.h, mut out, cb, cr)
+            transfuse.h264.chroma_fast(r.samples, s.cb, s.cr, s.stride, s.fx, s.fy, part.w >> 1, s.h, mut out, cb, cr, mix)
         },
     }
 }

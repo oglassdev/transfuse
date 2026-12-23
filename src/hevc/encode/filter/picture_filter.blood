@@ -11,13 +11,13 @@ fn filter_picture(
 ) needs { std.tasks.Tasks } {
     let layout = picture.layout
     {
-        let ctx = transfuse.hevc.FilterContext { sps, pps, slices, syntax, motion, layout }
+        let ctx = transfuse.hevc.FilterContext { sps, pps, slices, syntax, motion, layout: layout.clone() }
         if transfuse.hevc.needs_deblocking(ctx) { deblock_picture(ctx, mut picture.samples) }
     }
     for c in mut syntax.ctbs { c.sao = [.Off; 3] }
     let on = [false, false]
     if lambda is .Some(l) {
-        let (chosen, flags) = choose_sao(transfuse.hevc.FilterContext { sps, pps, slices, syntax, motion, layout }, source.samples, picture.samples, l)
+        let (chosen, flags) = choose_sao(transfuse.hevc.FilterContext { sps, pps, slices, syntax, motion, layout: layout.clone() }, source.samples, picture.samples, l)
         on = flags
         for i in 0..chosen.len() { syntax.ctbs[i].sao = chosen[i] }
     }

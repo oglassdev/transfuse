@@ -28,7 +28,7 @@ struct PictureJob {
 fn PictureJob.new(rows: u64, move source: transfuse.media.Picture, target: transfuse.h264.Target) -> PictureJob {
     PictureJob {
         frame: 0, source: move source, slices: [], target, qp_offsets: [], hints: [[], []], weights: .None, plane_of: [[0; 16]; 2], before: [], after: [],
-        work: transfuse.h264.Frame.empty(), rows: [RowJob.new() for _ in 0..rows], syntax: transfuse.h264.PictureSyntax.new(),
+        work: empty_frame(), rows: [RowJob.new() for _ in 0..rows], syntax: transfuse.h264.PictureSyntax.new(),
         lines: transfuse.h264.DeblockLines.new(), stream: [],
     }
 }
@@ -51,7 +51,8 @@ fn PictureJob.plan(
     j.after = move after
 }
 
-/// Analyses, reconstructs and deblocks the picture into `work` and writes its slice to `stream`.
+/// Analyses, reconstructs and deblocks the picture into `work` and writes its slice to `stream`. `pool` holds
+/// the pictures it can refer to by slot.
 fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.h264.Frame], planes: [RefPlanes]) needs { std.tasks.Tasks } {
     let layout = j.source.layout
     if j.work.picture.layout != layout { j.work.picture = transfuse.media.Picture.new(layout.format, s.sps.crop) }
@@ -61,11 +62,15 @@ fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.h264.Frame], pl
     let .Some(pps) = s.pps[h.pps_id.to_u64()] else { return }
     let contexts = transfuse.h264.initial_contexts(h.kind, h.cabac_init_idc, h.qp)
     let target = j.target.pic
+    let none = transfuse.h264.Motion.new()
+    let lists: view [Vec<transfuse.h264.RefPic>; 2] = j.slices[0].refs.lists
+    let before = first_motion(lists[0], pool, none)
+    let colocated = first_motion(lists[1], pool, none)
     let c = PictureContext {
-        sps: s.sps, pps, slice: j.slices[0], target, frames: pool, planes, plane_of: j.plane_of, hints: [j.hints[0], j.hints[1]],
+        sps: s.sps, pps, slice: j.slices[0], target, before, colocated, planes, plane_of: j.plane_of, hints: [j.hints[0], j.hints[1]],
         source: j.source, scales: s.scales, quants: s.quants, lambdas: if s.sps.lossless { [LOSSLESS; 64] } else { lambdas(pps, s.sps.luma_bits) }, qp_lead: qp_lead(s.sps.luma_bits), effort: s.effort,
         params: CodeParams.of(s.sps, h), shape: transfuse.h264.Shape.of(layout.format),
-        motion: transfuse.h264.slice_motion(j.slices[0], .All, s.sps, target, pool, j.work.motion),
+        motion: transfuse.h264.slice_motion(j.slices[0], .All, s.sps, target, colocated, j.work.motion),
         contexts, qp: h.qp, qp_offsets: j.qp_offsets,
     }
     let wide = s.sps.mbs_wide
@@ -82,6 +87,17 @@ fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.h264.Frame], pl
     let edges_in = transfuse.h264.DeblockContext { layout, target, pps: s.pps, slices: j.slices, syntax: j.syntax, motion: j.work.motion }
     transfuse.h264.deblock_picture(edges_in, mut j.lines, mut j.work.picture.samples)
     j.stream = write_slice(j.syntax, s.sps, pps, j.slices[0].header)
+}
+
+/// The motion of a list's first picture, or `none`.
+priv fn first_motion(list: [transfuse.h264.RefPic], pool: [transfuse.h264.Frame], none: transfuse.h264.Motion) -> view transfuse.h264.Motion from { pool, none } {
+    if list.is_empty() { return none }
+    pool[list[0].slot.to_u64()].motion
+}
+
+fn empty_frame() -> transfuse.h264.Frame {
+    let format = transfuse.media.Format { width: 0, height: 0, chroma: .Mono, luma_bits: 8, chroma_bits: 8 }
+    transfuse.h264.Frame { picture: transfuse.media.Picture.new(format, transfuse.media.Crop { left: 0, top: 0, width: 0, height: 0 }), motion: transfuse.h264.Motion.new() }
 }
 
 /// Joins the rows into one picture. A macroblock without residual takes the QP of the one before it in

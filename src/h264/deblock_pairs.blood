@@ -2,22 +2,22 @@ namespace transfuse.h264
 
 /// Filters one row of macroblock pairs of an MBAFF frame, like `filter_row`.
 @overflow(wrap)
-priv fn filter_pairs(c: DeblockContext, g: FilterGrid, rules: [FilterRule], y: u64, mut part: [i16], rows: RowGeometry, below: [std.sync.Atomic<u64>], progress: [std.sync.Atomic<u64>], words: u64) {
+priv fn filter_pairs(c: DeblockContext, g: FilterGrid, rules: [FilterRule], y: u64, mut part: [i16], rows: RowGeometry, below: Below) {
     for x in 0..g.wide {
-        filter_pair(c, g, rules, x, y, mut part, rows.at, below, progress, words)
+        filter_pair(c, g, rules, x, y, mut part, rows.at, below)
         if y + 1 == g.high / 2 { continue }
-        keep_pair(g, part, rows, x, below, (y * g.wide + x) * 2 * words, words)
-        progress[y * PROGRESS_STEP].store(x + 1, .Release)
+        keep_pair(g, part, rows, x, below, ((y & below.mask) * g.wide + x) * 2 * below.words)
+        below.progress[y * PROGRESS_STEP].store(x + 1, .Release)
     }
 }
 
 /// Filters the edges of pair `(x, y)`, the top macroblock's first. `at` is where the row of pairs
 /// starts in `buf`. The row above is in `buf` too when `below` is empty.
 @inline(never) @overflow(wrap)
-priv fn filter_pair(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64, y: u64, mut buf: [i16], at: [u64; 3], below: [std.sync.Atomic<u64>], progress: [std.sync.Atomic<u64>], words: u64) {
+priv fn filter_pair(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64, y: u64, mut buf: [i16], at: [u64; 3], below: Below) {
     let own = g
     own.field = c.syntax.mbs[(y * g.wide + x) * 2].field
-    for bottom in 0..2u64 { filter_pair_mb(c, own, rules, x, y, bottom, mut buf, at, below, progress, words) }
+    for bottom in 0..2u64 { filter_pair_mb(c, own, rules, x, y, bottom, mut buf, at, below) }
 }
 
 /// A top edge that crosses into the pair above. Its q0 samples are in row `row` of the pair, and its
@@ -27,7 +27,7 @@ priv struct PairTop { bs: u32, row: u64, step: u64, up: u64 }
 
 /// `g.field` tells whether the pair is one of field macroblocks.
 @inline(never) @overflow(wrap)
-priv fn filter_pair_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64, y: u64, bottom: u64, mut buf: [i16], at: [u64; 3], below: [std.sync.Atomic<u64>], progress: [std.sync.Atomic<u64>], words: u64) {
+priv fn filter_pair_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64, y: u64, bottom: u64, mut buf: [i16], at: [u64; 3], below: Below) {
     let mbs: [Mb] = c.syntax.mbs
     let pair = y * g.wide + x
     let addr = pair * 2 + bottom
@@ -73,13 +73,13 @@ priv fn filter_pair_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x:
         tops[0] = PairTop { bs: bs.h[0], row: if g.field { bottom } else { 0 }, step: if g.field { 2 } else { 1 }, up }
         bs.h[0] = 0
     }
-    if below.len() > 0 && (tops[0].bs | tops[1].bs) != 0 { wait_for(progress, y - 1, std.num.min(x + 2, g.wide)) }
+    if below.words > 0 && (tops[0].bs | tops[1].bs) != 0 { wait_for(below.progress, y - 1, std.num.min(x + 2, g.wide)) }
 
     let sides = Strengths { v: bs.v, h: [0; 4], some: true }
     let rows = Strengths { v: [0; 4], h: bs.h, some: true }
     let beside = if mixed_left { mixed_side(mbs, g, addr) } else { MixedSide { bs: [0; 16], of: [0; 16] } }
     let before = addr - bottom - 2
-    let above = (pair - g.wide) * 2 * words
+    let above = if y == 0 { 0u64 } else { (((y - 1) & below.mask) * g.wide + x) * 2 * below.words }
     let step = if g.field { 2u64 } else { 1 }
     let planes = if g.chroma is .C444 { 3u64 } else { 1 }
     for p in 0..planes {
@@ -101,10 +101,10 @@ priv fn filter_pair_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x:
             let e = edge_limits((qp + plane_qp(mbs, rules, t.up, p, bits) + 1) >> 1, rule)
             if limits_off(e) { continue }
             let l = limits_by_four(e, t.bs, bits)
-            if below.len() == 0 {
+            if below.words == 0 {
                 luma_horizontal(mut buf, start + t.row * stride, t.step * stride, (t.bs & 4) != 0, l)
             } else {
-                luma_pair_top(mut buf, start, stride, t, l, below, above + 32 * p)
+                luma_pair_top(mut buf, start, stride, t, l, below.samples, above + 32 * p)
             }
         }
         if (bs.h[0] | bs.h[1] | bs.h[2] | bs.h[3]) != 0 { luma_edges(mut buf, from, stride * step, rows, mbs[addr].transform8, q, rule, bits, [], 0) }
@@ -134,10 +134,10 @@ priv fn filter_pair_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x:
         if t.bs == 0 { continue }
         let e = [edge_limits((q[0].inner + plane_qp(mbs, rules, t.up, 1, bits) + 1) >> 1, rule), edge_limits((q[1].inner + plane_qp(mbs, rules, t.up, 2, bits) + 1) >> 1, rule)]
         if limits_off(e[0]) && limits_off(e[1]) { continue }
-        if below.len() == 0 {
+        if below.words == 0 {
             chroma_horizontal(mut buf, cb + t.row * stride, cr + t.row * stride, t.step * stride, t.bs, e, bits)
         } else {
-            chroma_pair_top(mut buf, cb, cr, stride, t, e, bits, below, above + 32)
+            chroma_pair_top(mut buf, cb, cr, stride, t, e, bits, below.samples, above + 32)
         }
     }
     chroma_edges(mut buf, cb + down, cr + down, stride * step, rows, q, rule, tall, bits, [], 0)
@@ -247,10 +247,11 @@ priv fn mixed_columns(mut buf: [i16], a: u64, b: u64, stride: u64, limits: [Samp
 /// Hands on the bottom samples of pair `x` like `keep_bottom`: eight rows of a plane filtered like
 /// luma, four of other chroma. A field needs half of them.
 @inline @overflow(wrap)
-priv fn keep_pair(g: FilterGrid, part: [i16], rows: RowGeometry, x: u64, below: [std.sync.Atomic<u64>], at: u64, words: u64) {
+priv fn keep_pair(g: FilterGrid, part: [i16], rows: RowGeometry, x: u64, below: Below, at: u64) {
     let last = x + 1 == g.wide
-    let own = below[at..at + 2 * words]
-    let before = if x > 0 { below[at - 2 * words..at] } else { own }
+    let words = below.words
+    let own = below.samples[at..at + 2 * words]
+    let before = if x > 0 { below.samples[at - 2 * words..at] } else { own }
     for p in 0..(if words == 48 { 3u64 } else { 1 }) {
         let from = rows.at[p] + 24 * rows.stride[p] + 16 * x
         keep_luma(part, from, rows.stride[p], own, before, 32 * p, x > 0, last)
@@ -271,10 +272,11 @@ priv fn keep_pair(g: FilterGrid, part: [i16], rows: RowGeometry, x: u64, below: 
 
 /// Puts the rows that the pairs below can change back into the picture.
 @overflow(wrap)
-priv fn restore_pairs(g: FilterGrid, mut part: [i16], rows: RowGeometry, below: [std.sync.Atomic<u64>], y: u64, words: u64) {
+priv fn restore_pairs(g: FilterGrid, mut part: [i16], rows: RowGeometry, below: Below, y: u64) {
+    let words = below.words
     for x in 0..g.wide {
-        let at = (y * g.wide + x) * 2 * words
-        let own = below[at..at + 2 * words]
+        let at = ((y & below.mask) * g.wide + x) * 2 * words
+        let own = below.samples[at..at + 2 * words]
         for p in 0..(if words == 48 { 3u64 } else { 1 }) {
             for i in 4..8u64 {
                 let to = rows.at[p] + (24 + i) * rows.stride[p] + 16 * x

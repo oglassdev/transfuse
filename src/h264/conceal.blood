@@ -1,9 +1,9 @@
 namespace transfuse.h264
 
-/// Fills in the macroblocks that no slice covered. They copy
+/// Fills in the macroblocks that no slice covered, of colour plane `plane` if they are separate. They copy
 /// `stand_in` as skipped macroblocks of a P slice of their own, whose vectors are therefore zero.
 /// Without a picture to copy they are predicted from the samples to their left and above.
-fn conceal_missing(mut p: PictureSyntax, mut slices: Vec<Slice>, stand_in: Option<RefPic>, slice_groups: bool) {
+fn conceal_missing(mut p: PictureSyntax, mut slices: Vec<Slice>, stand_in: Option<RefPic>, slice_groups: bool, plane: u32) {
     let first = slices[0].header
     let own = slices.len().to_u16()
     let head = Mb {
@@ -25,7 +25,7 @@ fn conceal_missing(mut p: PictureSyntax, mut slices: Vec<Slice>, stand_in: Optio
     }
     let header = SliceHeader {
         kind: if refs.is_empty() { .I } else { .P }, switching: .None, num_ref: [refs.len().to_u32(), 0], ref_changes: [[], []],
-        weights: .None, mmco: [], ..first.clone()
+        weights: .None, mmco: [], colour_plane: if first.colour_plane is .None { .None } else { .Some(plane) }, ..first.clone()
     }
     slices.push(Slice { header, refs: SliceRefs { lists: [refs, []] } })
 }

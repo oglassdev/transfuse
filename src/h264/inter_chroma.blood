@@ -5,39 +5,24 @@ namespace transfuse.h264
 @derive(Copy)
 priv struct ChromaJob { stride: u64, fx: i16, fy: i16, h: u64, row: u64, mix: bool }
 
+/// Where the window of Cr starts in the pad.
+priv const CR_AT: u64 = 880
+
 /// Writes the predictions of a `w` by `h` Cb and Cr block at eighth-sample position `(x, y)` to
 /// `dst[to_cb..]` and `dst[to_cr..]`, or averages them with what is there if `mix` (8.4.2.2.2).
 /// `w` is 2, 4 or a multiple of 8.
-@inline(always) @overflow(wrap)
-priv fn chroma_blocks(pic: transfuse.media.Picture, s: Structure, x: i32, y: i32, w: u64, h: u64, mut dst: [i16], to_cb: u64, to_cr: u64, row: u64, mix: bool) {
-    let p = field_plane(pic.layout.planes[1], s)
-    let j = ChromaJob { stride: p.stride, fx: (x & 7).to_i16(), fy: (y & 7).to_i16(), h, row, mix }
-    let bits = pic.layout.format.chroma_bits
-    if transfuse.mc.is_inside(p, x >> 3, y >> 3, w + (if j.fx == 0 { 0 } else { 1 }), h + (if j.fy == 0 { 0 } else { 1 })) {
-        let at = p.at + (y >> 3).to_u64() * p.stride + (x >> 3).to_u64()
-        // Both planes have the same shape.
-        let cr = at + pic.layout.planes[2].at - pic.layout.planes[1].at
-        if w <= 8 { return chroma_columns(pic.samples, pic.samples, at, cr, j, w, bits, mut dst, to_cb, to_cr) }
-        let i = 0u64
-        while i < w { chroma_columns(pic.samples, pic.samples, at + i, cr + i, j, 8, bits, mut dst, to_cb + i, to_cr + i); i += 8 }
-        return
-    }
-    chroma_padded(pic, s, x >> 3, y >> 3, j, w, mut dst, to_cb, to_cr)
-}
-
-@inline(never) @overflow(wrap)
-priv fn chroma_padded(pic: transfuse.media.Picture, s: Structure, x: i32, y: i32, j: ChromaJob, w: u64, mut dst: [i16], to_cb: u64, to_cr: u64) {
-    let p = field_plane(pic.layout.planes[1], s)
-    if p.width == 0 || p.height == 0 { return }
-    let cb = [0i16; 880]
-    let cr = [0i16; 880]
-    let k = ChromaJob { stride: transfuse.mc.PAD_STRIDE, ..j }
+@inline @overflow(wrap)
+priv fn chroma_blocks(pic: transfuse.media.Canvas, s: Structure, x: i32, y: i32, w: u64, h: u64, mut dst: [i16], mut pad: [i16], to_cb: u64, to_cr: u64, row: u64, mix: bool) {
+    let (p, q) = (field_plane(pic.planes[1], s), field_plane(pic.planes[2], s))
+    let j = ChromaJob { stride: PAD_ROW, fx: (x & 7).to_i16(), fy: (y & 7).to_i16(), h, row, mix }
     let i = 0u64
     while i < w {
         let part = std.num.min(w - i, 8)
-        transfuse.mc.pad_block(pic.samples, p, x + i.to_i32(), y, part + 1, j.h + 1, mut cb)
-        transfuse.mc.pad_block(pic.samples, field_plane(pic.layout.planes[2], s), x + i.to_i32(), y, part + 1, j.h + 1, mut cr)
-        chroma_columns(cb, cr, 0, 0, k, part, pic.layout.format.chroma_bits, mut dst, to_cb + i, to_cr + i)
+        let ww = part + (if j.fx == 0 { 0 } else { 1 })
+        let hh = h + (if j.fy == 0 { 0 } else { 1 })
+        let at_cb = pic.window(p, (x >> 3) + i.to_i32(), y >> 3, ww, hh, mut pad, PAD_ROW)
+        let at_cr = CR_AT + pic.window(q, (x >> 3) + i.to_i32(), y >> 3, ww, hh, mut pad[CR_AT..], PAD_ROW)
+        chroma_columns(pad, pad, at_cb, at_cr, j, part, pic.layout.format.chroma_bits, mut dst, to_cb + i, to_cr + i)
         i += 8
     }
 }

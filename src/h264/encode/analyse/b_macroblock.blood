@@ -14,7 +14,7 @@ priv fn Current.search_b_halves(cur: Current, c: PictureContext, mut w: Workbenc
             least[a.to_u64()] = std.num.min(least[a.to_u64()], cost)
         }
     }
-    let g = grids
+    let g = grids.clone()
     let extra = least
     for i in 0..2u64 {
         let part = half_part(wide, i)
@@ -38,7 +38,7 @@ priv fn Current.search_b_quads(
 ) -> Division {
     let d = cur.division(.P8x8)
     d.cost = cur.bins_cost(mut w) { mut b => put_mb_type_b(mut b, direct_inc(cur.left, cur.top), 22) }
-    let g = grids
+    let g = grids.clone()
     let types = [0u32; 4]
     for k in 0..4u64 { types[k] = cur.bins_cost(mut w) { mut b => put_sub_type_b(mut b, k.to_u32()) } }
     for q in 0..4u64 {
@@ -73,15 +73,15 @@ fn Current.try_b(cur: Current, c: PictureContext, mut w: Workbench, mut m: trans
     let direct = cur.division(.P8x8)
     direct.mb.sub = [.S4x4; 4]
     direct.mb.direct = 15
-    transfuse.h264.direct_motion(m, cur.near, c.motion, c.sps, c.frames, cur.y * c.sps.mbs_wide + cur.x, 15, mut direct.motion)
+    transfuse.h264.direct_motion(m, cur.near, c.motion, c.sps, c.colocated, cur.y * c.sps.mbs_wide + cur.x, 15, mut direct.motion)
     best.mb = direct.mb
     best.mb.skip = true
-    best.motion = direct.motion
+    best.motion = direct.motion.clone()
     cur.predict(c, mut m, mut best)
     let errors = quad_errors(cur, best.s, c.shape, c.effort.search.chroma)
     cur.finish(c, mut w, mut best)
     if cur.settles(c, mut w, best, errors) { return }
-    let skip = Skipped { motion: best.motion, s: best.s }
+    let skip = Skipped { motion: best.motion.clone(), s: best.s }
     let inc = direct_inc(cur.left, cur.top)
     direct.cost = errors[0] + errors[1] + errors[2] + errors[3] + cur.bins_cost(mut w) { mut b => put_mb_type_b(mut b, inc, 0) }
 

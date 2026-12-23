@@ -44,6 +44,17 @@ pub fn MvRange.clamp(r: MvRange, v: transfuse.h264.Mv) -> transfuse.h264.Mv {
 @inline(always)
 fn MvRange.has(r: MvRange, x: i32, y: i32) -> bool { x >= r.min_x && x <= r.max_x && y >= r.min_y && y <= r.max_y }
 
+/// The vector of the macroblock at luma position `(x, y)`, or one that shows the same but stays within the padding:
+/// far enough outside, everything repeats the edge.
+@inline @overflow(wrap)
+fn RefPlanes.nearest(r: RefPlanes, x: u64, y: u64, v: transfuse.h264.Mv) -> transfuse.h264.Mv {
+    let (px, py) = (x.to_i32(), y.to_i32())
+    vector(
+        std.num.clamp(v.x.to_i32(), -(px + OUTSIDE) * 4, (r.width.to_i32() - 16 + OUTSIDE - px) * 4),
+        std.num.clamp(v.y.to_i32(), -(py + OUTSIDE) * 4, (r.height.to_i32() - 16 + OUTSIDE - py) * 4),
+    )
+}
+
 @inline(always) @overflow(wrap)
 priv fn vector(x: i32, y: i32) -> transfuse.h264.Mv { transfuse.h264.Mv { x: x.to_i16(), y: y.to_i16() } }
 

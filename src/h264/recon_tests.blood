@@ -68,8 +68,8 @@ priv fn random_syntax(f: transfuse.media.Format, slice_mbs: u64, reach: u64, mut
     p
 }
 
-/// Reconstructs with rows on many threads, or in order on this one.
-priv fn reconstruct(p: PictureSyntax, f: transfuse.media.Format, structure: Structure, slices: [Slice], fill: i16, parallel: bool, only_intra: bool = false) -> Vec<i16> needs { std.tasks.Tasks } {
+/// Reconstructs with rows on many threads.
+priv fn reconstruct(p: PictureSyntax, f: transfuse.media.Format, structure: Structure, slices: [Slice], fill: i16, only_intra: bool = false) -> Vec<i16> needs { std.tasks.Tasks } {
     let layout = transfuse.media.Layout.of(f)
     let samples = [fill for _ in 0..layout.len]
     let motion = Motion { fields: false, mvs: [[], []], refs: [[], []], pics: [[], []], field: [] }
@@ -77,19 +77,16 @@ priv fn reconstruct(p: PictureSyntax, f: transfuse.media.Format, structure: Stru
     lines.reset(p.mbs_wide, p.mbs_high, f.chroma)
     let pps: Vec<Option<Pps>> = [.Some(test_pps(only_intra))]
     let scales: Vec<Option<Scales>> = [.Some(Scales.build(sloped_lists()))]
-    let frames: Vec<Frame> = []
     let target = RefPic { slot: 0, structure, id: 0, long_term: false, poc: 0, field_poc: [0, 0] }
-    let ctx = ReconContext { layout, pps, scales, slices, syntax: p, motion, frames, target, lines }
-    if parallel { recon_picture(ctx, mut samples); return samples }
+    let ctx = ReconContext { layout: layout.clone(), pps, scales, slices, syntax: p, motion, frames: [], target, lines }
     let chunk = RowGeometry.of(layout, structure, ctx.is_mbaff()).rows * layout.row
-    for r in 0..(if ctx.is_mbaff() { p.mbs_high / 2 } else { p.mbs_high }) {
-        let at = transfuse.media.LEAD_ROWS * layout.row + r * chunk
-        recon_row(ctx, r, mut samples.slice_mut(at, at + chunk))
-    }
+    let from = transfuse.media.LEAD_ROWS * layout.row
+    let rows = if ctx.is_mbaff() { p.mbs_high / 2 } else { p.mbs_high }
+    std.tasks.par_for_chunks_mut(mut samples[from..from + rows * chunk], chunk) { r, mut c => recon_row(ctx, r, mut c) }
     samples
 }
 
-test "rows on many threads give the same picture as one thread" {
+test "wild levels give samples in range" {
     let noise = Noise { state: 0xfeed }
     let slices: Vec<Slice> = [test_slice(false) for _ in 0..8u64]
     let formats: [transfuse.media.Chroma; 4] = [.Mono, .C420, .C422, .C444]
@@ -98,13 +95,7 @@ test "rows on many threads give the same picture as one thread" {
         // Reach far beyond valid levels in the last round: nothing may trap.
         for reach in [40u64, 40, 2_000_000] {
             let p = random_syntax(f, 20, reach, mut noise)
-            provide { std.tasks.PoolTasks } {
-                let one = reconstruct(p, f, .Frame, slices, 7, false)
-                assert one == reconstruct(p, f, .Frame, slices, 7, true)
-                let inside = true
-                for v in one { if v < 0 || v > 255 { inside = false } }
-                assert inside
-            }
+            provide { std.tasks.PoolTasks } { assert reconstruct(p, f, .Frame, slices, 7).all { v => v >= 0 && v <= 255 } }
         }
     }
 }
@@ -115,8 +106,8 @@ test "two fields interleave into the picture the frame rows would give" {
     let field = transfuse.media.Format { width: 64, height: 32, chroma: .C420, luma_bits: 8, chroma_bits: 8 }
     let frame = transfuse.media.Format { height: 64, ..field }
     let p = random_syntax(field, 8, 40, mut noise)
-    let alone = provide { std.tasks.PoolTasks } { reconstruct(p, field, .Frame, slices, -1, false) }
-    let bottom = provide { std.tasks.PoolTasks } { reconstruct(p, frame, .Bottom, slices, -1, false) }
+    let alone = provide { std.tasks.PoolTasks } { reconstruct(p, field, .Frame, slices, -1) }
+    let bottom = provide { std.tasks.PoolTasks } { reconstruct(p, frame, .Bottom, slices, -1) }
     let a = transfuse.media.Layout.of(field)
     let b = transfuse.media.Layout.of(frame)
     for i in 0..3u64 {
@@ -135,7 +126,7 @@ test "uncovered macroblocks are grey and a lone DC block shows through" {
     p.levels.push(block_header(DC_BLOCK, 1))
     p.levels.push(pack_level(5, 0))
     let slices: Vec<Slice> = [test_slice(false)]
-    let s = provide { std.tasks.PoolTasks } { reconstruct(p, f, .Frame, slices, 0, false) }
+    let s = provide { std.tasks.PoolTasks } { reconstruct(p, f, .Frame, slices, 0) }
     let l = transfuse.media.Layout.of(f)
     // LevelScale is 6 * 10 at (0, 0), so the DC value is (5 * 60 + 2) >> 2 = 75 and each sample gains (75 + 32) >> 6 = 1.
     assert s[l.planes[0].at] == 128 && s[l.planes[0].at + 15] == 128
@@ -174,9 +165,8 @@ test "an MBAFF frame of frame pairs matches the plain frame" {
         let plain: Vec<Slice> = [test_slice(false)]
         let mbaff: Vec<Slice> = [test_slice(true)]
         provide { std.tasks.PoolTasks } {
-            let want = reconstruct(p, f, .Frame, plain, 7, false)
-            assert same_planes(reconstruct(pairs, f, .Frame, mbaff, 7, false), want, f)
-            assert same_planes(reconstruct(pairs, f, .Frame, mbaff, 7, true), want, f)
+            let want = reconstruct(p, f, .Frame, plain, 7)
+            assert same_planes(reconstruct(pairs, f, .Frame, mbaff, 7), want, f)
         }
     }
 }
@@ -201,9 +191,9 @@ test "an MBAFF frame of field pairs matches two field pictures" {
     let plain: Vec<Slice> = [test_slice(false)]
     let mbaff: Vec<Slice> = [test_slice(true)]
     provide { std.tasks.PoolTasks } {
-        let got = reconstruct(pairs, f, .Frame, mbaff, -1, true)
-        let want = reconstruct(top, f, .Top, plain, -1, false)
-        let odd = reconstruct(bottom, f, .Bottom, plain, -1, false)
+        let got = reconstruct(pairs, f, .Frame, mbaff, -1)
+        let want = reconstruct(top, f, .Top, plain, -1)
+        let odd = reconstruct(bottom, f, .Bottom, plain, -1)
         for i in 0..want.len() { if want[i] == -1 { want[i] = odd[i] } }
         assert same_planes(got, want, f)
     }
@@ -230,7 +220,7 @@ test "pairs of different kinds predict from the lines beside and above them" {
             let q = p.clone()
             for _ in 0..2u64 { q.mbs.push(Mb { kind: .I16x16, field, luma16_mode: mode.to_u8(), chroma_mode: (2 - mode).to_u8() }) }
             provide { std.tasks.PoolTasks } {
-                let s = reconstruct(q, f, .Frame, slices, 0, false)
+                let s = reconstruct(q, f, .Frame, slices, 0)
                 for y in 0..32u64 {
                     let v = s[l.planes[0].at + (32 + y) * l.planes[0].stride + 16].to_u64()
                     // Down from line 30 or 31 of the pair above, or across from the same line.
@@ -260,7 +250,7 @@ test "constrained intra prediction looks at each row's macroblock in a mixed pai
         assert pair_sides(p.mbs, n, Mb { kind: .I4x4 }, false).left == 15
         p.mbs[1].kind = .Missing
         provide { std.tasks.PoolTasks } {
-            let s = reconstruct(p, f, .Frame, slices, 0, false, true)
+            let s = reconstruct(p, f, .Frame, slices, 0, true)
             assert s[l.planes[0].at + 16] == (if field { 50i16 } else { 128 })
             assert s[l.planes[1].at + 8] == (if field { 50i16 } else { 128 })
             assert s[l.planes[1].at + 14 * l.planes[1].stride + 8] == 128

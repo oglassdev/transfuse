@@ -1,6 +1,7 @@
 namespace transfuse.h264
 
 /// A small deterministic generator, so failures repeat.
+@derive(Copy)
 priv struct DeblockNoise { state: u64 }
 
 @overflow(wrap)
@@ -41,7 +42,7 @@ priv struct DeblockScene {
 }
 
 priv fn DeblockScene.context(s: DeblockScene) -> DeblockContext {
-    DeblockContext { layout: s.layout, target: s.target, pps: s.pps, slices: s.slices, syntax: s.syntax, motion: s.motion }
+    DeblockContext { layout: s.layout.clone(), target: s.target, pps: s.pps, slices: s.slices, syntax: s.syntax, motion: s.motion }
 }
 
 /// Random macroblocks, motion and samples: `wide` by `high` macroblocks in a frame. Neighbouring

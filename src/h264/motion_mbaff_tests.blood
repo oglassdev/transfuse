@@ -4,8 +4,8 @@ priv fn mbaff_sps(wide: u64, high: u64) -> Sps { Sps { frame_mbs_only: false, mb
 
 priv fn in_field(mb: Mb) -> Mb { Mb { field: true, ..mb } }
 
-priv fn mbaff_motion(p: PictureSyntax, move s: Slice, frames: [Frame]) -> Motion {
-    motion_of(p, [move s], mbaff_sps(p.mbs_wide, p.mbs_high), RefPic { field_poc: [4, 5], ..ref_frame(4, 4) }, frames)
+priv fn mbaff_motion(p: PictureSyntax, move s: Slice, stored: [Motion]) -> Motion {
+    motion_of(p, [move s], mbaff_sps(p.mbs_wide, p.mbs_high), RefPic { field_poc: [4, 5], ..ref_frame(4, 4) }, stored)
 }
 
 test "a field macroblock halves the vectors of frame neighbours and doubles their references" {

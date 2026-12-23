@@ -80,3 +80,13 @@ priv fn fall_back(lists: [ListSyntax], start: ScalingLists, defaults: ScalingLis
     }
     out
 }
+
+/// The lists for the residual of colour plane `c`, in the places of the luma lists (8.5.9).
+pub fn ScalingLists.of_plane(l: ScalingLists, c: u64) -> ScalingLists {
+    let out = l
+    out.l4[0] = l.l4[c]
+    out.l4[3] = l.l4[3 + c]
+    out.l8[0] = l.l8[2 * c]
+    out.l8[1] = l.l8[2 * c + 1]
+    out
+}

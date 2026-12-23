@@ -106,7 +106,8 @@ fn decoder_prediction(mut c: transfuse.h264.Scene, mvs: [Option<transfuse.h264.M
         for b in 0..16u64 { c.motion.mvs[l][b] = mvs[l] ?? transfuse.h264.Mv { x: 0, y: 0 } }
     }
     let out: Vec<i16> = Vec.filled(PREDICTED, 0i16)
-    transfuse.h264.predict_inter(c.frames, c.slice, c.pps, c.motion, c.target, c.mb, 0, c.mb_x, c.mb_y, mut out, SCRATCH_AT)
+    let pad = [0i16; 1760]
+    transfuse.h264.predict_inter(c.canvases, c.slice, c.pps, c.motion, c.target, c.mb, 0, c.mb_x, c.mb_y, mut out, SCRATCH_AT, mut pad)
     out
 }
 const PREDICTED: u64 = 32 * 32
@@ -118,7 +119,7 @@ fn frames_scene(chroma: transfuse.media.Chroma, bits: u32, mut r: std.rand.Rng) 
     transfuse.h264.a_scene(transfuse.h264.a_format(chroma, bits), .B, .Frame, mut r)
 }
 fn planes_of(c: transfuse.h264.Scene, list: u64) -> RefPlanes needs { std.tasks.Tasks } {
-    let p = c.frames[c.slice.refs.lists[list][0].slot.to_u64()].picture
+    let p = c.frames[c.slice.refs.lists[list][0].slot.to_u64()]
     let out = RefPlanes.new(p.layout.format)
     out.build(p)
     out

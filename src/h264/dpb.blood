@@ -14,10 +14,8 @@ pub struct Target {
 pub enum Action {
     /// Fill the slot with a grey picture without motion: it stands in for a missing reference.
     Grey { slot: u16 },
-    /// The slot only got this field: show its rows in place of the other field's too.
-    Repeat { slot: u16, field: Structure },
-    /// The picture in the slot is next in output order.
-    Output { slot: u16 },
+    /// The picture in the slot is next in output order. With `single`, it only got that field, the bottom one if true.
+    Output { slot: u16, single: Option<bool> },
 }
 
 /// Field bits: 1 is the top field, 2 the bottom field, 3 a frame.
@@ -289,6 +287,7 @@ pub fn Dpb.slice_refs(mut d: Dpb, sps: Sps, h: SliceHeader, mut out: Vec<Action>
 
 priv fn resize_items(mut list: Vec<Item>, count: u64) {
     list.truncate(count)
+    list.reserve(count - list.len())
     while list.len() < count { list.push(NO_REFERENCE) }
 }
 
@@ -461,6 +460,18 @@ pub fn Dpb.finish(mut d: Dpb, sps: Sps, h: SliceHeader, mut out: Vec<Action>) {
     }
 }
 
+/// The slots in use.
+fn Dpb.live(d: Dpb) -> Vec<bool> {
+    let live: Vec<bool> = []
+    let slots = [e.slot for e in d.entries if e.slot != NO_SLOT]
+    if d.grey is .Some(slot) { slots.push(slot) }
+    for s in slots {
+        for _ in live.len()..s.to_u64() + 1 { live.push(false) }
+        live[s.to_u64()] = true
+    }
+    live
+}
+
 /// Outputs everything that is left at the end of the stream.
 pub fn Dpb.flush(mut d: Dpb, mut out: Vec<Action>) {
     if d.first_field is .Some(first) { d.store(first.slot, mut out) }
@@ -536,7 +547,6 @@ priv fn Dpb.claim_long_idx(mut d: Dpb, idx: u32, to: u64) {
 /// Stores a finished picture for output, or outputs it right away (C.4.5.1, C.4.5.2).
 priv fn Dpb.store(mut d: Dpb, slot: u16, mut out: Vec<Action>) {
     let e = d.entries[d.index_of(slot)]
-    if e.fields != 3 { out.push(.Repeat { slot, field: if e.fields == 1 { .Top } else { .Bottom } }) }
     if (e.short | e.long) != 0 {
         d.make_room(e.id, mut out)
     } else {
@@ -544,7 +554,7 @@ priv fn Dpb.store(mut d: Dpb, slot: u16, mut out: Vec<Action>) {
         while d.entries.len() > d.size {
             let first = if d.next_output() is .Some(i) { e.order() < d.entries[i].order() } else { true }
             if first {
-                out.push(.Output { slot })
+                out.push(e.output())
                 d.drop_unused(-1)
                 return
             }
@@ -577,10 +587,12 @@ priv fn Dpb.next_output(d: Dpb) -> Option<u64> {
     best
 }
 
+priv fn Entry.output(e: Entry) -> Action { .Output { slot: e.slot, single: if e.fields == 3 { .None } else { .Some(e.fields == 2) } } }
+
 /// The "bumping" process (C.4.5.3). Returns false when nothing waits for output.
 priv fn Dpb.bump(mut d: Dpb, mut out: Vec<Action>) -> bool {
     let .Some(i) = d.next_output() else { return false }
-    out.push(.Output { slot: d.entries[i].slot })
+    out.push(d.entries[i].output())
     d.entries[i].waiting = false
     true
 }

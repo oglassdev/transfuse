@@ -2,7 +2,6 @@ namespace transfuse.h264
 
 /// Six (or fewer) equally long views of a block's source, one filter tap apart, so a row needs one
 /// bounds check for all taps.
-@derive(Copy)
 struct Taps { a: [i16], b: [i16], c: [i16], d: [i16], e: [i16], f: [i16] }
 
 /// `c` starts at `at`. Vectors span 16 samples whatever the block width; planes and padding leave room.
@@ -201,9 +200,8 @@ priv fn chroma_pair(cb: [i16], cr: [i16], at_cb: u64, at_cr: u64, j: ChromaJob, 
 }
 
 /// `chroma_pair` within one buffer, for any caller.
-@overflow(wrap)
-fn chroma_fast(src: [i16], at_cb: u64, at_cr: u64, stride: u64, fx: i16, fy: i16, w: u64, h: u64, mut dst: [i16], to_cb: u64, to_cr: u64) {
-    chroma_pair(src, src, at_cb, at_cr, ChromaJob { stride, fx, fy, h, row: PRED_STRIDE, mix: false }, w, mut dst, to_cb, to_cr)
+fn chroma_fast(src: [i16], at_cb: u64, at_cr: u64, stride: u64, fx: i16, fy: i16, w: u64, h: u64, mut dst: [i16], to_cb: u64, to_cr: u64, mix: bool = false) {
+    chroma_pair(src, src, at_cb, at_cr, ChromaJob { stride, fx, fy, h, row: PRED_STRIDE, mix }, w, mut dst, to_cb, to_cr)
 }
 
 /// Samples that a row of a chroma block may read: eight, and the one after them.

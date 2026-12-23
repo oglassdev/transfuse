@@ -57,27 +57,27 @@ priv fn whole(ref0: i8, ref1: i8) -> Mb { Mb { kind: .Inter, refs: [[ref0; 4], [
 priv fn skipped() -> Mb { Mb { kind: .Inter, skip: true } }
 priv fn direct16() -> Mb { Mb { kind: .Inter, skip: true, part: .P8x8, direct: 15 } }
 
-priv fn motion_of(p: PictureSyntax, slices: [Slice], sps: Sps, target: RefPic, frames: [Frame]) -> Motion {
-    let m = Motion.new()
-    m.reset(sps)
-    derive_motion(p, slices, sps, target, frames, mut m)
+priv fn motion_of(p: PictureSyntax, slices: [Slice], sps: Sps, target: RefPic, stored: [Motion]) -> Motion {
+    let m = blank(sps)
+    derive_after(p, slices, sps, target, stored, mut m)
     m
+}
+
+/// `derive_motion`, where slot `i` has the motion `stored[i]`.
+priv fn derive_after(p: PictureSyntax, slices: [Slice], sps: Sps, target: RefPic, stored: [Motion], mut m: Motion) {
+    let motions: Vec<std.sync.Shared<Vec<Motion>>> = Vec.new_linear()
+    for s in stored { motions.push_linear(std.sync.Shared.new<Vec<Motion>>([s.clone()])) }
+    let buffers = [i for i in 0..stored.len()]
+    derive_motion(p, slices, sps, target, transfuse.pipeline.MotionStore { buffers, motions }, 0, mut m)
+    motions.drain_with { move s => std.sync.Shared.release(move s) }
 }
 
 priv fn p_motion(p: PictureSyntax) -> Motion {
     motion_of(p, [p_slice()], sps_of(p.mbs_wide, p.mbs_high, true), ref_frame(3, 4), [])
 }
 
-/// A pool where slot 2 has motion `col` and the others are grey substitutes.
-priv fn pool(move col: Motion) -> Vec<Frame> {
-    let f = transfuse.media.Format { width: 16, height: 16, chroma: .Mono, luma_bits: 8, chroma_bits: 8 }
-    let crop = transfuse.media.Crop { left: 0, top: 0, width: 16, height: 16 }
-    [
-        Frame { picture: transfuse.media.Picture.new(f, crop), motion: Motion.new() },
-        Frame { picture: transfuse.media.Picture.new(f, crop), motion: Motion.new() },
-        Frame { picture: transfuse.media.Picture.new(f, crop), motion: move col },
-    ]
-}
+/// Slot 2 has motion `col` and the others are grey substitutes.
+priv fn pool(move col: Motion) -> Vec<Motion> { [Motion.new(), Motion.new(), move col] }
 
 priv fn blank(sps: Sps) -> Motion {
     let m = Motion.new()
@@ -328,11 +328,11 @@ test "a second field's co-located picture can be the first field of its frame" {
     let m = blank(sps)
     let p = syntax_of(1, 1)
     push(mut p, whole(0, -1), [mv(12, 4)])
-    derive_motion(p, [slice_of(.P, true, [ref_field(1, 0, false)], [])], sps, ref_field(2, 8, false), frames, mut m)
+    derive_after(p, [slice_of(.P, true, [ref_field(1, 0, false)], [])], sps, ref_field(2, 8, false), frames, mut m)
     let b = syntax_of(1, 1)
     push(mut b, direct16(), [])
     let s = slice_of(.B, false, [RefPic { long_term: true, ..ref_field(1, 0, false) }], [ref_field(2, 8, false)])
-    derive_motion(b, [s], sps, ref_field(2, 9, true), frames, mut m)
+    derive_after(b, [s], sps, ref_field(2, 9, true), frames, mut m)
     assert m.mvs[0][0] == mv(12, 4)
     assert m.mvs[0][16] == mv(12, 4)
 }

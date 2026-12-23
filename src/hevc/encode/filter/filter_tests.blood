@@ -22,8 +22,8 @@ priv fn encoder_scene(mut d: FilterDice, f: transfuse.media.Format, log2_ctb: u3
             source[at] = (v + bias + d.between(-2, 2)).to_i16()
         } }
     }
-    let picture = transfuse.media.Picture { layout: s.layout, samples: s.samples.clone(), crop: s.sps.crop }
-    let source_picture = transfuse.media.Picture { layout: s.layout, samples: move source, crop: s.sps.crop }
+    let picture = transfuse.media.Picture { layout: s.layout.clone(), samples: s.samples.clone(), crop: s.sps.crop }
+    let source_picture = transfuse.media.Picture { layout: s.layout.clone(), samples: move source, crop: s.sps.crop }
     (move s, move source_picture, move picture)
 }
 
@@ -189,7 +189,7 @@ test "no offsets of a block are cheaper than the chosen ones" {
 test "the choice of offsets doesn't depend on the number of threads" {
     let d = FilterDice { state: 53 }
     let (s, source, many) = encoder_scene(mut d, transfuse.media.Format { width: 264, height: 264, chroma: .C420, luma_bits: 8, chroma_bits: 8 }, 4)
-    let one = transfuse.media.Picture { layout: many.layout, samples: many.samples.clone(), crop: many.crop }
+    let one = transfuse.media.Picture { layout: many.layout.clone(), samples: many.samples.clone(), crop: many.crop }
     provide { std.tasks.PoolTasks } { encoder_filter(mut s, source, .Some([8.0, 6.0]), mut many) }
     let chosen = [c.sao for c in s.syntax.ctbs]
     provide { std.tasks.Tasks.Deterministic } { encoder_filter(mut s, source, .Some([8.0, 6.0]), mut one) }

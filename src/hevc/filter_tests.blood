@@ -24,7 +24,7 @@ struct FilterScene {
 }
 
 fn FilterScene.context(s: FilterScene) -> FilterContext {
-    FilterContext { sps: s.sps, pps: s.pps, slices: s.slices, syntax: s.syntax, motion: s.motion, layout: s.layout }
+    FilterContext { sps: s.sps, pps: s.pps, slices: s.slices, syntax: s.syntax, motion: s.motion, layout: s.layout.clone() }
 }
 
 priv fn filter_sps(f: transfuse.media.Format, log2_ctb: u32) -> Sps {

@@ -17,6 +17,27 @@ pub fn Motion.reset(mut m: Motion, sps: Sps) {
     refill(mut m.field, mbs, false)
 }
 
+/// Makes room for a whole frame.
+fn Motion.size(mut m: Motion, sps: Sps) { if !holds_picture(m, sps.mbs_wide * sps.mbs_high) { m.reset(sps) } }
+
+/// Of the frame that field `target` belongs to, gives the other field the motion it has in `from`, if that is a
+/// whole frame's, or none.
+@overflow(wrap)
+fn Motion.fill_other_field(mut m: Motion, target: RefPic, sps: Sps, from: Motion) {
+    let half = sps.mbs_wide * (sps.mbs_high / 2)
+    let at = if target.structure is .Bottom { 0 } else { half }
+    if !holds_picture(from, sps.mbs_wide * sps.mbs_high) {
+        for i in at..at + half { m.field[i] = false; store_none(mut m, i) }
+        return
+    }
+    for l in 0..2u64 {
+        let _ = std.slice.copy_from(mut m.mvs[l][at * 16..(at + half) * 16], from.mvs[l][at * 16..(at + half) * 16])
+        let _ = std.slice.copy_from(mut m.refs[l][at * 4..(at + half) * 4], from.refs[l][at * 4..(at + half) * 4])
+        let _ = std.slice.copy_from(mut m.pics[l][at * 4..(at + half) * 4], from.pics[l][at * 4..(at + half) * 4])
+    }
+    let _ = std.slice.copy_from(mut m.field[at..at + half], from.field[at..at + half])
+}
+
 /// Where the macroblocks of a picture start in its frame's `Motion`.
 pub fn Motion.first_mb(target: RefPic, sps: Sps) -> u64 {
     if target.structure is .Bottom { sps.mbs_wide * (sps.mbs_high / 2) } else { 0 }
@@ -58,7 +79,6 @@ struct Around { a: u64, b: u64, c: u64, d: u64 }
 const NONE: u64 = 0xffff_ffff_ffff
 
 /// What the macroblocks of one slice, or one `MbSet` of it, share.
-@derive(Copy)
 struct SliceMotion {
     spatial: bool
     /// `RefPic.id` by list and `ref_idx`, -1 past the end.
@@ -72,34 +92,52 @@ struct SliceMotion {
 
 priv const UNSCALED: i32 = 0x7fff_ffff
 
-/// Derives the motion of every macroblock of a picture (8.4.1).
+/// Derives the motion of every macroblock of a picture (8.4.1). `stored` has the motion of the pictures that slices
+/// have as `RefPicList1[0]`, of which colour plane `plane` counts.
 @overflow(wrap)
-pub fn derive_motion(p: PictureSyntax, slices: [Slice], sps: Sps, target: RefPic, frames: [Frame], mut m: Motion) {
-    let total = sps.mbs_wide * sps.mbs_high
-    if !holds_picture(m, total) { m.reset(sps) }
-    if sps.mbaff && target.structure is .Frame { derive_mbaff(p, slices, sps, target, frames, mut m); return }
-    let field = !(target.structure is .Frame)
-    m.fields = field
-    let wide = sps.mbs_wide
-    let high = if field { sps.mbs_high / 2 } else { sps.mbs_high }
-    let base = Motion.first_mb(target, sps)
-    let current = NONE
-    let s = no_slice()
-    for y in 0..high {
-        for x in 0..wide {
-            let addr = y * wide + x
-            let at = base + addr
-            m.field[at] = field
-            if addr >= p.mbs.len() || !(p.mbs[addr].kind is .Inter) { store_none(mut m, at); continue }
-            let slice = p.mbs[addr].slice.to_u64()
-            if slice != current {
-                if slice >= slices.len() { store_none(mut m, at); continue }
-                s = slice_motion(slices[slice], .All, sps, target, frames, m)
-                current = slice
-            }
-            let n = around(p.mbs, addr, x, wide, base)
-            derive_mb(p, addr, n, s, sps, frames, mut m, at)
+pub fn derive_motion(p: PictureSyntax, slices: [Slice], sps: Sps, target: RefPic, stored: transfuse.pipeline.MotionStore<Vec<Motion>>, plane: u64, mut m: Motion) {
+    m.size(sps)
+    m.fields = !(target.structure is .Frame)
+    let none = Motion.new()
+    let at = 0u64
+    while at < p.mbs.len() {
+        // Macroblocks of one slice at a time.
+        let from = at
+        let slice = p.mbs[at].slice.to_u64()
+        while at < p.mbs.len() && p.mbs[at].slice.to_u64() == slice { at += 1 }
+        if slice >= slices.len() {
+            for i in from..at { store_none(mut m, Motion.first_mb(target, sps) + i) }
+            continue
         }
+        let col = if slices[slice].colocated_slot() is .Some(slot) { stored.buffers.find_index { b => b == slot } } else { Option<u64>.None }
+        if col is .Some(i) {
+            std.sync.Shared.with(stored.motions[i]) { x => derive_run(p, from, at, slices[slice], sps, target, plane_of(x, plane, none), mut m) }
+        } else { derive_run(p, from, at, slices[slice], sps, target, none, mut m) }
+    }
+}
+
+@inline(always)
+fn plane_of(all: [Motion], plane: u64, none: Motion) -> view Motion from { all, none } { if plane < all.len() { all[plane] } else { none } }
+
+/// What the slice calls `RefPicList1[0]`, whose motion direct prediction reads.
+fn Slice.colocated_slot(s: Slice) -> Option<u64> {
+    if s.header.kind is .B && !s.refs.lists[1].is_empty() { .Some(s.refs.lists[1][0].slot.to_u64()) } else { .None }
+}
+
+/// `derive_motion` for macroblocks `from..to`, which belong to `slice`.
+@overflow(wrap)
+priv fn derive_run(p: PictureSyntax, from: u64, to: u64, slice: Slice, sps: Sps, target: RefPic, col: Motion, mut m: Motion) {
+    if sps.mbaff && target.structure is .Frame { derive_mbaff(p, from, to, slice, sps, target, col, mut m); return }
+    let wide = sps.mbs_wide
+    let base = Motion.first_mb(target, sps)
+    let s = slice_motion(slice, .All, sps, target, col, m)
+    let x = from % wide
+    for addr in from..to {
+        let at = base + addr
+        m.field[at] = m.fields
+        if p.mbs[addr].kind is .Inter { derive_mb(p, addr, around(p.mbs, addr, x, wide, base), s, sps, col, mut m, at) }
+        else { store_none(mut m, at) }
+        x = if x + 1 == wide { 0 } else { x + 1 }
     }
 }
 
@@ -126,7 +164,7 @@ priv fn block_of(m: Motion, l: u64, at: u64, x: u64, y: u64) -> Near {
 }
 
 @inline @overflow(wrap)
-priv fn derive_mb(p: PictureSyntax, addr: u64, n: Around, s: SliceMotion, sps: Sps, frames: [Frame], mut m: Motion, at: u64) {
+priv fn derive_mb(p: PictureSyntax, addr: u64, n: Around, s: SliceMotion, sps: Sps, col: Motion, mut m: Motion, at: u64) {
     if p.mbs[addr].skip && p.mbs[addr].direct == 0 {
         let a = block_of(m, 0, n.a, 3, 0)
         let b = block_of(m, 0, n.b, 0, 3)
@@ -138,7 +176,7 @@ priv fn derive_mb(p: PictureSyntax, addr: u64, n: Around, s: SliceMotion, sps: S
     let direct = Direct { refs: [[UNUSED; 4]; 2], mvs: [[ZERO; 16]; 2] }
     let quads = p.mbs[addr].direct
     if quads != 0 {
-        direct_motion(m, n, s, sps, frames, addr, quads, mut direct)
+        direct_motion(m, n, s, sps, col, addr, quads, mut direct)
         if quads == 15 { store_direct(mut m, at, direct, s); return }
     }
     let next = p.mbs[addr].mvds_at.to_u64()
@@ -160,38 +198,30 @@ priv fn derive_mb(p: PictureSyntax, addr: u64, n: Around, s: SliceMotion, sps: S
 
 /// Direct prediction (8.4.1.2) of the quadrants in `quads` of macroblock `addr`, outside MBAFF frames.
 @inline
-fn direct_motion(m: Motion, n: Around, s: SliceMotion, sps: Sps, frames: [Frame], addr: u64, quads: u8, mut out: Direct) {
-    if s.spatial { spatial_direct(m, [trio(m, n, 0), trio(m, n, 1)], s, sps, frames, addr, quads, mut out) }
-    else { temporal_direct(m, s, sps, frames, addr, quads, mut out) }
+fn direct_motion(m: Motion, n: Around, s: SliceMotion, sps: Sps, col: Motion, addr: u64, quads: u8, mut out: Direct) {
+    if s.spatial { spatial_direct(m, [trio(m, n, 0), trio(m, n, 1)], s, sps, col, addr, quads, mut out) }
+    else { temporal_direct(m, s, sps, col, addr, quads, mut out) }
 }
 
-/// Every macroblock of an MBAFF frame.
+/// `derive_run` for an MBAFF frame.
 @overflow(wrap)
-priv fn derive_mbaff(p: PictureSyntax, slices: [Slice], sps: Sps, target: RefPic, frames: [Frame], mut m: Motion) {
-    m.fields = false
-    let current = NONE
-    let sets = [no_slice(); 3]
-    for at in 0..sps.mbs_wide * sps.mbs_high {
-        m.field[at] = at < p.mbs.len() && p.mbs[at].field
-        if at >= p.mbs.len() || !(p.mbs[at].kind is .Inter) { store_none(mut m, at); continue }
-        let slice = p.mbs[at].slice.to_u64()
-        if slice != current {
-            if slice >= slices.len() { store_none(mut m, at); continue }
-            sets = [
-                slice_motion(slices[slice], .FrameMbs, sps, target, frames, m),
-                slice_motion(slices[slice], .TopMbs, sps, target, frames, m),
-                slice_motion(slices[slice], .BottomMbs, sps, target, frames, m),
-            ]
-            current = slice
-        }
+priv fn derive_mbaff(p: PictureSyntax, from: u64, to: u64, slice: Slice, sps: Sps, target: RefPic, col: Motion, mut m: Motion) {
+    let sets = [
+        slice_motion(slice, .FrameMbs, sps, target, col, m),
+        slice_motion(slice, .TopMbs, sps, target, col, m),
+        slice_motion(slice, .BottomMbs, sps, target, col, m),
+    ]
+    for at in from..to {
+        m.field[at] = p.mbs[at].field
+        if !(p.mbs[at].kind is .Inter) { store_none(mut m, at); continue }
         let set = if p.mbs[at].field { 1 + (at & 1) } else { 0 }
-        derive_mbaff_mb(p, at, sets[set], sps, frames, mut m)
+        derive_mbaff_mb(p, at, sets[set], sps, col, mut m)
     }
 }
 
 /// `derive_mb` for macroblock `at` of an MBAFF frame, whose neighbours may be of the other kind.
 @overflow(wrap)
-priv fn derive_mbaff_mb(p: PictureSyntax, at: u64, s: SliceMotion, sps: Sps, frames: [Frame], mut m: Motion) {
+priv fn derive_mbaff_mb(p: PictureSyntax, at: u64, s: SliceMotion, sps: Sps, col: Motion, mut m: Motion) {
     let n = PairNeighbours.of(p.mbs, sps.mbs_wide, at, p.mbs[at].field, .Some(p.mbs[at].slice))
     if p.mbs[at].skip && p.mbs[at].direct == 0 {
         let near = mbaff_trio(m, n, 0)
@@ -204,9 +234,9 @@ priv fn derive_mbaff_mb(p: PictureSyntax, at: u64, s: SliceMotion, sps: Sps, fra
     let quads = p.mbs[at].direct
     if quads != 0 {
         if s.spatial {
-            spatial_direct(m, [mbaff_trio(m, n, 0), mbaff_trio(m, n, 1)], s, sps, frames, at, quads, mut direct)
+            spatial_direct(m, [mbaff_trio(m, n, 0), mbaff_trio(m, n, 1)], s, sps, col, at, quads, mut direct)
         } else {
-            temporal_direct(m, s, sps, frames, at, quads, mut direct)
+            temporal_direct(m, s, sps, col, at, quads, mut direct)
         }
         if quads == 15 { store_direct(mut m, at, direct, s); return }
     }
@@ -291,7 +321,6 @@ fn skips_still(a: Near, b: Near) -> bool {
 
 /// One list's motion for the current macroblock and the blocks around it, eight cells to a row:
 /// block `(x, y)` is cell `(y + 1) * 8 + x + 1`. Blocks not decoded yet are `ABSENT`.
-@derive(Copy)
 struct Grid {
     cells: [Near; 48]
     /// In MBAFF frames neighbour D of a block at the left edge isn't always neighbour A of the block

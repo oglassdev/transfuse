@@ -6,7 +6,9 @@ struct PictureContext {
     pps: view transfuse.h264.Pps
     slice: view transfuse.h264.Slice
     target: transfuse.h264.RefPic
-    frames: [transfuse.h264.Frame]
+    /// The motion of the first reference in each list, empty if there is none.
+    before: view transfuse.h264.Motion
+    colocated: view transfuse.h264.Motion
     planes: [RefPlanes]
     /// Where in `planes` each list's references are, by `ref_idx`. Their weights are applied already.
     plane_of: [[u64; 16]; 2]

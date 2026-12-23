@@ -1,426 +1,245 @@
 namespace transfuse.h264
 
-/// Limits of a batch: pictures, macroblocks (sixteen 1080p pictures) and coded bytes.
-priv const BATCH_PICTURES: u64 = 16
-priv const BATCH_MBS: u64 = 16 * 8160
-priv const BATCH_BYTES: u64 = 8_000_000
-/// Pictures rendered at the same time, at most.
-priv const GROUP_PICTURES: u64 = 8
-
-/// A picture the control phase has planned, with what the parse phase makes of it.
-priv struct Job {
-    /// `seq_parameter_set_id`.
-    sps: u64
-    target: Target
-    /// Carried out before and after decoding the picture.
-    before: Vec<Action>
-    after: Vec<Action>
-    /// What is still to be output if the stream ends after this picture.
-    rest: Vec<Action>
-    slices: Vec<Slice>
-    /// Where each slice is in the stream.
-    payloads: Vec<SliceUnits>
-    syntax: PictureSyntax
-    state: ParseState
-    /// The picture to copy what is missing from, if there is one. Only used when concealing.
-    stand_in: Option<RefPic>
-    /// The byte of the stream before the unit that ended the picture.
-    end: u64
-    damage: transfuse.media.Damage
-    /// Why the picture has no complete syntax. Before parsing: why no more slices came.
-    failure: Option<transfuse.media.Error>
-}
-
-/// The NAL units of a slice, without their headers but still with emulation prevention bytes.
-@derive(Copy)
-priv struct SliceUnits {
-    /// The slice, or its data partition A.
-    main: transfuse.bits.NalSpan
-    /// `slice_id` of a slice in data partitions.
-    id: Option<u32>
-    /// Partitions B and C that came, and where their slice data starts, in bits.
-    parts: [Option<transfuse.bits.NalSpan>; 2]
-    parts_pos: [u64; 2]
-    /// The slice is of another colour plane and only announces the picture.
-    foreign: bool
-}
-
-/// Pictures on their way through the decoder together. Jobs past `count` only keep their buffers.
-priv struct Batch { jobs: Vec<Job>, count: u64, samples: u64, bytes: u64 }
-
-/// Why decoding stopped.
-priv struct Fault {
-    /// The byte of the stream it belongs to.
-    at: u64
-    /// The stream decodes up to this byte: where the picture or parameter set begins.
-    cut: u64
-    error: transfuse.media.Error
-}
-
-/// What planning a NAL unit led to.
-@derive(Copy, Eq)
-priv enum Plan {
-    Done,
-    /// The batch is full: pass it on, then plan the unit again.
-    Full,
-    /// Parameter sets change: finish every planned picture, then plan the unit again.
-    Drain,
-}
-
-/// The decoder works in batches of pictures. The headers of a batch are parsed and its references
-/// planned in decoding order. Its slices are then parsed in parallel, while the pictures of the
-/// batch before are rendered.
-priv struct Decoder {
-    /// By id, with the bytes they came from. They only change while no picture is on its way.
-    sps: Vec<Option<Sps>>
-    pps: Vec<Option<Pps>>
-    sps_bytes: Vec<Vec<u8>>
-    pps_bytes: Vec<Vec<u8>>
-    /// By `pps_id`. Out of date while `stale_scales`.
-    scales: Vec<Option<Scales>>
-    stale_scales: bool
-    dpb: Dpb
-    /// The format every picture in the buffer has.
-    format: Option<transfuse.media.Format>
-    planned: Batch
-    parsed: Batch
-    /// The last planned job still takes slices.
-    open: bool
-    /// The slot of the last closed picture.
-    last: Option<u16>
-    chain: transfuse.media.Chain
-    /// Threads at work.
-    width: u64
-    renderer: Renderer
-    /// The only `colour_plane_id` to decode, in a stream with separate colour planes.
-    plane: Option<u32>
-    /// Fill in what damage leaves out instead of failing.
-    conceal: bool
-    damage: transfuse.media.Damage
-    /// The first failure, when not concealing.
-    fault: Option<Fault>
-    /// The byte of the stream at which the current NAL unit starts.
-    at: u64
-}
-
-fn Decoder.new(width: u64, conceal: bool, plane: Option<u32> = .None) -> Decoder {
-    let dpb = Dpb.new()
-    dpb.conceal = conceal
-    Decoder {
-        sps: [.None for _ in 0..32], pps: [.None for _ in 0..256],
-        sps_bytes: [[] for _ in 0..32], pps_bytes: [[] for _ in 0..256],
-        scales: [.None for _ in 0..256], stale_scales: false,
-        dpb, format: .None, planned: Batch.new(), parsed: Batch.new(), open: false, last: .None, chain: transfuse.media.Chain.new(), width, renderer: Renderer.new(), plane,
-        conceal, damage: transfuse.media.Damage {}, fault: .None, at: 0,
-    }
-}
-
-/// Keeps the jobs' buffers.
-priv fn Batch.empty(mut b: Batch) {
-    b.count = 0
-    b.samples = 0
-    b.bytes = 0
-}
-
-priv fn Batch.new() -> Batch { Batch { jobs: [], count: 0, samples: 0, bytes: 0 } }
-
 /// Decodes an Annex B stream and hands every picture to `emit` in output order. If the stream fails,
 /// the pictures decoded until then are handed over first.
-pub fn decode<E>(data: [u8], emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
-    let _ = decode_with<E>(data, false, emit)?
+pub fn decode<E>(data: [u8], emit: |transfuse.media.Decoded| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+    let _ = run<E>(data, false, emit)?
 }
 
 /// Like `decode`, but with `conceal` it leaves out what is damaged, copies what is then missing of a
 /// picture from the nearest other one, and only fails if nothing can be decoded. Returns what it made
 /// up for.
-pub fn decode_with<E>(data: [u8], conceal: bool, emit: |transfuse.media.Picture| -> () from {} fails E) -> transfuse.media.Damage needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
-    let spans = transfuse.bits.split_annexb(data)
-    if has_separate_planes(data, spans) { return decode_planes<E>(data, spans, conceal, emit)? }
-    let d = Decoder.new(std.tasks.Tasks.width(), conceal)
-    for span in spans { d.take<E>(data, span, emit)? }
-    d.finish<E>(data, emit)?
-    d.damage.check()?
-    d.damage
+pub fn decode_with<E>(data: [u8], conceal: bool, emit: |transfuse.media.Decoded| -> () from {} fails E) -> transfuse.media.Damage needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+    let damage = run<E>(data, conceal, emit)?
+    damage.check()?
+    damage
 }
 
-/// Takes the next NAL unit. If it fails, leaves it out when concealing, and otherwise hands over what
-/// came before it first.
-fn Decoder.take<E>(mut d: Decoder, data: [u8], span: transfuse.bits.NalSpan, emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
-    d.at = span.from
-    loop {
-        let plan = try d.plan_nal(data, span)
-        match move plan {
-            .Ok(.Done) => { return },
-            .Ok(.Full) => { d.advance<E>(data, emit)? },
-            .Ok(.Drain) => { d.drain<E>(data, emit)? },
-            .Err(e) => {
-                if d.conceal {
-                    d.damage.note(span.from, e)
-                    // All planes fail here together.
-                    if (d.plane ?? 0) == 0 { d.damage.units += 1 }
-                    return
-                }
-                // The last picture may be complete. If not, this is why.
-                if d.open { d.planned.jobs[d.planned.count - 1].failure = .Some(e.clone()) }
-                d.finish<E>(data, emit)?
-                d.fault = .Some(Fault { at: span.from, cut: span.from, error: e.clone() })
-                fail e.clone()
+priv fn run<E>(data: [u8], conceal: bool, emit: |transfuse.media.Decoded| -> () from {} fails E) -> transfuse.media.Damage needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+    let d = Decoder { planner: Planner.new(data, conceal), held: .None, failure: .None, ended: false, left: [], spare: [] }
+    transfuse.pipeline.run<Decoder, Drawing, ParameterSets, Vec<Motion>, E>(mut d, data, emit)?
+    move d.planner.damage
+}
+
+/// Plans pictures for the pipeline and takes back what is left of them.
+struct Decoder {
+    planner: Planner
+    /// A picture that waits for buffers.
+    held: Option<PicturePlan>
+    failure: Option<transfuse.media.Error>
+    ended: bool
+    /// What to hand over if the stream ends after the last planned picture.
+    left: Vec<transfuse.pipeline.Due>
+    spare: Vec<Drawing>
+}
+
+/// A picture on its way, with memory that later ones reuse.
+struct Drawing {
+    plan: PicturePlan
+    conceal: bool
+    /// One, or three if colour planes are separate.
+    planes: Vec<PlaneDrawing>
+    payload: std.bytes.Bytes
+    damage: transfuse.media.Damage
+    /// How many rows are final.
+    done: Vec<std.sync.Atomic<u64>>
+}
+
+/// With `separate_colour_plane_flag`, a 4:4:4 picture is three monochrome pictures that share nothing but their
+/// headers (7.4.2.1.1). They are drawn row by row, one plane after the other.
+struct PlaneDrawing { syntax: PictureSyntax, state: ParseState, flight: Flight }
+
+fn Drawing.new() -> Drawing {
+    let pic = RefPic { slot: 0, structure: .Frame, id: 0, long_term: false, poc: 0, field_poc: [0, 0] }
+    let plan = PicturePlan {
+        sps: 0, target: Target { slot: 0, second_field: false, pic }, before: [], after: [], rest: [], slices: [], payloads: [], stand_in: .None,
+        end: 0, damage: transfuse.media.Damage {}, broken: .None,
+    }
+    Drawing { plan: move plan, conceal: false, planes: [], payload: std.bytes.Bytes.new(), damage: transfuse.media.Damage {}, done: std.Vec.zeroed_atomic_u64(1) }
+}
+
+priv fn plane_count(sps: Sps) -> u64 { if sps.separate_planes { 3 } else { 1 } }
+
+priv fn fields_of(s: Structure) -> transfuse.media.Fields { transfuse.media.Fields { top: !(s is .Bottom), bottom: !(s is .Top) } }
+
+impl transfuse.pipeline.Source<Drawing, ParameterSets> for Decoder {
+    fn plan_picture(mut d: Decoder, data: [u8], mut b: transfuse.pipeline.Buffers, pool: [transfuse.media.Canvas]) -> transfuse.pipeline.Step<Drawing, ParameterSets> {
+        if d.held is .None && !d.ended {
+            let next = try d.planner.next_picture(data)
+            match move next {
+                .Ok(plan) => { d.held = move plan },
+                .Err(e) => {
+                    d.held = d.planner.abandon(e)
+                    d.failure = .Some(move e)
+                },
+            }
+            d.ended = d.held is .None || !(d.failure is .None)
+        }
+        let held = std.mem.take(mut d.held)
+        let .Some(plan) = move held else { return .End { rest: d.left.clone(), failure: d.failure.clone() } }
+        let .Some(sps) = d.planner.sps[plan.sps].clone() else { return .End { rest: d.left.clone(), failure: d.failure.clone() } }
+        let taken = 1 + plan.before.count { a => a is .Grey { .. } }
+        if !b.fits(sps.shown_format(), std.num.max(dpb_frames(sps), sps.max_ref_frames.to_u64()), taken) {
+            d.held = .Some(move plan)
+            return .Refill
+        }
+        .Picture { planned: d.place(move plan, sps, mut b, pool) }
+    }
+    fn settle(mut d: Decoder, move body: Drawing) fails { transfuse.media.Error } {
+        d.planner.damage.add(body.damage)
+        d.spare.push(move body)
+    }
+}
+
+/// Gives a picture its buffers, and names those of its references instead of their slots.
+priv fn Decoder.place(mut d: Decoder, move plan: PicturePlan, sps: Sps, mut b: transfuse.pipeline.Buffers, pool: [transfuse.media.Canvas]) -> transfuse.pipeline.Fresh<Drawing, ParameterSets> {
+    // If it fails, the stream ends with the picture before it.
+    let t = transfuse.pipeline.Ticket { lost: std.mem.take(mut d.left) }
+    for a in plan.before {
+        match a {
+            .Output { slot, single } => t.due.push(b.due(slot.to_u64(), single)),
+            .Grey { slot } => {
+                let to = b.take(slot.to_u64(), sps.crop, mut t)
+                pool[to].fill_grey()
+                t.greys.push(to)
             },
         }
     }
-}
-
-/// Ends the stream and hands over every picture left.
-fn Decoder.finish<E>(mut d: Decoder, data: [u8], emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
-    d.at = data.len()
-    d.close_picture()
-    d.drain<E>(data, emit)?
-    Renderer.finish<E>(mut d.renderer, emit)?
-}
-
-priv fn Decoder.plan_nal(mut d: Decoder, data: [u8], span: transfuse.bits.NalSpan) -> Plan fails { transfuse.media.Error } {
-    let nal = data[span.from..span.to]
-    let ref_idc = ((nal[0] >> 5) & 3).to_u32()
-    let kind = (nal[0] & 31).to_u32()
-    match kind {
-        1 | 2 | 5 => d.plan_slice(data, transfuse.bits.NalSpan { from: span.from + 1, to: span.to }, kind, ref_idc)?,
-        3 | 4 => { d.plan_partition(data, transfuse.bits.NalSpan { from: span.from + 1, to: span.to }, (kind - 3).to_u64())?; .Done },
-        7 | 8 => d.plan_parameter_set(nal[1..], kind == 7)?,
-        9 | 10 | 11 => { d.close_picture(); .Done },
-        // Supplemental information, filler and auxiliary pictures don't affect the primary pictures,
-        // and units of other views (types 14, 15 and 20) leave the base view alone.
-        _ => .Done,
+    for s in mut plan.slices {
+        for l in 0..2u64 { for r in mut s.refs.lists[l] { r.slot = b.name(r.slot.to_u64()).to_u16() } }
     }
-}
-
-/// Stores a parameter set. A changed one waits until the pictures that use the old one are decoded.
-priv fn Decoder.plan_parameter_set(mut d: Decoder, escaped: [u8], is_sps: bool) -> Plan fails { transfuse.media.Error } {
-    d.close_picture()
-    let payload = transfuse.bits.unescape(escaped).bytes
-    if is_sps {
-        let sps = parse_sps(payload)?
-        let id = sps.id.to_u64()
-        if d.sps_bytes[id] == payload { return .Done }
-        if d.planned.count + d.parsed.count > 0 { return .Drain }
-        d.sps_bytes[id] = payload
-        d.sps[id] = .Some(move sps)
+    let slot = plan.target.slot.to_u64()
+    if plan.stand_in is .Some(r) { plan.stand_in = .Some(RefPic { slot: b.name(r.slot.to_u64()).to_u16(), ..r }) }
+    if plan.target.second_field {
+        t.to = b.name(slot)
+        b.refer_motion(mut t, t.to)
     } else {
-        let pps = parse_pps(payload, d.sps)?
-        let id = pps.id.to_u64()
-        if d.pps_bytes[id] == payload { return .Done }
-        if d.planned.count + d.parsed.count > 0 { return .Drain }
-        d.pps_bytes[id] = payload
-        d.pps[id] = .Some(move pps)
+        t.to = b.take(slot, sps.crop, mut t)
+        pool[t.to].set_lines(0, 0)
     }
-    d.stale_scales = true
-    .Done
+    plan.target.pic.slot = t.to.to_u16()
+    for s in plan.slices {
+        for l in 0..2u64 { for r in s.refs.lists[l] { b.refer(mut t, r.slot.to_u64(), fields_of(r.structure)) } }
+        if s.colocated_slot() is .Some(at) { b.refer_motion(mut t, at) }
+    }
+    if plan.stand_in is .Some(r) { b.offer(mut t, r.slot.to_u64(), fields_of(r.structure)) }
+    b.begin(t)
+    for a in plan.after { if a is .Output { slot, single } { t.due.push(b.due(slot.to_u64(), single)) } }
+    for a in plan.rest { if a is .Output { slot, single } { d.left.push(b.due(slot.to_u64(), single)) } }
+    b.keep(d.planner.dpb.live(), mut t)
+    let body = d.spare.pop() ?? Drawing.new()
+    body.plan = move plan
+    body.conceal = d.planner.conceal
+    body.reserve(sps)
+    transfuse.pipeline.Fresh { job: transfuse.pipeline.Job { ticket: move t, body: move body }, sets: d.planner.snapshot() }
 }
 
-/// Slice headers are far shorter than this. Only the parse phase looks at the rest of the slice.
-priv const HEADER_BYTES: u64 = 4096
-
-priv fn Decoder.plan_slice(mut d: Decoder, data: [u8], span: transfuse.bits.NalSpan, nal_type: u32, ref_idc: u32) -> Plan fails { transfuse.media.Error } {
-    let start = transfuse.bits.unescape(data[span.from..std.num.min(span.to, span.from + HEADER_BYTES)]).bytes
-    let h = parse_slice_header(start, nal_type, ref_idc, d.sps, d.pps)?
-    if h.redundant_pic_cnt > 0 { return .Done }
-    let id: Option<u32> = .None
-    if nal_type == 2 {
-        let r = transfuse.bits.Reader { data: start, pos: h.data_pos }
-        id = .Some(r.ue()?)
-        h.data_pos = r.pos
+/// Makes the large buffers here, on the control thread: each thread's allocator keeps what it once
+/// had, so growing them on whichever worker parses the picture would cost their size on every one.
+priv fn Drawing.reserve(mut b: Drawing, sps: Sps) {
+    let coded = 0u64
+    let most = 0u64
+    for u in b.plan.payloads {
+        let len = u.main.to - u.main.from
+        coded += len
+        most = std.num.max(most, len)
     }
-    let .Some(pps) = d.pps[h.pps_id.to_u64()] else { fail .Malformed { what: "missing picture parameter set" } }
-    let sps_id = pps.sps_id.to_u64()
-    let .Some(sps) = d.sps[sps_id] else { fail .Malformed { what: "missing sequence parameter set" } }
-    if nal_type == 2 && (pps.cabac || sps.separate_planes) { fail .Unsupported { what: "slice data partitions outside the Extended profile" } }
-    if sps.separate_planes != (d.plane is .Some(_)) { fail .Unsupported { what: "separate colour planes in a part of the stream" } }
-
-    if d.open && !same_picture(d.planned.jobs[d.planned.count - 1].slices[0].header, h, sps) { d.close_picture() }
-    // Every plane has the same pictures, even if its own slices are lost.
-    let foreign = h.colour_plane != (d.plane ?? 0)
-    if foreign && d.open { return .Done }
-    if !d.open {
-        if d.batch_is_full(sps) { return .Full }
-        let format = format_of(sps)
-        if !h.idr && (d.format ?? format) != format { fail .Malformed { what: "picture format change without an IDR picture" } }
-        d.format = .Some(format)
-        let at = d.planned.count
-        if at == d.planned.jobs.len() { d.planned.jobs.push(Job.new()) }
-        let job = std.Vec.replace(mut d.planned.jobs, at, Job.new()) ?? Job.new()
-        job.clear()
-        job.sps = sps_id
-        job.target = d.dpb.begin(sps, h, mut job.before)
-        if d.dpb.lost {
-            job.damage.note(span.from, .Malformed { what: "gap in frame_num" })
-            job.damage.pictures = 1
-        }
-        d.planned.jobs[at] = move job
-        d.planned.count += 1
-        d.planned.samples += sps.mbs_wide * sps.mbs_high * (if d.planned.jobs[at].target.pic.structure is .Frame { 256 } else { 128 })
-        d.open = true
-    }
-    let at = d.planned.count - 1
-    if d.planned.jobs[at].slices.len() >= 65535 { fail .Malformed { what: "too many slices" } }
-    let refs = d.dpb.slice_refs(sps, h, mut d.planned.jobs[at].before)
-    d.planned.bytes += span.to - span.from
-    d.planned.jobs[at].slices.push(Slice { header: h, refs })
-    d.planned.jobs[at].payloads.push(SliceUnits { main: span, id, parts: [.None; 2], parts_pos: [0; 2], foreign })
-    .Done
-}
-
-/// Adds slice data partition B or C (`part` 0 or 1) to its slice. One without a partition A is useless.
-priv fn Decoder.plan_partition(mut d: Decoder, data: [u8], span: transfuse.bits.NalSpan, part: u64) fails { transfuse.media.Error } {
-    if !d.open { return }
-    let start = transfuse.bits.unescape(data[span.from..std.num.min(span.to, span.from + 32)]).bytes
-    let r = transfuse.bits.Reader.new(start)
-    let id = r.ue()?
-    let job = d.planned.count - 1
-    let i = d.planned.jobs[job].payloads.len()
-    while i > 0 {
-        i -= 1
-        if d.planned.jobs[job].payloads[i].id != Option.Some(id) { continue }
-        let .Some(pps) = d.pps[d.planned.jobs[job].slices[i].header.pps_id.to_u64()] else { return }
-        if (pps.redundant_pic_cnt && r.ue()? > 0) || d.planned.jobs[job].payloads[i].parts[part] is .Some(_) { return }
-        d.planned.jobs[job].payloads[i].parts[part] = .Some(span)
-        d.planned.jobs[job].payloads[i].parts_pos[part] = r.pos
-        d.planned.bytes += span.to - span.from
-        return
+    let mbs = sps.mbs_wide * sps.mbs_high
+    if b.payload.cap() < most { b.payload = std.bytes.Bytes.with_capacity(most + most / 2) }
+    for c in 0..plane_count(sps) {
+        if c == b.planes.len() { b.planes.push(PlaneDrawing { syntax: PictureSyntax.new(), state: ParseState.new(), flight: Flight.new() }) }
+        let levels = coded / plane_count(sps)
+        if b.planes[c].syntax.levels.cap() < 2 * levels { b.planes[c].syntax.levels = Vec.with_capacity(3 * levels) }
+        if b.planes[c].syntax.mvds.cap() < 2 * mbs { b.planes[c].syntax.mvds = Vec.with_capacity(4 * mbs) }
+        b.planes[c].syntax.mbs.reserve(mbs)
     }
 }
 
-priv fn Decoder.batch_is_full(d: Decoder, sps: Sps) -> bool {
-    let b = d.planned
-    b.count >= d.most_pictures(sps) || b.bytes >= BATCH_BYTES
-        || (b.count > 0 && d.chain.fills_batch(b.count, b.samples, b.bytes))
-}
-
-/// Pictures in a batch: enough to keep every thread busy, but no more than fit in the caches when
-/// there is only one.
-priv fn Decoder.most_pictures(d: Decoder, sps: Sps) -> u64 {
-    if d.width < 2 { return 1 }
-    std.num.clamp(BATCH_MBS / (sps.mbs_wide * sps.mbs_high), 1, std.num.min(2 * d.width, BATCH_PICTURES))
-}
-
-priv fn Job.new() -> Job {
-    let pic = RefPic { slot: 0, structure: .Frame, id: 0, long_term: false, poc: 0, field_poc: [0, 0] }
-    Job {
-        sps: 0, target: Target { slot: 0, second_field: false, pic }, before: [], after: [], rest: [], slices: [], payloads: [],
-        syntax: PictureSyntax.new(), state: ParseState.new(), stand_in: .None, end: 0, damage: transfuse.media.Damage {}, failure: .None,
-    }
-}
-
-/// Whether the picture can predict from the one in `slot`, or completes its frame.
-priv fn Job.refers_to(j: Job, slot: u16) -> bool {
-    if j.target.second_field && j.target.slot == slot { return true }
-    j.slices.any { s => s.refs.lists[0].any({ r => r.slot == slot }) || s.refs.lists[1].any({ r => r.slot == slot }) }
-}
-
-/// Empties the job but keeps its larger buffers.
-priv fn Job.clear(mut j: Job) {
-    j.before.clear()
-    j.after.clear()
-    j.rest.clear()
-    j.slices.clear()
-    j.payloads.clear()
-    j.stand_in = .None
-    j.damage = transfuse.media.Damage {}
-    j.failure = .None
-}
-
-priv fn format_of(sps: Sps) -> transfuse.media.Format {
-    transfuse.media.Format {
-        width: sps.mbs_wide * 16, height: sps.mbs_high * 16, chroma: sps.chroma, luma_bits: sps.luma_bits, chroma_bits: sps.chroma_bits,
-    }
-}
-
-/// Ends the picture that still takes slices, if any.
-priv fn Decoder.close_picture(mut d: Decoder) {
-    if !d.open { return }
-    d.open = false
-    let at = d.planned.count - 1
-    let job = d.planned.jobs[at]
-    if d.last is .Some(slot) { d.chain.add(job.refers_to(slot)) }
-    d.last = .Some(job.target.slot)
-    d.planned.jobs[at].end = std.num.max(d.at, 1) - 1
-    if d.conceal { d.planned.jobs[at].stand_in = d.dpb.nearest(d.planned.jobs[at].target.pic) }
-    if d.sps[d.planned.jobs[at].sps] is .Some(sps) {
-        d.dpb.finish(sps, d.planned.jobs[at].slices[0].header, mut d.planned.jobs[at].after)
-        let end = d.dpb.clone()
-        end.flush(mut d.planned.jobs[at].rest)
-    }
-}
-
-/// Finishes every planned picture.
-priv fn Decoder.drain<E>(mut d: Decoder, data: [u8], emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
-    while d.planned.count + d.parsed.count > 0 { d.advance<E>(data, emit)? }
-}
-
-/// Parses the planned batch and renders the one parsed before it.
-priv fn Decoder.advance<E>(mut d: Decoder, data: [u8], emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
-    if d.stale_scales { d.build_scales() }
-    let next = std.mem.replace(mut d.planned, Batch.new())
-    let ready = std.mem.replace(mut d.parsed, Batch.new())
-    let sets = ParameterSets { sps: d.sps, pps: d.pps, scales: d.scales }
-    if d.width < 2 {
-        next.parse(data, sets, d.conceal)
-        d.report(next)
-        Renderer.render<E>(mut d.renderer, mut next.jobs.slice_mut(0, next.count), sets, emit)?
-        next.empty()
-        d.planned = move next
-        return
-    }
-    d.report(ready)
-    let conceal = d.conceal
-    // A task can't take a local with it, but it can receive one.
-    let lent = std.sync.Channel.new<Batch>(1)
-    defer std.sync.Channel.release(move lent)
-    let _ = lent.try_send(move next)
-    scope {
-        let parsing = fork {
-            let b = lent.try_recv().ok() ?? Batch.new()
-            b.parse(data, sets, conceal)
-            b
-        }
-        errdefer std.tasks.Task.cancel(move parsing)
-        Renderer.render<E>(mut d.renderer, mut ready.jobs.slice_mut(0, ready.count), sets, emit)?
-        d.parsed = std.tasks.Task.join_ok(move parsing)
-    }
-    ready.empty()
-    d.planned = move ready
-}
-
-/// By id.
-@derive(Copy)
-priv struct ParameterSets { sps: [Option<Sps>], pps: [Option<Pps>], scales: [Option<Scales>] }
-
-priv fn Decoder.build_scales(mut d: Decoder) {
-    for id in 0..d.pps.len() {
-        let scales: Option<Scales> = .None
-        if d.pps[id] is .Some(pps) {
-            if d.sps[pps.sps_id.to_u64()] is .Some(sps) { scales = .Some(Scales.build(resolve_scaling(sps, pps).of_plane(d.plane ?? 0))) }
-        }
-        d.scales[id] = move scales
-    }
-    d.stale_scales = false
-}
-
-/// Adds up the damage of a parsed batch.
-priv fn Decoder.report(mut d: Decoder, b: Batch) {
-    for job in b.jobs[0..b.count] {
-        d.damage.add(job.damage)
-        if d.fault is .None && job.failure is .Some(e) {
-            d.fault = .Some(Fault { at: if job.damage.first is .Some((at, _)) { at } else { job.end }, cut: job.payloads[0].main.from - 1, error: e.clone() })
+impl transfuse.pipeline.Body<ParameterSets, Vec<Motion>> for Drawing {
+    fn no_motion(b: Drawing) -> Vec<Motion> { [] }
+    fn size_motion(b: Drawing, sets: ParameterSets, mut m: Vec<Motion>) {
+        let .Some(sps) = sets.sps[b.plan.sps] else { return }
+        for c in 0..plane_count(sps) {
+            if c == m.len() { m.push(Motion.new()) }
+            m[c].size(sps)
         }
     }
+    fn parse(mut b: Drawing, mut t: transfuse.pipeline.Ticket, data: [u8], sets: ParameterSets) fails { transfuse.media.Error } {
+        let .Some(sps) = sets.sps[b.plan.sps] else { return }
+        b.damage = std.mem.replace(mut b.plan.damage, transfuse.media.Damage {})
+        for c in 0..plane_count(sps) { b.parse_plane(c, data, sps, sets.pps) }
+        if !b.conceal && b.damage.first is .Some((_, e)) { fail e.clone() }
+        if b.damage.blocks > 0 { t.use_stand_in() }
+    }
+    fn derive(mut b: Drawing, t: transfuse.pipeline.Ticket, sets: ParameterSets, store: transfuse.pipeline.MotionStore<Vec<Motion>>, mut m: Vec<Motion>, pool: [transfuse.media.Canvas]) -> Vec<u64> fails { transfuse.media.Error } {
+        let .Some(sps) = sets.sps[b.plan.sps] else { return [] }
+        let first = if b.plan.target.second_field { store.buffers.find_index { x => x == t.to } } else { Option<u64>.None }
+        b.size_motion(sets, mut m)
+        let mbaff = b.plan.slices[0].header.mbaff
+        let needs: Vec<u64> = Vec.filled(row_count(b.planes[0].syntax, mbaff), 0u64)
+        let layout = transfuse.media.Layout.of(sps.format())
+        let target = b.plan.target.pic
+        let none = Motion.new()
+        for c in 0..plane_count(sps) {
+            if first is .Some(i) { std.sync.Shared.with(store.motions[i]) { x => m[c].fill_other_field(target, sps, plane_of(x, c, none)) } }
+            else if !(target.structure is .Frame) { m[c].fill_other_field(target, sps, none) }
+            let syntax = b.planes[c].syntax
+            derive_motion(syntax, b.plan.slices, sps, target, store, c, mut m[c])
+            if !t.deps.is_empty() { need_lines(m[c], target, sps, mbaff, mut needs) }
+            b.planes[c].flight.reset(DeblockContext { layout: layout.clone(), target, pps: sets.pps, slices: b.plan.slices, syntax, motion: m[c] })
+        }
+        let done: [std.sync.Atomic<u64>] = b.done
+        done[0].store(0, .Relaxed)
+        needs
+    }
+    fn draw_row(b: Drawing, t: transfuse.pipeline.Ticket, sets: ParameterSets, m: Vec<Motion>, y: u64, pool: [transfuse.media.Canvas], mut scratch: transfuse.pipeline.Scratch) {
+        let .Some(sps) = sets.sps[b.plan.sps] else { return }
+        let canvas = pool[t.to]
+        let layout = transfuse.media.Layout.of(sps.format())
+        let target = b.plan.target.pic
+        let final = 16 * sps.mbs_high
+        for c in 0..plane_count(sps) {
+            let p = b.planes[c]
+            let ctx = ReconContext { layout: layout.clone(), pps: sets.pps, scales: sets.scales[c], slices: b.plan.slices, syntax: p.syntax, motion: m[c], frames: pool, target, lines: p.flight.lines }
+            final = std.num.min(final, p.flight.draw_row(ctx, y, canvas, c, mut scratch.part))
+        }
+        let done: [std.sync.Atomic<u64>] = b.done
+        transfuse.pipeline.wait_for(done, 0, y)
+        if target.structure is .Frame { canvas.set_lines(final / 2, final / 2) } else { canvas.set_field(target.structure is .Bottom, final) }
+        done[0].store(y + 1, .Release)
+    }
 }
 
-priv fn Batch.parse(mut b: Batch, data: [u8], sets: ParameterSets, conceal: bool) needs { std.tasks.Tasks } {
-    std.tasks.par_for_chunks_mut(mut b.jobs.slice_mut(0, b.count), 1) { _, mut one =>
-        for job in mut one {
-            let parsed = try parse_job(mut job, data, sets, conceal)
-            job.failure = parsed.err()
+/// Parses the slices of plane `c`, or all if planes aren't separate, and takes note of what is damaged.
+priv fn Drawing.parse_plane(mut b: Drawing, c: u64, data: [u8], sps: Sps, sets: [Option<Pps>]) {
+    b.planes[c].syntax.reset(sps, b.plan.target.pic.structure)
+    b.planes[c].state.reset(sps)
+    let groups = false
+    for i in 0..b.plan.slices.len() {
+        let .Some(pps) = sets[b.plan.slices[i].header.pps_id.to_u64()] else { continue }
+        groups = groups || pps.slice_groups > 1
+        if (b.plan.slices[i].header.colour_plane ?? c.to_u32()).to_u64() != c { continue }
+        let parsed = try b.parse_units(c, i, data, sps, pps)
+        if parsed is .Err(e) {
+            b.damage.note(b.plan.payloads[i].main.from, e)
+            b.damage.units += 1
         }
     }
+    let missing = b.find_gaps(c)
+    if b.conceal && missing > 0 { conceal_missing(mut b.planes[c].syntax, mut b.plan.slices, b.plan.stand_in, groups, c.to_u32()) }
+}
+
+/// Parses slice `i`.
+priv fn Drawing.parse_units(mut b: Drawing, c: u64, i: u64, data: [u8], sps: Sps, pps: Pps) fails { transfuse.media.Error } {
+    let units = b.plan.payloads[i]
+    let main = data[units.main.from..units.main.to]
+    if units.id is .None {
+        transfuse.bits.unescape_into(main, mut b.payload)
+        return parse_slice(mut b.planes[c].syntax, mut b.planes[c].state, b.payload, sps, pps, b.plan.slices[i].header, i.to_u16())?
+    }
+    let payload = transfuse.bits.unescape(main).bytes
+    let parts = Partitions.join(mut payload, unescape_part(data, units.parts[0]), unescape_part(data, units.parts[1]), units.parts_pos)
+    parse_slice(mut b.planes[c].syntax, mut b.planes[c].state, payload, sps, pps, b.plan.slices[i].header, i.to_u16(), .Some(parts))?
 }
 
 /// The payload of a slice data partition, or nothing if it didn't come.
@@ -428,49 +247,18 @@ priv fn unescape_part(data: [u8], unit: Option<transfuse.bits.NalSpan>) -> Vec<u
     if unit is .Some(u) { transfuse.bits.unescape(data[u.from..u.to]).bytes } else { [] }
 }
 
-priv fn parse_job(mut job: Job, data: [u8], sets: ParameterSets, conceal: bool) fails { transfuse.media.Error } {
-    let .Some(s) = sets.sps[job.sps] else { return }
-    job.syntax.reset(s, job.target.pic.structure)
-    job.state.reset(s)
-    let groups = false
-    for i in 0..job.slices.len() {
-        let .Some(p) = sets.pps[job.slices[i].header.pps_id.to_u64()] else { continue }
-        groups = groups || p.slice_groups > 1
-        if job.payloads[i].foreign { continue }
-        let parsed = try job.parse_units(i, data, s, p)
-        if parsed is .Err(e) {
-            job.damage.note(job.payloads[i].main.from, e)
-            job.damage.units += 1
-        }
-    }
-    job.find_gaps()
-    if conceal {
-        if job.damage.blocks > 0 { conceal_missing(mut job.syntax, mut job.slices, job.stand_in, groups) }
-    } else if job.damage.first is .Some((_, e)) {
-        fail e.clone()
-    }
+/// Takes note of what plane `c` lacks after all its slices, and returns how many macroblocks.
+priv fn Drawing.find_gaps(mut b: Drawing, c: u64) -> u64 {
+    if uses_stand_ins(b.planes[c].syntax, b.plan.slices) { b.lacks(b.plan.payloads[0].main.from, .Malformed { what: "missing reference picture" }) }
+    if b.planes[c].state.lost > 0 { b.lacks(b.plan.end, .Malformed { what: "missing slice data partition" }) }
+    let missing = b.planes[c].syntax.mbs.count { mb => mb.kind is .Missing }
+    if missing > 0 { b.lacks(b.plan.end, b.plan.broken.clone() ?? .Malformed { what: "missing macroblocks" }) }
+    b.damage.blocks += missing
+    b.damage.decoded = b.damage.decoded || missing < b.planes[c].syntax.mbs.len()
+    missing
 }
 
-/// Parses slice `i`.
-priv fn Job.parse_units(mut job: Job, i: u64, data: [u8], s: Sps, p: Pps) fails { transfuse.media.Error } {
-    let units = job.payloads[i]
-    let payload = transfuse.bits.unescape(data[units.main.from..units.main.to]).bytes
-    if units.id is .None { return parse_slice(mut job.syntax, mut job.state, payload, s, p, job.slices[i].header, i.to_u16())? }
-    let parts = Partitions.join(mut payload, unescape_part(data, units.parts[0]), unescape_part(data, units.parts[1]), units.parts_pos)
-    parse_slice(mut job.syntax, mut job.state, payload, s, p, job.slices[i].header, i.to_u16(), .Some(parts))?
-}
-
-/// Takes note of what the picture lacks after all its slices.
-priv fn Job.find_gaps(mut job: Job) {
-    if uses_stand_ins(job.syntax, job.slices) { job.lacks(job.payloads[0].main.from, .Malformed { what: "missing reference picture" }) }
-    if job.state.lost > 0 { job.lacks(job.end, .Malformed { what: "missing slice data partition" }) }
-    let missing = job.syntax.mbs.count { mb => mb.kind is .Missing }
-    if missing > 0 { job.lacks(job.end, job.failure.clone() ?? .Malformed { what: "missing macroblocks" }) }
-    job.damage.blocks = missing
-    job.damage.decoded = missing < job.syntax.mbs.len()
-}
-
-priv fn Job.lacks(mut job: Job, at: u64, e: transfuse.media.Error) {
-    job.damage.note(at, e)
-    job.damage.pictures = 1
+priv fn Drawing.lacks(mut b: Drawing, at: u64, e: transfuse.media.Error) {
+    b.damage.note(at, e)
+    b.damage.pictures = 1
 }

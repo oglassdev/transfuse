@@ -1,7 +1,6 @@
 namespace transfuse.h264
 
 /// Motion that direct prediction gives the current macroblock, by list.
-@derive(Copy)
 struct Direct { refs: [[i32; 4]; 2], mvs: [[Mv; 16]; 2] }
 
 /// How `colPic` is stored relative to the current picture (table 8-6).
@@ -34,12 +33,11 @@ priv enum MbSet {
     TopMbs, BottomMbs,
 }
 
-/// The picture that holds the co-located macroblocks.
+/// How to find co-located macroblocks in the motion of `RefPicList1[0]`.
 @derive(Copy)
 priv struct Colocated {
     shape: ColShape
-    slot: u64
-    /// The first field of the frame being decoded, whose motion is not in the pool yet.
+    /// The first field of the frame being decoded.
     here: bool
     /// Index of its first macroblock in `Motion`.
     base: u64
@@ -65,13 +63,14 @@ priv const CORNERS: [u64; 4] = [0, 3, 12, 15]
 priv fn no_slice() -> SliceMotion {
     SliceMotion {
         spatial: true, ids: [[-1; 32]; 2], scale: [UNSCALED; 32], short_term: false,
-        col: Colocated { shape: .Nothing, slot: 0, here: false, base: 0, bottom: false, near_bottom: false },
+        col: Colocated { shape: .Nothing, here: false, base: 0, bottom: false, near_bottom: false },
     }
 }
 
-/// `m` is the motion of the frame being decoded: a second field may refer to the first.
+/// `col` is the motion of `RefPicList1[0]`, or empty, and `m` that of the frame being decoded, which counts if a second
+/// field refers to the first.
 @overflow(wrap)
-fn slice_motion(slice: Slice, set: MbSet, sps: Sps, target: RefPic, frames: [Frame], m: Motion) -> SliceMotion {
+fn slice_motion(slice: Slice, set: MbSet, sps: Sps, target: RefPic, col: Motion, m: Motion) -> SliceMotion {
     let s = no_slice()
     s.spatial = slice.header.direct_spatial
     let field_mbs = set is .TopMbs | .BottomMbs
@@ -97,13 +96,8 @@ fn slice_motion(slice: Slice, set: MbSet, sps: Sps, target: RefPic, frames: [Fra
     } else {
         for i in 0..std.num.min(list.len(), 32) { s.scale[i] = dist_scale(target.poc, list[i].poc, first.poc, list[i].long_term) }
     }
-    s.col.slot = first.slot.to_u64()
     s.col.here = first.slot == target.slot
-    if s.col.here {
-        s.col.shape = col_shape(m, set, sps, target)
-    } else if s.col.slot < frames.len() {
-        s.col.shape = col_shape(frames[s.col.slot].motion, set, sps, target)
-    }
+    s.col.shape = col_shape(if s.col.here { m } else { col }, set, sps, target)
     s.col.near_bottom = distance(first.field_poc[0], target.poc) >= distance(first.field_poc[1], target.poc)
     let bottom = match s.col.shape {
         .Field | .FrameMbInField => s.col.near_bottom,
@@ -143,10 +137,9 @@ priv fn dist_scale(current: i32, pic0: i32, pic1: i32, long_term: bool) -> i32 {
 
 /// 8.4.1.2.1 for macroblock `mb` of the current picture and 4x4 block `raster` of it.
 @inline
-priv fn colocated(m: Motion, s: SliceMotion, sps: Sps, frames: [Frame], mb: u64, raster: u64) -> ColBlock {
+priv fn colocated(m: Motion, s: SliceMotion, sps: Sps, col: Motion, mb: u64, raster: u64) -> ColBlock {
     if s.col.shape is .Nothing { return COL_INTRA }
-    if s.col.here { col_block(m, s.col, sps.mbs_wide, mb, raster) }
-    else { col_block(frames[s.col.slot].motion, s.col, sps.mbs_wide, mb, raster) }
+    if s.col.here { col_block(m, s.col, sps.mbs_wide, mb, raster) } else { col_block(col, s.col, sps.mbs_wide, mb, raster) }
 }
 
 /// A block of `colPic`: macroblock index in its `Motion`, block row, and `vertMvScale`.
@@ -225,7 +218,7 @@ priv fn min_positive(a: i32, b: i32) -> i32 {
 
 /// 8.4.1.2.2. `near` holds the macroblock's own neighbours, whichever quadrants are direct.
 @overflow(wrap)
-priv fn spatial_direct(m: Motion, near: [Trio; 2], s: SliceMotion, sps: Sps, frames: [Frame], mb: u64, quads: u8, mut out: Direct) {
+priv fn spatial_direct(m: Motion, near: [Trio; 2], s: SliceMotion, sps: Sps, col: Motion, mb: u64, quads: u8, mut out: Direct) {
     let refs = [UNUSED; 2]
     let mvs = [ZERO; 2]
     for l in 0..2u64 {
@@ -247,7 +240,7 @@ priv fn spatial_direct(m: Motion, near: [Trio; 2], s: SliceMotion, sps: Sps, fra
         if ((quads >> q.to_u8()) & 1) == 0 { continue }
         let first = (q & 2) * 4 + (q & 1) * 2
         if sps.direct_8x8_inference {
-            if !is_still(colocated(m, s, sps, frames, mb, CORNERS[q])) { continue }
+            if !is_still(colocated(m, s, sps, col, mb, CORNERS[q])) { continue }
             for i in 0..4u64 {
                 let at = first + (i & 1) + (i >> 1) * 4
                 if zero0 { out.mvs[0][at] = ZERO }
@@ -256,7 +249,7 @@ priv fn spatial_direct(m: Motion, near: [Trio; 2], s: SliceMotion, sps: Sps, fra
         } else {
             for i in 0..4u64 {
                 let at = first + (i & 1) + (i >> 1) * 4
-                if !is_still(colocated(m, s, sps, frames, mb, at)) { continue }
+                if !is_still(colocated(m, s, sps, col, mb, at)) { continue }
                 if zero0 { out.mvs[0][at] = ZERO }
                 if zero1 { out.mvs[1][at] = ZERO }
             }
@@ -272,11 +265,11 @@ priv fn is_still(c: ColBlock) -> bool {
 
 /// 8.4.1.2.3.
 @overflow(wrap)
-priv fn temporal_direct(m: Motion, s: SliceMotion, sps: Sps, frames: [Frame], mb: u64, quads: u8, mut out: Direct) {
+priv fn temporal_direct(m: Motion, s: SliceMotion, sps: Sps, col: Motion, mb: u64, quads: u8, mut out: Direct) {
     for q in 0..4u64 {
         if ((quads >> q.to_u8()) & 1) == 0 { continue }
         let first = (q & 2) * 4 + (q & 1) * 2
-        let c = colocated(m, s, sps, frames, mb, if sps.direct_8x8_inference { CORNERS[q] } else { first })
+        let c = colocated(m, s, sps, col, mb, if sps.direct_8x8_inference { CORNERS[q] } else { first })
         // One quadrant refers to one picture, so its blocks share the index.
         let ref = if c.ref < 0 { 0 } else { map_to_list0(c, s) }
         out.refs[0][q] = ref
@@ -285,7 +278,7 @@ priv fn temporal_direct(m: Motion, s: SliceMotion, sps: Sps, frames: [Frame], mb
         let pair = temporal_pair(c, k)
         for i in 0..4u64 {
             let at = first + (i & 1) + (i >> 1) * 4
-            if i > 0 && !sps.direct_8x8_inference { pair = temporal_pair(colocated(m, s, sps, frames, mb, at), k) }
+            if i > 0 && !sps.direct_8x8_inference { pair = temporal_pair(colocated(m, s, sps, col, mb, at), k) }
             out.mvs[0][at] = pair[0]
             out.mvs[1][at] = pair[1]
         }

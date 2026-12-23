@@ -64,7 +64,7 @@ fn Flight.draw_ctb_row(f: Flight, ctx: ReconContext, y: u64, canvas: transfuse.m
     let len = (HEAD_ROWS + (1u64 << ctx.sps.log2_ctb)) * ctx.layout.row + 64
     if scratch.part.len() != len { scratch.part = Vec.filled(len, 0i16) }
     recon_row(ctx, y, mut scratch.part[HEAD_ROWS * ctx.layout.row..], mut scratch.pads)
-    let filters = FilterContext { sps: ctx.sps, pps: ctx.pps, slices: ctx.slices, syntax: ctx.syntax, motion: ctx.motion, layout: ctx.layout }
+    let filters = FilterContext { sps: ctx.sps, pps: ctx.pps, slices: ctx.slices, syntax: ctx.syntax, motion: ctx.motion, layout: ctx.layout.clone() }
     f.finish_ctb_row(filters, y, canvas, first_plane, mut scratch)
 }
 

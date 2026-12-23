@@ -198,7 +198,7 @@ impl transfuse.pipeline.Body<Parameters, Vec<Motion>> for Drawing {
                 if sets.pps.current_ref && !copies_decoded(syntax, b.plan.slices, sets.sps, m[c]) { fail .Malformed { what: "a block copies samples that aren't decoded yet" } }
             }
             if !t.deps.is_empty() { need_lines(syntax, b.plan.slices, sets.sps, m[c], mut needs) }
-            b.planes[c].flight.reset(FilterContext { sps: sets.sps, pps: sets.pps, slices: b.plan.slices, syntax, motion: m[c], layout })
+            b.planes[c].flight.reset(FilterContext { sps: sets.sps, pps: sets.pps, slices: b.plan.slices, syntax, motion: m[c], layout: layout.clone() })
         }
         for counter in [b.done.view_of(), b.wrong.view_of()] { counter[0].store(0, .Relaxed) }
         needs
@@ -209,7 +209,7 @@ impl transfuse.pipeline.Body<Parameters, Vec<Motion>> for Drawing {
         let final = sets.sps.height
         for c in 0..plane_count(sets.sps) {
             let p = b.planes[c]
-            let ctx = ReconContext { sps: sets.sps, pps: sets.pps, slices: b.plan.slices, syntax: p.syntax, motion: m[c], frames: pool, layout, lines: p.flight.lines }
+            let ctx = ReconContext { sps: sets.sps, pps: sets.pps, slices: b.plan.slices, syntax: p.syntax, motion: m[c], frames: pool, layout: layout.clone(), lines: p.flight.lines }
             final = std.num.min(final, p.flight.draw_ctb_row(ctx, y, canvas, c, mut scratch))
         }
         let done: [std.sync.Atomic<u64>] = b.done

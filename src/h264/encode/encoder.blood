@@ -86,7 +86,7 @@ pub fn Encoder.missed(e: Encoder) -> u64 { e.lookahead.missed() }
 
 /// References are never missing, so the only actions are outputs.
 priv fn Encoder.act<E>(e: Encoder, actions: [transfuse.h264.Action], emit: |transfuse.media.Picture| -> () from {} fails E) fails E {
-    for a in actions { if a is .Output { slot } { emit(e.pool[slot.to_u64()].picture)? } }
+    for a in actions { if a is .Output { slot, .. } { emit(e.pool[slot.to_u64()].picture)? } }
 }
 
 /// Codes every picture that has a plan, except that the last ones may wait for others to be coded with.
@@ -156,7 +156,7 @@ priv fn Encoder.code_together(mut e: Encoder, count: u64) needs { std.tasks.Task
 /// Moves the picture of job `i` to its slot and prepares it for being referred to.
 priv fn Encoder.keep(mut e: Encoder, i: u64) needs { std.tasks.Tasks } {
     let slot = e.jobs[i].target.slot.to_u64()
-    while e.pool.len() <= slot { e.pool.push(transfuse.h264.Frame.empty()) }
+    while e.pool.len() <= slot { e.pool.push(empty_frame()) }
     std.mem.swap(mut e.pool[slot], mut e.jobs[i].work)
     if e.jobs[i].slices[0].header.nal_ref_idc == 0 { return }
     while e.planes.len() <= WEIGHTED + slot { e.planes.push(RefPlanes.new(e.pool[slot].picture.layout.format)) }

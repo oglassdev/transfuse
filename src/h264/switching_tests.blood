@@ -47,7 +47,7 @@ test "SI macroblocks quantize their intra prediction" {
     let p = PictureSyntax { mbs_wide: 2, mbs_high: 1, mbs: [], levels: [], mvds: [] }
     push_pcm(mut p, false, 100, 0)
     p.mbs.push(Mb { kind: .I4x4, switching: .Coded, modes: [2; 16], qp: 20 })
-    let s = provide { std.tasks.PoolTasks } { reconstruct(p, f, .Frame, slices, 0, false) }
+    let s = provide { std.tasks.PoolTasks } { reconstruct(p, f, .Frame, slices, 0) }
     // The DC of a block of 100s is 1600. Luma: (1600 * 8192 + 2^20) >> 21 = 6, times 16 << 6, which is 96
     // after the transform. The chroma quantizers are 37 and 34, and the DC of the DCs is 6400.
     assert s[l.planes[0].at + 15] == 100 && s[l.planes[0].at + 16] == 96

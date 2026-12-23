@@ -1,5 +1,18 @@
 namespace transfuse.h264
 
+/// Where a macroblock of an MBAFF frame lies (6.4.1): its top left luma sample, and the picture rows
+/// from one of its rows to the next, 2 in a field macroblock.
+@derive(Copy, Eq)
+priv struct MbOrigin { x: u64, y: u64, step: u64 }
+
+/// The origin of the macroblock at address `addr`. Pairs of macroblocks are in raster order, the top one first.
+priv fn MbOrigin.of(addr: u64, field: bool, mbs_wide: u64) -> MbOrigin {
+    let pair = addr >> 1
+    let bottom = addr & 1
+    let y = pair / mbs_wide * 32
+    MbOrigin { x: pair % mbs_wide * 16, y: y + (if field { bottom } else { 16 * bottom }), step: if field { 2 } else { 1 } }
+}
+
 /// Three by two macroblock pairs; bit `i` of `fields` makes pair `i` a field pair.
 fn pair_grid(fields: u32) -> Vec<Mb> {
     [Mb { kind: .Inter, field: ((fields >> (i / 2).to_u32()) & 1) != 0 } for i in 0..12u64]

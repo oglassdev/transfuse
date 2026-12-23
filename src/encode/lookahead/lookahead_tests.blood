@@ -23,7 +23,7 @@ const HIGH: u64 = 8
 fn flat_picture(bits: u32, value: |i32, i32| -> i32 from {}) -> transfuse.media.Picture {
     let f = transfuse.media.Format { width: WIDE * 16, height: HIGH * 16, chroma: .C420, luma_bits: bits, chroma_bits: bits }
     let p = transfuse.media.Picture.new(f, transfuse.media.Crop { left: 0, top: 0, width: f.width, height: f.height })
-    p.fill_grey()
+    p.samples = [transfuse.media.mid_sample(bits) for _ in 0..p.samples.len()]
     let y0 = p.layout.planes[0]
     for y in 0..f.height {
         for x in 0..f.width {
