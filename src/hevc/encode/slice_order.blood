@@ -41,14 +41,20 @@ fn SliceOrder.header(mut s: SliceOrder, sps: transfuse.hevc.Sps, p: transfuse.h2
         else if s.marked.len() >= s.max_refs { s.marked.drop_front(1) }
         s.marked.push(Marked { frame: p.frame, poc })
     }
-    let kind: transfuse.hevc.SliceKind = match p.kind { .P => .P, .B => .B, _ => .I }
+    // P pictures become B pictures whose lists are the same, which can also average two earlier pictures. Weights
+    // are only for P slices here.
+    let mirrored = p.kind is .P && p.weights is .None
+    let kind: transfuse.hevc.SliceKind = if mirrored { .B } else { match p.kind { .P => .P, .B => .B, _ => .I } }
+    // Farther pictures hardly ever help between two near ones.
+    let most = if p.kind is .P { 16u64 } else if p.reference { 2 } else { 1 }
+    let counts = [std.num.min(p.refs[0].len(), most).to_u32(), std.num.min(p.refs[if mirrored { 0u64 } else { 1 }].len(), most).to_u32()]
     transfuse.hevc.SliceHeader {
         // IDR_N_LP, TRAIL_R and TRAIL_N.
         nal_type: if p.idr { 20 } else if p.reference { 1 } else { 0 },
         temporal_id: 0, first_in_picture: true, no_output_of_prior_pics: false, pps_id: if p.weights is .Some(_) { 1 } else { 0 }, dependent: false, segment_addr: 0, slice_addr: 0, kind,
         pic_output: true, poc_lsb: if p.idr { 0 } else { poc.to_u32() & ((1u32 << sps.poc_lsb_bits) - 1) }, short_term: move set, long_term: [],
-        temporal_mvp: sps.temporal_mvp && !p.idr, sao_luma: false, sao_chroma: false, num_ref: [p.refs[0].len().to_u32(), p.refs[1].len().to_u32()],
-        list_entries: [[], []], mvd_l1_zero: false, cabac_init: false, collocated_from_l0: true, collocated_ref: 0, weights: weights_of(p, sps), max_merge: 5,
+        temporal_mvp: sps.temporal_mvp && !p.idr, sao_luma: false, sao_chroma: false, num_ref: counts,
+        list_entries: [[], []], mvd_l1_zero: false, cabac_init: false, collocated_from_l0: !(p.kind is .B), collocated_ref: 0, weights: weights_of(p, sps), max_merge: 5,
         qp: p.qp, cb_qp_offset: 0, cr_qp_offset: 0, cu_chroma_qp_offset: false, deblocking_disabled: false, beta_offset: 0, tc_offset: 0,
         loop_filter_across: true, entry_points: [], data_at: 0,
     }

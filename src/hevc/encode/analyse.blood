@@ -22,6 +22,8 @@ struct PictureContext {
     hints: [[transfuse.h264.Mv]; 2]
     /// Contexts at the start of the slice.
     contexts: [u8; 256]
+    /// List 1 has the same pictures as list 0.
+    mirrored: bool
     effort: Effort
 }
 
@@ -308,7 +310,7 @@ fn choose_tree(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbenc
     let can_split = n.log2 > c.sps.log2_min_cb
     if can_split { best.cost += w.split_cost(c, cur, near, n, false) }
     let contexts = w.running.ctx
-    if best.cost < HUGE && (!can_split || best.skip) {
+    if best.cost < HUGE && (!can_split || best.skip || c.effort.settle && job.cus[job.cus.len() - 1].tbs_len == 0) {
         w.settle_on(c, cur, mut job, n, best, near, run)
         return best.cost
     }

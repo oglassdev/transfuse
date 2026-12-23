@@ -48,6 +48,7 @@ fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.media.Picture],
         sps: s.sps, pps, slice: j.slices[0], frames: pool, planes, col: if motion.col_slot == transfuse.hevc.NO_COL { none } else { motions[motion.col_slot].units.view_of() },
         motion, source: j.source, params: CodeParams.of(s.sps, pps, h), plane_of: j.plane_of, prices: table, qp: h.qp, qp_offsets: j.qp_offsets,
         hints: [j.hints[0], j.hints[1]],
+        mirrored: h.kind is .B && !j.slices[0].refs.lists[1].is_empty() && j.slices[0].refs.lists[1][0].slot == j.slices[0].refs.lists[0][0].slot,
         contexts, effort: s.effort,
     }
     let wide = s.sps.ctbs_wide

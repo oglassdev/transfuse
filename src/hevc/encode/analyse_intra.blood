@@ -141,7 +141,7 @@ fn try_intra(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench,
     let from = job.marks()
     let cu = new_unit(cur, n, true)
     let candidates = w.near.luma_candidates(cur.x + n.x, cur.y + n.y)
-    let limit = if best.estimate == 0xffff_ffff { NO_LIMIT } else { IntraLimit.beside(best.estimate, c.slice.header.kind is .B) }
+    let limit = if best.estimate == 0xffff_ffff { NO_LIMIT } else { IntraLimit.beside(best.estimate, c.slice.header.kind is .B && !c.mirrored) }
     let .Some((mode, whole)) = choose_luma(c, cur, mut job, mut w, price, PlaneSpot { plane: 0, x: n.x, y: n.y, log2: n.log2, depth: 0 }, candidates, limit) else { return }
     cu.luma_modes = [mode; 4]
     cu.chroma_mode = choose_chroma(c, cur, mut w, price, n, mode)

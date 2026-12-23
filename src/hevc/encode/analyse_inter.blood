@@ -80,6 +80,8 @@ priv fn search_guess(c: PictureContext, cur: Current, job: RowJob, mut w: Workbe
         let list = c.slice.refs.lists[l]
         for r in 0..list.len() {
             if ((p.refs[l] >> r.to_u32()) & 1) == 0 { continue }
+            // Averaging needs another picture than the best so far.
+            if l == 1 && c.mirrored && r.to_i8() == sides[0].unit.refs[0] { continue }
             let target = list[r]
             let preds = [
                 transfuse.hevc.predict_mv(job.motion.view_of(), cur.scope, c.motion, c.col, units, l, target, 0),
@@ -147,18 +149,19 @@ fn try_inter(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench,
     let merges = [zero; 5]
     let count = merge_guesses(c, cur, job, mut w, whole, 0, mut merges)
     best.estimate = merges[0].cost
+    let residuals = c.effort.merge_residuals
     for i in 0..std.num.min(c.effort.merge_tries, count) {
         if merges[i].cost.to_u64() * 16 > merges[0].cost.to_u64() * c.effort.merge_margin { break }
-        try_merge(c, cur, mut job, mut w, n, base, merges[i], mut best)
+        if !try_merge(c, cur, mut job, mut w, n, base, merges[i], i < residuals, mut best) { residuals = 0 }
     }
-    if best.skip && best.cost < c.effort.skip_worth { return }
+    if best.skip && !c.effort.doubt_skip { return }
 
     let (own, chosen) = search_guess(c, cur, job, mut w, whole, 0, merges[0..count])
     best.estimate = std.num.min(best.estimate, own.cost)
     let known = false
     for i in 0..count { known = known || merges[i].unit == own.unit }
     if !known && own.cost.to_u64() * 16 <= merges[0].cost.to_u64() * c.effort.search_margin { code_guesses(c, cur, mut job, mut w, whole, base, [own, own], mut best) }
-    if best.skip && !c.effort.doubt_skip { return }
+    if best.skip && !c.effort.divide_skipped || c.effort.settle && job.cus[job.cus.len() - 1].tbs_len == 0 { return }
 
     // Parts of the block look only where the whole of it found something.
     let refs = [0u32; 2]
@@ -166,6 +169,7 @@ fn try_inter(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench,
         if chosen[l] >= 0 { refs[l] |= 1u32 << chosen[l].to_u32() }
         for g in merges[0..count] { if g.unit.refs[l] >= 0 { refs[l] |= 1u32 << g.unit.refs[l].to_u32() } }
     }
+    if c.mirrored { refs = [refs[0] | refs[1]; 2] }
     // Divisions need a lead in their estimates, which leave out how residuals change.
     let limit = best.estimate
     let across = try_division(c, cur, mut job, mut w, n, base, .P2NxN, refs, limit, mut best)
@@ -196,6 +200,7 @@ priv fn try_division(
         let (own, _) = search_guess(c, cur, job, mut w, p, i, merges[0..count])
         chosen[i] = if own.cost < merges[0].cost { own } else { merges[0] }
         total += chosen[i].cost
+        if total.to_u64() * 16 > limit.to_u64() * c.effort.division_margin { break }
         // The second unit's candidates depend on the first.
         if i == 0 { fill_motion(mut job.motion, cur, blocks[0], chosen[0].unit) }
     }
@@ -218,18 +223,20 @@ priv fn code_guesses(c: PictureContext, cur: Current, mut job: RowJob, mut w: Wo
     consider(c, cur, mut job, mut w, p.n, base, from, cu, [g[0].unit, g[1].unit], mut best)
 }
 
-/// Tries a merge candidate without and with a residual.
-priv fn try_merge(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad, base: Marks, g: Guess, mut best: Best) {
+/// Tries a merge candidate without and, if asked, with a residual. Returns whether it has a residual.
+priv fn try_merge(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad, base: Marks, g: Guess, residual: bool, mut best: Best) -> bool {
     let cu = new_unit(cur, n, false)
     let from = job.marks()
     predict_block(c, cur, mut w, g)
     job.pus.push(g.pu)
     cu.skip = true
     consider(c, cur, mut job, mut w, n, base, from, cu, [g.unit, g.unit], mut best)
+    if !residual { return false }
     let from = job.marks()
     job.pus.push(g.pu)
     code_inter_residual(c, cur, mut job, mut w, n)
-    if job.tbs.len() == from.tbs { job.cut(from); return }
+    if job.tbs.len() == from.tbs { job.cut(from); return false }
     cu.skip = false
     consider(c, cur, mut job, mut w, n, base, from, cu, [g.unit, g.unit], mut best)
+    true
 }

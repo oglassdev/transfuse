@@ -1,9 +1,5 @@
 namespace transfuse.hevc.encode
 
-/// Rounding when levels aren't searched for.
-priv const KEEP_INTRA: f32 = 0.33
-priv const KEEP_INTER: f32 = 0.17
-
 /// A square transform block of one plane: position in the coding tree block, in the plane's samples. `depth` is
 /// that of its transform unit.
 @derive(Copy)
@@ -20,24 +16,26 @@ priv fn spec_of(c: PictureContext, price: Price, b: PlaneSpot, intra: u8) -> TbS
 }
 
 @inline
-priv fn rule_of(price: Price, b: PlaneSpot, intra: u8, trellis: bool) -> QuantRule {
-    QuantRule {
-        lambda: if b.plane == 0 { price.lambda.ssd } else { price.lambda.ssd / price.lambda.chroma }, trellis,
-        keep: if intra == transfuse.hevc.INTER { KEEP_INTER } else { KEEP_INTRA },
-    }
+priv fn rule_of(price: Price, b: PlaneSpot, trellis: bool) -> QuantRule {
+    QuantRule { lambda: if b.plane == 0 { price.lambda.ssd } else { price.lambda.ssd / price.lambda.chroma }, trellis, keep: 0.17 }
 }
 
 /// Codes one block, whose prediction is in place, and reconstructs it. Appends its levels, and its record if it needs one.
-@overflow(wrap)
 fn code_block(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, price: Price, b: PlaneSpot, intra: u8) -> Coded {
-    let spec = spec_of(c, price, b, intra)
+    let coded = code_levels(c, cur, mut job, mut w, price, b, intra, true)
+    if !(coded.residual is .None) { reconstruct(c, cur, mut w, job.tbs[job.tbs.len() - 1], job.levels) }
+    coded
+}
+
+/// Codes one block without reconstructing it.
+@overflow(wrap)
+priv fn code_levels(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, price: Price, b: PlaneSpot, intra: u8, trellis: bool) -> Coded {
     let at = canvas_at(b.plane, b.x, b.y)
     let stride = CANVAS_ROW[b.plane]
     let first = job.levels.len()
-    let q = Quantizer { costs: w.costs, rule: rule_of(price, b, intra, true) }
-    let coded = q.code(mut w.scratch, spec, Samples { data: w.source, at, stride }, Samples { data: w.s, at, stride }, mut job.levels)
-    if !(coded.residual is .None) { w.scratch.reconstruct(spec, coded.residual, job.levels.view_of()[first..], mut w.s, at, stride) }
-    else if intra == transfuse.hevc.INTER { return coded }
+    let q = Quantizer { costs: w.costs, rule: rule_of(price, b, trellis) }
+    let coded = q.code(mut w.scratch, spec_of(c, price, b, intra), Samples { data: w.source, at, stride }, Samples { data: w.s, at, stride }, mut job.levels)
+    if coded.residual is .None && intra == transfuse.hevc.INTER { return coded }
     let h = half_for(b.plane)
     job.tbs.push(transfuse.hevc.Tb {
         x: ((cur.x >> h) + b.x).to_u16(), y: ((cur.y >> h) + b.y).to_u16(), plane: b.plane.to_u8(), log2: b.log2.to_u8(), intra,
@@ -46,25 +44,45 @@ fn code_block(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench
     coded
 }
 
+/// Adds the residual of a coded block to its prediction.
+@overflow(wrap)
+priv fn reconstruct(c: PictureContext, cur: Current, mut w: Workbench, t: transfuse.hevc.Tb, levels: [i32]) {
+    let plane = t.plane.to_u64()
+    let h = half_for(plane)
+    let spec = TbSpec {
+        log2: t.log2.to_u32(), plane: t.plane, intra: t.intra, qp: t.qp.to_i32(), bits: if plane == 0 { c.sps.luma_bits } else { c.sps.chroma_bits }, cbf_ctx: 0, sign_hiding: false, skip_allowed: false,
+    }
+    let at = t.levels_at.to_u64()
+    w.scratch.reconstruct(spec, t.residual, levels[at..at + t.levels_len.to_u64()], mut w.s, canvas_at(plane, t.x.to_u64() - (cur.x >> h), t.y.to_u64() - (cur.y >> h)), CANVAS_ROW[plane])
+}
+
 /// What `code_block` made of a luma block, in bits.
 @inline
 fn cost_of(coded: Coded, price: Price) -> f32 { coded.error / price.lambda.ssd + coded.bits / 256.0 }
 
-/// Codes the residual of an inter unit, whose prediction is in place, with the transform sizes that estimates favour.
+/// Codes the residual of an inter unit, whose prediction is in place, with the transform sizes that cost least in luma.
+@overflow(wrap)
 fn code_inter_residual(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad) {
     let price = c.price(n.qp)
-    let _ = plan_transforms(c, mut w, price, PlaneSpot { plane: 0, x: n.x, y: n.y, log2: n.log2, depth: 0 })
-    code_transforms(c, cur, mut job, mut w, price, PlaneSpot { plane: 0, x: n.x, y: n.y, log2: n.log2, depth: 0 })
+    let root = PlaneSpot { plane: 0, x: n.x, y: n.y, log2: n.log2, depth: 0 }
+    let from = job.tbs.len()
+    let _ = code_luma_tree(c, cur, mut job, mut w, price, root)
+    let end = job.tbs.len()
+    w.order.clear()
+    let next = from
+    finish_transforms(c, cur, mut job, mut w, price, root, end, mut next)
+    job.tbs.truncate(from)
+    job.tbs.append_copy(w.order)
 }
 
-/// Fills `leaves` for a node of the transform tree and returns its estimated cost in bits.
+/// Codes the luma of a node of the transform tree, whole or as four, whichever costs less. Fills `leaves` and returns the
+/// cost in bits. Leaves the prediction in place.
 @overflow(wrap)
-priv fn plan_transforms(c: PictureContext, mut w: Workbench, price: Price, b: PlaneSpot) -> f32 {
+priv fn code_luma_tree(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, price: Price, b: PlaneSpot) -> f32 {
     let whole = HUGE
+    let base = job.marks()
     if b.log2 <= c.sps.log2_max_tb {
-        let at = canvas_at(0, b.x, b.y)
-        let q = Quantizer { costs: w.costs, rule: rule_of(price, b, transfuse.hevc.INTER, true) }
-        let coded = q.estimate(mut w.scratch, spec_of(c, price, b, transfuse.hevc.INTER), Samples { data: w.source, at, stride: CANVAS_ROW[0] }, Samples { data: w.s, at, stride: CANVAS_ROW[0] })
+        let coded = code_levels(c, cur, mut job, mut w, price, b, transfuse.hevc.INTER, c.effort.trellis)
         whole = cost_of(coded, price)
         if b.log2 >= 3 {
             for y in 0..1u64 << (b.log2 - 3).to_u64() { for x in 0..1u64 << (b.log2 - 3).to_u64() { w.leaves[(((b.y >> 3) + y) * 8 + (b.x >> 3) + x) & 63] = b.log2.to_u8() } }
@@ -73,28 +91,43 @@ priv fn plan_transforms(c: PictureContext, mut w: Workbench, price: Price, b: Pl
         let flag = w.costs.bins[(transfuse.hevc.CTX_SPLIT_TU + 5 - b.log2.to_u64()) & 255]
         whole += (flag[0] - flag[1]) / 256.0
     }
+    let single = job.marks()
     let kept = w.leaves
     let half = 1u64 << (b.log2 - 1).to_u64()
     let parts = 0.0f32
     for i in 0..4u64 {
-        parts += plan_transforms(c, mut w, price, PlaneSpot { x: b.x + (i & 1) * half, y: b.y + (i >> 1) * half, log2: b.log2 - 1, depth: b.depth + 1, ..b })
-        if parts >= whole { w.leaves = kept; return whole }
+        parts += code_luma_tree(c, cur, mut job, mut w, price, PlaneSpot { x: b.x + (i & 1) * half, y: b.y + (i >> 1) * half, log2: b.log2 - 1, depth: b.depth + 1, ..b })
+        if parts >= whole {
+            job.cut(single)
+            w.leaves = kept
+            return whole
+        }
     }
     if b.log2 == 3 { w.leaves[((b.y >> 3) * 8 + (b.x >> 3)) & 63] = 2 }
+    job.splice(base, single)
     parts
 }
 
+/// Reconstructs the luma blocks of a node, whose records are among those from `next` to `end`, codes the chroma that
+/// belongs with them, and puts all records in coding order.
 @overflow(wrap)
-priv fn code_transforms(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, price: Price, b: PlaneSpot) {
+priv fn finish_transforms(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, price: Price, b: PlaneSpot, end: u64, mut next: u64) {
     if w.leaves[((b.y >> 3) * 8 + (b.x >> 3)) & 63].to_u32() < b.log2 && b.log2 > 3 {
         let half = 1u64 << (b.log2 - 1).to_u64()
-        for i in 0..4u64 { code_transforms(c, cur, mut job, mut w, price, PlaneSpot { x: b.x + (i & 1) * half, y: b.y + (i >> 1) * half, log2: b.log2 - 1, depth: b.depth + 1, ..b }) }
+        for i in 0..4u64 { finish_transforms(c, cur, mut job, mut w, price, PlaneSpot { x: b.x + (i & 1) * half, y: b.y + (i >> 1) * half, log2: b.log2 - 1, depth: b.depth + 1, ..b }, end, mut next) }
         return
     }
-    if w.leaves[((b.y >> 3) * 8 + (b.x >> 3)) & 63] == 2 {
-        for i in 0..4u64 { let _ = code_block(c, cur, mut job, mut w, price, PlaneSpot { x: b.x + (i & 1) * 4, y: b.y + (i >> 1) * 4, log2: 2, depth: b.depth + 1, ..b }, transfuse.hevc.INTER) }
-    } else { let _ = code_block(c, cur, mut job, mut w, price, b, transfuse.hevc.INTER) }
-    for p in 1..3u64 { let _ = code_block(c, cur, mut job, mut w, price, PlaneSpot { plane: p, x: b.x / 2, y: b.y / 2, log2: b.log2 - 1, depth: b.depth }, transfuse.hevc.INTER) }
+    while next < end {
+        let t = job.tbs[next]
+        if ((t.x.to_u64() - cur.x) ^ b.x) >> b.log2.to_u64() != 0 || ((t.y.to_u64() - cur.y) ^ b.y) >> b.log2.to_u64() != 0 { break }
+        reconstruct(c, cur, mut w, t, job.levels)
+        w.order.push(t)
+        next += 1
+    }
+    for p in 1..3u64 {
+        let coded = code_block(c, cur, mut job, mut w, price, PlaneSpot { plane: p, x: b.x / 2, y: b.y / 2, log2: b.log2 - 1, depth: b.depth }, transfuse.hevc.INTER)
+        if !(coded.residual is .None) { w.order.push(job.tbs[job.tbs.len() - 1]) }
+    }
 }
 
 /// A unit without anything in it yet.

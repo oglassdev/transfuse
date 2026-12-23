@@ -40,7 +40,7 @@ fn parameter_sets(o: transfuse.h264.encode.EncodeOptions) -> (transfuse.hevc.Sps
         width: coded.width, height: coded.height, crop: transfuse.media.Crop { left: 0, top: 0, width: o.format.width, height: o.format.height },
         luma_bits: coded.luma_bits, chroma_bits: coded.chroma_bits, poc_lsb_bits: 8, max_dec_buffering: refs.to_u32() + 1, max_reorder: reordered.to_u32(), max_latency_plus1: 0,
         log2_min_cb: 3, log2_ctb, log2_min_tb: 2, log2_max_tb: 5, max_transform_depth_inter: 2, max_transform_depth_intra: 1,
-        scaling_enabled: false, scaling: transfuse.hevc.ScalingFactors { sizes: [[], [], [], []] }, amp: true, sao: true, pcm: .None,
+        scaling_enabled: false, scaling: transfuse.hevc.ScalingFactors { sizes: [[], [], [], []] }, amp: Effort.of(o.effort).amp, sao: true, pcm: .None,
         short_term_sets: [], long_term_refs: false, long_term_table: [], temporal_mvp: true, strong_intra_smoothing: true,
         transform_skip_rotation: false, transform_skip_context: false, implicit_rdpcm: false, explicit_rdpcm: false, extended_precision: false,
         intra_smoothing_disabled: false, high_precision_offsets: false, persistent_rice: false, bypass_alignment: false,
