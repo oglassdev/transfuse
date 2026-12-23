@@ -177,7 +177,7 @@ fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
     let start = if y > 0 { front.contexts_of(y - 1) } else { c.contexts }
     let w = Workbench {
         s: [0; 28128], source: [0; 28128], probe: [0; 4096], held: [[0; 1024]; 4], leaves: [0; 64], order: [], search: CtuSource.new(), seeds: [], pairs: PairErrors.new(),
-        work: SearchWork.new(), scratch: QuantScratch.new(), running: AdaptiveCost { ctx: start }, frozen: FrozenCost { ctx: start }, costs: ResidualCosts.build(start),
+        work: SearchWork.new(), scratch: QuantScratch.new(), running: AdaptiveCost { ctx: start }, frozen: FrozenCost { ctx: start }, costs: ResidualCosts.of(c.params, start),
         near: Neighbours.start(), run: QpState.start(c.qp),
     }
     let above = if y > 0 { front.take(0, y - 1) } else { NO_EDGE }
@@ -304,7 +304,7 @@ fn choose_tree(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbenc
     let before = job.marks()
     let near = w.near
     let run = w.run
-    let best = choose_unit(c, cur, mut job, mut w, n)
+    let best = if n.log2 == 6 && c.effort.trust_near && near.all_smaller() { NO_WAY } else { choose_unit(c, cur, mut job, mut w, n) }
     let can_split = n.log2 > c.sps.log2_min_cb
     if can_split { best.cost += w.split_cost(c, cur, near, n, false) }
     let contexts = w.running.ctx
@@ -332,6 +332,13 @@ fn choose_tree(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbenc
 
 /// More than anything costs.
 const HUGE: f32 = 1.0e30
+priv const NO_WAY: Best = Best { cost: HUGE, estimate: 0xffff_ffff, skip: false, part: .P2Nx2N, motion: [transfuse.hevc.NO_MOTION; 2] }
+
+/// Whether all units beside and above the next coding tree block are smaller than 64x64.
+priv fn Neighbours.all_smaller(near: Neighbours) -> bool {
+    for i in 0..8u64 { if near.left.depth[i] == 0 || near.top.depth[i] == 0 { return false } }
+    true
+}
 
 /// Codes the four quarters of a node as far as they are in the picture. Gives up once they cost more than `limit`.
 @overflow(wrap)
@@ -358,7 +365,7 @@ priv fn Workbench.settle_on(mut w: Workbench, c: PictureContext, cur: Current, m
     let cu = job.cus[job.cus.len() - 1]
     put_coding_unit(mut w.running, c.params, mut w.near, mut w.run, cu, job.pus.view_of()[cu.pus_at.to_u64()..], job.tbs.view_of()[cu.tbs_at.to_u64()..], job.levels)
     w.frozen.ctx = w.running.ctx
-    w.costs = ResidualCosts.build(w.running.ctx)
+    w.costs = ResidualCosts.of(c.params, w.running.ctx)
 }
 
 fn fill_motion(mut m: Vec<transfuse.hevc.MotionUnit>, cur: Current, b: SearchBlock, unit: transfuse.hevc.MotionUnit) {
@@ -395,7 +402,7 @@ priv fn Workbench.split_cost(mut w: Workbench, c: PictureContext, cur: Current, 
 
 /// Tries ways to code a node as one unit. `Best.cost` is `HUGE` if it can't be one.
 priv fn choose_unit(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad) -> Best {
-    let best = Best { cost: HUGE, estimate: 0xffff_ffff, skip: false, part: .P2Nx2N, motion: [transfuse.hevc.NO_MOTION; 2] }
+    let best = NO_WAY
     let base = job.marks()
     if !(c.slice.header.kind is .I) { try_inter(c, cur, mut job, mut w, n, base, mut best) }
     if n.log2 <= 5 && !best.skip { try_intra(c, cur, mut job, mut w, n, base, mut best) }
@@ -408,6 +415,7 @@ priv fn choose_unit(c: PictureContext, cur: Current, mut job: RowJob, mut w: Wor
 fn consider(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad, base: Marks, from: Marks, cu: CodingUnit, motion: [transfuse.hevc.MotionUnit; 2], mut best: Best) {
     let price = c.price(n.qp)
     let error = w.error_of(c.shape, price, n)
+    if c.params.lossless && error > 0.0 { job.cut(from); return }
     let near = w.near
     let run = w.run
     let unit = CodingUnit {

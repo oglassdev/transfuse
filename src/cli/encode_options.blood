@@ -30,7 +30,7 @@ pub struct EncodeRequest {
     bufsize: Option<u64>,
     @cli.Command(help: "Describe the buffer and every picture's times in the stream, for hardware and broadcast. Costs about 10 bytes per picture")
     hrd: bool,
-    @cli.Command(short: "q", value_name: "QP", help: "The same quantiser for all P pictures, 0 to 51, instead of constant quality. For H.264, 0 is lossless")
+    @cli.Command(short: "q", value_name: "QP", help: "The same quantiser for all P pictures, 0 to 51, instead of constant quality. 0 is lossless")
     qp: Option<u64>,
     @cli.Command(default: "ssim", help: "The measure of quality to optimise for")
     tune: transfuse.h264.encode.Tune,
@@ -100,7 +100,7 @@ priv fn colour_code(option: str, names: [(str, u32)], name: str) -> u32 fails { 
 
 priv fn EncodeRequest.rate_mode(r: EncodeRequest) -> transfuse.h264.encode.RateMode fails { OptionError } {
     if [given for given in [r.qp is .Some(_), r.crf is .Some(_), r.bitrate is .Some(_)] if given].len() > 1 { fail OptionError { message: "only one of --qp, --crf and --bitrate can be given" } }
-    if r.qp is .Some(0) && r.codec is .H264 { return .Lossless }
+    if r.qp is .Some(0) { return .Lossless }
     if r.qp is .Some(qp) { return .Constant { qp: std.num.min(qp, 51).to_i32() } }
     if r.bitrate is .Some(kilobits) { return .Bitrate { bits_per_second: std.num.max(kilobits, 1).to_f64() * 1000.0 } }
     .Crf { crf: std.f64.clamp(r.crf ?? 23.0, 0.0, 51.0) }

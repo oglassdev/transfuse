@@ -44,7 +44,7 @@ pub fn make_clip(codec: transfuse.Codec, mut rng: std.rand.Rng) -> (Recipe, Vec<
     let samples = SAMPLES[rng.below(SAMPLES.len())]
     let (chroma, bits) = transfuse.h264.encode.sample_format(samples) ?? (transfuse.media.Chroma.C420, 8u32)
     let format = transfuse.h264.encode.VideoFormat { width, height, chroma, bits, rate: if rng.below(50) == 0 { [0xffff_ffff, 1] } else { random_rate(mut rng) } }
-    let options = random_options(codec, mut rng)
+    let options = random_options(mut rng)
     let refused_size = width == 0 || height == 0 || (!(chroma is .Mono) && (width % (1 << chroma.shift_x()) != 0 || height % (1 << chroma.shift_y()) != 0))
     let expected: Expected = if refused_size || format.rate[0] > 0x7fff_ffff { .Error } else { .Pictures { count } }
 
@@ -72,7 +72,7 @@ priv fn random_rate(mut rng: std.rand.Rng) -> [u32; 2] {
 
 /// How to encode what is in a stream.
 pub fn transcoding(from: transfuse.Codec, to: transfuse.Codec, mut rng: std.rand.Rng) -> Recipe {
-    Recipe { codec: to, raw: .None, options: random_options(to, mut rng), first_pass: .None, signal: random_signal(16, 16, mut rng), rate: if rng.below(4) > 0 { .None } else { .Some(random_rate(mut rng)) }, expected: .Any, stream: .Some(from) }
+    Recipe { codec: to, raw: .None, options: random_options(mut rng), first_pass: .None, signal: random_signal(16, 16, mut rng), rate: if rng.below(4) > 0 { .None } else { .Some(random_rate(mut rng)) }, expected: .Any, stream: .Some(from) }
 }
 
 priv fn even(most: u64, mut rng: std.rand.Rng) -> u64 { 2 + 2 * rng.below(most / 2) }
@@ -98,7 +98,7 @@ priv fn clip_size(mut rng: std.rand.Rng) -> (u64, u64) {
     }
 }
 
-priv fn random_options(codec: transfuse.Codec, mut rng: std.rand.Rng) -> transfuse.h264.encode.EncodeOptions {
+priv fn random_options(mut rng: std.rand.Rng) -> transfuse.h264.encode.EncodeOptions {
     let rate: transfuse.h264.encode.RateMode = match rng.below(8) {
         0 | 1 => .Constant { qp: rng.below(52).to_i32() },
         2 => .Constant { qp: [0i32, 1, 50, 51][rng.below(4)] },
@@ -107,7 +107,7 @@ priv fn random_options(codec: transfuse.Codec, mut rng: std.rand.Rng) -> transfu
         6 => .Bitrate { bits_per_second: 1000.0 * (1u64 << rng.below(20)).to_f64() },
         _ => .Bitrate { bits_per_second: [1.0e3f64, 1.0e8, 1.8e22][rng.below(3)] },
     }
-    if codec is .H264 && rng.below(5) == 0 { rate = .Lossless }
+    if rng.below(5) == 0 { rate = .Lossless }
     // For tiny pictures, from far too little to more than they need, with buffers of a few pictures to seconds.
     let most = 1000.0 * (4u64 << rng.below(10)).to_f64()
     let limited = !(rate is .Constant { .. } | .Lossless) && rng.below(3) == 0
@@ -157,7 +157,7 @@ pub fn Recipe.arguments(r: Recipe) -> str {
     let o = r.options
     let rate = match o.rate {
         // The program takes 0 for lossless.
-        .Constant { qp } => if qp == 0 && r.codec is .H264 { "--qp 1 (but 0, lossy)" } else { "--qp $qp" },
+        .Constant { qp } => if qp == 0 { "--qp 1 (but 0, lossy)" } else { "--qp $qp" },
         .Lossless => "--qp 0",
         .Crf { crf } => "--crf $crf",
         .Bitrate { bits_per_second } => "--bitrate ${(bits_per_second / 1000.0).to_u64()}",

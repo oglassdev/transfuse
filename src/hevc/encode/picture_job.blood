@@ -44,6 +44,8 @@ fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.media.Picture],
     let none: [transfuse.hevc.MotionUnit] = []
     let contexts = transfuse.hevc.Contexts.new(transfuse.hevc.init_type(h.kind, h.cabac_init), h.qp).states
     let table = prices(s.sps.luma_bits, s.sps.chroma)
+    // Without loss the error is all that costs bits, whatever the QP.
+    if pps.transquant_bypass { for p in mut table { p.lambda.sad = LOSSLESS_LAMBDA << (s.sps.luma_bits - 8) } }
     let c = PictureContext {
         sps: s.sps, pps, slice: j.slices[0], frames: pool, planes, col: if motion.col_slot == transfuse.hevc.NO_COL { none } else { motions[motion.col_slot].units.view_of() },
         motion, source: j.source, params: CodeParams.of(s.sps, pps, h), shape: PlaneShape.of(s.sps.chroma), plane_of: j.plane_of, prices: table, qp: h.qp, qp_offsets: j.qp_offsets,
@@ -69,6 +71,9 @@ fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.media.Picture],
     let _ = filter_picture(s.sps, pps, mut j.slices, mut j.syntax, j.motion, j.source, rule, mut j.picture)
     j.stream = write_slice(j.syntax, j.cus, s.sps, pps, j.slices[0].header)
 }
+
+/// `Lambda.sad` for 8 bits without loss.
+priv const LOSSLESS_LAMBDA: u32 = 384
 
 /// Joins the rows into one picture.
 @overflow(wrap)

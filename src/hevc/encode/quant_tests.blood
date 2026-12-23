@@ -102,6 +102,37 @@ test "searched levels reconstruct with the error and bits the quantiser says" {
     check_blocks(4, true, true, true)
 }
 
+test "exact levels restore the source with the bits the coder says" {
+    let r = Random { state: 5 }
+    let t = QuantScratch.new()
+    let base = CodeParams.of(small_sps(8), plain_pps(), plain_header())
+    for round in 0..600u64 {
+        let bits = if round % 5 == 4 { 10u32 } else { 8 }
+        let tools = round % 2 == 1
+        let states = transfuse.hevc.Contexts.new(round % 3, 10).states
+        for i in 0..4u64 { states[RICE_STATS.to_u64() + i] = r.below(24).to_u8() }
+        let costs = ResidualCosts.of(CodeParams { lossless: true, skip_context: tools, persistent_rice: tools, ..base }, states)
+        let b = a_block(mut r, round, 0, bits)
+        let source = a_source(mut r, bits, 1 + r.below(200u64 << (bits - 8)).to_i32())
+        let s: Vec<i16> = [(1i16 << (bits - 1).to_i16()) for _ in 0..1024]
+        let q = Quantizer { costs, rule: a_rule(0, bits, false) }
+        let levels: Vec<i32> = [7]
+        let c = q.code_exact(mut t, b, Samples { data: source, at: 0, stride: 32 }, Samples { data: s, at: 0, stride: 32 }, tools, mut levels)
+        assert levels.len() == 1 + c.levels_len.to_u64()
+        if !(c.residual is .None) {
+            let cost = FrozenCost { ctx: states }
+            transfuse.h264.encode.BinSink.bin(mut cost, b.cbf_ctx.to_u32(), 1)
+            let tb = transfuse.hevc.Tb {
+                x: 0, y: 0, plane: b.plane, log2: b.log2.to_u8(), intra: b.intra, residual: c.residual, rdpcm: c.rdpcm, qp: 0, levels_at: 1, levels_len: c.levels_len,
+            }
+            put_transform_block(mut cost, CodeParams { lossless: true, skip_context: tools, persistent_rice: tools, explicit_rdpcm: tools, chroma: .C420, ..base }, tb, levels)
+            assert std.f32.abs(c.bits - cost.bits.to_f32()) <= 0.5
+            t.restore(bits, b.log2, c.rdpcm, levels[1..], mut s, 0, 32)
+        }
+        assert squared_error(source, s, 1 << b.log2.to_u64()) == 0.0
+    }
+}
+
 /// Whether the parity of each sub-block tells the sign of its last level where a decoder expects that.
 fn signs_hide(levels: [i32], b: TbSpec) -> bool {
     let i = 0u64

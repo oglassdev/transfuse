@@ -21,70 +21,58 @@ struct Effort {
     amp_margin: u64
     /// Search for a pair of vectors only if one list costs at most this many 16ths of the other.
     pair_gap: u64
-    /// Search vectors, and divide units, even where skipping is best so far.
-    doubt_skip: bool
+    /// Divide units even where skipping is best so far.
     divide_skipped: bool
     /// Divide units from this size on, as a power of 2, and into unequal parts up to that one.
     divide_from: u32
     amp_to: u32
     /// Try four intra modes even where inter is better than one.
     doubt_inter: bool
+    /// Leave out 64x64 units where everything beside and above is smaller.
+    trust_near: bool
+    /// How often the transform tree of an inter unit may split.
+    inter_depth: u32
 }
 
 /// The settings of a level from 0, the fastest, to 5, the smallest output. The others differ from level 3 as listed.
 fn Effort.of(level: u32) -> Effort {
     let e = Effort {
-        search: SearchEffort.of(3), part_search: SearchEffort.of(3), ref_frames: 5, merge_tries: 5, merge_margin: 20,
-        intra_tries: 3, intra_margin: 20, full_tries: 2, full_margin: 18, division_margin: 18, amp_margin: 16, pair_gap: 32, doubt_skip: true, divide_skipped: true,
-        divide_from: 3, amp_to: 5, doubt_inter: false,
+        search: SearchEffort.of(3), part_search: SearchEffort.of(3), ref_frames: 5, merge_tries: 5, merge_margin: 20, intra_tries: 4, intra_margin: 28,
+        full_tries: 2, full_margin: 18, division_margin: 18, amp_margin: 16, pair_gap: 32, divide_skipped: true, divide_from: 3, amp_to: 5,
+        doubt_inter: true, trust_near: false, inter_depth: 2,
     }
-    match level {
-        0 => {
-            e.search = SearchEffort.of(1)
-            e.part_search = SearchEffort.of(0)
-            e.merge_tries = 2
-            e.intra_tries = 1
-            e.full_tries = 1
-            e.division_margin = 16
-            e.doubt_skip = false
-            e.divide_skipped = false
-            e.divide_from = 4
-            e.amp_to = 0
-        }
-        1 => {
-            e.search = SearchEffort.of(2)
-            e.part_search = SearchEffort.of(1)
-            e.merge_tries = 3
-            e.intra_tries = 2
-            e.divide_skipped = false
-            e.divide_from = 4
-            e.amp_to = 0
-        }
-        2 => {
-            e.part_search = SearchEffort.of(2)
-            e.divide_skipped = false
-        }
-        3 => {}
-        4 => {
-            e.search = SearchEffort.of(4)
-            e.full_tries = 3
-            e.amp_margin = 17
-            e.amp_to = 6
-            e.division_margin = 22
-        }
-        _ => {
-            e.search = SearchEffort.of(4)
-            e.part_search = SearchEffort.of(4)
-            e.full_tries = 4
-            e.full_margin = 22
-            e.amp_margin = 18
-            e.amp_to = 6
-            e.merge_margin = 26
-            e.division_margin = 22
-            e.intra_tries = 4
-            e.intra_margin = 28
-            e.doubt_inter = true
-        }
+    if level < 3 {
+        e.search = SearchEffort.of(2)
+        e.part_search = SearchEffort.of(2)
+        e.amp_to = 4
+        e.trust_near = true
+    }
+    if level < 2 {
+        e.part_search = SearchEffort.of(1)
+        e.merge_tries = 3
+        e.divide_skipped = false
+        e.amp_to = 0
+        e.inter_depth = 1
+    }
+    if level == 0 {
+        e.search = SearchEffort.of(1)
+        e.part_search = SearchEffort.of(0)
+        e.merge_tries = 2
+        e.full_tries = 1
+        e.divide_from = 4
+        e.doubt_inter = false
+    }
+    if level > 3 {
+        e.full_tries = 3
+        e.amp_margin = 17
+        e.amp_to = 6
+    }
+    if level > 4 {
+        e.merge_margin = 26
+        e.full_tries = 4
+        e.full_margin = 22
+        e.division_margin = 22
+        e.amp_margin = 18
     }
     e
 }

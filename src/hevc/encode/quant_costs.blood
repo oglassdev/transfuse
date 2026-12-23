@@ -17,6 +17,8 @@ pub struct ResidualCosts {
     priv flags: [[FlagRow; 35]; 2]
     /// The prefix and suffix of a last position by `(plane kind * 4 + log2 - 2) * 2 + axis` and prefix.
     priv last: [[f32; 10]; 16]
+    /// `StatCoeff` of blocks without a transform by plane kind, or nothing if they aren't used.
+    priv stats: Option<[u8; 2]> = .None
 }
 
 /// The row of a sub-block with `right + 2 * below` as the flags of its neighbours.
@@ -69,6 +71,20 @@ pub fn ResidualCosts.build(states: [u8; 256]) -> ResidualCosts {
     c
 }
 
+/// The same for a picture's parameters.
+fn ResidualCosts.of(p: CodeParams, states: [u8; 256]) -> ResidualCosts {
+    let c = ResidualCosts.build(states)
+    let at = RICE_STATS.to_u64()
+    if p.lossless && p.persistent_rice { c.stats = .Some([states[at + 3], states[at + 1]]) }
+    if p.lossless && p.skip_context {
+        for plane in 0..2u64 {
+            let ctx = transfuse.hevc.CTX_SIG + 42 + plane
+            c.flags[plane] = [c.row(240, ctx, ctx); 35]
+        }
+    }
+    c
+}
+
 /// A row of `SIG_ROWS` with its contexts from `from`, except that position 0 has context `dc`.
 @inline @overflow(wrap)
 fn ResidualCosts.row(c: ResidualCosts, at: u64, from: u64, dc: u64) -> FlagRow {
@@ -113,7 +129,8 @@ struct BlockKind { log2: u32, chroma: u64, scan: u64, sign_hiding: bool }
 @inline(always) @overflow(wrap)
 priv fn hides_sign(sig: u32) -> bool { 31 - sig.leading_zeros() - sig.trailing_zeros() > 3 }
 
-/// Bits of `residual_coding()` from the last position on, for the levels in `t`: exactly those of its bins.
+/// Bits of `residual_coding()` from the last position on, for the levels in `t`: exactly those of its bins if neither
+/// contexts nor `StatCoeff` change.
 @inline(never) @overflow(wrap)
 fn ResidualCosts.measure(c: ResidualCosts, t: QuantScratch, b: BlockKind) -> f32 {
     let order = (b.log2 - 2).to_u64() * 192 + b.scan * 64
@@ -123,6 +140,12 @@ fn ResidualCosts.measure(c: ResidualCosts, t: QuantScratch, b: BlockKind) -> f32
     let coded = 0u64
     let after_greater1 = 0u64
     let bits = 0.0f32
+    let first_rice = 0u32
+    let limit = 4u32
+    if c.stats is .Some(s) {
+        first_rice = (s[b.chroma & 1] >> 2).to_u32()
+        limit = transfuse.hevc.MAX_RICE
+    }
     loop {
         let xy = transfuse.hevc.SCAN_BLOCKS[(order + i) & 1023].to_u64()
         let near = neighbours(coded, xy)
@@ -152,7 +175,7 @@ fn ResidualCosts.measure(c: ResidualCosts, t: QuantScratch, b: BlockKind) -> f32
         let greater1 = transfuse.hevc.CTX_GREATER1 + 16 * b.chroma + 4 * set
         let ctx1 = 1u64
         let seen = 0u64
-        let rice = 0u32
+        let rice = first_rice
         after_greater1 = 0
         rest = sig
         while rest != 0 {
@@ -178,7 +201,7 @@ fn ResidualCosts.measure(c: ResidualCosts, t: QuantScratch, b: BlockKind) -> f32
             }
             if escapes {
                 bits += remaining_bits(v, rice)
-                if m > (3u32 << rice) && rice < 4 { rice += 1 }
+                if m > (3u32 << rice) && rice < limit { rice += 1 }
             }
             seen += 1
         }

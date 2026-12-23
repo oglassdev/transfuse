@@ -29,6 +29,11 @@ pub struct CodeParams {
     sao: [bool; 2]
     chroma: transfuse.media.Chroma
     sao_max: [u32; 2]
+    /// Every unit has `cu_transquant_bypass_flag`.
+    lossless: bool
+    explicit_rdpcm: bool
+    skip_context: bool
+    persistent_rice: bool
 }
 
 @overflow(wrap)
@@ -41,6 +46,7 @@ pub fn CodeParams.of(sps: transfuse.hevc.Sps, pps: transfuse.hevc.Pps, h: transf
         qp_delta: pps.cu_qp_delta, log2_qp_group: sps.log2_ctb - pps.qg_depth, qp_bd: 6 * (sps.luma_bits.to_i32() - 8),
         sao: [h.sao_luma, h.sao_chroma], chroma: sps.chroma,
         sao_max: [(1 << (std.num.min(sps.luma_bits, 10) - 5)) - 1, (1 << (std.num.min(sps.chroma_bits, 10) - 5)) - 1],
+        lossless: pps.transquant_bypass, explicit_rdpcm: sps.explicit_rdpcm, skip_context: sps.transform_skip_context, persistent_rice: sps.persistent_rice,
     }
 }
 
@@ -257,12 +263,22 @@ priv fn put_remaining<S: transfuse.h264.encode.BinSink>(mut s: S, rice: u32, v: 
     s.bypass(v - (((1u32 << more) + 1) << (rice + 1)), more + rice + 1)
 }
 
+/// Where sinks keep `StatCoeff` (9.3.4.2.2), after the contexts.
+const RICE_STATS: u32 = 252
+
+/// `StatCoeff` after the first `coeff_abs_level_remaining` of a sub-block.
+@inline @overflow(wrap)
+fn next_stat(stat: u8, v: u32) -> u8 {
+    let k = (stat >> 2).to_u32()
+    if v >= (3u32 << k) { stat + 1 } else if 2 * v < (1u32 << k) && stat > 0 { stat - 1 } else { stat }
+}
+
 /// `residual_coding()` (7.3.8.11) from `last_sig_coeff_x_prefix` on. `levels` holds one `pack_level` entry
 /// per nonzero coefficient, last in scan order first, as the decoder's `residual` leaves them. Where a sign is
-/// hidden, the parity of the sub-block's levels has to match it already. No range extensions.
+/// hidden, the parity of the sub-block's levels has to match it already.
 @overflow(wrap)
 pub fn put_residual<S: transfuse.h264.encode.BinSink>(mut s: S, levels: [i32], b: transfuse.hevc.Block) {
-    assert !levels.is_empty() && !b.flat_context && !b.align && b.rice_stat is .None
+    assert !levels.is_empty() && !b.align
     let log2 = b.log2
     let plane = bit(b.chroma)
     let mask = (1u32 << log2) - 1
@@ -278,11 +294,11 @@ pub fn put_residual<S: transfuse.h264.encode.BinSink>(mut s: S, levels: [i32], b
     put_last_suffix(mut s, last_x)
     put_last_suffix(mut s, last_y)
 
-    let sig_base = transfuse.hevc.CTX_SIG.to_u32() + 27 * plane
-    let sig_blocks = if log2 == 2 { sig_base }
+    let sig_base = transfuse.hevc.CTX_SIG.to_u32() + (if b.flat_context { 42 + plane } else { 27 * plane })
+    let sig_blocks = if b.flat_context || log2 == 2 { sig_base }
         else if b.chroma { sig_base + (if log2 == 3 { 9 } else { 12 }) }
         else { sig_base + (if log2 == 3 { if b.scan == 0 { 9 } else { 15 } } else { 21 }) }
-    let past_first = if !b.chroma && log2 > 2 { 3u32 } else { 0 }
+    let past_first = if !b.chroma && !b.flat_context && log2 > 2 { 3u32 } else { 0 }
     let coded_base = transfuse.hevc.CTX_CODED_SUB.to_u32() + 2 * plane
     let g1_base = transfuse.hevc.CTX_GREATER1.to_u32() + 16 * plane
     let g2_base = transfuse.hevc.CTX_GREATER2.to_u32() + 4 * plane
@@ -321,7 +337,7 @@ pub fn put_residual<S: transfuse.h264.encode.BinSink>(mut s: S, levels: [i32], b
         coded |= 1u64 << xy
 
         let n = if i == last { 31 - sig.leading_zeros() } else { 16u32 }
-        let row = if log2 == 2 { (12 + b.scan) * 16 } else { ((right + 2 * below) * 3 + b.scan) * 16 }
+        let row = if b.flat_context { 240 } else if log2 == 2 { (12 + b.scan) * 16 } else { ((right + 2 * below) * 3 + b.scan) * 16 }
         let base = if i > 0 { sig_blocks + past_first } else { sig_blocks }
         while n > 1 {
             n -= 1
@@ -355,13 +371,24 @@ pub fn put_residual<S: transfuse.h264.encode.BinSink>(mut s: S, levels: [i32], b
         } else { s.bypass(signs, count) }
 
         let rice = 0u32
+        let limit = 4u32
+        let slot = 0u32
+        if b.rice_stat is .Some(k) {
+            slot = RICE_STATS + k.to_u32()
+            limit = transfuse.hevc.MAX_RICE
+            rice = (s.stored(slot) >> 2).to_u32()
+        }
         for k in 0..count {
             let v = abs[k.to_u64() & 15]
             // What the flags before say at most.
             let base = if k >= 8 { 1u32 } else if k == first { 3 } else { 2 }
             if v < base { continue }
             put_remaining(mut s, rice, v - base)
-            if v > (3u32 << rice) && rice < 4 { rice += 1 }
+            if slot != 0 {
+                s.store(slot, next_stat(s.stored(slot), v - base))
+                slot = 0
+            }
+            if v > (3u32 << rice) && rice < limit { rice += 1 }
         }
         if i == 0 { break }
         i -= 1

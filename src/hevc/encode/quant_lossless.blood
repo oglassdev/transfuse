@@ -1,0 +1,56 @@
+namespace transfuse.hevc.encode
+
+/// Codes `source - prediction` exactly, for units with `cu_transquant_bypass_flag`, and appends its levels to `out`. An inter block
+/// chooses a direction for residual DPCM if `explicit` is set. There is no implicit residual DPCM.
+@overflow(wrap)
+fn Quantizer.code_exact(q: Quantizer, mut t: QuantScratch, b: TbSpec, source: Samples, prediction: Samples, explicit: bool, mut out: Vec<i32>) -> Coded {
+    subtract(source, prediction, b.log2, mut t.residual)
+    let kind = b.kind()
+    let cbf = q.costs.bins[b.cbf_ctx & 255]
+    let ways: [transfuse.hevc.Rdpcm; 3] = [.None, .Horizontal, .Vertical]
+    let flags = [0.0f32; 3]
+    let chosen = explicit && b.intra == transfuse.hevc.INTER
+    if chosen {
+        let on = q.costs.bins[(transfuse.hevc.CTX_RDPCM + kind.chroma) & 255]
+        let way = q.costs.bins[(transfuse.hevc.CTX_RDPCM_DIR + kind.chroma) & 255]
+        flags = [on[0], on[1] + way[0], on[1] + way[1]]
+    }
+    let best = Coded { residual: .None, levels_len: 0, error: 0.0, energy: 0.0, bits: cbf[0] }
+    let last = 0u64
+    let choice = 0u64
+    for i in 0..(if chosen { 3u64 } else { 1 }) {
+        if !t.take_exact(kind, ways[i]) { return best }
+        last = i
+        let bits = cbf[1] + flags[i] + q.costs.measure(t, kind)
+        if i > 0 && bits >= best.bits { continue }
+        choice = i
+        best = Coded { residual: .Bypass, bits, rdpcm: ways[i], ..best }
+    }
+    if last != choice { let _ = t.take_exact(kind, ways[choice]) }
+    let from = out.len()
+    t.put(kind, mut out)
+    best.levels_len = (out.len() - from).to_u32()
+    best
+}
+
+/// Makes the residual, or its differences along `way`, the levels. Returns whether there are any.
+@overflow(wrap)
+priv fn QuantScratch.take_exact(mut t: QuantScratch, b: BlockKind, way: transfuse.hevc.Rdpcm) -> bool {
+    let n = 1u64 << b.log2
+    let step = match way { .None => 0u64, .Horizontal => 1, .Vertical => n }
+    for y in 0..n {
+        for x in 0..n {
+            let at = y * n + x
+            let start = match way { .None => true, .Horizontal => x == 0, .Vertical => y == 0 }
+            t.x[(x * n + y) & 1023] = (t.residual[at & 1023] - (if start { 0 } else { t.residual[(at - step) & 1023] })).to_f32()
+        }
+    }
+    t.quantise(b, 5, 1.0, 0.5).any
+}
+
+/// Adds the residual of exact levels to the prediction in `samples`, with the decoder's own code.
+fn QuantScratch.restore(mut t: QuantScratch, bits: u32, log2: u32, way: transfuse.hevc.Rdpcm, levels: [i32], mut samples: [i16], at: u64, stride: u64) {
+    t.t.bypass(levels, log2, false)
+    t.t.accumulate(log2, way)
+    transfuse.hevc.add_residual(t.t.residual, 1 << log2.to_u64(), (1i32 << bits.to_i32()) - 1, mut samples, at, stride)
+}

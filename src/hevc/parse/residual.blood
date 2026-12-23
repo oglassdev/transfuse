@@ -134,7 +134,7 @@ priv fn last_prefix(mut c: transfuse.bits.Core, data: [u8], mut states: [u8; 256
 
 priv const TOO_LONG: u32 = 0xffff_ffff
 /// The highest `cRiceParam` that 16-bit levels lead to.
-priv const MAX_RICE: u32 = 14
+const MAX_RICE: u32 = 14
 
 /// `coeff_abs_level_remaining` (9.3.3.11), or `TOO_LONG` for a prefix no valid stream has.
 @inline(always) @overflow(wrap)

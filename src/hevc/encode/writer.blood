@@ -73,11 +73,9 @@ pub fn write_vps(sps: transfuse.hevc.Sps) -> Vec<u8> {
     parameter_nal(NAL_VPS, move w)
 }
 
-/// A sequence parameter set NAL unit (7.3.2.2) without scaling lists or range extensions.
+/// A sequence parameter set NAL unit (7.3.2.2) without scaling lists.
 pub fn write_sps(sps: transfuse.hevc.Sps) -> Vec<u8> {
     assert !sps.separate_planes && !sps.scaling_enabled
-    assert !(sps.transform_skip_rotation || sps.transform_skip_context || sps.implicit_rdpcm || sps.explicit_rdpcm || sps.extended_precision)
-    assert !(sps.intra_smoothing_disabled || sps.high_precision_offsets || sps.persistent_rice || sps.bypass_alignment)
     let w = transfuse.h264.encode.BitWriter.new()
     w.u(4, 0)
     w.u(3, 0)
@@ -135,7 +133,17 @@ pub fn write_sps(sps: transfuse.hevc.Sps) -> Vec<u8> {
     let vui = sps.signal != transfuse.media.Signal {} || sps.frame_rate is .Some(_)
     w.flag(vui)
     if vui { put_vui(mut w, sps) }
-    w.flag(false)
+    // sps_range_extension() (7.3.2.2.2).
+    let range = [
+        sps.transform_skip_rotation, sps.transform_skip_context, sps.implicit_rdpcm, sps.explicit_rdpcm, sps.extended_precision,
+        sps.intra_smoothing_disabled, sps.high_precision_offsets, sps.persistent_rice, sps.bypass_alignment,
+    ]
+    let extended = range.any({ on => on })
+    w.flag(extended)
+    if extended {
+        w.u(8, 0x80)
+        for on in range { w.flag(on) }
+    }
     parameter_nal(NAL_SPS, move w)
 }
 

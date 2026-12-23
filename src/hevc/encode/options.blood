@@ -21,7 +21,7 @@ fn planning(o: transfuse.h264.encode.EncodeOptions) -> transfuse.h264.encode.Loo
         mbs_wide: coded.width / 16, mbs_high: coded.height / 16, frame_rate: o.format.rate[0].to_f64() / o.format.rate[1].to_f64(), rate: o.rate, limit: o.kept_limit(),
         max_b: longest_run(o), pyramid: PYRAMID, refs: ref_frames(o), least_qp: -6 * (coded.luma_bits.to_i32() - 8), max_key: o.max_key, min_key: std.num.clamp(o.min_key ?? o.max_key / 10, 1, o.max_key), scene_cuts: o.scene_cuts,
         // Larger blocks and longer pyramids than H.264's make it pay to spend more on what others refer to.
-        pb_ratio: 1.5,
+        pb_ratio: match o.tune { .Psnr => 1.3, .Ssim => 1.5 },
         settled: if o.effort <= 1 { 128 } else { 64 },
         texture: match o.tune { .Psnr => 0.0, .Ssim => 2.0 }, tree: match o.tune { .Psnr => 2.1, .Ssim => 3.0 },
     }
@@ -35,28 +35,31 @@ fn parameter_sets(o: transfuse.h264.encode.EncodeOptions) -> (transfuse.hevc.Sps
     let log2_ctb = 6u32
     let reordered = if longest_run(o) == 0 || refs < 2 { 0 } else { std.num.min(refs - 1, PYRAMID + 1) }
     let chroma = o.format.chroma
+    let lossless = o.rate is .Lossless
+    // Only the 4:4:4 profiles have these. FFmpeg filters block edges that implicit residual DPCM leaves alone, so not that.
+    let exact = lossless && chroma is .C444
     // RGB is only allowed at 4:4:4.
     let signal = transfuse.media.Signal { matrix: if o.format.signal.matrix == 0 && !(chroma is .C444) { transfuse.media.UNSPECIFIED } else { o.format.signal.matrix }, ..o.format.signal }
     let sps = transfuse.hevc.Sps {
         id: 0, profile: if !(chroma is .C420) { 4 } else if o.format.bits > 8 { 2 } else { 1 }, level: level.idc, high_tier: level.high_tier, chroma, separate_planes: false,
         width: coded.width, height: coded.height, crop: transfuse.media.Crop { left: 0, top: 0, width: o.format.width, height: o.format.height },
         luma_bits: coded.luma_bits, chroma_bits: coded.chroma_bits, poc_lsb_bits: 8, max_dec_buffering: refs.to_u32() + 1, max_reorder: reordered.to_u32(), max_latency_plus1: 0,
-        log2_min_cb: 3, log2_ctb, log2_min_tb: 2, log2_max_tb: 5, max_transform_depth_inter: 2, max_transform_depth_intra: 1,
-        scaling_enabled: false, scaling: transfuse.hevc.ScalingFactors { sizes: [[], [], [], []] }, amp: Effort.of(o.effort).amp_to > 0, sao: true, pcm: .None,
+        log2_min_cb: 3, log2_ctb, log2_min_tb: 2, log2_max_tb: 5, max_transform_depth_inter: Effort.of(o.effort).inter_depth, max_transform_depth_intra: 1,
+        scaling_enabled: false, scaling: transfuse.hevc.ScalingFactors { sizes: [[], [], [], []] }, amp: Effort.of(o.effort).amp_to > 0, sao: !lossless, pcm: .None,
         short_term_sets: [], long_term_refs: false, long_term_table: [], temporal_mvp: true, strong_intra_smoothing: true,
-        transform_skip_rotation: false, transform_skip_context: false, implicit_rdpcm: false, explicit_rdpcm: false, extended_precision: false,
-        intra_smoothing_disabled: false, high_precision_offsets: false, persistent_rice: false, bypass_alignment: false,
+        transform_skip_rotation: false, transform_skip_context: exact, implicit_rdpcm: false, explicit_rdpcm: exact, extended_precision: false,
+        intra_smoothing_disabled: false, high_precision_offsets: false, persistent_rice: exact, bypass_alignment: false,
         ctbs_wide: (coded.width + (1 << log2_ctb.to_u64()) - 1) >> log2_ctb.to_u64(), ctbs_high: (coded.height + (1 << log2_ctb.to_u64()) - 1) >> log2_ctb.to_u64(),
         frame_rate: .Some(o.format.rate), signal, hrd: o.hrd_of(1, longest_run(o), reordered),
     }
     let pps = transfuse.hevc.Pps {
-        id: 0, sps_id: 0, dependent_slices: false, output_flag_present: false, extra_slice_header_bits: 0, sign_hiding: true, cabac_init_present: false,
-        num_ref: [refs.to_u32(), 1], qp: 26, constrained_intra: false, transform_skip: true, cu_qp_delta: true,
+        id: 0, sps_id: 0, dependent_slices: false, output_flag_present: false, extra_slice_header_bits: 0, sign_hiding: !lossless, cabac_init_present: false,
+        num_ref: [refs.to_u32(), 1], qp: 26, constrained_intra: false, transform_skip: !lossless, cu_qp_delta: !lossless,
         // Squared error gains less from QPs of their own for 16x16 blocks than they cost.
-        qg_depth: match o.tune { .Psnr => 1, .Ssim => 2 }, cb_qp_offset: 0, cr_qp_offset: 0,
-        slice_chroma_qp_offsets: false, weighted_pred: false, weighted_bipred: false, transquant_bypass: false, tiles: false, wavefront: false,
+        qg_depth: if lossless { 0 } else { match o.tune { .Psnr => 1, .Ssim => 2 } }, cb_qp_offset: 0, cr_qp_offset: 0,
+        slice_chroma_qp_offsets: false, weighted_pred: false, weighted_bipred: false, transquant_bypass: lossless, tiles: false, wavefront: false,
         tile_columns: 1, tile_rows: 1, column_bounds: [0, sps.ctbs_wide.to_u32()], row_bounds: [0, sps.ctbs_high.to_u32()], loop_filter_across_tiles: true,
-        loop_filter_across_slices: true, deblocking_override: false, deblocking_disabled: false, beta_offset: 0, tc_offset: 0, scaling: .None,
+        loop_filter_across_slices: true, deblocking_override: false, deblocking_disabled: lossless, beta_offset: 0, tc_offset: 0, scaling: .None,
         lists_modification: false, log2_parallel_merge: 2, slice_header_extension: false, extension: .Readable, log2_max_transform_skip: 2,
         cross_component: false, chroma_qp_offsets: [], chroma_qp_offset_depth: 0, log2_sao_scale_luma: 0, log2_sao_scale_chroma: 0,
     }

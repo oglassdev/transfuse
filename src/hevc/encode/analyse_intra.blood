@@ -7,7 +7,7 @@ priv const PROBE_ROW: u64 = 64
 priv fn intra_block(c: PictureContext, plane: u64, log2: u32, mode: u8) -> transfuse.hevc.IntraBlock {
     let edges = plane == 0 && log2 < 5
     transfuse.hevc.IntraBlock {
-        log2, mode, bits: if plane == 0 { c.sps.luma_bits } else { c.sps.chroma_bits }, smooth: plane == 0 || c.params.chroma is .C444,
+        log2, mode, bits: if plane == 0 { c.sps.luma_bits } else { c.sps.chroma_bits }, smooth: !c.sps.intra_smoothing_disabled && (plane == 0 || c.params.chroma is .C444),
         strong: plane == 0 && c.sps.strong_intra_smoothing, dc_edges: edges, angular_edges: edges,
     }
 }

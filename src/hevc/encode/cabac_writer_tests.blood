@@ -227,9 +227,10 @@ fn Grower.block(mut g: Grower, cu: CodingUnit, x: u64, y: u64, plane: u8, log2: 
         g.qp.qp = target
         g.qp.coded = true
     }
-    let skip = g.p.transform_skip && log2 == 2 && g.roll(2) == 0
+    let skip = !g.p.lossless && g.p.transform_skip && log2 == 2 && g.roll(2) == 0
     let levels = g.random_levels(log2, scan_index(intra, log2, plane > 0 && !(g.p.chroma is .C444)))
-    g.push_block(x, y, plane, log2, intra, if skip { .Skip } else { .Transform }, levels)
+    g.push_block(x, y, plane, log2, intra, if g.p.lossless { .Bypass } else if skip { .Skip } else { .Transform }, levels)
+    if g.p.explicit_rdpcm && !cu.intra { g.syn.tbs[g.syn.tbs.len() - 1].rdpcm = [transfuse.hevc.Rdpcm.None, .Horizontal, .Vertical][g.roll(3).to_u64()] }
 }
 
 fn Grower.push_block(mut g: Grower, x: u64, y: u64, plane: u8, log2: u32, intra: u8, residual: transfuse.hevc.Residual, levels: [i32]) {
@@ -264,7 +265,7 @@ fn Grower.random_levels(mut g: Grower, log2: u32, scan: u64) -> Vec<i32> {
             sum += v.abs()
             out.push(transfuse.hevc.pack_level(v, pos.to_u32()))
         }
-        if g.p.sign_hiding && first > last + 3 {
+        if g.p.sign_hiding && !g.p.lossless && first > last + 3 {
             let c = out[out.len() - 1]
             let abs = transfuse.hevc.level_of(c).abs()
             out[out.len() - 1] = transfuse.hevc.pack_level(if sum & 1 != 0 { -abs } else { abs }, transfuse.hevc.position_of(c).to_u32())
@@ -326,6 +327,14 @@ fn a_setup(round: u32) -> (transfuse.hevc.Sps, transfuse.hevc.Pps, transfuse.hev
     let pps = transfuse.hevc.Pps {
         sign_hiding: round % 2 == 0, transform_skip: round % 3 != 0, cu_qp_delta: round % 4 != 0, qg_depth: if round % 4 != 0 { round % 3 } else { 0 },
         wavefront: round % 4 > 1, cabac_init_present: true, ..plain_pps()
+    }
+    // Every fifth without loss, then with the tools of the 4:4:4 profiles where there are any.
+    if round % 5 == 3 {
+        pps.transquant_bypass = true
+        let tools = sps.chroma is .C444
+        sps.explicit_rdpcm = tools
+        sps.persistent_rice = tools
+        sps.transform_skip_context = tools
     }
     let inter = !(kind is .I)
     let h = transfuse.hevc.SliceHeader {

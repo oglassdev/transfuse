@@ -102,6 +102,7 @@ priv fn Encoder.begin(mut e: Encoder, move plan: transfuse.h264.encode.Plan) {
     let at = e.sources.find_index { s => s.frame == plan.frame } ?? return
     let Source { picture: source, .. } = e.sources.try_remove(at) ?? return
     let header = e.order.header(e.setup.sps, plan)
+    header.deblocking_disabled = e.setup.pps[0].deblocking_disabled
     let before: Vec<transfuse.hevc.Action> = []
     let after: Vec<transfuse.hevc.Action> = []
     // Pictures coded together must not reuse each other's slots.

@@ -43,6 +43,9 @@ impl transfuse.h264.encode.BinSink for AdaptiveCost {
 
     @overflow(wrap)
     fn samples(mut s: Self, values: [i32], bits: u32) { s.bits += 256 * values.len() * bits.to_u64() }
+
+    fn stored(s: Self, at: u32) -> u8 { s.ctx[(at & 255).to_u64()] }
+    fn store(mut s: Self, at: u32, v: u8) { s.ctx[(at & 255).to_u64()] = v }
 }
 
 /// The same with contexts that stay as they are, so one value serves any number of estimates: `bits`
@@ -74,4 +77,7 @@ impl transfuse.h264.encode.BinSink for FrozenCost {
 
     @overflow(wrap)
     fn samples(mut s: Self, values: [i32], bits: u32) { s.bits += 256 * values.len() * bits.to_u64() }
+
+    fn stored(s: Self, at: u32) -> u8 { s.ctx[(at & 255).to_u64()] }
+    fn store(mut s: Self, at: u32, v: u8) {}
 }

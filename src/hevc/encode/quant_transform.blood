@@ -171,7 +171,7 @@ priv fn forward4(residual: [i16; 1024], dst: bool, shift: i32, mut out: [f32; 10
 
 /// `a - b`, with `1 << log2` samples to a row.
 @inline(always) @overflow(wrap)
-priv fn subtract(a: Samples, b: Samples, log2: u32, mut out: [i16; 1024]) {
+fn subtract(a: Samples, b: Samples, log2: u32, mut out: [i16; 1024]) {
     let n = 1u64 << log2
     for y in 0..n {
         let p = a.data[a.at + y * a.stride..a.at + y * a.stride + n]

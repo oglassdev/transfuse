@@ -35,7 +35,7 @@ pub struct TbSpec {
 /// How a block was coded and what it costs.
 @derive(Copy)
 pub struct Coded {
-    /// `.None`, `.Transform` or `.Skip`.
+    /// `.None`, `.Transform` or `.Skip`, or `.Bypass` without loss.
     pub residual: transfuse.hevc.Residual
     pub levels_len: u32
     /// Squared error, measured on coefficients: without the rounding and clipping of samples, and within
@@ -45,6 +45,7 @@ pub struct Coded {
     pub energy: f32
     /// In 1/256 bit: the coded block flag, `transform_skip_flag` and `residual_coding()`.
     pub bits: f32
+    pub rdpcm: transfuse.hevc.Rdpcm = .None
 }
 
 @inline(always)
@@ -59,7 +60,7 @@ fn TbSpec.kind(b: TbSpec) -> BlockKind { BlockKind { log2: b.log2, chroma: bit_o
 
 /// Buffers for quantising. What they hold between calls has no meaning, so reuse one per thread.
 pub struct QuantScratch {
-    priv residual: [i16; 1024]
+    residual: [i16; 1024]
     priv mid: [i16; 1024]
     /// Coefficients by cell, then in units of quantiser steps.
     x: [f32; 1024]
@@ -69,7 +70,7 @@ pub struct QuantScratch {
     sig: [u16; 64]
     /// By `log2 - 2` and cell: what undoes the norms of the transform's rows. The DST's come last.
     priv norms: [[f32; 1024]; 5]
-    priv t: transfuse.hevc.TransformScratch
+    t: transfuse.hevc.TransformScratch
 }
 
 @overflow(wrap)

@@ -105,6 +105,7 @@ test "HEVC sequence parameter sets survive a round trip" {
     check_sps(transfuse.hevc.Sps { hrd: .Some(hrd), ..s.clone() })?
     let cropped = transfuse.hevc.Sps { crop: transfuse.media.Crop { left: 4, top: 2, width: 1900, height: 1070 }, ..s.clone() }
     check_sps(cropped)?
+    check_sps(transfuse.hevc.Sps { chroma: .C444, profile: 4, transform_skip_context: true, explicit_rdpcm: true, persistent_rice: true, ..s.clone() })?
     for chroma in [transfuse.media.Chroma.Mono, .C422, .C444] {
         let crop = transfuse.media.Crop { left: 0, top: 0, width: if chroma is .C422 { 1918 } else { 1917 }, height: 1081 }
         check_sps(transfuse.hevc.Sps { chroma, crop, profile: 4, ..s.clone() })?
@@ -135,7 +136,7 @@ test "HEVC picture parameter sets survive a round trip" {
         cb_qp_offset: -4, cr_qp_offset: 6, slice_chroma_qp_offsets: true, weighted_pred: true, wavefront: true, deblocking_override: true,
         beta_offset: -4, tc_offset: 2, lists_modification: true, log2_parallel_merge: 4, slice_header_extension: true, ..p.clone()
     })?
-    check_pps(transfuse.hevc.Pps { deblocking_disabled: true, weighted_bipred: true, loop_filter_across_slices: false, ..p })?
+    check_pps(transfuse.hevc.Pps { deblocking_disabled: true, transquant_bypass: true, weighted_bipred: true, loop_filter_across_slices: false, ..p })?
 }
 
 test "HEVC slice headers survive a round trip" {

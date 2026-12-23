@@ -16,6 +16,9 @@ pub trait BinSink {
     fn samples(mut s: Self, values: [i32], bits: u32)
     /// `put_levels`, for sinks that have a faster way.
     fn levels(mut s: Self, cat: u32, end: u32, map: u64, list: [i32; 64]) { put_levels(mut s, cat, end, map, list) }
+    /// State other than contexts that elements depend on, kept with the contexts. Only HEVC has any.
+    fn stored(s: Self, at: u32) -> u8 { 0 }
+    fn store(mut s: Self, at: u32, v: u8) {}
 }
 
 @inline(always)

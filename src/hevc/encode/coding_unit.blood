@@ -129,6 +129,7 @@ pub fn put_coding_unit<S: transfuse.h264.encode.BinSink>(
     let log2 = cu.log2.to_u32()
     let x = cu.x.to_u64()
     let y = cu.y.to_u64()
+    if p.lossless { s.bin(transfuse.hevc.CTX_BYPASS.to_u32(), 1) }
     if !p.intra_only {
         let inc = near.left.skip[(y >> 3) & 7] + near.top.skip[(x >> 3) & 7]
         s.bin(transfuse.hevc.CTX_SKIP.to_u32() + inc.to_u32(), bit(cu.skip))
@@ -281,11 +282,16 @@ pub fn put_transform_block<S: transfuse.h264.encode.BinSink>(mut s: S, p: CodePa
     let log2 = t.log2.to_u32()
     let chroma = t.plane > 0
     let skip = t.residual is .Skip
-    assert skip || t.residual is .Transform
-    if p.transform_skip && log2 == 2 { s.bin(transfuse.hevc.CTX_TRANSFORM_SKIP.to_u32() + bit(chroma), bit(skip)) } else { assert !skip }
+    assert if p.lossless { t.residual is .Bypass } else { skip || t.residual is .Transform }
+    if p.lossless {
+        if p.explicit_rdpcm && t.intra == transfuse.hevc.INTER {
+            s.bin(transfuse.hevc.CTX_RDPCM.to_u32() + bit(chroma), bit(!(t.rdpcm is .None)))
+            if !(t.rdpcm is .None) { s.bin(transfuse.hevc.CTX_RDPCM_DIR.to_u32() + bit(chroma), bit(t.rdpcm is .Vertical)) }
+        }
+    } else if p.transform_skip && log2 == 2 { s.bin(transfuse.hevc.CTX_TRANSFORM_SKIP.to_u32() + bit(chroma), bit(skip)) } else { assert !skip }
     let at = t.levels_at.to_u64()
     put_residual(mut s, levels[at..at + t.levels_len.to_u64()], transfuse.hevc.Block {
-        log2, chroma, scan: scan_index(t.intra, log2, chroma && !(p.chroma is .C444)), sign_hiding: p.sign_hiding, flat_context: false, rice_stat: .None, align: false,
+        log2, chroma, scan: scan_index(t.intra, log2, chroma && !(p.chroma is .C444)), sign_hiding: p.sign_hiding && !p.lossless, flat_context: p.skip_context && (skip || p.lossless), rice_stat: if p.persistent_rice { .Some((if chroma { 0u64 } else { 2 }) + (if skip || p.lossless { 1 } else { 0 })) } else { .None }, align: false,
     })
 }
 

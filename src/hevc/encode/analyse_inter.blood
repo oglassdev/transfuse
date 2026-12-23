@@ -155,8 +155,6 @@ fn try_inter(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench,
     }
     let f = Finalists { limit: merges[0].cost, refs: whole.refs, list: [Finalist { part: .P2Nx2N, units: [zero, zero], cost: 0xffff_ffff, coded: false }; 4] }
     f.offer(.P2Nx2N, [merges[0], merges[0]], merges[0].cost)
-    if !c.effort.doubt_skip { f.finish(c, cur, mut job, mut w, whole, base, 1, mut best) }
-    if best.skip && !c.effort.doubt_skip { return }
     let (own, chosen) = search_guess(c, cur, job, mut w, whole, 0, merges[0..count])
     let known = false
     for i in 0..count { known = known || merges[i].unit == own.unit }

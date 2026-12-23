@@ -23,6 +23,9 @@ impl transfuse.h264.encode.BinSink for SliceWriter {
     fn terminate(mut s: Self, bin: bool) { s.c.terminate(bin) }
 
     fn samples(mut s: Self, values: [i32], bits: u32) { transfuse.h264.encode.push_samples(mut s.c.bytes, values, bits) }
+
+    fn stored(s: Self, at: u32) -> u8 { s.ctx[(at & 255).to_u64()] }
+    fn store(mut s: Self, at: u32, v: u8) { s.ctx[(at & 255).to_u64()] = v }
 }
 
 /// One slice as a complete NAL unit with its start code: the coding tree blocks of `syn` from `h.segment_addr` on

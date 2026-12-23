@@ -105,6 +105,27 @@ test "every HEVC sample format decodes to what the encoder reconstructed" {
     }
 }
 
+test "lossless HEVC coding shows the source, in every sample format" {
+    provide { std.tasks.PoolTasks } {
+        for chroma in [transfuse.media.Chroma.Mono, .C420, .C422, .C444] {
+            for bits in [8u32, 10] {
+                let format = transfuse.h264.encode.VideoFormat { chroma, bits, ..FORMAT }
+                let pictures = moving_scenes(format, 5)
+                // Noise over the whole range.
+                let noise = pictures[2].layout.planes[0]
+                for y in 16..48u64 { for x in 32..80u64 { pictures[2].samples[noise.at + y * noise.stride + x] = ((x * 7919 + y * 104_729 + x * y * 31) % (1 << bits.to_u64())).to_i16() } }
+                for effort in [0u32, 5] {
+                    let stream = encode_and_check(transfuse.h264.encode.EncodeOptions { format, rate: .Lossless, max_key: 4, effort }, pictures)
+                    let shown: Vec<transfuse.media.Picture> = []
+                    let decoded = try transfuse.hevc.decode<std.tasks.NoError>(stream) { p => shown.push(p.clone()) }
+                    assert decoded.is_ok() && shown.len() == pictures.len()
+                    for i in 0..shown.len() { assert raw_of(shown[i]).view_of() == raw_of(pictures[i]).view_of() }
+                }
+            }
+        }
+    }
+}
+
 test "later pictures cost less than the first when the scene only moves" {
     provide { std.tasks.PoolTasks } {
         let o = transfuse.h264.encode.EncodeOptions { format: FORMAT, rate: .Constant { qp: 30 } }

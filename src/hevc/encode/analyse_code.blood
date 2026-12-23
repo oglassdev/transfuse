@@ -34,12 +34,15 @@ priv fn code_levels(c: PictureContext, cur: Current, mut job: RowJob, mut w: Wor
     let stride = CANVAS_ROW
     let first = job.levels.len()
     let q = Quantizer { costs: w.costs, rule: rule_of(price, b) }
-    let coded = q.code(mut w.scratch, spec_of(c, price, b, intra), Samples { data: w.source, at, stride }, Samples { data: w.s, at, stride }, mut job.levels)
+    let spec = spec_of(c, price, b, intra)
+    let coded = if !c.params.lossless { q.code(mut w.scratch, spec, Samples { data: w.source, at, stride }, Samples { data: w.s, at, stride }, mut job.levels) } else {
+        q.code_exact(mut w.scratch, spec, Samples { data: w.source, at, stride }, Samples { data: w.s, at, stride }, c.sps.explicit_rdpcm, mut job.levels)
+    }
     if coded.residual is .None && intra == transfuse.hevc.INTER { return coded }
     let f = c.shape
     job.tbs.push(transfuse.hevc.Tb {
         x: ((cur.x >> f.x[b.plane]) + b.x).to_u16(), y: ((cur.y >> f.y[b.plane]) + b.y).to_u16(), plane: b.plane.to_u8(), log2: b.log2.to_u8(), intra,
-        residual: coded.residual, qp: price.qps[b.plane].to_i8(), levels_at: first.to_u32(), levels_len: (job.levels.len() - first).to_u32(),
+        residual: coded.residual, rdpcm: coded.rdpcm, qp: price.qps[b.plane].to_i8(), levels_at: first.to_u32(), levels_len: (job.levels.len() - first).to_u32(),
     })
     coded
 }
@@ -52,8 +55,9 @@ priv fn reconstruct(c: PictureContext, cur: Current, mut w: Workbench, t: transf
     let spec = TbSpec {
         log2: t.log2.to_u32(), plane: t.plane, intra: t.intra, qp: t.qp.to_i32(), bits: if plane == 0 { c.sps.luma_bits } else { c.sps.chroma_bits }, cbf_ctx: 0, sign_hiding: false, skip_allowed: false,
     }
-    let at = t.levels_at.to_u64()
-    w.scratch.reconstruct(spec, t.residual, levels[at..at + t.levels_len.to_u64()], mut w.s, canvas_at(plane, t.x.to_u64() - (cur.x >> f.x[plane]), t.y.to_u64() - (cur.y >> f.y[plane])), CANVAS_ROW)
+    let own = levels[t.levels_at.to_u64()..t.levels_at.to_u64() + t.levels_len.to_u64()]
+    let at = canvas_at(plane, t.x.to_u64() - (cur.x >> f.x[plane]), t.y.to_u64() - (cur.y >> f.y[plane]))
+    if t.residual is .Bypass { w.scratch.restore(spec.bits, spec.log2, t.rdpcm, own, mut w.s, at, CANVAS_ROW) } else { w.scratch.reconstruct(spec, t.residual, own, mut w.s, at, CANVAS_ROW) }
 }
 
 /// What `code_block` made of a luma block, in bits.
