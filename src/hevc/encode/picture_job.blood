@@ -62,7 +62,8 @@ fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.media.Picture],
 
     let lambda = c.price(h.qp).lambda
     j.gather(s)
-    let rule = SaoRule { lambda: [lambda.ssd, lambda.ssd / lambda.chroma], effort: if s.sps.sao { .Full } else { .Off } }
+    // Offsets are counted dearer than they are: later pictures smooth out part of what they repair.
+    let rule = SaoRule { lambda: [2.0 * lambda.ssd, 2.0 * lambda.ssd / lambda.chroma], effort: if s.sps.sao { .Full } else { .Off } }
     let _ = filter_picture(s.sps, pps, mut j.slices, mut j.syntax, j.motion, j.source, rule, mut j.picture)
     j.stream = write_slice(j.syntax, j.cus, s.sps, pps, j.slices[0].header)
 }

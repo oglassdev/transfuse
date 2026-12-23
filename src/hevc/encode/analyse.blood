@@ -122,7 +122,7 @@ struct Workbench {
     leaves: [u8; 64]
     order: Vec<transfuse.hevc.Tb>
     search: CtuSource
-    /// By list and reference.
+    /// By place in `PictureContext.planes`.
     seeds: Vec<SearchSeeds>
     pairs: PairErrors
     work: SearchWork
