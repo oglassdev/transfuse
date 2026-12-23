@@ -1,0 +1,115 @@
+namespace transfuse.hevc.encode
+
+/// Everything known about one coding tree block before its neighbours' choices.
+struct SaoBlockWork { stats: [SaoStats; 3], options: SaoOptions }
+
+/// Chooses the offsets of every block of a deblocked picture, with the least squared error plus lambda times bits.
+/// Returns them with the slice flags for luma and chroma, all off when nothing pays for itself.
+fn choose_sao(ctx: transfuse.hevc.FilterContext, source: [i16], samples: [i16], lambda: [f32; 2]) -> (Vec<[transfuse.hevc.Sao; 3]>, [bool; 2]) needs { std.tasks.Tasks } {
+    let wide = ctx.sps.ctbs_wide
+    let work = [SaoBlockWork { stats: [NO_STATS; 3], options: SaoOptions { luma: NO_OPTION, chroma: NO_OPTION, per_error: [0.0; 2] } } for _ in 0..wide * ctx.sps.ctbs_high]
+    std.tasks.par_for_chunks_mut(mut work, wide) { row, mut blocks =>
+        for x in 0..blocks.len() {
+            gather_stats(ctx, x, row, source, samples, mut blocks[x].stats)
+            blocks[x].options = block_options(ctx.layout.format, lambda, lambda_scale(ctx, row * wide + x), blocks[x].stats)
+        }
+    }
+    let best: Vec<[transfuse.hevc.Sao; 3]> = []
+    let best_cost = 0f32
+    let best_on = [false, false]
+    for on in [[true, true], [true, false], [false, true]] {
+        if on[1] && ctx.layout.format.chroma is .Mono { continue }
+        let (chosen, cost) = settle(ctx, work, on)
+        if cost < best_cost {
+            best = move chosen
+            best_cost = cost
+            best_on = on
+        }
+    }
+    (move best, best_on)
+}
+
+/// Picks the cheapest of its choices for each block, in coding order. The cost is in bits, relative to a picture
+/// without offsets.
+priv fn settle(ctx: transfuse.hevc.FilterContext, work: [SaoBlockWork], on: [bool; 2]) -> (Vec<[transfuse.hevc.Sao; 3]>, f32) {
+    let wide = ctx.sps.ctbs_wide
+    let header: view transfuse.hevc.SliceHeader = ctx.slices[0].header
+    let params = CodeParams { sao: on, ..CodeParams.of(ctx.sps, ctx.pps, header) }
+    let out: Vec<[transfuse.hevc.Sao; 3]> = Vec.filled(work.len(), [.Off; 3])
+    let total = 0f32
+    let running = AdaptiveCost { ctx: initial_states(header) }
+    for at in 0..work.len() {
+        let left: Option<[transfuse.hevc.Sao; 3]> = if at % wide > 0 { .Some(out[at - 1]) } else { .None }
+        let top: Option<[transfuse.hevc.Sao; 3]> = if at >= wide { .Some(out[at - wide]) } else { .None }
+        running.bits = 0
+        let best_cost = std.f32.INFINITY
+        let next = running
+        for i in 0..CHOICES {
+            let .Some((sao, error)) = work[at].choice(i, on, left, top) else { continue }
+            let coded = running
+            put_sao(mut coded, params, sao, left, top)
+            let cost = error + coded.bits.to_f32() / 256.0
+            if cost < best_cost {
+                out[at] = sao
+                best_cost = cost
+                next = coded
+            }
+        }
+        running = next
+        total += best_cost
+    }
+    (move out, total)
+}
+
+/// No offsets, those for luma, for chroma or for both, and those of the block to the left or above.
+priv const CHOICES: u64 = 6
+
+/// Choice `i` for a block, if it has that one, and the change in squared error in bits.
+@inline
+priv fn SaoBlockWork.choice(
+    w: SaoBlockWork, i: u64, on: [bool; 2], left: Option<[transfuse.hevc.Sao; 3]>, top: Option<[transfuse.hevc.Sao; 3]>,
+) -> Option<([transfuse.hevc.Sao; 3], f32)> {
+    let luma = w.options.luma
+    let chroma = w.options.chroma
+    let per_error = w.options.per_error
+    let sao: [transfuse.hevc.Sao; 3] = [.Off; 3]
+    let error = 0f32
+    if i > 3 {
+        let .Some(theirs) = if i == 4 { left } else { top } else { return .None }
+        for c in 0..3u64 { error += error_change(w.stats[c], theirs[c]).to_f32() * per_error[std.num.min(c, 1)] }
+        return .Some((theirs, error))
+    }
+    if i & 1 != 0 {
+        if !on[0] { return .None }
+        sao[0] = luma.sao[0]
+        error = luma.change[0].to_f32() * per_error[0]
+    }
+    if i & 2 != 0 {
+        if !on[1] { return .None }
+        sao[1] = chroma.sao[0]
+        sao[2] = chroma.sao[1]
+        error += (chroma.change[0] + chroma.change[1]).to_f32() * per_error[1]
+    }
+    .Some((sao, error))
+}
+
+/// What to multiply lambda with for the QPs of block `at`. It doubles every three steps above the slice's QP.
+@overflow(wrap)
+priv fn lambda_scale(ctx: transfuse.hevc.FilterContext, at: u64) -> f32 {
+    let size = 1u64 << (ctx.sps.log2_ctb - 2)
+    let x0 = at % ctx.sps.ctbs_wide * size
+    let y0 = at / ctx.sps.ctbs_wide * size
+    let sum = 0i32
+    let count = 0i32
+    let y = y0
+    while y < std.num.min(y0 + size, ctx.syntax.units_high) {
+        let x = x0
+        while x < std.num.min(x0 + size, ctx.syntax.units_wide) {
+            sum += ctx.syntax.qps[y * ctx.syntax.units_wide + x].to_i32() - ctx.slices[0].header.qp
+            count += 1
+            x += 2
+        }
+        y += 2
+    }
+    std.f32.pow(2.0, sum.to_f32() / count.to_f32() / 3.0)
+}

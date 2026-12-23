@@ -1,0 +1,23 @@
+namespace transfuse.hevc.encode
+
+// NAL unit types (table 7-1).
+priv const NAL_VPS: u32 = 32
+priv const NAL_SPS: u32 = 33
+priv const NAL_PPS: u32 = 34
+priv const NAL_PREFIX_SEI: u32 = 39
+
+/// The start of a NAL unit in the byte stream format: a four-byte start code and the header (7.3.1.2).
+fn nal_start(kind: u32, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.reserve(len + len / 64 + 16)
+    out.push_bytes([0, 0, 0, 1, (kind << 1).to_u8(), 1])
+    out
+}
+
+/// A parameter set NAL unit. Its payload ends with a stop bit, so never with a zero byte.
+priv fn parameter_nal(kind: u32, move w: transfuse.bits.BitWriter) -> Vec<u8> {
+    let rbsp = w.finish()
+    let out = nal_start(kind, rbsp.len())
+    transfuse.bits.push_escaped(mut out, rbsp)
+    out
+}

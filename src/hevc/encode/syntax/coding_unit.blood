@@ -1,0 +1,76 @@
+namespace transfuse.hevc.encode
+
+/// `split_cu_flag` of the node at `(x, y)`, for nodes above the smallest size that are inside the picture.
+@overflow(wrap)
+pub fn put_split<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, near: Neighbours, x: u64, y: u64, log2: u32, split: bool) {
+    let depth = (p.log2_ctb - log2).to_u8()
+    let inc = bit(near.left.depth[(y >> 3) & 7] > depth) + bit(near.top.depth[(x >> 3) & 7] > depth)
+    s.bin(transfuse.hevc.CTX_SPLIT_CU.to_u32() + inc, bit(split))
+}
+
+/// `coding_unit()` (7.3.8.5). `pus` and `tbs` are those of this unit, whose `levels_at` index `levels`. A skipped
+/// unit has one merged prediction unit; another merged one that isn't partitioned must have coefficients, unless
+/// it is larger than any transform block. The unit changes `qp.qp` only if it has coefficients.
+@overflow(wrap)
+pub fn put_coding_unit<S: transfuse.bits.BinSink>(
+    mut s: S, p: CodeParams, mut near: Neighbours, mut qp: QpState, cu: CodingUnit, pus: [transfuse.hevc.Pu], tbs: [transfuse.hevc.Tb], levels: [i32],
+) {
+    let log2 = cu.log2.to_u32()
+    let x = cu.x.to_u64()
+    let y = cu.y.to_u64()
+    if p.lossless { s.bin(transfuse.hevc.CTX_BYPASS.to_u32(), 1) }
+    if !p.intra_only {
+        let inc = near.left.skip[(y >> 3) & 7] + near.top.skip[(x >> 3) & 7]
+        s.bin(transfuse.hevc.CTX_SKIP.to_u32() + inc.to_u32(), bit(cu.skip))
+        if !cu.skip { s.bin(transfuse.hevc.CTX_PRED_MODE.to_u32(), bit(cu.intra)) }
+    }
+    if cu.skip {
+        put_merge_idx(mut s, p.max_merge, pus[0].merge_idx.to_u32())
+    } else {
+        if !cu.intra || log2 == p.log2_min_cb { put_part_mode(mut s, p, cu.intra, log2, cu.part) } else { assert cu.part is .P2Nx2N }
+        if cu.intra {
+            put_intra_modes(mut s, p, near, cu)
+            put_transforms(mut s, p, mut qp, cu, tbs, levels)
+        } else {
+            for pu in pus { put_prediction_unit(mut s, p, p.log2_ctb - log2, pu) }
+            // A merged unit without coefficients should be skipped, so these are taken for granted.
+            let inferred = cu.part is .P2Nx2N && pus[0].merge
+            if !inferred { s.bin(transfuse.hevc.CTX_ROOT_CBF.to_u32(), bit(!tbs.is_empty())) }
+            if inferred || !tbs.is_empty() { put_transforms(mut s, p, mut qp, cu, tbs, levels) }
+        }
+    }
+    near.mark(p, cu)
+    qp.mark(cu)
+}
+
+@inline(always)
+priv fn bit(c: bool) -> u32 { if c { 1 } else { 0 } }
+
+/// Truncated unary bypass bins, `max` at most 32.
+@inline @overflow(wrap)
+priv fn put_unary<S: transfuse.bits.BinSink>(mut s: S, v: u32, max: u32) {
+    assert v <= max
+    if v < max { s.bypass(((1u32 << v) - 1) << 1, v + 1) } else { s.bypass(0xffffffff, max) }
+}
+
+/// `part_mode` (table 9-45). `smallest` is whether the unit has the minimum size.
+@overflow(wrap)
+priv fn put_part_mode<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, intra: bool, log2: u32, part: transfuse.hevc.PartMode) {
+    let ctx = transfuse.hevc.CTX_PART_MODE.to_u32()
+    let whole = part is .P2Nx2N
+    s.bin(ctx, bit(whole))
+    if whole { return }
+    if intra { assert part is .PNxN; return }
+    let horizontal = part is .P2NxN | .P2NxnU | .P2NxnD
+    s.bin(ctx + 1, bit(horizontal))
+    let symmetric = part is .P2NxN | .PNx2N
+    if log2 == p.log2_min_cb {
+        assert symmetric || (part is .PNxN && log2 > 3)
+        if !horizontal && log2 > 3 { s.bin(ctx + 2, bit(symmetric)) }
+        return
+    }
+    assert symmetric || (p.amp && !(part is .PNxN))
+    if !p.amp { return }
+    s.bin(ctx + 3, bit(symmetric))
+    if !symmetric { s.bypass(bit(part is .P2NxnD | .PnRx2N), 1) }
+}

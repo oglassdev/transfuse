@@ -1,0 +1,56 @@
+namespace transfuse.hevc.encode
+
+/// Row distance of blocks in `CtuSource` and `SearchWork`.
+priv const WORK_ROW: u64 = 64
+
+/// The source samples of one coding tree block.
+pub struct CtuSource {
+    /// Rows `WORK_ROW` apart.
+    luma: [i16; 4096]
+    /// Cb, and Cr from `CR_AT` on. Each has two more rows than samples, which `chroma_satd` may read.
+    chroma: [i16; 8448]
+    /// How chroma is halved.
+    sx: u64
+    sy: u64
+    /// Its luma position in the picture.
+    pub x: u64
+    pub y: u64
+}
+
+/// Where Cr starts in `CtuSource.chroma`.
+priv const CR_AT: u64 = 4224
+
+pub fn CtuSource.new() -> CtuSource { CtuSource { luma: [0; 4096], chroma: [0; 8448], sx: 1, sy: 1, x: 0, y: 0 } }
+
+/// Copies the 64x64 block at `(x, y)`, or what the picture has of it.
+@overflow(wrap)
+pub fn CtuSource.load(mut s: CtuSource, p: transfuse.media.Picture, x: u64, y: u64) {
+    s.x = x
+    s.y = y
+    let plane = p.layout.planes[0]
+    let w = std.num.min(plane.width - x, WORK_ROW)
+    for row in 0..std.num.min(plane.height - y, 64) {
+        let at = plane.at + (y + row) * plane.stride + x
+        let from = p.samples[at..at + w]
+        for i in 0..w { s.luma[row * WORK_ROW + i] = from[i] }
+    }
+    if p.layout.format.chroma is .Mono { return }
+    s.sx = p.layout.format.chroma.shift_x()
+    s.sy = p.layout.format.chroma.shift_y()
+    for c in 0..2u64 {
+        let plane = p.layout.planes[1 + c]
+        let w = std.num.min(plane.width - (x >> s.sx), WORK_ROW >> s.sx)
+        for row in 0..std.num.min(plane.height - (y >> s.sy), 64 >> s.sy) {
+            let at = plane.at + ((y >> s.sy) + row) * plane.stride + (x >> s.sx)
+            let from = p.samples[at..at + w]
+            for i in 0..w { s.chroma[row * WORK_ROW + c * CR_AT + i] = from[i] }
+        }
+    }
+}
+
+/// A prediction block, in luma samples of the picture. It lies inside one coding tree block.
+@derive(Copy, Eq)
+pub struct SearchBlock { pub x: u64, pub y: u64, pub w: u64, pub h: u64 }
+
+@inline(always) @overflow(wrap)
+fn CtuSource.from(s: CtuSource, b: SearchBlock) -> u64 { (b.y - s.y) * WORK_ROW + b.x - s.x }

@@ -1,0 +1,168 @@
+namespace transfuse.hevc.encode
+
+/// The one NAL unit in `data`, unescaped, with its type and `nuh_temporal_id_plus1`.
+struct Unit { kind: u32, temporal_plus1: u32, payload: Vec<u8>, removed: Vec<u64> }
+
+fn unit_of(data: [u8]) -> Unit {
+    let spans = transfuse.bits.split_annexb(data)
+    assert spans.len() == 1 && spans[0].to == data.len()
+    let bytes = data[spans[0].from..spans[0].to]
+    let rbsp = transfuse.bits.unescape(bytes[2..])
+    Unit { kind: (bytes[0] >> 1).to_u32(), temporal_plus1: bytes[1].to_u32(), payload: rbsp.bytes, removed: rbsp.removed }
+}
+
+fn plain_sps() -> transfuse.hevc.Sps {
+    let defaults: Vec<u8> = []
+    transfuse.hevc.Sps {
+        id: 0, profile: 1, level: 120, chroma: .C420, separate_planes: false, width: 1920, height: 1088,
+        crop: transfuse.media.Crop { left: 0, top: 0, width: 1920, height: 1080 }, luma_bits: 8, chroma_bits: 8,
+        poc_lsb_bits: 8, max_dec_buffering: 5, max_reorder: 2, max_latency_plus1: 0, log2_min_cb: 3, log2_ctb: 6,
+        log2_min_tb: 2, log2_max_tb: 5, max_transform_depth_inter: 1, max_transform_depth_intra: 2,
+        scaling_enabled: false, scaling: transfuse.hevc.ScalingFactors { sizes: [defaults.clone(), defaults.clone(), defaults.clone(), defaults] },
+        amp: true, sao: true, pcm: .None, short_term_sets: [],
+        long_term_refs: false, long_term_table: [], temporal_mvp: true, strong_intra_smoothing: true,
+        transform_skip_rotation: false, transform_skip_context: false, implicit_rdpcm: false, explicit_rdpcm: false,
+        extended_precision: false, intra_smoothing_disabled: false, high_precision_offsets: false,
+        persistent_rice: false, bypass_alignment: false, ctbs_wide: 30, ctbs_high: 17, frame_rate: .Some([30000, 1001]),
+    }
+}
+
+/// Every second picture is only kept.
+fn set(before: [i32], after: [i32]) -> transfuse.hevc.ShortTermSet {
+    transfuse.hevc.ShortTermSet {
+        before: [transfuse.hevc.RpsEntry { delta: d, used: d % 2 != 0 } for d in before],
+        after: [transfuse.hevc.RpsEntry { delta: d, used: true } for d in after],
+    }
+}
+
+fn plain_pps() -> transfuse.hevc.Pps {
+    transfuse.hevc.Pps {
+        id: 0, sps_id: 0, dependent_slices: false, output_flag_present: false, extra_slice_header_bits: 0,
+        sign_hiding: true, cabac_init_present: false, num_ref: [3, 2], qp: 26, constrained_intra: false,
+        transform_skip: true, cu_qp_delta: true, qg_depth: 1, cb_qp_offset: 0, cr_qp_offset: 0,
+        slice_chroma_qp_offsets: false, weighted_pred: false, weighted_bipred: false, transquant_bypass: false,
+        tiles: false, wavefront: false, tile_columns: 1, tile_rows: 1, column_bounds: [], row_bounds: [],
+        loop_filter_across_tiles: true, loop_filter_across_slices: true, deblocking_override: false,
+        deblocking_disabled: false, beta_offset: 0, tc_offset: 0, scaling: .None, lists_modification: false,
+        log2_parallel_merge: 2, slice_header_extension: false, extension: .Readable, log2_max_transform_skip: 2, cross_component: false,
+        chroma_qp_offsets: [], chroma_qp_offset_depth: 0, log2_sao_scale_luma: 0, log2_sao_scale_chroma: 0,
+    }
+}
+
+fn plain_header() -> transfuse.hevc.SliceHeader {
+    transfuse.hevc.SliceHeader {
+        nal_type: 1, temporal_id: 0, first_in_picture: true, no_output_of_prior_pics: false, pps_id: 0,
+        dependent: false, segment_addr: 0, slice_addr: 0, kind: .B, pic_output: true, poc_lsb: 200,
+        short_term: set([-1, -2, -4], [1, 3]), long_term: [], temporal_mvp: true, sao_luma: true,
+        sao_chroma: false, num_ref: [3, 2], list_entries: [[], []], mvd_l1_zero: false, cabac_init: false,
+        collocated_from_l0: true, collocated_ref: 1, weights: .None, max_merge: 5, qp: 31, cb_qp_offset: 0,
+        cr_qp_offset: 0, cu_chroma_qp_offset: false, deblocking_disabled: false, beta_offset: 0, tc_offset: 0,
+        loop_filter_across: true, entry_points: [], data_at: 0,
+    }
+}
+
+fn check_sps(s: transfuse.hevc.Sps) fails { transfuse.media.Error } {
+    let u = unit_of(write_sps(s))
+    assert u.kind == 33 && u.temporal_plus1 == 1
+    let back = transfuse.hevc.parse_sps(u.payload)?
+    // Without scaling lists the parser fills in the default factors.
+    back.scaling = s.scaling.clone()
+    assert back == s
+}
+
+fn check_pps(p: transfuse.hevc.Pps) fails { transfuse.media.Error } {
+    let u = unit_of(write_pps(p))
+    assert u.kind == 34 && u.temporal_plus1 == 1
+    assert transfuse.hevc.parse_pps(u.payload)? == p
+}
+
+fn check_header(h: transfuse.hevc.SliceHeader, sps: transfuse.hevc.Sps, pps: transfuse.hevc.Pps) fails { transfuse.media.Error } {
+    let w = transfuse.bits.BitWriter.new()
+    write_slice_header(mut w, h, sps, pps)
+    let payload = w.into_aligned(0)
+    let end = payload.len()
+    payload.push(128)
+    let back = transfuse.hevc.parse_slice_header(payload, [], h.nal_type, h.temporal_id, [.Some(sps.clone())], [.Some(pps.clone())], .None)?
+    assert back.data_at == end
+    back.data_at = h.data_at
+    assert back == h
+}
+
+test "HEVC sequence parameter sets survive a round trip" {
+    let s = plain_sps()
+    check_sps(s)?
+    let signal = transfuse.media.Signal { aspect: [4, 3], full_range: .Some(true), primaries: 9, transfer: 16, matrix: 9, chroma_location: .Some(2) }
+    check_sps(transfuse.hevc.Sps { signal, ..s.clone() })?
+    let deep = transfuse.hevc.Sps {
+        id: 3, profile: 2, luma_bits: 10, chroma_bits: 10, amp: false, sao: false, log2_min_cb: 4, log2_ctb: 5, log2_max_tb: 4, ctbs_wide: 60,
+        ctbs_high: 34, frame_rate: .None, temporal_mvp: false, ..s.clone()
+    }
+    check_sps(deep)?
+    check_sps(transfuse.hevc.Sps { signal, ..deep })?
+    let hrd = transfuse.media.Hrd { bits_per_second: 1_200_000, bits: 600_000, initial_delay_len: 17, removal_delay_len: 9, output_delay_len: 6 }
+    check_sps(transfuse.hevc.Sps { hrd: .Some(hrd), ..s.clone() })?
+    let cropped = transfuse.hevc.Sps { crop: transfuse.media.Crop { left: 4, top: 2, width: 1900, height: 1070 }, ..s.clone() }
+    check_sps(cropped)?
+    check_sps(transfuse.hevc.Sps { chroma: .C444, profile: 4, transform_skip_context: true, explicit_rdpcm: true, persistent_rice: true, ..s.clone() })?
+    for chroma in [transfuse.media.Chroma.Mono, .C422, .C444] {
+        let crop = transfuse.media.Crop { left: 0, top: 0, width: if chroma is .C422 { 1918 } else { 1917 }, height: 1081 }
+        check_sps(transfuse.hevc.Sps { chroma, crop, profile: 4, ..s.clone() })?
+    }
+}
+
+test "video parameter sets carry profile, buffering and timing" {
+    let u = unit_of(write_vps(plain_sps()))
+    assert u.kind == 32 && u.temporal_plus1 == 1
+    let r = transfuse.bits.Reader.new(u.payload)
+    assert r.u(16)? == 0x0c01 && r.u(16)? == 0xffff
+    assert r.u(8)? == 1 && r.u(32)? == 0x6000_0000
+    r.skip(48)
+    assert r.u(8)? == 120
+    assert r.flag()? && r.ue()? == 4 && r.ue()? == 2 && r.ue()? == 0
+    assert r.u(6)? == 0 && r.ue()? == 0
+    assert r.flag()? && r.u(32)? == 1001 && r.u(32)? == 30000
+    assert !r.flag()? && r.ue()? == 0 && !r.flag()?
+    assert !r.more_rbsp_data()
+}
+
+test "HEVC picture parameter sets survive a round trip" {
+    let p = plain_pps()
+    check_pps(p)?
+    check_pps(transfuse.hevc.Pps {
+        id: 7, sps_id: 3, dependent_slices: true, output_flag_present: true, extra_slice_header_bits: 2, sign_hiding: false,
+        cabac_init_present: true, num_ref: [1, 1], qp: -5, constrained_intra: true, transform_skip: false, cu_qp_delta: false, qg_depth: 0,
+        cb_qp_offset: -4, cr_qp_offset: 6, slice_chroma_qp_offsets: true, weighted_pred: true, wavefront: true, deblocking_override: true,
+        beta_offset: -4, tc_offset: 2, lists_modification: true, log2_parallel_merge: 4, slice_header_extension: true, ..p.clone()
+    })?
+    check_pps(transfuse.hevc.Pps { cross_component: true, log2_max_transform_skip: 4, log2_sao_scale_chroma: 1, ..p.clone() })?
+    check_pps(transfuse.hevc.Pps { deblocking_disabled: true, transquant_bypass: true, weighted_bipred: true, loop_filter_across_slices: false, ..p })?
+}
+
+test "HEVC slice headers survive a round trip" {
+    let sps = plain_sps()
+    let pps = plain_pps()
+    let h = plain_header()
+    check_header(h, sps, pps)?
+    check_header(transfuse.hevc.SliceHeader { short_term: set([-3], [5, 7]), num_ref: [2, 2], sao_luma: false, ..h.clone() }, sps, pps)?
+    check_header(transfuse.hevc.SliceHeader { kind: .P, num_ref: [1, 0], collocated_ref: 0, max_merge: 2, ..h.clone() }, sps, pps)?
+    let intra = transfuse.hevc.SliceHeader {
+        kind: .I, num_ref: [0, 0], collocated_ref: 0, temporal_mvp: false, short_term: set([], []), poc_lsb: 0, nal_type: 19, qp: 9, ..h.clone()
+    }
+    check_header(intra, sps, pps)?
+    check_header(transfuse.hevc.SliceHeader { nal_type: 21, poc_lsb: 48, no_output_of_prior_pics: true, ..intra }, sps, pps)?
+    check_header(transfuse.hevc.SliceHeader { collocated_from_l0: false, loop_filter_across: false, ..h.clone() }, sps, pps)?
+    check_header(transfuse.hevc.SliceHeader { deblocking_disabled: true, sao_luma: false, ..h }, sps, transfuse.hevc.Pps { deblocking_disabled: true, ..pps })?
+}
+
+test "weighted prediction survives a round trip" {
+    let flat = transfuse.hevc.Weight { w: [64, 32, 32], o: [0, 0, 0] }
+    let l0: Vec<transfuse.hevc.Weight> = [
+        flat, transfuse.hevc.Weight { w: [70, 32, 32], o: [-12, 0, 0] }, transfuse.hevc.Weight { w: [64, 29, 40], o: [0, 8, -16] },
+    ]
+    let l1: Vec<transfuse.hevc.Weight> = [transfuse.hevc.Weight { w: [10, 32, 32], o: [124, 0, 4] }, flat]
+    let table = transfuse.hevc.WeightTable { luma_denom: 6, chroma_denom: 5, lists: [l0, l1] }
+    let pps = transfuse.hevc.Pps { weighted_bipred: true, ..plain_pps() }
+    let h = transfuse.hevc.SliceHeader { weights: .Some(move table), ..plain_header() }
+    check_header(h, plain_sps(), pps)?
+    check_header(h, transfuse.hevc.Sps { profile: 2, luma_bits: 10, chroma_bits: 10, ..plain_sps() }, pps)?
+}

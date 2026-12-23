@@ -1,0 +1,142 @@
+namespace transfuse.hevc.encode
+
+/// One way to predict a block. `cost` is its error and the bits it takes by `Lambda.sad`.
+@derive(Copy)
+struct Guess { pu: transfuse.hevc.Pu, unit: transfuse.hevc.MotionUnit, cost: u32 }
+
+/// What the prediction units of a node share.
+@derive(Copy)
+struct Prospect {
+    n: Quad
+    price: Price
+    part: transfuse.hevc.PartMode
+    blocks: [SearchBlock; 2]
+    /// The references to search, as bits by list.
+    refs: [u32; 2]
+}
+
+@inline @overflow(wrap)
+fn Prospect.bits(p: Prospect, count: u32) -> u32 { (count * p.price.lambda.sad) >> 8 }
+
+/// A merged prediction unit with the first candidate.
+@overflow(wrap)
+fn Prospect.pu(p: Prospect, cur: Current, i: u64) -> transfuse.hevc.Pu {
+    let zero = transfuse.hevc.Mv { x: 0, y: 0 }
+    let b = p.blocks[i]
+    transfuse.hevc.Pu {
+        x: b.x.to_u16(), y: b.y.to_u16(), w: b.w.to_u8(), h: b.h.to_u8(), cu_x: (cur.x + p.n.x).to_u16(), cu_y: (cur.y + p.n.y).to_u16(), cu_log2: p.n.log2.to_u8(),
+        mode: p.part, part: i.to_u8(), merge: true, merge_idx: 0, refs: [-1, -1], mvds: [zero, zero], mvp: [0, 0],
+    }
+}
+
+@inline @overflow(wrap)
+priv fn block_in_units(b: SearchBlock) -> transfuse.hevc.PredBlock {
+    transfuse.hevc.PredBlock { x: (b.x / 4).to_i32(), y: (b.y / 4).to_i32(), w: (b.w / 4).to_i32(), h: (b.h / 4).to_i32() }
+}
+
+/// Puts the prediction of one unit in place.
+@overflow(wrap)
+priv fn predict_block(c: PictureContext, cur: Current, mut w: Workbench, g: Guess) {
+    let (x, y) = (g.pu.x.to_u64() - cur.x, g.pu.y.to_u64() - cur.y)
+    let f = c.shape
+    let to = transfuse.hevc.ChunkSpot { at: [canvas_at(0, x, y), canvas_at(1, x >> f.x[1], y >> f.y[1]), canvas_at(2, x >> f.x[2], y >> f.y[2])], stride: [CANVAS_ROW; 3] }
+    transfuse.hevc.predict_unit(c.frames, c.slice, c.pps, g.unit, c.source.layout, g.pu, to, mut w.s, mut w.pads)
+}
+
+/// Estimates every distinct merge candidate of unit `i`, cheapest first. Returns how many there are.
+@overflow(wrap)
+priv fn merge_guesses(c: PictureContext, cur: Current, job: RowJob, mut w: Workbench, p: Prospect, i: u64, mut out: [Guess; 5]) -> u64 {
+    let pu = p.pu(cur, i)
+    let count = 0u64
+    for k in 0..c.slice.header.max_merge.to_u64() {
+        pu.merge_idx = k.to_u8()
+        let unit = transfuse.hevc.pu_motion(job.motion.view_of(), cur.scope, c.motion, c.col, pu, block_in_units(p.blocks[i]))
+        let seen = false
+        for g in 0..count { seen = seen || out[g].unit == unit }
+        if seen { continue }
+        let cost = motion_error(w.search, c.planes, c.plane_of, p.blocks[i], unit, c.effort.search.chroma, 0xffff_ffff, mut w.seeds, mut w.pairs, mut w.work) + p.bits(k.to_u32() + 1)
+        let at = count
+        while at > 0 && out[at - 1].cost > cost {
+            out[at] = out[at - 1]
+            at -= 1
+        }
+        out[at] = Guess { pu, unit, cost }
+        count += 1
+    }
+    count
+}
+
+/// Searches unit `i` in its references, then for a pair of them. Returns the best, and the best reference by list.
+@overflow(wrap)
+priv fn search_guess(c: PictureContext, cur: Current, job: RowJob, mut w: Workbench, p: Prospect, i: u64, merges: [Guess]) -> (Guess, [i8; 2]) {
+    let block = p.blocks[i]
+    let units = block_in_units(block)
+    let pair = c.slice.header.kind is .B
+    let best = Guess { pu: p.pu(cur, i), unit: transfuse.hevc.NO_MOTION, cost: 0xffff_ffff }
+    best.pu.merge = false
+    let zero = transfuse.hevc.Mv { x: 0, y: 0 }
+    let sides = [best; 2]
+    let goals = [SearchGoal { preds: [zero, zero], lambda: p.price.lambda.sad }; 2]
+    for l in 0..(if pair { 2u64 } else { 1 }) {
+        let list = c.slice.refs.lists[l]
+        for r in 0..list.len() {
+            if ((p.refs[l] >> r.to_u32()) & 1) == 0 { continue }
+            // Averaging needs another picture than the best so far.
+            if l == 1 && c.mirrored && r.to_i8() == sides[0].unit.refs[0] { continue }
+            let target = list[r]
+            let preds = [
+                transfuse.hevc.predict_mv(job.motion.view_of(), cur.scope, c.motion, c.col, units, l, target, 0),
+                transfuse.hevc.predict_mv(job.motion.view_of(), cur.scope, c.motion, c.col, units, l, target, 1),
+            ]
+            let starts = [zero; 7]
+            let count = 0u64
+            for g in merges { if g.unit.refs[l] >= 0 && count < 5 { starts[count] = g.unit.mvs[l]; count += 1 } }
+            if r == 0 {
+                let at = (block.y + block.h / 2) / 16 * ((c.sps.width + 15) / 16) + (block.x + block.w / 2) / 16
+                if at < c.hints[l].len() { starts[count] = vector(4 * c.hints[l][at].x, 4 * c.hints[l][at].y); count += 1 }
+            } else if sides[l].unit.refs[l] >= 0 { starts[count] = sides[l].unit.mvs[l]; count += 1 }
+            let goal = SearchGoal { preds, lambda: p.price.lambda.sad }
+            let square = p.part is .P2Nx2N && block.w > 8
+            let slot = c.plane_of[l][r & 15].to_u64()
+            let f = if square { search_square(w.search, c.planes[slot], block, goal, c.effort.search, starts[0..count], mut w.seeds[slot], mut w.work) }
+                else { search_part(w.search, c.planes[slot], block, goal, c.effort.part_search, starts[0..count], mut w.seeds[slot], mut w.work) }
+            let cost = f.cost + p.bits(2 + (if pair { 2 } else { 0 }) + ref_bits(list.len(), r))
+            if cost >= sides[l].cost { continue }
+            sides[l] = Guess { pu: best.pu, unit: transfuse.hevc.NO_MOTION, cost }
+            set_side(mut sides[l], l, r, target, f.mv, f.mvp, preds)
+            goals[l] = goal
+        }
+    }
+    best = if sides[1].cost < sides[0].cost { sides[1] } else { sides[0] }
+    let chosen = [sides[0].unit.refs[0], sides[1].unit.refs[1]]
+    let apart = std.num.max(sides[0].cost, sides[1].cost).to_u64()
+    if !pair || block.w + block.h == 12 || sides[0].cost == 0xffff_ffff || sides[1].cost == 0xffff_ffff || apart * 16 > best.cost.to_u64() * c.effort.pair_gap { return (best, chosen) }
+
+    let refs = [sides[0].unit.refs[0].to_u64(), sides[1].unit.refs[1].to_u64()]
+    let targets = [c.slice.refs.lists[0][refs[0]], c.slice.refs.lists[1][refs[1]]]
+    let f = search_pair(
+        w.search, c.planes, [c.plane_of[0][refs[0] & 15].to_u64(), c.plane_of[1][refs[1] & 15].to_u64()], block, goals, c.effort.search, [sides[0].unit.mvs[0], sides[1].unit.mvs[1]],
+        best.cost + best.cost / 32, mut w.pairs, mut w.work,
+    )
+    let cost = f.cost + p.bits(4 + ref_bits(c.slice.refs.lists[0].len(), refs[0]) + ref_bits(c.slice.refs.lists[1].len(), refs[1]))
+    if cost >= best.cost { return (best, chosen) }
+    let both = Guess { pu: best.pu, unit: transfuse.hevc.NO_MOTION, cost }
+    both.pu.refs = [-1, -1]
+    for l in 0..2u64 { set_side(mut both, l, refs[l], targets[l], f.mvs[l], f.mvps[l], goals[l].preds) }
+    (both, chosen)
+}
+
+@inline @overflow(wrap)
+priv fn ref_bits(count: u64, r: u64) -> u32 { if count == 1 { 0 } else if r + 1 < count { r.to_u32() + 1 } else { r.to_u32() } }
+
+@overflow(wrap)
+priv fn set_side(mut g: Guess, l: u64, r: u64, target: transfuse.hevc.RefPic, mv: transfuse.hevc.Mv, mvp: u8, preds: [transfuse.hevc.Mv; 2]) {
+    let p = preds[(mvp & 1).to_u64()]
+    if l == 1 && g.unit.refs[0] < 0 { g.pu.refs[0] = -1 }
+    g.pu.refs[l] = r.to_i8()
+    g.pu.mvds[l] = transfuse.hevc.Mv { x: mv.x - p.x, y: mv.y - p.y }
+    g.pu.mvp[l] = mvp
+    g.unit.refs[l] = r.to_i8()
+    g.unit.mvs[l] = mv
+    g.unit.pocs[l] = target.poc
+}

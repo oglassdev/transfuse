@@ -54,11 +54,11 @@ impl transfuse.bits.BinSink for ResidualBits {
     }
     fn bypass(mut s: Self, bins: u32, count: u32) { s.bits += 256.0 * count.to_f32() }
     fn terminate(mut s: Self, bin: bool) {}
-    fn samples(mut s: Self, values: [i32], bits: u32) {}
 }
 
 impl LevelSink for ResidualBits {
     fn levels(mut s: Self, cat: u32, end: u32, map: u64, list: [i32; 64]) { put_levels(mut s, cat, end, map, list) }
+    fn samples(mut s: Self, values: [i32], bits: u32) {}
 }
 
 fn a_border(mut r: std.rand.Rng) -> MbBorder {

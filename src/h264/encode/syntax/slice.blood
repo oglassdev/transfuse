@@ -27,12 +27,11 @@ impl transfuse.bits.BinSink for SliceWriter {
     fn bypass(mut s: Self, bins: u32, count: u32) { s.c.bypass(bins, count) }
 
     fn terminate(mut s: Self, bin: bool) { s.c.terminate(bin) }
-
-    fn samples(mut s: Self, values: [i32], bits: u32) { transfuse.bits.push_samples(mut s.c.bytes, values, bits) }
 }
 
 impl LevelSink for SliceWriter {
     fn levels(mut s: Self, cat: u32, end: u32, map: u64, list: [i32; 64]) { put_levels(mut s, cat, end, map, list) }
+    fn samples(mut s: Self, values: [i32], bits: u32) { transfuse.bits.push_samples(mut s.c.bytes, values, bits) }
 }
 
 /// One slice as a complete NAL unit with its start code: the slice of `syn` that starts at `h.first_mb` and goes

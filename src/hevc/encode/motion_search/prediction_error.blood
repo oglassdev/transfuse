@@ -1,0 +1,163 @@
+namespace transfuse.hevc.encode
+
+/// Luma error of the prediction from one reference.
+@overflow(wrap)
+fn single_luma(src: CtuSource, r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, mut tiles: TileErrors, mut work: SearchWork) -> u32 {
+    if !is_tiled(b) { return measured_luma(src, r, b, v, false, mut work.shares, mut work.pred) }
+    let spot = tiles.find([Side { slot: 0, mv: v }.key(), 0], b)
+    let twice = if spot.known { tiles.sum(spot.at, b) } else { measured_luma(src, r, b, v, true, mut tiles.errors[spot.at..], mut work.pred) }
+    (twice + 1) >> 1
+}
+
+/// `block_satd` of the prediction, or if `apart` `tile_satds`.
+@overflow(wrap)
+priv fn measured_luma(src: CtuSource, r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, apart: bool, mut shares: [u32], mut pred: [i16]) -> u32 {
+    let from = src.from(b)
+    let (x, y) = r.place(b, v)
+    if (x | y) & 1 != 0 {
+        r.draw_luma(x, y, b.w, b.h, .Single, [], mut pred)
+        return satd_shares(src.luma, from, pred, 0, WORK_ROW, b, apart, mut shares)
+    }
+    let at = r.at(x >> 2, y >> 2)
+    if y & 2 == 0 {
+        if x & 2 == 0 { return satd_shares(src.luma, from, r.full, at, r.stride, b, apart, mut shares) }
+        return satd_shares(src.luma, from, r.across, at, r.stride, b, apart, mut shares)
+    }
+    if x & 2 == 0 { return satd_shares(src.luma, from, r.down, at, r.stride, b, apart, mut shares) }
+    satd_shares(src.luma, from, r.centre, at, r.stride, b, apart, mut shares)
+}
+@inline(always)
+priv fn satd_shares(src: [i16], from: u64, ref: [i16], at: u64, stride: u64, b: SearchBlock, apart: bool, mut shares: [u32]) -> u32 {
+    if apart { tile_satds(src, from, WORK_ROW, ref, at, stride, b.w, b.h, mut shares) } else { block_satd(src, from, WORK_ROW, ref, at, stride, b.w, b.h) }
+}
+
+/// Error of both chroma planes.
+@overflow(wrap)
+fn single_chroma(src: CtuSource, r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, mut tiles: TileErrors, mut work: SearchWork) -> u32 {
+    if !is_tiled(b) { return measured_chroma(src, r, b, v, mut work.shares, mut work.mid, mut work.pred) }
+    let spot = tiles.find([Side { slot: 0, mv: v }.key(), 0], b)
+    if spot.known { return tiles.sum(spot.at, b) }
+    tiles.reset(spot.at, b)
+    measured_chroma(src, r, b, v, mut tiles.errors[spot.at..], mut work.mid, mut work.pred)
+}
+
+@overflow(wrap)
+priv fn measured_chroma(src: CtuSource, r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, mut shares: [u32], mut mid: [i16], mut pred: [i16]) -> u32 {
+    let (x, y) = r.place(b, v)
+    let s = r.chroma_strip(x, y, b.h >> src.sy)
+    draw_single(r.cb, s, b.w >> src.sx, mut mid, mut pred)
+    let cb = chroma_satd(src, b, 0, mut pred, mut shares)
+    draw_single(r.cr, s, b.w >> src.sx, mut mid, mut pred)
+    cb + chroma_satd(src, b, CR_AT, mut pred, mut shares)
+}
+
+/// Which parts of `SearchWork.kept` hold side 0 of the pair being measured.
+@derive(Copy)
+struct Kept { luma: bool, chroma: bool }
+
+/// Error of the mean of two predictions. The first side is drawn only when first needed.
+@overflow(wrap)
+fn double_luma(src: CtuSource, planes: [RefPlanes], b: SearchBlock, sides: [Side; 2], mut kept: Kept, mut tiles: TileErrors, mut work: SearchWork) -> u32 {
+    let spot = TileSpot { at: 0, known: false }
+    if is_tiled(b) {
+        spot = tiles.find(pair_key(sides), b)
+        if spot.known { return (tiles.sum(spot.at, b) + 1) >> 1 }
+    }
+    if !kept.luma {
+        kept.luma = true
+        keep_luma(planes[sides[0].slot], b, sides[0].mv, mut work)
+    }
+    draw_luma(planes[sides[1].slot], b, sides[1].mv, mut work)
+    if !is_tiled(b) { return block_satd(src.luma, src.from(b), WORK_ROW, work.pred, 0, WORK_ROW, b.w, b.h) }
+    (tile_satds(src.luma, src.from(b), WORK_ROW, work.pred, 0, WORK_ROW, b.w, b.h, mut tiles.errors[spot.at..]) + 1) >> 1
+}
+
+/// The order of the sides doesn't matter to the prediction.
+@inline(always)
+priv fn pair_key(sides: [Side; 2]) -> [u64; 2] {
+    let (a, b) = (sides[0].key(), sides[1].key())
+    if a < b { [a, b] } else { [b, a] }
+}
+
+@overflow(wrap)
+priv fn keep_luma(r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, mut work: SearchWork) {
+    let (x, y) = r.place(b, v)
+    r.draw_luma(x, y, b.w, b.h, .Keep, [], mut work.kept)
+}
+@overflow(wrap)
+priv fn draw_luma(r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, mut work: SearchWork) {
+    let (x, y) = r.place(b, v)
+    r.draw_luma(x, y, b.w, b.h, .Double, work.kept, mut work.pred)
+}
+
+@overflow(wrap)
+fn double_chroma(src: CtuSource, planes: [RefPlanes], b: SearchBlock, sides: [Side; 2], mut kept: Kept, mut tiles: TileErrors, mut work: SearchWork) -> u32 {
+    let at = 4096u64
+    if is_tiled(b) {
+        let spot = tiles.find(pair_key(sides), b)
+        if spot.known { return tiles.sum(spot.at, b) }
+        tiles.reset(spot.at, b)
+        at = spot.at
+    }
+    if !kept.chroma {
+        kept.chroma = true
+        keep_chroma(src, planes[sides[0].slot], b, sides[0].mv, mut work)
+    }
+    if at == 4096 { return drawn_chroma(src, planes[sides[1].slot], b, sides[1].mv, work.kept_cb, work.kept_cr, mut work.shares, mut work.mid, mut work.pred) }
+    drawn_chroma(src, planes[sides[1].slot], b, sides[1].mv, work.kept_cb, work.kept_cr, mut tiles.errors[at..], mut work.mid, mut work.pred)
+}
+
+@overflow(wrap)
+priv fn keep_chroma(src: CtuSource, r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, mut work: SearchWork) {
+    let (x, y) = r.place(b, v)
+    let s = r.chroma_strip(x, y, b.h >> src.sy)
+    draw_kept(r.cb, s, b.w >> src.sx, mut work.mid, mut work.kept_cb)
+    draw_kept(r.cr, s, b.w >> src.sx, mut work.mid, mut work.kept_cr)
+}
+@overflow(wrap)
+priv fn drawn_chroma(
+    src: CtuSource, r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, kept_cb: [i16], kept_cr: [i16], mut shares: [u32], mut mid: [i16], mut pred: [i16],
+) -> u32 {
+    let (x, y) = r.place(b, v)
+    let s = r.chroma_strip(x, y, b.h >> src.sy)
+    draw_double(r.cb, s, b.w >> src.sx, kept_cb, mut mid, mut pred)
+    let cb = chroma_satd(src, b, 0, mut pred, mut shares)
+    draw_double(r.cr, s, b.w >> src.sx, kept_cr, mut mid, mut pred)
+    cb + chroma_satd(src, b, CR_AT, mut pred, mut shares)
+}
+
+/// `tile_satds4` of a block's prediction for the chroma plane that starts at `plane` in the source.
+/// Blocks with a side of 2 or 6 are continued without error to the next multiple of 4.
+@overflow(wrap)
+priv fn chroma_satd(src: CtuSource, b: SearchBlock, plane: u64, mut pred: [i16], mut shares: [u32]) -> u32 {
+    let from = ((b.y - src.y) >> src.sy) * WORK_ROW + ((b.x - src.x) >> src.sx) + plane
+    let w = b.w >> src.sx
+    let h = b.h >> src.sy
+    if (w | h) & 3 == 0 { return tile_satds4(src.chroma, from, WORK_ROW, pred, 0, WORK_ROW, w, h, src.sx, src.sy, mut shares) }
+    let wide = (w + 3) & 124
+    let high = (h + 3) & 124
+    for y in 0..high { for x in (if y < h { w } else { 0 })..wide { pred[y * WORK_ROW + x] = src.chroma[from + y * WORK_ROW + x] } }
+    tile_satds4(src.chroma, from, WORK_ROW, pred, 0, WORK_ROW, wide, high, src.sx, src.sy, mut shares)
+}
+
+/// Error of a whole prediction unit's motion, one-sided or a pair, for judging merge candidates.
+/// `slots[X][refIdxLX]` is the index in `planes` and `seeds` of each reference. Stops early with some value
+/// of `limit` or more once the error gets there.
+@overflow(wrap)
+pub fn motion_error(
+    src: CtuSource, planes: [RefPlanes], slots: [[u8; 16]; 2], b: SearchBlock, unit: transfuse.hevc.MotionUnit, chroma: bool, limit: u32,
+    mut seeds: [SearchSeeds], mut pairs: PairErrors, mut work: SearchWork,
+) -> u32 {
+    let sides = [Side { slot: 0, mv: unit.mvs[0] }, Side { slot: 0, mv: unit.mvs[1] }]
+    for l in 0..2u64 { if unit.refs[l] >= 0 { sides[l].slot = slots[l][(unit.refs[l] & 15).to_u64()].to_u64() } }
+    if unit.refs[0] >= 0 && unit.refs[1] >= 0 {
+        let kept = Kept { luma: false, chroma: false }
+        let error = double_luma(src, planes, b, sides, mut kept, mut pairs.luma, mut work)
+        if !chroma || error >= limit || planes[sides[0].slot].cb.len() == 0 { return error }
+        return error + double_chroma(src, planes, b, sides, mut kept, mut pairs.chroma, mut work)
+    }
+    let s = if unit.refs[0] >= 0 { sides[0] } else { sides[1] }
+    let error = single_luma(src, planes[s.slot], b, s.mv, mut seeds[s.slot].luma, mut work)
+    if !chroma || error >= limit || planes[s.slot].cb.len() == 0 { return error }
+    error + single_chroma(src, planes[s.slot], b, s.mv, mut seeds[s.slot].chroma, mut work)
+}

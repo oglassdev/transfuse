@@ -1,0 +1,63 @@
+namespace transfuse.hevc.encode
+
+/// `merge_idx`, less than `max`.
+@overflow(wrap)
+pub fn put_merge_idx<S: transfuse.bits.BinSink>(mut s: S, max: u32, v: u32) {
+    if max <= 1 { return }
+    s.bin(transfuse.hevc.CTX_MERGE_IDX.to_u32(), bit(v > 0))
+    if v > 0 && max > 2 { put_unary(mut s, v - 1, max - 2) }
+}
+
+/// `ref_idx_lX`, less than `count`.
+@overflow(wrap)
+pub fn put_ref_idx<S: transfuse.bits.BinSink>(mut s: S, count: u32, v: u32) {
+    let ctx = transfuse.hevc.CTX_REF_IDX.to_u32()
+    if count <= 1 { return }
+    s.bin(ctx, bit(v > 0))
+    if v == 0 || count == 2 { return }
+    s.bin(ctx + 1, bit(v > 1))
+    if v > 1 && count > 3 { put_unary(mut s, v - 2, count - 3) }
+}
+
+/// `inter_pred_idc` (table 9-47) of a `w`x`h` unit, given as a bit per list used.
+@overflow(wrap)
+pub fn put_inter_pred<S: transfuse.bits.BinSink>(mut s: S, size: u32, depth: u32, lists: u32) {
+    let ctx = transfuse.hevc.CTX_INTER_PRED.to_u32()
+    // 8x4 and 4x8 units can't be bidirectional.
+    assert size != 12 || lists != 3
+    if size != 12 { s.bin(ctx + depth, bit(lists == 3)) }
+    if lists != 3 { s.bin(ctx + 4, lists - 1) }
+}
+
+/// `mvd_coding()` (7.3.8.9).
+@overflow(wrap)
+pub fn put_mvd<S: transfuse.bits.BinSink>(mut s: S, d: transfuse.hevc.Mv) {
+    let x = d.x.to_i32().abs().to_u32()
+    let y = d.y.to_i32().abs().to_u32()
+    s.bin(transfuse.hevc.CTX_MVD_GREATER0.to_u32(), bit(x > 0))
+    s.bin(transfuse.hevc.CTX_MVD_GREATER0.to_u32(), bit(y > 0))
+    if x > 0 { s.bin(transfuse.hevc.CTX_MVD_GREATER1.to_u32(), bit(x > 1)) }
+    if y > 0 { s.bin(transfuse.hevc.CTX_MVD_GREATER1.to_u32(), bit(y > 1)) }
+    put_mvd_rest(mut s, x, d.x < 0)
+    put_mvd_rest(mut s, y, d.y < 0)
+}
+
+@inline @overflow(wrap)
+priv fn put_mvd_rest<S: transfuse.bits.BinSink>(mut s: S, abs: u32, negative: bool) {
+    if abs > 1 { transfuse.bits.put_golomb_sign(mut s, 1, abs - 2, negative) } else if abs == 1 { s.bypass(bit(negative), 1) }
+}
+
+/// `prediction_unit()` (7.3.8.6) of a unit that isn't skipped, at `CtDepth` `depth`.
+@overflow(wrap)
+pub fn put_prediction_unit<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, depth: u32, pu: transfuse.hevc.Pu) {
+    s.bin(transfuse.hevc.CTX_MERGE_FLAG.to_u32(), bit(pu.merge))
+    if pu.merge { return put_merge_idx(mut s, p.max_merge, pu.merge_idx.to_u32()) }
+    let lists = bit(pu.refs[0] >= 0) + 2 * bit(pu.refs[1] >= 0)
+    if p.bidirectional { put_inter_pred(mut s, pu.w.to_u32() + pu.h.to_u32(), depth, lists) } else { assert lists == 1 }
+    for l in 0..2u64 {
+        if pu.refs[l] < 0 { continue }
+        put_ref_idx(mut s, p.num_ref[l], pu.refs[l].to_u32())
+        put_mvd(mut s, pu.mvds[l])
+        s.bin(transfuse.hevc.CTX_MVP.to_u32(), pu.mvp[l].to_u32())
+    }
+}

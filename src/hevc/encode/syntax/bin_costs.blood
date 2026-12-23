@@ -1,0 +1,71 @@
+namespace transfuse.hevc.encode
+
+/// Adds up what syntax elements cost without coding them, in 1/256 bit. Contexts adapt as in the slice itself,
+/// so a copy of the running contexts goes from element to element.
+@derive(Copy)
+pub struct AdaptiveCost {
+    /// Laid out as `transfuse.hevc.Contexts.states`.
+    pub ctx: [u8; 256]
+    pub bits: u64 = 0
+}
+
+/// Contexts at the start of a slice.
+fn initial_states(h: transfuse.hevc.SliceHeader) -> [u8; 256] {
+    transfuse.hevc.Contexts.new(transfuse.hevc.init_type(h.kind, h.cabac_init), h.qp).states
+}
+
+impl transfuse.bits.BinSink for AdaptiveCost {
+    @inline(always) @overflow(wrap)
+    fn bin(mut s: Self, ctx: u32, bin: u32) {
+        let at = (ctx & 255).to_u64()
+        let state = s.ctx[at]
+        s.bits += transfuse.bits.COST[((state.to_u32() ^ bin) & 127).to_u64()].to_u64()
+        s.ctx[at] = transfuse.bits.adapted_state(state, bin)
+    }
+
+    @inline(always) @overflow(wrap)
+    fn run(mut s: Self, ctx: u32, ones: u32, stop: bool) {
+        for _ in 0..ones { s.bin(ctx, 1) }
+        if stop { s.bin(ctx, 0) }
+    }
+
+    @inline(always) @overflow(wrap)
+    fn bypass(mut s: Self, bins: u32, count: u32) { s.bits += (count * transfuse.bits.BYPASS_COST).to_u64() }
+
+    @inline(always) @overflow(wrap)
+    fn terminate(mut s: Self, bin: bool) { s.bits += (if bin { transfuse.bits.STOP_COST } else { transfuse.bits.CONTINUE_COST }).to_u64() }
+
+    fn stored(s: Self, at: u32) -> u8 { s.ctx[(at & 255).to_u64()] }
+    fn store(mut s: Self, at: u32, v: u8) { s.ctx[(at & 255).to_u64()] = v }
+}
+
+/// The same with contexts that stay as they are, so one value serves any number of estimates: `bits`
+/// can be set back to 0 between them. Good enough to compare ways to code one block or coding unit.
+@derive(Copy)
+pub struct FrozenCost {
+    /// Laid out as `transfuse.hevc.Contexts.states`.
+    pub ctx: [u8; 256]
+    pub bits: u64 = 0
+}
+
+impl transfuse.bits.BinSink for FrozenCost {
+    @inline(always) @overflow(wrap)
+    fn bin(mut s: Self, ctx: u32, bin: u32) {
+        s.bits += transfuse.bits.COST[((s.ctx[(ctx & 255).to_u64()].to_u32() ^ bin) & 127).to_u64()].to_u64()
+    }
+
+    @inline(always) @overflow(wrap)
+    fn run(mut s: Self, ctx: u32, ones: u32, stop: bool) {
+        for _ in 0..ones { s.bin(ctx, 1) }
+        if stop { s.bin(ctx, 0) }
+    }
+
+    @inline(always) @overflow(wrap)
+    fn bypass(mut s: Self, bins: u32, count: u32) { s.bits += (count * transfuse.bits.BYPASS_COST).to_u64() }
+
+    @inline(always) @overflow(wrap)
+    fn terminate(mut s: Self, bin: bool) { s.bits += (if bin { transfuse.bits.STOP_COST } else { transfuse.bits.CONTINUE_COST }).to_u64() }
+
+    fn stored(s: Self, at: u32) -> u8 { s.ctx[(at & 255).to_u64()] }
+    fn store(mut s: Self, at: u32, v: u8) {}
+}

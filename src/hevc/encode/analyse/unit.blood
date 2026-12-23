@@ -1,0 +1,77 @@
+namespace transfuse.hevc.encode
+
+/// One coding unit in decoding order. Its transform tree follows from its `Tb` records: an intra unit has
+/// one for every transform block, coded or not, and a node of an inter unit is split exactly if it holds a
+/// block smaller than its own.
+@derive(Copy)
+pub struct CodingUnit {
+    /// Luma position and size.
+    pub x: u16
+    pub y: u16
+    pub log2: u8
+    pub skip: bool
+    pub intra: bool
+    pub part: transfuse.hevc.PartMode
+    /// `IntraPredModeY` by quadrant, all the same unless `part` is `PNxN`.
+    pub luma_modes: [u8; 4]
+    /// `intra_chroma_pred_mode` by quadrant, all the same unless a 4:4:4 unit has four luma modes.
+    pub chroma_modes: [u8; 4]
+    /// `QpY`.
+    pub qp: i8
+    /// `pus[pus_at..pus_at + pus_len]` and `tbs[..]`.
+    pub pus_at: u32
+    pub pus_len: u32
+    pub tbs_at: u32
+    pub tbs_len: u32
+}
+
+/// A unit without anything in it yet.
+fn new_unit(cur: Current, n: Quad, intra: bool) -> CodingUnit {
+    CodingUnit {
+        x: (cur.x + n.x).to_u16(), y: (cur.y + n.y).to_u16(), log2: n.log2.to_u8(), skip: false, intra, part: .P2Nx2N, luma_modes: [1; 4], chroma_modes: [4; 4],
+        qp: n.qp.to_i8(), pus_at: 0, pus_len: 0, tbs_at: 0, tbs_len: 0,
+    }
+}
+
+/// The prediction units of a node: how many, and where they are.
+@overflow(wrap)
+fn blocks_of(cur: Current, n: Quad, part: transfuse.hevc.PartMode) -> (u64, [SearchBlock; 2]) {
+    let b = whole_of(cur, n)
+    let first = match part { .P2NxnU | .PnLx2N => n.size / 4, .P2NxnD | .PnRx2N => n.size * 3 / 4, _ => n.size / 2 }
+    match part {
+        .P2Nx2N | .PNxN => (1, [b, b]),
+        .P2NxN | .P2NxnU | .P2NxnD => (2, [SearchBlock { h: first, ..b }, SearchBlock { y: b.y + first, h: n.size - first, ..b }]),
+        _ => (2, [SearchBlock { w: first, ..b }, SearchBlock { x: b.x + first, w: n.size - first, ..b }]),
+    }
+}
+
+/// Tries ways to code a node as one unit. `Best.cost` is `HUGE` if it can't be one.
+priv fn choose_unit(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad) -> Best {
+    let best = NO_WAY
+    let base = job.marks()
+    if !(c.slice.header.kind is .I) { try_inter(c, cur, mut job, mut w, n, base, mut best) }
+    if n.log2 <= 5 && !best.skip { try_intra(c, cur, mut job, mut w, n, base, mut best) }
+    best
+}
+
+/// Prices the unit whose syntax starts at `from` and whose reconstruction is in place, and keeps it if it is the
+/// best. `base` is where the syntax of the best starts.
+@overflow(wrap)
+fn consider(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad, base: Marks, from: Marks, cu: CodingUnit, motion: [transfuse.hevc.MotionUnit; 2], mut best: Best) {
+    let price = c.price(n.qp)
+    let error = w.error_of(c.shape, price, n)
+    if c.params.lossless && error > 0.0 { job.cut(from); return }
+    let near = w.near
+    let run = w.run
+    let unit = CodingUnit {
+        pus_at: from.pus.to_u32(), pus_len: (job.pus.len() - from.pus).to_u32(), tbs_at: from.tbs.to_u32(), tbs_len: (job.tbs.len() - from.tbs).to_u32(), ..cu
+    }
+    w.frozen.bits = 0
+    put_coding_unit(mut w.frozen, c.params, mut near, mut run, cu, job.pus.view_of()[from.pus..], job.tbs.view_of()[from.tbs..], job.levels)
+    let cost = error / price.lambda.ssd + w.frozen.bits.to_f32() / 256.0
+    if cost >= best.cost { job.cut(from); return }
+    job.cus.push(unit)
+    job.splice(base, from)
+    copy_square(w.s, mut job.saved[n.depth.to_u64()], c.shape, n.x, n.y, n.size)
+    best = Best { cost, skip: cu.skip, part: cu.part, motion, ..best }
+}

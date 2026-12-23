@@ -1,0 +1,59 @@
+namespace transfuse.hevc.encode
+
+/// Turns the reconstruction in `picture` into what a decoder shows: deblocks it, chooses the sample
+/// adaptive offsets that bring it closest to `source` for their bits, and applies them. The offsets go into
+/// `syntax` and the slice header, so this comes before `write_slice`. `source` has the layout of `picture`. `lambda` is the
+/// squared error, at the coded bit depth, that is worth one bit at the slice QP in luma and chroma. Without it there are no
+/// offsets.
+fn filter_picture(
+    sps: transfuse.hevc.Sps, pps: transfuse.hevc.Pps, mut slices: Vec<transfuse.hevc.Slice>, mut syntax: transfuse.hevc.PictureSyntax,
+    motion: transfuse.hevc.Motion, source: transfuse.media.Picture, lambda: Option<[f32; 2]>, mut picture: transfuse.media.Picture,
+) needs { std.tasks.Tasks } {
+    let layout = picture.layout
+    {
+        let ctx = transfuse.hevc.FilterContext { sps, pps, slices, syntax, motion, layout }
+        if transfuse.hevc.needs_deblocking(ctx) { deblock_picture(ctx, mut picture.samples) }
+    }
+    for c in mut syntax.ctbs { c.sao = [.Off; 3] }
+    let on = [false, false]
+    if lambda is .Some(l) {
+        let (chosen, flags) = choose_sao(transfuse.hevc.FilterContext { sps, pps, slices, syntax, motion, layout }, source.samples, picture.samples, l)
+        on = flags
+        for i in 0..chosen.len() { syntax.ctbs[i].sao = chosen[i] }
+    }
+    slices[0].header.sao_luma = on[0]
+    slices[0].header.sao_chroma = on[1]
+    if on[0] || on[1] { sao_picture(transfuse.hevc.FilterContext { sps, pps, slices, syntax, motion, layout }, mut picture.samples) }
+}
+
+/// Both deblocking passes over a whole picture.
+fn deblock_picture(ctx: transfuse.hevc.FilterContext, mut samples: [i16]) needs { std.tasks.Tasks } {
+    let first = transfuse.media.LEAD_ROWS * ctx.layout.row
+    std.tasks.par_for_chunks_mut(mut samples[first..], ctx.layout.row << ctx.sps.log2_ctb) { row, mut chunk =>
+        transfuse.hevc.deblock_vertical_edges(ctx, row, mut chunk)
+    }
+    // Chunks start `LEAD_ROWS` above their CTB row, so an edge between two rows is in one chunk.
+    std.tasks.par_for_chunks_mut(mut samples, ctx.layout.row << ctx.sps.log2_ctb) { row, mut chunk =>
+        transfuse.hevc.deblock_horizontal_edges(ctx, row, mut chunk)
+    }
+}
+
+/// Applies the offsets to a deblocked picture in place.
+@overflow(wrap)
+fn sao_picture(ctx: transfuse.hevc.FilterContext, mut samples: [i16]) needs { std.tasks.Tasks } {
+    // The lines above and below the top of every CTB row, from before the offsets, so rows can change independently.
+    let len = 3 * transfuse.hevc.line_length(ctx.layout)
+    let lines: Vec<i16> = Vec.filled(2 * len * (ctx.sps.ctbs_high + 1), 0i16)
+    for row in 1..ctx.sps.ctbs_high {
+        let at = 2 * len * row
+        transfuse.hevc.keep_edge_lines(ctx, row, .Above, samples, 0, mut lines[at..at + len])
+        transfuse.hevc.keep_edge_lines(ctx, row, .Below, samples, 0, mut lines[at + len..at + 2 * len])
+    }
+    let first = transfuse.media.LEAD_ROWS * ctx.layout.row
+    let end = first + ctx.sps.height * ctx.layout.row
+    std.tasks.par_for_chunks_mut(mut samples[first..end], ctx.layout.row << ctx.sps.log2_ctb) { row, mut chunk =>
+        let at = 2 * len * row
+        let kept: Vec<i16> = []
+        transfuse.hevc.sao_row(ctx, row, .Whole, mut chunk, transfuse.media.LEAD_ROWS + (row << ctx.sps.log2_ctb), lines[at..at + len], lines[at + 3 * len..at + 4 * len], mut kept)
+    }
+}

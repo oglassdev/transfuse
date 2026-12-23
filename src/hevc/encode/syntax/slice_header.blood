@@ -1,0 +1,91 @@
+namespace transfuse.hevc.encode
+
+/// `slice_segment_header()` (7.3.6.1) of the only slice of a picture, up to where the slice data starts. What it can't
+/// say must follow from the parameter sets: see the asserts.
+fn write_slice_header(mut w: transfuse.bits.BitWriter, h: transfuse.hevc.SliceHeader, sps: transfuse.hevc.Sps, pps: transfuse.hevc.Pps) {
+    assert !pps.output_flag_present && pps.extra_slice_header_bits == 0 && !pps.lists_modification && !pps.cabac_init_present
+    assert !pps.slice_chroma_qp_offsets && !pps.deblocking_override && !pps.wavefront && !pps.slice_header_extension
+    assert h.first_in_picture && h.long_term.is_empty() && h.deblocking_disabled == pps.deblocking_disabled
+    w.flag(true)
+    if transfuse.hevc.is_irap(h.nal_type) { w.flag(h.no_output_of_prior_pics) }
+    w.ue(h.pps_id)
+    w.ue(match h.kind { .B => 0, .P => 1, .I => 2 })
+    if !transfuse.hevc.is_idr(h.nal_type) {
+        w.u(sps.poc_lsb_bits, h.poc_lsb)
+        // The set isn't in the SPS.
+        w.flag(false)
+        put_short_term_set(mut w, h.short_term)
+        if sps.temporal_mvp { w.flag(h.temporal_mvp) }
+    }
+    if sps.sao {
+        w.flag(h.sao_luma)
+        if !(sps.chroma is .Mono) { w.flag(h.sao_chroma) }
+    }
+    if !(h.kind is .I) { put_inter_fields(mut w, h, sps, pps) }
+    w.se(h.qp - pps.qp)
+    if pps.loop_filter_across_slices && (h.sao_luma || h.sao_chroma || !h.deblocking_disabled) { w.flag(h.loop_filter_across) }
+    // byte_alignment(); the caller fills up the byte with zeros.
+    w.flag(true)
+}
+
+/// `st_ref_pic_set(0)` (7.3.7).
+priv fn put_short_term_set(mut w: transfuse.bits.BitWriter, set: transfuse.hevc.ShortTermSet) {
+    w.ue(set.before.len().to_u32())
+    w.ue(set.after.len().to_u32())
+    let last = 0i32
+    for e in set.before {
+        w.ue((last - e.delta - 1).to_u32())
+        w.flag(e.used)
+        last = e.delta
+    }
+    last = 0
+    for e in set.after {
+        w.ue((e.delta - last - 1).to_u32())
+        w.flag(e.used)
+        last = e.delta
+    }
+}
+
+/// The part of the header that only P and B slices have, from `num_ref_idx_active_override_flag` on.
+priv fn put_inter_fields(mut w: transfuse.bits.BitWriter, h: transfuse.hevc.SliceHeader, sps: transfuse.hevc.Sps, pps: transfuse.hevc.Pps) {
+    let b = h.kind is .B
+    let lists = if b { 2u64 } else { 1 }
+    let differs = h.num_ref[0] != pps.num_ref[0] || (b && h.num_ref[1] != pps.num_ref[1])
+    w.flag(differs)
+    if differs { for l in 0..lists { w.ue(h.num_ref[l] - 1) } }
+    if b { w.flag(h.mvd_l1_zero) }
+    if h.temporal_mvp {
+        if b { w.flag(h.collocated_from_l0) }
+        if h.num_ref[if h.collocated_from_l0 { 0u64 } else { 1 }] > 1 { w.ue(h.collocated_ref) }
+    }
+    if h.weights is .Some(t) { put_weights(mut w, t, sps) }
+    assert h.weights is .Some(_) == (if b { pps.weighted_bipred } else { pps.weighted_pred })
+    w.ue(5 - h.max_merge)
+}
+
+/// `pred_weight_table()` (7.3.6.3). Default weights are sent as absent.
+priv fn put_weights(mut w: transfuse.bits.BitWriter, t: transfuse.hevc.WeightTable, sps: transfuse.hevc.Sps) {
+    let has_chroma = !(sps.chroma is .Mono)
+    w.ue(t.luma_denom)
+    if has_chroma { w.se(t.chroma_denom.to_i32() - t.luma_denom.to_i32()) }
+    let luma = 1i32 << t.luma_denom.to_i32()
+    let chroma = 1i32 << t.chroma_denom.to_i32()
+    let luma_shift = sps.luma_bits.to_i32() - 8
+    let chroma_shift = sps.chroma_bits.to_i32() - 8
+    for l in 0..2u64 {
+        for x in t.lists[l] { w.flag(x.w[0] != luma || x.o[0] != 0) }
+        if has_chroma { for x in t.lists[l] { w.flag(x.w[1] != chroma || x.w[2] != chroma || x.o[1] != 0 || x.o[2] != 0) } }
+        for x in t.lists[l] {
+            if x.w[0] != luma || x.o[0] != 0 {
+                w.se(x.w[0] - luma)
+                w.se(x.o[0] >> luma_shift)
+            }
+            if !has_chroma || x.w[1] == chroma && x.w[2] == chroma && x.o[1] == 0 && x.o[2] == 0 { continue }
+            for c in 1..3u64 {
+                w.se(x.w[c] - chroma)
+                // The offset is coded as its distance from what keeps mid-grey in place (7-58).
+                w.se(std.num.clamp((x.o[c] >> chroma_shift) - 128 + ((128 * x.w[c]) >> t.chroma_denom.to_i32()), -512, 511))
+            }
+        }
+    }
+}

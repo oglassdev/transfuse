@@ -1,0 +1,62 @@
+namespace transfuse.hevc.encode
+
+priv fn put_buffering(mut w: transfuse.bits.BitWriter, sps: transfuse.hevc.Sps) {
+    w.flag(true)
+    w.ue(sps.max_dec_buffering - 1)
+    w.ue(sps.max_reorder)
+    w.ue(sps.max_latency_plus1)
+}
+
+/// `vui_parameters()` (E.2.1).
+priv fn put_vui(mut w: transfuse.bits.BitWriter, sps: transfuse.hevc.Sps) {
+    sps.signal.write(mut w)
+    // Neutral chroma, field pictures, frame field info, default display window.
+    w.u(4, 0)
+    w.flag(sps.frame_rate is .Some(_))
+    if sps.frame_rate is .Some(rate) {
+        w.u(32, rate[1])
+        w.u(32, rate[0])
+        // Timing isn't proportional to order counts.
+        w.flag(false)
+        w.flag(sps.hrd is .Some(_))
+        if sps.hrd is .Some(h) {
+            // hrd_parameters(1, 0) (E.2.2) with one schedule for all NAL units, none for slices alone.
+            w.u(2, 0b10)
+            w.flag(false)
+            w.u(8, 0)
+            w.u(5, h.initial_delay_len - 1)
+            w.u(5, h.removal_delay_len - 1)
+            w.u(5, h.output_delay_len - 1)
+            // Every picture is shown for one tick.
+            w.flag(true)
+            w.ue(0)
+            w.ue(0)
+            h.write_schedule(mut w)
+        }
+    }
+    // No bitstream restrictions.
+    w.flag(false)
+}
+
+/// The supplemental enhancement information with a picture's times: a buffering period message (D.2.2) if
+/// one starts, with `delay` from `initial_delay`, and a picture timing message (D.2.3).
+pub fn write_timing(h: transfuse.media.Hrd, t: transfuse.encode.PictureTimes, delay: u64) -> Vec<u8> {
+    let rbsp: Vec<u8> = []
+    if t.starts_period {
+        let w = transfuse.bits.BitWriter.new()
+        w.ue(0)
+        w.u(2, 0)
+        w.long(h.removal_delay_len, t.since_kept.saturating_sub(1))
+        w.long(h.initial_delay_len, delay)
+        w.long(h.initial_delay_len, h.window() - delay)
+        transfuse.encode.push_message(mut rbsp, 0, move w)
+    }
+    let w = transfuse.bits.BitWriter.new()
+    w.long(h.removal_delay_len, t.since_start.saturating_sub(1))
+    w.long(h.output_delay_len, t.until_shown)
+    transfuse.encode.push_message(mut rbsp, 1, move w)
+    rbsp.push(0x80)
+    let out = nal_start(NAL_PREFIX_SEI, rbsp.len())
+    transfuse.bits.push_escaped(mut out, rbsp)
+    out
+}

@@ -9,8 +9,6 @@ pub trait BinSink {
     /// `count` bypass bins, at most 32, the most significant first.
     fn bypass(mut s: Self, bins: u32, count: u32)
     fn terminate(mut s: Self, bin: bool)
-    /// Raw PCM samples of `bits` each, whole bytes together, after a terminating bin of 1.
-    fn samples(mut s: Self, values: [i32], bits: u32)
     /// State other than contexts that elements depend on, kept with the contexts. Only HEVC has any.
     fn stored(s: Self, at: u32) -> u8 { 0 }
     fn store(mut s: Self, at: u32, v: u8) {}

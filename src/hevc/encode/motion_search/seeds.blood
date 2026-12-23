@@ -1,0 +1,130 @@
+namespace transfuse.hevc.encode
+
+/// The best full-sample vectors for parts of a square block. The first 12 are the halves of each
+/// partitioning (`PART_AT`), the next 4 its quarters, and the last 16 its 4x4 equal cells.
+@derive(Copy)
+struct PartBests {
+    cost: [simd<i32, 8>; 4]
+    /// Full samples, `x` in the low half.
+    place: [i32; 32]
+}
+
+fn PartBests.new() -> PartBests { PartBests { cost: [std.simd.i32x8.splat(2147483647); 4], place: [0; 32] } }
+
+/// Notes a place given the absolute differences of its cells by row. Returns their sum.
+@inline(always) @overflow(wrap)
+fn PartBests.offer(mut p: PartBests, cells: [simd<i32, 4>; 4], extra: i32, x: i32, y: i32) -> i32 {
+    let upper = cells[0] + cells[1]
+    let lower = cells[2] + cells[3]
+    let c = (upper + lower).to_array()
+    let a = cells[0].to_array()
+    let b = cells[3].to_array()
+    let top = a[0] + a[1] + a[2] + a[3]
+    let bottom = b[0] + b[1] + b[2] + b[3]
+    let u = upper.to_array()
+    let l = lower.to_array()
+    let all = c[0] + c[1] + c[2] + c[3]
+    let high = u[0] + u[1] + u[2] + u[3]
+    let left = c[0] + c[1]
+    let k = std.simd.i32x8.splat(extra)
+    p.better(0, std.simd.i32x8.from_array([high, all - high, left, all - left, top, all - top, all - bottom, bottom]) + k, x, y)
+    p.better(1, std.simd.i32x8.from_array([c[0], all - c[0], all - c[3], c[3], u[0] + u[1], u[2] + u[3], l[0] + l[1], l[2] + l[3]]) + k, x, y)
+    let m = cells[1].to_array()
+    let n = cells[2].to_array()
+    p.better(2, std.simd.i32x8.from_array([a[0], a[1], a[2], a[3], m[0], m[1], m[2], m[3]]) + k, x, y)
+    p.better(3, std.simd.i32x8.from_array([n[0], n[1], n[2], n[3], b[0], b[1], b[2], b[3]]) + k, x, y)
+    all
+}
+
+@inline(always) @overflow(wrap)
+fn PartBests.better(mut p: PartBests, i: u64, cost: simd<i32, 8>, x: i32, y: i32) {
+    let lanes = std.simd.boolx8.bitmask(cost < p.cost[i])
+    if lanes == 0 { return }
+    p.cost[i] = std.simd.i32x8.min(cost, p.cost[i])
+    let place = (y << 16) | (x & 65535)
+    while lanes != 0 {
+        p.place[(i * 8 + lanes.trailing_zeros().to_u64()) & 31] = place
+        lanes = lanes & (lanes - 1)
+    }
+}
+
+/// What searches of one coding tree block in one reference tell each other: vectors that larger blocks
+/// leave for smaller ones, and the errors measured. Start each block and reference with a new or
+/// cleared one.
+pub struct SearchSeeds {
+    /// Places as in `PartBests` for the square of 64, the 4 of 32 and the 16 of 16, in raster order.
+    parts: [[i32; 32]; 21]
+    /// The vectors found for squares of 64, 32, 16 and 8.
+    whole: [transfuse.hevc.Mv; 85]
+    luma: TileErrors
+    /// Of both planes together.
+    chroma: TileErrors
+}
+
+pub fn SearchSeeds.new() -> SearchSeeds {
+    SearchSeeds {
+        parts: [[0; 32]; 21], whole: [vector(0, 0); 85],
+        luma: TileErrors.new(),
+        chroma: TileErrors.new(),
+    }
+}
+
+pub fn SearchSeeds.clear(mut s: SearchSeeds) {
+    for i in 0..21u64 { s.parts[i] = [0; 32] }
+    s.whole = [vector(0, 0); 85]
+    s.luma.clear()
+    s.chroma.clear()
+}
+
+/// Index of the square of `side` that covers `(x, y)`.
+@inline(always) @overflow(wrap)
+priv fn square_at(x: u64, y: u64, side: u64) -> u64 {
+    match side {
+        64 => 0,
+        32 => 1 + (y >> 5) * 2 + (x >> 5),
+        16 => 5 + (y >> 4) * 4 + (x >> 4),
+        _ => 21 + (y >> 3) * 8 + (x >> 3),
+    }
+}
+
+/// Up to three vectors for a block at `(x, y)` in its coding tree block; unknown ones are 0.
+@overflow(wrap)
+fn SearchSeeds.of(s: SearchSeeds, x: u64, y: u64, w: u64, h: u64) -> [transfuse.hevc.Mv; 3] {
+    let side = std.num.max(w, h)
+    if w != h {
+        let i = square_at(x, y, side)
+        let whole = s.whole[i % 85]
+        if side == 8 { return [whole; 3] }
+        return [vector_to(s.parts[i % 21][part_index(x & (side - 1), y & (side - 1), w, h)]), whole, whole]
+    }
+    if side == 64 { return [vector(0, 0); 3] }
+    let up = square_at(x, y, 2 * side)
+    let quarter = 12 + ((y / side) & 1) * 2 + ((x / side) & 1)
+    let near = vector_to(s.parts[up % 21][quarter & 31])
+    if side == 32 { return [near, s.whole[0], near] }
+    let cell = 16 + ((y / side) & 3) * 4 + ((x / side) & 3)
+    [near, vector_to(s.parts[square_at(x, y, 4 * side) % 21][cell & 31]), s.whole[up % 85]]
+}
+
+/// Which of the first 12 places in `PartBests` is for a part at `(x, y)` in its square.
+@inline @overflow(wrap)
+priv fn part_index(x: u64, y: u64, w: u64, h: u64) -> u64 {
+    if w > h {
+        if 2 * h == w { return if y == 0 { 0 } else { 1 } }
+        if 4 * h == w { return if y == 0 { 4 } else { 7 } }
+        return if y == 0 { 6 } else { 5 }
+    }
+    if 2 * w == h { return if x == 0 { 2 } else { 3 } }
+    if 4 * w == h { return if x == 0 { 8 } else { 11 } }
+    if x == 0 { 10 } else { 9 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn vector_to(place: i32) -> transfuse.hevc.Mv { vector(((place << 16) >> 16) * 4, (place >> 16) * 4) }
+
+@overflow(wrap)
+fn SearchSeeds.keep(mut s: SearchSeeds, x: u64, y: u64, side: u64, mv: transfuse.hevc.Mv, parts: Option<PartBests>) {
+    let i = square_at(x, y, side)
+    s.whole[i % 85] = mv
+    if parts is .Some(p) { s.parts[i % 21] = p.place }
+}

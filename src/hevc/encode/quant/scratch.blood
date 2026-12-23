@@ -1,0 +1,146 @@
+namespace transfuse.hevc.encode
+
+/// Buffers for quantising. What they hold between calls has no meaning, so reuse one per thread.
+pub struct QuantScratch {
+    residual: [i16; 1024]
+    priv mid: [i16; 1024]
+    /// Coefficients by cell, then in units of quantiser steps.
+    x: [f32; 1024]
+    /// Magnitudes of the levels by cell: whole numbers.
+    l: [f32; 1024]
+    /// Nonzero levels of each sub-block in scan order, a bit per scan position.
+    sig: [u16; 64]
+    /// By `log2 - 2` and cell: what undoes the norms of the transform's rows. The DST's come last.
+    priv norms: [[f32; 1024]; 5]
+    t: transfuse.hevc.TransformScratch
+}
+
+@overflow(wrap)
+pub fn QuantScratch.new() -> QuantScratch {
+    let t = QuantScratch {
+        residual: [0; 1024], mid: [0; 1024], x: [0.0; 1024], l: [0.0; 1024], sig: [0; 64], norms: [[0.0; 1024]; 5],
+        t: transfuse.hevc.TransformScratch.new(),
+    }
+    for k in 0..5u64 {
+        let n = if k == 4 { 4u64 } else { 4u64 << k }
+        let squares = [0.0f32; 32]
+        for i in 0..n {
+            for j in 0..n {
+                let m = if k == 4 { transfuse.hevc.DST[(i / 2) * 8 + 2 * j + i % 2] } else { entry(i * (32 / n), std.num.min(j, n - 1 - j)) }
+                squares[i] += (m.to_i32() * m.to_i32()).to_f32()
+            }
+        }
+        for i in 0..n { for j in 0..n { t.norms[k][i * n + j] = 1.0 / (squares[i] * squares[j]) } }
+    }
+    t
+}
+
+/// The levels found for one block, whose magnitudes and places are in the scratch.
+@derive(Copy)
+struct Picked {
+    any: bool
+    error: f32
+    energy: f32
+    /// Of `residual_coding()`.
+    bits: f32
+}
+
+/// Divides the first `n * n` cells of `x` by the quantiser step, rounds, and marks the nonzero levels in `sig`.
+/// Errors are in squared steps.
+@inline(always) @overflow(wrap)
+fn QuantScratch.quantise(mut t: QuantScratch, b: BlockKind, norm: u64, per: f32, keep: f32) -> Picked {
+    // Adding and subtracting this rounds to nearest, which with half a step less rounds down.
+    let whole = std.simd.f32x8.splat(12582912.0)
+    let offset = std.simd.f32x8.splat(keep - 0.5)
+    let factor = std.simd.f32x8.splat(per)
+    let none = std.simd.f32x8.splat(0.0)
+    let error = none
+    let energy = none
+    // By `y << 3 | x` of the sub-block, a bit per `x << 2 | y` in it.
+    let masks = [0u16; 64]
+    let all = 0u32
+    let n = 1u64 << b.log2
+    for i in 0..n * n / 8 {
+        let x = std.simd.f32x8.load_slice(t.x, 8 * i) * factor
+        if norm < 5 { x = x * std.simd.f32x8.load_slice(t.norms[norm], 8 * i) }
+        let u = std.simd.f32x8.abs(x)
+        let l = std.simd.f32x8.abs((u + offset + whole) - whole)
+        std.simd.f32x8.store_slice(x, mut t.x, 8 * i)
+        std.simd.f32x8.store_slice(l, mut t.l, 8 * i)
+        let d = u - l
+        error = std.simd.f32x8.fma(d, d, error)
+        energy = std.simd.f32x8.fma(u, u, energy)
+        let found = std.simd.boolx8.bitmask(l == none) ^ 255
+        if found == 0 { continue }
+        all |= found
+        if n == 4 { masks[0] |= (found << (8 * i.to_u32())).to_u16() } else {
+            let col = (8 * i) >> b.log2
+            let at = ((((8 * i) & (n - 1)) >> 2) << 3) | (col >> 2)
+            let up = (4 * (col & 3)).to_u32()
+            masks[at & 63] |= ((found & 15) << up).to_u16()
+            masks[(at + 8) & 63] |= ((found >> 4) << up).to_u16()
+        }
+    }
+    if all != 0 {
+        let order = (b.log2 - 2).to_u64() * 192 + b.scan * 64
+        for i in 0..1u64 << (2 * (b.log2 - 2)) {
+            let left = masks[transfuse.hevc.SCAN_BLOCKS[(order + i) & 1023].to_u64() & 63].to_u32()
+            let sig = 0u32
+            while left != 0 {
+                let c = left.trailing_zeros().to_u64()
+                left &= left - 1
+                sig |= 1u32 << transfuse.hevc.ORDER4[(b.scan * 16 + ((c & 3) << 2) + (c >> 2)) & 63].to_u32()
+            }
+            t.sig[i & 63] = sig.to_u16()
+        }
+    }
+    Picked { any: all != 0, error: std.simd.f32x8.reduce_add(error), energy: std.simd.f32x8.reduce_add(energy), bits: 0.0 }
+}
+
+/// The squared error of the levels in squared steps.
+@overflow(wrap)
+fn QuantScratch.error(t: QuantScratch, size: u64) -> f32 {
+    let sum = std.simd.f32x8.splat(0.0)
+    for i in 0..size / 8 {
+        let d = std.simd.f32x8.abs(std.simd.f32x8.load_slice(t.x, 8 * i)) - std.simd.f32x8.load_slice(t.l, 8 * i)
+        sum = std.simd.f32x8.fma(d, d, sum)
+    }
+    std.simd.f32x8.reduce_add(sum)
+}
+
+/// The levels of a 4x4 block.
+@derive(Copy)
+struct SmallLevels { x: [f32; 16], l: [f32; 16], sig: u16 }
+
+@inline
+fn QuantScratch.first_levels(t: QuantScratch) -> SmallLevels {
+    let k = SmallLevels { x: [0.0; 16], l: [0.0; 16], sig: t.sig[0] }
+    for i in 0..16u64 { k.x[i] = t.x[i]; k.l[i] = t.l[i] }
+    k
+}
+
+@inline
+fn QuantScratch.restore(mut t: QuantScratch, k: SmallLevels) {
+    for i in 0..16u64 { t.x[i] = k.x[i]; t.l[i] = k.l[i] }
+    t.sig[0] = k.sig
+}
+
+/// Appends the levels in coding order.
+@overflow(wrap)
+fn QuantScratch.put(t: QuantScratch, b: BlockKind, mut out: Vec<i32>) {
+    let order = (b.log2 - 2).to_u64() * 192 + b.scan * 64
+    let i = 1u64 << (2 * (b.log2 - 2))
+    while i > 0 {
+        i -= 1
+        let left = t.sig[i & 63].to_u32()
+        let xy = transfuse.hevc.SCAN_BLOCKS[(order + i) & 1023].to_u64()
+        while left != 0 {
+            let n = 31 - left.leading_zeros()
+            left ^= 1u32 << n
+            let cell = cell_at(b, xy, n.to_u64()) & 1023
+            let m = t.l[cell].to_i32()
+            let raster = ((cell & ((1u64 << b.log2) - 1)) << b.log2) | (cell >> b.log2)
+            out.push(transfuse.hevc.pack_level(if t.x[cell] < 0.0 { -m } else { m }, raster.to_u32()))
+        }
+    }
+}

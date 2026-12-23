@@ -1,0 +1,155 @@
+namespace transfuse.hevc.encode
+
+/// What the `sig_coeff_flag`s of a sub-block cost by scan position.
+@derive(Copy)
+struct FlagRow {
+    /// Zeros at all positions below.
+    below: [f32; 17]
+    /// A one more than a zero.
+    more: [f32; 16]
+}
+
+/// What the bins of residual blocks cost with contexts as they are, in 1/256 bit.
+pub struct ResidualCosts {
+    /// By context, at the `CTX_*` offsets, and value.
+    bins: [[f32; 2]; 256]
+    /// By plane kind (luma, chroma) and `flag_row`.
+    priv flags: [[FlagRow; 35]; 2]
+    /// The prefix and suffix of a last position by `(plane kind * 4 + log2 - 2) * 2 + axis` and prefix.
+    priv last: [[f32; 10]; 16]
+    /// `StatCoeff` of blocks without a transform by plane kind, or nothing if they aren't used.
+    priv stats: Option<[u8; 2]> = .None
+}
+
+/// What decides the contexts and order of a residual block.
+@derive(Copy)
+struct BlockKind { log2: u32, chroma: u64, scan: u64, sign_hiding: bool }
+
+/// The row of a sub-block with `right + 2 * below` as the flags of its neighbours.
+@inline(always) @overflow(wrap)
+priv fn flag_row(log2: u32, scan: u64, first: bool, near: u64) -> u64 {
+    if log2 == 2 { return scan }
+    (if log2 == 3 { 3 + scan * 8 } else { 27 }) + (if first { 0 } else { 4 }) + near
+}
+
+/// For contexts laid out like the decoder's `Contexts.states`. Takes about a microsecond.
+@overflow(wrap)
+pub fn ResidualCosts.build(states: [u8; 256]) -> ResidualCosts {
+    let c = ResidualCosts { bins: [[0.0; 2]; 256], flags: [[FlagRow { below: [0.0; 17], more: [0.0; 16] }; 35]; 2], last: [[0.0; 10]; 16] }
+    for i in 0..256u64 {
+        let s = (states[i] & 127).to_u64()
+        c.bins[i] = [transfuse.bits.COST[s].to_f32(), transfuse.bits.COST[s ^ 1].to_f32()]
+    }
+    for plane in 0..2u64 { c.price_flags(plane); c.price_last(plane) }
+    c
+}
+
+/// Fills `flags` of a plane kind.
+@overflow(wrap)
+priv fn ResidualCosts.price_flags(mut c: ResidualCosts, plane: u64) {
+    let base = transfuse.hevc.CTX_SIG + 27 * plane
+    for scan in 0..3u64 { c.flags[plane][scan] = c.row((12 + scan) * 16, base, base) }
+    for near in 0..4u64 {
+        for scan in 0..3u64 {
+            let from = base + (if plane == 1 || scan == 0 { 9 } else { 15 })
+            let at = (near * 3 + scan) * 16
+            c.flags[plane][flag_row(3, scan, true, near)] = c.row(at, from, base)
+            let from = if plane == 1 { from } else { from + 3 }
+            c.flags[plane][flag_row(3, scan, false, near)] = c.row(at, from, from + transfuse.hevc.SIG_ROWS[at].to_u64())
+        }
+        let from = base + (if plane == 1 { 12 } else { 21 })
+        let at = near * 48
+        c.flags[plane][flag_row(4, 0, true, near)] = c.row(at, from, base)
+        let from = if plane == 1 { from } else { from + 3 }
+        c.flags[plane][flag_row(4, 0, false, near)] = c.row(at, from, from + transfuse.hevc.SIG_ROWS[at].to_u64())
+    }
+}
+
+/// Fills `last` of a plane kind.
+@overflow(wrap)
+priv fn ResidualCosts.price_last(mut c: ResidualCosts, plane: u64) {
+    for log2 in 2..6u64 {
+        let shift = if plane == 1 { log2 - 2 } else { (log2 + 1) >> 2 }
+        let offset = if plane == 1 { 15 } else { 3 * (log2 - 2) + ((log2 - 1) >> 2) }
+        for axis in 0..2u64 {
+            let from = (if axis == 0 { transfuse.hevc.CTX_LAST_X } else { transfuse.hevc.CTX_LAST_Y }) + offset
+            let bits = 0.0f32
+            for prefix in 0..2 * log2 {
+                let bin = c.bins[from + (prefix >> shift)]
+                let suffix = if prefix > 3 { 256 * ((prefix >> 1) - 1) } else { 0 }
+                c.last[(plane * 4 + log2 - 2) * 2 + axis][prefix] = bits + suffix.to_f32() + (if prefix == 2 * log2 - 1 { 0.0 } else { bin[0] })
+                bits += bin[1]
+            }
+        }
+    }
+}
+
+/// The same for a picture's parameters.
+fn ResidualCosts.of(p: CodeParams, states: [u8; 256]) -> ResidualCosts {
+    let c = ResidualCosts.build(states)
+    let at = RICE_STATS.to_u64()
+    if p.lossless && p.persistent_rice { c.stats = .Some([states[at + 3], states[at + 1]]) }
+    if p.lossless && p.skip_context {
+        for plane in 0..2u64 {
+            let ctx = transfuse.hevc.CTX_SIG + 42 + plane
+            c.flags[plane] = [c.row(240, ctx, ctx); 35]
+        }
+    }
+    c
+}
+
+/// A row of `SIG_ROWS` with its contexts from `from`, except that position 0 has context `dc`.
+@inline @overflow(wrap)
+fn ResidualCosts.row(c: ResidualCosts, at: u64, from: u64, dc: u64) -> FlagRow {
+    let r = FlagRow { below: [0.0; 17], more: [0.0; 16] }
+    for n in 0..16u64 {
+        let bin = c.bins[(if n == 0 { dc } else { from + transfuse.hevc.SIG_ROWS[at + n].to_u64() }) & 255]
+        r.below[n + 1] = r.below[n] + bin[0]
+        r.more[n] = bin[1] - bin[0]
+    }
+    r
+}
+
+/// Bits of a last coefficient in column `x` and row `y`.
+@inline(always) @overflow(wrap)
+fn ResidualCosts.last_bits(c: ResidualCosts, b: BlockKind, x: u64, y: u64) -> f32 {
+    let at = (b.chroma * 4 + b.log2.to_u64() - 2) * 2
+    let (first, second) = if b.scan == 2 { (y, x) } else { (x, y) }
+    c.last[at & 15][prefix_of(first)] + c.last[(at + 1) & 15][prefix_of(second)]
+}
+
+/// The prefix of a last position (7-74 to 7-77).
+@inline(always) @overflow(wrap)
+priv fn prefix_of(v: u64) -> u64 {
+    if v < 4 { return v }
+    let b = 63 - v.leading_zeros()
+    2 * b + ((v >> (b - 1)) & 1)
+}
+
+/// Bits of `coeff_abs_level_remaining` (9.3.3.11).
+@inline(always) @overflow(wrap)
+priv fn remaining_bits(v: u32, rice: u32) -> f32 {
+    if v < (4u32 << rice) { return (256 * ((v >> rice) + 1 + rice)).to_f32() }
+    let more = 31 - ((v >> (rice + 1)) - 1).leading_zeros()
+    (256 * (2 * more + rice + 6)).to_f32()
+}
+
+/// Whether the sign of the coefficient coded last is hidden in a sub-block with the coefficients `sig`.
+@inline(always) @overflow(wrap)
+priv fn hides_sign(sig: u32) -> bool { 31 - sig.leading_zeros() - sig.trailing_zeros() > 3 }
+
+@inline(always)
+priv fn bit_of(c: bool) -> u64 { if c { 1 } else { 0 } }
+
+/// `right + 2 * below` of the coded sub-blocks next to `xy`, a bit each at `y << 3 | x`.
+@inline(always) @overflow(wrap)
+priv fn coded_beside(coded: u64, xy: u64) -> u64 {
+    (if (xy & 7) == 7 { 0 } else { (coded >> (xy + 1)) & 1 }) + 2 * (((coded >> 8) >> xy) & 1)
+}
+
+/// The cell of scan position `n` in sub-block `xy`.
+@inline(always) @overflow(wrap)
+priv fn cell_at(b: BlockKind, xy: u64, n: u64) -> u64 {
+    let p = transfuse.hevc.SCAN4[(b.scan * 16 + n) % 48].to_u64()
+    ((((xy & 7) << 2) + (p & 3)) << b.log2) + ((xy >> 3) << 2) + (p >> 2)
+}

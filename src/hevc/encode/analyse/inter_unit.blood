@@ -1,0 +1,60 @@
+namespace transfuse.hevc.encode
+
+/// Tries a node as an inter unit. Everything is estimated first; the best few get a residual.
+@overflow(wrap)
+fn try_inter(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad, base: Marks, mut best: Best) {
+    let block = whole_of(cur, n)
+    let whole = Prospect { n, price: c.price(n.qp), part: .P2Nx2N, blocks: [block, block], refs: [0xffff_ffff; 2] }
+    let zero = Guess { pu: whole.pu(cur, 0), unit: transfuse.hevc.NO_MOTION, cost: 0xffff_ffff }
+    let merges = [zero; 5]
+    let count = merge_guesses(c, cur, job, mut w, whole, 0, mut merges)
+    for i in 0..std.num.min(c.effort.merge_tries, count) {
+        if !comes_close(merges[i].cost, merges[0].cost, c.effort.merge_margin) { break }
+        try_skip(c, cur, mut job, mut w, n, base, merges[i], mut best)
+    }
+    let f = Finalists { limit: merges[0].cost, refs: whole.refs, list: [Finalist { part: .P2Nx2N, units: [zero, zero], cost: 0xffff_ffff, coded: false }; 4] }
+    f.offer(.P2Nx2N, [merges[0], merges[0]], merges[0].cost)
+    let (own, chosen) = search_guess(c, cur, job, mut w, whole, 0, merges[0..count])
+    let known = false
+    for i in 0..count { known = known || merges[i].unit == own.unit }
+    if !known { f.offer(.P2Nx2N, [own, own], own.cost) }
+    f.limit = std.num.min(f.limit, own.cost)
+    if !c.effort.divide_skipped { f.finish(c, cur, mut job, mut w, whole, base, 1, mut best) }
+    if n.log2 >= c.effort.divide_from && (!best.skip || c.effort.divide_skipped) {
+        // Parts of the block look only where the whole of it found something.
+        f.refs = [0, 0]
+        for l in 0..2u64 {
+            if chosen[l] >= 0 { f.refs[l] |= 1u32 << chosen[l].to_u32() }
+            for g in merges[0..count] { if g.unit.refs[l] >= 0 { f.refs[l] |= 1u32 << g.unit.refs[l].to_u32() } }
+        }
+        if c.mirrored { f.refs = [f.refs[0] | f.refs[1]; 2] }
+        f.divide(c, cur, mut job, mut w, n)
+    }
+    f.finish(c, cur, mut job, mut w, whole, base, c.effort.full_tries, mut best)
+}
+
+/// Codes a unit as guessed, with its residual.
+priv fn code_guesses(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, p: Prospect, base: Marks, g: [Guess; 2], mut best: Best) {
+    let from = job.marks()
+    let cu = new_unit(cur, p.n, false)
+    cu.part = p.part
+    let whole = p.part is .P2Nx2N
+    for i in 0..(if whole { 1u64 } else { 2 }) {
+        predict_block(c, cur, mut w, g[i])
+        job.pus.push(g[i].pu)
+    }
+    code_inter_residual(c, cur, mut job, mut w, p.n)
+    // A merged unit without a residual is a skipped one.
+    if whole && g[0].pu.merge && job.tbs.len() == from.tbs { job.cut(from); return }
+    consider(c, cur, mut job, mut w, p.n, base, from, cu, [g[0].unit, g[1].unit], mut best)
+}
+
+/// Tries a merge candidate without a residual.
+priv fn try_skip(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad, base: Marks, g: Guess, mut best: Best) {
+    let cu = new_unit(cur, n, false)
+    let from = job.marks()
+    predict_block(c, cur, mut w, g)
+    job.pus.push(g.pu)
+    cu.skip = true
+    consider(c, cur, mut job, mut w, n, base, from, cu, [g.unit, g.unit], mut best)
+}

@@ -1,0 +1,137 @@
+namespace transfuse.hevc.encode
+
+/// The state of a sub-sample search.
+struct Fine {
+    block: SearchBlock
+    goal: SearchGoal
+    chroma: bool
+    x: i32
+    y: i32
+    cost: u32
+    error: u32
+    /// Chroma's part of `error`.
+    colour: u32
+}
+
+/// The neighbours: 4 across and down, then the corners. Each is opposite the next or the last.
+priv const NEAR_X: [i32; 8] = [-1, 1, 0, 0, -1, 1, -1, 1]
+priv const NEAR_Y: [i32; 8] = [0, 0, -1, 1, -1, 1, 1, -1]
+
+/// Moves to the best half sample position nearby, then to the quarter position where the errors around it
+/// suggest a minimum. Half positions cost much less to measure, as they are stored. A vector that already has
+/// quarters stays. Returns whether it looked at quarters.
+@overflow(wrap)
+fn Fine.halves(mut f: Fine, src: CtuSource, r: RefPlanes, rounds: u32, mut seeds: SearchSeeds, mut work: SearchWork) -> bool {
+    if (f.x | f.y) & 1 != 0 { return false }
+    let middle = f.error - f.colour
+    let before = middle
+    let back = 8u64
+    for _ in 0..rounds {
+        let (x, y) = (f.x, f.y)
+        let to = 8u64
+        let near = [0u32; 4]
+        for i in 0..4u64 {
+            let (nx, ny) = (x + 2 * NEAR_X[i], y + 2 * NEAR_Y[i])
+            if i == back { near[i] = before; continue }
+            near[i] = single_luma(src, r, f.block, vector(nx, ny), mut seeds.luma, mut work)
+            if f.offer_measured(src, r, nx, ny, near[i], mut seeds, mut work) { to = i }
+        }
+        if to == 8 {
+            let (dx, dy) = (leaning(near[0], middle, near[1]), leaning(near[2], middle, near[3]))
+            if dx != 0 || dy != 0 { let _ = f.offer(src, r, x + dx, y + dy, mut seeds, mut work) }
+            return true
+        }
+        back = to ^ 1
+        before = middle
+        middle = f.error - f.colour
+    }
+    false
+}
+
+/// Whether a curve through three equally spaced errors has its minimum nearer to halfway to one side: -1, 0 or 1.
+@inline(always) @overflow(wrap)
+priv fn leaning(before: u32, middle: u32, after: u32) -> i32 {
+    let slope = before.to_i32() - after.to_i32()
+    let bend = before.to_i32() + after.to_i32() - 2 * middle.to_i32()
+    if LEAN * slope > 2 * bend { 1 } else if -LEAN * slope > 2 * bend { -1 } else { 0 }
+}
+priv const LEAN: i32 = 6
+
+/// Walks to the best neighbour `step` away until none is better or the rounds are over.
+struct Walk {
+    step: i32
+    rounds: u32
+    count: u64
+    x: i32
+    y: i32
+    /// The next neighbour, the best one so far, and the one that was the middle before; 8 for none.
+    i: u64
+    to: u64
+    back: u64
+}
+fn Walk.of(f: Fine, step: i32, rounds: u32, square: bool) -> Walk {
+    Walk { step, rounds, count: if square { 8 } else { 4 }, x: f.x, y: f.y, i: 0, to: 8, back: 8 }
+}
+
+/// The next place to try.
+@overflow(wrap)
+fn Walk.next(mut w: Walk, f: Fine) -> Option<(i32, i32)> {
+    if w.i == w.back { w.i += 1 }
+    if w.i >= w.count {
+        if w.to == 8 || w.rounds <= 1 { return .None }
+        w.rounds -= 1
+        w.back = w.to ^ 1
+        w.x = f.x
+        w.y = f.y
+        w.i = if w.back == 0 { 1 } else { 0 }
+        w.to = 8
+    }
+    if w.rounds == 0 { return .None }
+    let i = w.i & 7
+    w.i += 1
+    .Some((w.x + w.step * NEAR_X[i], w.y + w.step * NEAR_Y[i]))
+}
+/// Says whether the place `next` returned is the best so far.
+@inline(always) @overflow(wrap)
+fn Walk.tell(mut w: Walk, better: bool) { if better { w.to = w.i - 1 } }
+
+fn Fine.refine(mut f: Fine, src: CtuSource, r: RefPlanes, step: i32, rounds: u32, square: bool, mut seeds: SearchSeeds, mut work: SearchWork) {
+    let w = Walk.of(f, step, rounds, square)
+    while w.next(f) is .Some((x, y)) { w.tell(f.offer(src, r, x, y, mut seeds, mut work)) }
+}
+
+/// Tries a vector, and returns whether it is the best so far.
+fn Fine.offer(mut f: Fine, src: CtuSource, r: RefPlanes, x: i32, y: i32, mut seeds: SearchSeeds, mut work: SearchWork) -> bool {
+    if f.bits(x, y) is .None { return false }
+    let luma = single_luma(src, r, f.block, vector(x, y), mut seeds.luma, mut work)
+    f.offer_measured(src, r, x, y, luma, mut seeds, mut work)
+}
+
+/// The same with luma's part of the error known.
+@overflow(wrap)
+priv fn Fine.offer_measured(mut f: Fine, src: CtuSource, r: RefPlanes, x: i32, y: i32, luma: u32, mut seeds: SearchSeeds, mut work: SearchWork) -> bool {
+    let .Some(extra) = f.bits(x, y) else { return false }
+    if !f.promising(luma + extra) { return false }
+    f.take(x, y, extra, luma, if f.chroma { single_chroma(src, r, f.block, vector(x, y), mut seeds.chroma, mut work) } else { 0 })
+}
+
+/// The cost of a vector's bits, unless that alone rules it out.
+@inline(always) @overflow(wrap)
+fn Fine.bits(f: Fine, x: i32, y: i32) -> Option<u32> {
+    if x < -32768 || x > 32767 || y < -32768 || y > 32767 { return .None }
+    let extra = f.goal.vector_cost(x, y)
+    if extra >= f.cost { .None } else { .Some(extra) }
+}
+/// Whether a cost without chroma would be the best with as much of it as the best has. Chroma mostly differs little.
+@inline(always) @overflow(wrap)
+fn Fine.promising(f: Fine, cost: u32) -> bool { cost + f.colour <= f.cost }
+@inline(always) @overflow(wrap)
+fn Fine.take(mut f: Fine, x: i32, y: i32, extra: u32, luma: u32, colour: u32) -> bool {
+    if luma + colour + extra >= f.cost { return false }
+    f.x = x
+    f.y = y
+    f.cost = luma + colour + extra
+    f.error = luma + colour
+    f.colour = colour
+    true
+}

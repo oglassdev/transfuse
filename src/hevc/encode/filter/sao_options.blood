@@ -1,0 +1,130 @@
+namespace transfuse.hevc.encode
+
+/// Offsets for both chroma planes, or for luma. `cost` is in bits and leaves out the context coded bin of the type.
+@derive(Copy)
+struct SaoOption { sao: [transfuse.hevc.Sao; 2], change: [i64; 2], cost: f32 }
+
+/// The best offsets of one block that don't depend on its neighbours: for luma, and for both chroma planes together.
+/// `per_error` is what squared error is worth in bits in luma and chroma.
+@derive(Copy)
+struct SaoOptions { luma: SaoOption, chroma: SaoOption, per_error: [f32; 2] }
+
+const NO_OPTION: SaoOption = SaoOption { sao: [.Off; 2], change: [0; 2], cost: 0.0 }
+
+/// How the squared error of a plane of a block changes with these offsets.
+@overflow(wrap)
+fn error_change(s: SaoStats, sao: transfuse.hevc.Sao) -> i64 {
+    let e = 0i64
+    match sao {
+        .Off => {},
+        .Band { first, offsets } => { for k in 0..4u64 {
+            let band = (first.to_u64() + k) & 31
+            e += offset_change(s.band_counts[band], s.band_sums[band], offsets[k].to_i32())
+        } },
+        .Edge { class, offsets } => { for k in 0..4u64 {
+            e += offset_change(s.edge_counts[class.to_u64() & 3][k], s.edge_sums[class.to_u64() & 3][k], offsets[k].to_i32())
+        } },
+    }
+    e
+}
+
+@inline(always) @overflow(wrap)
+priv fn offset_change(count: i32, sum: i32, o: i32) -> i64 { count.to_i64() * (o * o).to_i64() - 2 * o.to_i64() * sum.to_i64() }
+
+/// An offset for one class of samples. `cost` is in bits.
+@derive(Copy)
+priv struct Offset { value: i16, change: i64, cost: f32 }
+
+/// The best offset of magnitude up to `max`. `sign` is 1 or -1 for edges, whose offsets have a fixed sign, or 0.
+@overflow(wrap)
+priv fn best_offset(count: i32, sum: i32, max: i32, sign: i32, per_error: f32) -> Offset {
+    let best = Offset { value: 0, change: 0, cost: 1.0 }
+    if count == 0 || sum == 0 || (sign > 0 && sum < 0) || (sign < 0 && sum > 0) { return best }
+    // The error falls up to the mean difference. Beyond it both error and bits rise.
+    let mean = (sum.abs() + count / 2) / count
+    for m in 1..=std.num.min(mean, max) {
+        let o = if sum < 0 { -m } else { m }
+        let change = offset_change(count, sum, o)
+        // `sao_offset_abs` in truncated unary code, and `sao_offset_sign`.
+        let bits = (if m < max { m + 1 } else { m }).to_f32() + (if sign == 0 { 1.0 } else { 0.0 })
+        let cost = change.to_f32() * per_error + bits
+        if cost < best.cost { best = Offset { value: o.to_i16(), change, cost } }
+    }
+    best
+}
+
+@overflow(wrap)
+priv fn best_edge(s: SaoStats, class: u64, max: i32, per_error: f32) -> SaoOption {
+    let offsets = [0i16; 4]
+    let out = NO_OPTION
+    for k in 0..4u64 {
+        let o = best_offset(s.edge_counts[class][k], s.edge_sums[class][k], max, if k < 2 { 1 } else { -1 }, per_error)
+        offsets[k] = o.value
+        out.change[0] = out.change[0] + o.change
+        out.cost += o.cost
+    }
+    out.sao[0] = .Edge { class: class.to_u8(), offsets }
+    out
+}
+
+@overflow(wrap)
+priv fn best_band(s: SaoStats, max: i32, per_error: f32) -> SaoOption {
+    let bands = [Offset { value: 0, change: 0, cost: 1.0 }; 32]
+    for k in 0..32u64 { bands[k] = best_offset(s.band_counts[k], s.band_sums[k], max, 0, per_error) }
+    let first = 0u64
+    let least = 0f32
+    for k in 0..32u64 {
+        let cost = bands[k].cost + bands[(k + 1) & 31].cost + bands[(k + 2) & 31].cost + bands[(k + 3) & 31].cost
+        if k == 0 || cost < least {
+            first = k
+            least = cost
+        }
+    }
+    let offsets = [0i16; 4]
+    let out = NO_OPTION
+    for k in 0..4u64 {
+        let o = bands[(first + k) & 31]
+        offsets[k] = o.value
+        out.change[0] = out.change[0] + o.change
+        out.cost += o.cost
+    }
+    // `sao_band_position`.
+    out.cost += 5.0
+    out.sao[0] = .Band { first: first.to_u8(), offsets }
+    out
+}
+
+/// The best of band and edge offsets for luma and for chroma.
+fn block_options(f: transfuse.media.Format, lambda: [f32; 2], scale: f32, s: [SaoStats; 3]) -> SaoOptions {
+    let per_error = [1.0 / std.num.max(lambda[0] * scale, 0.001), 1.0 / std.num.max(lambda[1] * scale, 0.001)]
+    let max = [largest_offset(f.luma_bits), largest_offset(f.chroma_bits)]
+
+    let luma = best_band(s[0], max[0], per_error[0])
+    for class in 0..4u64 {
+        let e = best_edge(s[0], class, max[0], per_error[0])
+        // `sao_eo_class_luma`.
+        e.cost += 2.0
+        if e.cost < luma.cost { luma = e }
+    }
+    let chroma = NO_OPTION
+    if !(f.chroma is .Mono) {
+        chroma = pair_options(best_band(s[1], max[1], per_error[1]), best_band(s[2], max[1], per_error[1]))
+        for class in 0..4u64 {
+            let e = pair_options(best_edge(s[1], class, max[1], per_error[1]), best_edge(s[2], class, max[1], per_error[1]))
+            // `sao_eo_class_chroma`.
+            e.cost += 2.0
+            if e.cost < chroma.cost { chroma = e }
+        }
+    }
+    // The bypass bin that tells band from edge offsets.
+    luma.cost += 1.0
+    chroma.cost += 1.0
+    SaoOptions { luma, chroma, per_error }
+}
+
+priv fn pair_options(a: SaoOption, b: SaoOption) -> SaoOption {
+    SaoOption { sao: [a.sao[0], b.sao[0]], change: [a.change[0], b.change[0]], cost: a.cost + b.cost }
+}
+
+/// The largest `sao_offset_abs`.
+priv fn largest_offset(bits: u32) -> i32 { (1i32 << (std.num.min(bits, 10) - 5).to_i32()) - 1 }

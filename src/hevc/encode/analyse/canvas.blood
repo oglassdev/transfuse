@@ -1,0 +1,55 @@
+namespace transfuse.hevc.encode
+
+/// The samples of one coding tree block and those around it: per plane a row above, which goes on over the
+/// next block, and the block's rows, each with spare samples to the left. Prediction may run over to the right.
+const CANVAS: u64 = 28128
+/// Where the block starts by plane, and how far rows are apart.
+const CANVAS_AT: [u64; 3] = [160, 9536, 18912]
+const CANVAS_ROW: u64 = 144
+
+/// Index of the sample at `(x, y)`, which count in the plane's samples from the coding tree block's corner.
+@inline(always) @overflow(wrap)
+fn canvas_at(plane: u64, x: u64, y: u64) -> u64 { CANVAS_AT[plane] + y * CANVAS_ROW + x }
+
+/// How the planes of a format compare with luma.
+@derive(Copy)
+struct PlaneShape {
+    /// 1 or 3.
+    count: u64
+    /// By plane: right shifts that turn luma positions and sizes into those of the plane.
+    x: [u64; 3]
+    y: [u64; 3]
+    /// Square chroma blocks in a transform unit, one above the other.
+    stacked: u64
+}
+
+fn PlaneShape.of(c: transfuse.media.Chroma) -> PlaneShape {
+    let (x, y) = (c.shift_x(), c.shift_y())
+    PlaneShape { count: if c is .Mono { 1 } else { 3 }, x: [0, x, x], y: [0, y, y], stacked: if c is .C422 { 2 } else { 1 } }
+}
+
+/// Copies a block of luma size `size` at luma position `(x, y)`, with its chroma.
+@overflow(wrap)
+fn copy_square(from: [i16; 28128], mut to: [i16; 28128], f: PlaneShape, x: u64, y: u64, size: u64) {
+    for p in 0..f.count {
+        let n = size >> f.x[p]
+        for r in 0..size >> f.y[p] {
+            let at = canvas_at(p, x >> f.x[p], (y >> f.y[p]) + r)
+            copy_row(mut to[at..at + n], from[at..at + n])
+        }
+    }
+}
+
+@inline @overflow(wrap)
+fn copy_row(mut to: [i16], from: [i16]) {
+    let n = std.num.min(to.len(), from.len())
+    let i = 0u64
+    while i + 16 <= n {
+        std.simd.i16x16.load_slice(from, i).store_slice(mut to, i)
+        i += 16
+    }
+    while i < n {
+        to[i] = from[i]
+        i += 1
+    }
+}

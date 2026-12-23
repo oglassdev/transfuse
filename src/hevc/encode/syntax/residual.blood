@@ -1,0 +1,176 @@
+namespace transfuse.hevc.encode
+
+/// The prefix of `last_sig_coeff_x_prefix` or `last_sig_coeff_y_prefix` for a position (7-74 to 7-77).
+@inline(always) @overflow(wrap)
+priv fn last_prefix(v: u32) -> u32 {
+    if v < 4 { return v }
+    let k = 31 - v.leading_zeros()
+    2 * k + ((v >> (k - 1)) & 1)
+}
+
+@inline(always) @overflow(wrap)
+priv fn put_last_prefix<S: transfuse.bits.BinSink>(mut s: S, base: u32, shift: u32, max: u32, prefix: u32) {
+    for i in 0..prefix { s.bin(base + (i >> shift), 1) }
+    if prefix < max { s.bin(base + (prefix >> shift), 0) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn put_last_suffix<S: transfuse.bits.BinSink>(mut s: S, v: u32) {
+    if v < 4 { return }
+    let bits = 30 - v.leading_zeros()
+    s.bypass(v & ((1 << bits) - 1), bits)
+}
+
+/// `coeff_abs_level_remaining` (9.3.3.11).
+@inline(always) @overflow(wrap)
+priv fn put_remaining<S: transfuse.bits.BinSink>(mut s: S, rice: u32, v: u32) {
+    let prefix = v >> rice
+    if prefix < 4 {
+        s.bypass((((2u32 << prefix) - 2) << rice) | (v & ((1 << rice) - 1)), prefix + 1 + rice)
+        return
+    }
+    let w = (v >> (rice + 1)) - 1
+    let more = 31 - w.leading_zeros()
+    s.bypass(0xfffffffe, 5 + more)
+    s.bypass(v - (((1u32 << more) + 1) << (rice + 1)), more + rice + 1)
+}
+
+/// Where sinks keep `StatCoeff` (9.3.4.2.2), after the contexts.
+const RICE_STATS: u32 = 252
+
+/// `StatCoeff` after the first `coeff_abs_level_remaining` of a sub-block.
+@inline @overflow(wrap)
+fn next_stat(stat: u8, v: u32) -> u8 {
+    let k = (stat >> 2).to_u32()
+    if v >= (3u32 << k) { stat + 1 } else if 2 * v < (1u32 << k) && stat > 0 { stat - 1 } else { stat }
+}
+
+/// `residual_coding()` (7.3.8.11) from `last_sig_coeff_x_prefix` on. `levels` holds one `pack_level` entry
+/// per nonzero coefficient, last in scan order first, as the decoder's `residual` leaves them. Where a sign is
+/// hidden, the parity of the sub-block's levels has to match it already.
+@overflow(wrap)
+pub fn put_residual<S: transfuse.bits.BinSink>(mut s: S, levels: [i32], b: transfuse.hevc.Block) {
+    assert !levels.is_empty() && !b.align
+    let log2 = b.log2
+    let plane = bit(b.chroma)
+    let mask = (1u32 << log2) - 1
+
+    let end = transfuse.hevc.position_of(levels[0]).to_u32()
+    let last_x = end & mask
+    let last_y = end >> log2
+    if b.scan == 2 { let t = last_x; last_x = last_y; last_y = t }
+    let shift = if b.chroma { log2 - 2 } else { (log2 + 1) >> 2 }
+    let offset = if b.chroma { 15 } else { 3 * (log2 - 2) + ((log2 - 1) >> 2) }
+    put_last_prefix(mut s, transfuse.hevc.CTX_LAST_X.to_u32() + offset, shift, 2 * log2 - 1, last_prefix(last_x))
+    put_last_prefix(mut s, transfuse.hevc.CTX_LAST_Y.to_u32() + offset, shift, 2 * log2 - 1, last_prefix(last_y))
+    put_last_suffix(mut s, last_x)
+    put_last_suffix(mut s, last_y)
+
+    let sig_base = transfuse.hevc.CTX_SIG.to_u32() + (if b.flat_context { 42 + plane } else { 27 * plane })
+    let sig_blocks = if b.flat_context || log2 == 2 { sig_base }
+        else if b.chroma { sig_base + (if log2 == 3 { 9 } else { 12 }) }
+        else { sig_base + (if log2 == 3 { if b.scan == 0 { 9 } else { 15 } } else { 21 }) }
+    let past_first = if !b.chroma && !b.flat_context && log2 > 2 { 3u32 } else { 0 }
+    let coded_base = transfuse.hevc.CTX_CODED_SUB.to_u32() + 2 * plane
+    let g1_base = transfuse.hevc.CTX_GREATER1.to_u32() + 16 * plane
+    let g2_base = transfuse.hevc.CTX_GREATER2.to_u32() + 4 * plane
+
+    let order = (log2 - 2).to_u64() * 192 + b.scan * 64
+    // Coded sub-blocks as a bit per `y << 3 | x`.
+    let coded = 0u64
+    let at = 0u64
+    let after_greater1 = 0u32
+    let abs = [0u32; 16]
+    let i = transfuse.hevc.BLOCK_ORDER[(order + block_of(levels[0], log2)) & 1023].to_u64()
+    let last = i
+    loop {
+        let xy = transfuse.hevc.SCAN_BLOCKS[(order + i) & 1023].to_u64()
+        let right = if (xy & 7) == 7 { 0 } else { (coded >> (xy + 1)) & 1 }
+        let below = ((coded >> 8) >> xy) & 1
+        // Bit n of `sig` is `sig_coeff_flag` of scan position n; magnitudes and signs are in coding order.
+        let sig = 0u32
+        let signs = 0u32
+        let count = 0u32
+        while at < levels.len() && block_of(levels[at], log2) == xy {
+            let c = levels[at]
+            let pos = transfuse.hevc.position_of(c)
+            let v = transfuse.hevc.level_of(c)
+            let in4 = ((pos >> (log2.to_u64() - 2)) & 12) | (pos & 3)
+            sig |= 1u32 << transfuse.hevc.ORDER4[(b.scan * 16 + in4) & 63].to_u32()
+            abs[count.to_u64() & 15] = v.abs().to_u32()
+            signs = (signs << 1) | bit(v < 0)
+            count += 1
+            at += 1
+        }
+        if i < last && i > 0 {
+            s.bin(coded_base + (right | below).to_u32(), bit(sig != 0))
+            if sig == 0 { i -= 1; continue }
+        }
+        coded |= 1u64 << xy
+
+        let n = if i == last { 31 - sig.leading_zeros() } else { 16u32 }
+        let row = if b.flat_context { 240 } else if log2 == 2 { (12 + b.scan) * 16 } else { ((right + 2 * below) * 3 + b.scan) * 16 }
+        let base = if i > 0 { sig_blocks + past_first } else { sig_blocks }
+        while n > 1 {
+            n -= 1
+            s.bin(base + transfuse.hevc.SIG_ROWS[(row + n.to_u64()) & 255].to_u32(), (sig >> n) & 1)
+        }
+        // The first position's flag follows from the others being 0 in a sub-block known to be coded.
+        if n == 1 && (i == last || i == 0 || sig != 1) {
+            s.bin(if i == 0 { sig_base } else { base + transfuse.hevc.SIG_ROWS[row & 255].to_u32() }, sig & 1)
+        }
+        if sig == 0 { break }
+
+        let set = (if i == 0 || b.chroma { 0u32 } else { 2 }) + after_greater1
+        let ctx1 = 1u32
+        let first = 16u32
+        after_greater1 = 0
+        for k in 0..std.num.min(count, 8) {
+            let g = bit(abs[k.to_u64() & 15] > 1)
+            s.bin(g1_base + set * 4 + ctx1, g)
+            if g != 0 && first == 16 { first = k; after_greater1 = 1 }
+            // 1, 2, 3, 3, ... until a flag is 1, then 0.
+            ctx1 = ((0x3320u32 >> (ctx1 * 4)) & 3) & (g - 1)
+        }
+        if first < 16 { s.bin(g2_base + set, bit(abs[first.to_u64() & 15] > 2)) }
+
+        let hidden = b.sign_hiding && 31 - sig.leading_zeros() - sig.trailing_zeros() > 3
+        if hidden {
+            let sum = 0u32
+            for k in 0..count { sum += abs[k.to_u64() & 15] }
+            assert (sum ^ signs) & 1 == 0
+            s.bypass(signs >> 1, count - 1)
+        } else { s.bypass(signs, count) }
+
+        let rice = 0u32
+        let limit = 4u32
+        let slot = 0u32
+        if b.rice_stat is .Some(k) {
+            slot = RICE_STATS + k.to_u32()
+            limit = transfuse.hevc.MAX_RICE
+            rice = (s.stored(slot) >> 2).to_u32()
+        }
+        for k in 0..count {
+            let v = abs[k.to_u64() & 15]
+            // What the flags before say at most.
+            let base = if k >= 8 { 1u32 } else if k == first { 3 } else { 2 }
+            if v < base { continue }
+            put_remaining(mut s, rice, v - base)
+            if slot != 0 {
+                s.store(slot, next_stat(s.stored(slot), v - base))
+                slot = 0
+            }
+            if v > (3u32 << rice) && rice < limit { rice += 1 }
+        }
+        if i == 0 { break }
+        i -= 1
+    }
+}
+
+/// `y << 3 | x` of the 4x4 sub-block that a packed coefficient is in.
+@inline(always) @overflow(wrap)
+priv fn block_of(c: i32, log2: u32) -> u64 {
+    let pos = transfuse.hevc.position_of(c)
+    let n = log2.to_u64()
+    ((pos >> (n + 2)) << 3) | ((pos & ((1 << n) - 1)) >> 2)
+}

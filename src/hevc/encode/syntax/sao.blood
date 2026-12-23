@@ -1,0 +1,39 @@
+namespace transfuse.hevc.encode
+
+/// `sao()` (7.3.8.3) of a coding tree block. `left` and `top` are the parameters of the blocks it can
+/// merge with, which it does when they are the same. Cb and Cr share their type and edge class.
+pub fn put_sao<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, sao: [transfuse.hevc.Sao; 3], left: Option<[transfuse.hevc.Sao; 3]>, top: Option<[transfuse.hevc.Sao; 3]>) {
+    if !p.sao[0] && !p.sao[1] { return }
+    for near in [left, top] {
+        if near is .Some(other) {
+            s.bin(transfuse.hevc.CTX_SAO_MERGE.to_u32(), bit(sao == other))
+            if sao == other { return }
+        }
+    }
+    for i in 0..3u64 {
+        let c = if i == 0 { 0u64 } else { 1 }
+        if !p.sao[c] { continue }
+        if i == 2 { assert sao_type(sao[2]) == sao_type(sao[1]) }
+        let kind = sao_type(sao[i])
+        if i < 2 {
+            s.bin(transfuse.hevc.CTX_SAO_TYPE.to_u32(), bit(kind > 0))
+            if kind > 0 { s.bypass(kind - 1, 1) }
+        }
+        match sao[i] {
+            .Off => {},
+            .Band { first, offsets } => {
+                for o in offsets { put_unary(mut s, o.abs().to_u32(), p.sao_max[c]) }
+                for o in offsets { if o != 0 { s.bypass(bit(o < 0), 1) } }
+                s.bypass(first.to_u32(), 5)
+            },
+            .Edge { class, offsets } => {
+                assert offsets[0] >= 0 && offsets[1] >= 0 && offsets[2] <= 0 && offsets[3] <= 0
+                for o in offsets { put_unary(mut s, o.abs().to_u32(), p.sao_max[c]) }
+                if i < 2 { s.bypass(class.to_u32(), 2) } else if sao[1] is .Edge { class: shared, .. } { assert class == shared }
+            },
+        }
+    }
+}
+
+/// `SaoTypeIdx`.
+priv fn sao_type(s: transfuse.hevc.Sao) -> u32 { match s { .Off => 0, .Band { .. } => 1, .Edge { .. } => 2 } }

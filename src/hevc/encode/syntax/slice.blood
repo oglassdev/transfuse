@@ -1,0 +1,112 @@
+namespace transfuse.hevc.encode
+
+/// Writes slice data. The running contexts and arithmetic encoder are 9.3's.
+pub struct SliceWriter {
+    pub c: transfuse.bits.CabacEncoder
+    /// Laid out as `transfuse.hevc.Contexts.states`.
+    pub ctx: [u8; 256]
+}
+
+impl transfuse.bits.BinSink for SliceWriter {
+    @inline(always)
+    fn bin(mut s: Self, ctx: u32, bin: u32) { s.c.bin(mut s.ctx[(ctx & 255).to_u64()], bin) }
+
+    @inline(always)
+    fn run(mut s: Self, ctx: u32, ones: u32, stop: bool) {
+        for _ in 0..ones { s.bin(ctx, 1) }
+        if stop { s.bin(ctx, 0) }
+    }
+
+    @inline
+    fn bypass(mut s: Self, bins: u32, count: u32) { s.c.bypass(bins, count) }
+
+    fn terminate(mut s: Self, bin: bool) { s.c.terminate(bin) }
+
+    fn stored(s: Self, at: u32) -> u8 { s.ctx[(at & 255).to_u64()] }
+    fn store(mut s: Self, at: u32, v: u8) { s.ctx[(at & 255).to_u64()] = v }
+}
+
+/// The only slice of a picture as a complete NAL unit with its start code. `cus` are the coding units in decoding order,
+/// whose prediction units, transform blocks and levels are in `syn`; nothing else of it but the SAO parameters is used.
+fn write_slice(
+    syn: transfuse.hevc.PictureSyntax, cus: [CodingUnit], sps: transfuse.hevc.Sps, pps: transfuse.hevc.Pps, h: transfuse.hevc.SliceHeader,
+) -> Vec<u8> {
+    let s = SliceWriter { c: transfuse.bits.CabacEncoder.start([]), ctx: initial_states(h) }
+    put_slice(mut s, CodeParams.of(sps, pps, h), sps, syn, cus, h.qp)
+    let head = transfuse.bits.BitWriter.new()
+    write_slice_header(mut head, h, sps, pps)
+    let out = nal_start(h.nal_type, s.c.bytes.len())
+    transfuse.bits.push_escaped(mut out, head.into_aligned(0))
+    // The header ends with a stop bit, so emulation prevention never reaches across this border.
+    transfuse.bits.push_escaped(mut out, s.c.bytes)
+    out
+}
+
+/// `slice_segment_data()` (7.3.8.1) of a whole picture.
+fn put_slice<S: transfuse.bits.BinSink>(
+    mut s: S, p: CodeParams, sps: transfuse.hevc.Sps, syn: transfuse.hevc.PictureSyntax, cus: [CodingUnit], qp: i32,
+) {
+    let w = SliceWalk { next: 0, near: Neighbours.start(), qp: QpState.start(qp), above: [NO_NEIGHBOUR for _ in 0..sps.ctbs_wide] }
+    for addr in 0..syn.ctbs.len() {
+        put_ctb(mut s, mut w, p, sps, syn, cus, addr)
+        s.terminate(addr + 1 == syn.ctbs.len())
+    }
+    assert w.next == cus.len()
+}
+
+/// What the next coding tree block depends on.
+priv struct SliceWalk {
+    /// Index of the next coding unit.
+    next: u64
+    near: Neighbours
+    qp: QpState
+    /// By column.
+    above: Vec<NearEdge>
+}
+
+/// `coding_tree_unit()` (7.3.8.2).
+@overflow(wrap)
+priv fn put_ctb<S: transfuse.bits.BinSink>(
+    mut s: S, mut w: SliceWalk, p: CodeParams, sps: transfuse.hevc.Sps, syn: transfuse.hevc.PictureSyntax, cus: [CodingUnit], addr: u64,
+) {
+    let wide = sps.ctbs_wide
+    let x = addr % wide
+    if x == 0 { w.near = Neighbours.start() }
+    w.near.next_ctb(if addr >= wide { .Some(w.above[x]) } else { .None })
+    put_sao(
+        mut s, p, syn.ctbs[addr].sao, if x > 0 { .Some(syn.ctbs[addr - 1].sao) } else { .None },
+        if addr >= wide { .Some(syn.ctbs[addr - wide].sao) } else { .None },
+    )
+    put_quadtree(mut s, mut w, p, sps, syn, cus, x << p.log2_ctb.to_u64(), (addr / wide) << p.log2_ctb.to_u64(), p.log2_ctb)
+    w.above[x] = w.near.bottom()
+}
+
+/// `coding_quadtree()` (7.3.8.4): a node is split if the next coding unit is smaller.
+@overflow(wrap)
+priv fn put_quadtree<S: transfuse.bits.BinSink>(
+    mut s: S, mut w: SliceWalk, p: CodeParams, sps: transfuse.hevc.Sps, syn: transfuse.hevc.PictureSyntax, cus: [CodingUnit], x: u64, y: u64, log2: u32,
+) {
+    let size = 1u64 << log2.to_u64()
+    let cu = cus[w.next]
+    let split = cu.log2.to_u32() < log2
+    if x + size > sps.width || y + size > sps.height { assert split } else if log2 > p.log2_min_cb { put_split(mut s, p, w.near, x, y, log2, split) }
+    if log2 >= p.log2_qp_group { w.qp.start_group(p, x, y) }
+    if split {
+        let half = size >> 1
+        for i in 0..4u64 {
+            let cx = x + (i & 1) * half
+            let cy = y + (i >> 1) * half
+            if cx < sps.width && cy < sps.height { put_quadtree(mut s, mut w, p, sps, syn, cus, cx, cy, log2 - 1) }
+        }
+        return
+    }
+    assert cu.log2.to_u32() == log2 && cu.x.to_u64() == x && cu.y.to_u64() == y
+    w.next += 1
+    let pus = cu.pus_at.to_u64()
+    let tbs = cu.tbs_at.to_u64()
+    put_coding_unit(
+        mut s, p, mut w.near, mut w.qp, cu, syn.pus[pus..pus + cu.pus_len.to_u64()], syn.tbs[tbs..tbs + cu.tbs_len.to_u64()], syn.levels,
+    )
+    // A unit without coefficients can't choose its QP.
+    assert w.qp.qp == cu.qp.to_i32()
+}

@@ -1,0 +1,42 @@
+namespace transfuse.hevc.encode
+
+/// What a vector costs besides its prediction's error.
+@derive(Copy)
+pub struct SearchGoal {
+    /// The predictors that `mvd` counts from; the same twice if there is only one.
+    pub preds: [transfuse.hevc.Mv; 2]
+    /// What a bit is worth in `block_satd`, times 256.
+    pub lambda: u32
+}
+
+/// Bits of a component of `mvd` with CABAC, in 1/256, by the length of its size in binary: two flags of
+/// about a bit together, the sign, and from 2 on an Exp-Golomb code (7.3.8.9).
+priv const MVD_BITS: [u16; 32] = [
+    180, 768, 1280, 1792, 2304, 2816, 3328, 3840, 4352, 4864, 5376, 5888, 6400, 6912, 7424, 7936,
+    8448, 8448, 8448, 8448, 8448, 8448, 8448, 8448, 8448, 8448, 8448, 8448, 8448, 8448, 8448, 8448,
+]
+
+@inline(always) @overflow(wrap)
+priv fn component_bits(d: i32) -> u32 {
+    let size = (if d < 0 { -d } else { d }).to_u32()
+    MVD_BITS[((32 - size.leading_zeros()) & 31).to_u64()].to_u32()
+}
+
+@inline(always) @overflow(wrap)
+priv fn SearchGoal.bits(g: SearchGoal, i: u64, x: i32, y: i32) -> u32 {
+    component_bits(x - g.preds[i & 1].x.to_i32()) + component_bits(y - g.preds[i & 1].y.to_i32())
+}
+
+/// Cost of the vector `(x, y)` with the cheaper predictor.
+@inline(always) @overflow(wrap)
+fn SearchGoal.vector_cost(g: SearchGoal, x: i32, y: i32) -> u32 {
+    let bits = g.bits(0, x, y)
+    if g.preds[0] != g.preds[1] { bits = std.num.min(bits, g.bits(1, x, y)) }
+    (bits * g.lambda + 32768) >> 16
+}
+
+@inline(always)
+fn SearchGoal.cheaper(g: SearchGoal, x: i32, y: i32) -> u8 { if g.bits(1, x, y) < g.bits(0, x, y) { 1 } else { 0 } }
+
+@inline(always) @overflow(wrap)
+priv fn vector(x: i32, y: i32) -> transfuse.hevc.Mv { transfuse.hevc.Mv { x: x.to_i16(), y: y.to_i16() } }

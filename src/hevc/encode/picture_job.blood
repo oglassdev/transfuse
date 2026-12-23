@@ -41,7 +41,7 @@ fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.media.Canvas], 
     let pps = s.pps[(h.pps_id & 1).to_u64()]
     let motion = transfuse.hevc.slice_motion(j.slices[0], pps, j.target.poc)
     let none: [transfuse.hevc.MotionUnit] = []
-    let contexts = transfuse.hevc.Contexts.new(transfuse.hevc.init_type(h.kind, h.cabac_init), h.qp).states
+    let contexts = initial_states(h)
     let table = prices(s.sps.luma_bits, s.sps.chroma, pps.cb_qp_offset)
     // Without loss the error is all that costs bits, whatever the QP.
     if pps.transquant_bypass { for p in mut table { p.lambda.sad = LOSSLESS_LAMBDA << (s.sps.luma_bits - 8) } }
@@ -66,8 +66,8 @@ fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.media.Canvas], 
     j.gather(s)
     // Offsets are counted dearer than they are: later pictures smooth out part of what they repair.
     // In a picture that no other refers to they gain nothing.
-    let rule = SaoRule { lambda: [2.0 * lambda.ssd, 2.0 * lambda.ssd / lambda.chroma], on: h.nal_type != 0 }
-    let _ = filter_picture(s.sps, pps, mut j.slices, mut j.syntax, j.motion, j.source, rule, mut j.picture)
+    let offsets: Option<[f32; 2]> = if s.sps.sao && h.nal_type != 0 { .Some([2.0 * lambda.ssd, 2.0 * lambda.ssd / lambda.chroma]) } else { .None }
+    filter_picture(s.sps, pps, mut j.slices, mut j.syntax, j.motion, j.source, offsets, mut j.picture)
     j.stream = write_slice(j.syntax, j.cus, s.sps, pps, j.slices[0].header)
 }
 

@@ -1,0 +1,80 @@
+namespace transfuse.hevc.encode
+
+/// Codes the residual of an inter unit, whose prediction is in place, with the transform sizes that cost least in luma.
+@overflow(wrap)
+fn code_inter_residual(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad) {
+    let price = c.price(n.qp)
+    let root = PlaneSpot { plane: 0, x: n.x, y: n.y, log2: n.log2, depth: 0 }
+    let from = job.tbs.len()
+    let _ = code_luma_tree(c, cur, mut job, mut w, price, root)
+    let end = job.tbs.len()
+    w.order.clear()
+    let next = from
+    finish_transforms(c, cur, mut job, mut w, price, root, end, mut next)
+    job.tbs.truncate(from)
+    job.tbs.append_copy(w.order)
+}
+
+/// Codes the luma of a node of the transform tree, whole or as four, whichever costs less. Fills `leaves` and returns the
+/// cost in bits. Leaves the prediction in place.
+@overflow(wrap)
+priv fn code_luma_tree(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, price: Price, b: PlaneSpot) -> f32 {
+    let whole = HUGE
+    let base = job.marks()
+    if b.log2 <= c.sps.log2_max_tb {
+        let coded = code_levels(c, cur, mut job, mut w, price, b, transfuse.hevc.INTER)
+        whole = cost_of(coded, price)
+        if b.log2 >= 3 {
+            for y in 0..1u64 << (b.log2 - 3).to_u64() { for x in 0..1u64 << (b.log2 - 3).to_u64() { w.leaves[(((b.y >> 3) + y) * 8 + (b.x >> 3) + x) & 63] = b.log2.to_u8() } }
+        }
+        // A few levels are never cheaper apart.
+        if coded.levels_len <= 3 || b.log2 == c.sps.log2_min_tb || b.depth >= c.sps.max_transform_depth_inter { return whole }
+        let flag = w.costs.bins[(transfuse.hevc.CTX_SPLIT_TU + 5 - b.log2.to_u64()) & 255]
+        whole += (flag[0] - flag[1]) / 256.0
+    }
+    let single = job.marks()
+    let kept = w.leaves
+    let half = 1u64 << (b.log2 - 1).to_u64()
+    let parts = 0.0f32
+    for i in 0..4u64 {
+        parts += code_luma_tree(c, cur, mut job, mut w, price, PlaneSpot { x: b.x + (i & 1) * half, y: b.y + (i >> 1) * half, log2: b.log2 - 1, depth: b.depth + 1, ..b })
+        if parts >= whole {
+            job.cut(single)
+            w.leaves = kept
+            return whole
+        }
+    }
+    if b.log2 == 3 { w.leaves[((b.y >> 3) * 8 + (b.x >> 3)) & 63] = 2 }
+    job.splice(base, single)
+    parts
+}
+
+/// Reconstructs the luma blocks of a node, whose records are among those from `next` to `end`, codes the chroma that
+/// belongs with them, and puts all records in coding order.
+@overflow(wrap)
+priv fn finish_transforms(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, price: Price, b: PlaneSpot, end: u64, mut next: u64) {
+    if w.leaves[((b.y >> 3) * 8 + (b.x >> 3)) & 63].to_u32() < b.log2 && (b.log2 > 3 || b.log2 == 3 && c.params.chroma is .C444) {
+        let half = 1u64 << (b.log2 - 1).to_u64()
+        for i in 0..4u64 { finish_transforms(c, cur, mut job, mut w, price, PlaneSpot { x: b.x + (i & 1) * half, y: b.y + (i >> 1) * half, log2: b.log2 - 1, depth: b.depth + 1, ..b }, end, mut next) }
+        return
+    }
+    let luma: Option<transfuse.hevc.Tb> = .None
+    while next < end {
+        let t = job.tbs[next]
+        if ((t.x.to_u64() - cur.x) ^ b.x) >> b.log2.to_u64() != 0 || ((t.y.to_u64() - cur.y) ^ b.y) >> b.log2.to_u64() != 0 { break }
+        reconstruct(c, cur, mut w, t, job.levels)
+        w.order.push(t)
+        if c.pps.cross_component { luma = .Some(t) }
+        next += 1
+    }
+    let f = c.shape
+    for p in 1..f.count {
+        let spot = PlaneSpot { plane: p, x: b.x >> f.x[p], y: b.y >> f.y[p], log2: b.log2 - f.x[p].to_u32(), depth: b.depth }
+        for i in 0..f.stacked {
+            let part = PlaneSpot { y: spot.y + (i << spot.log2.to_u64()), ..spot }
+            let had = job.tbs.len()
+            let _ = if luma is .Some(t) { code_crossed(c, cur, mut job, mut w, price, part, transfuse.hevc.INTER, t) } else { code_block(c, cur, mut job, mut w, price, part, transfuse.hevc.INTER) }
+            if job.tbs.len() > had { w.order.push(job.tbs[job.tbs.len() - 1]) }
+        }
+    }
+}

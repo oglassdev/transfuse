@@ -1,0 +1,53 @@
+namespace transfuse.hevc.encode
+
+/// Chooses modes for row `y` of coding tree blocks, codes and reconstructs it.
+@overflow(wrap)
+fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
+    let wide = c.sps.ctbs_wide
+    let size = 1u64 << c.sps.log2_ctb.to_u64()
+    let layout = c.source.layout
+    let units_wide = c.sps.width / 4
+    job.ctbs.clear()
+    job.cut(Marks { cus: 0, pus: 0, tbs: 0, levels: 0 })
+    let rows = std.num.min(size, c.sps.height - y * size)
+    transfuse.h264.refill(mut job.motion, (size / 4 + 1) * units_wide, transfuse.hevc.NO_MOTION)
+    transfuse.h264.refill(mut job.units, rows / 4 * units_wide, 0)
+    if job.samples.len() != rows * layout.row { job.samples = std.Vec.filled(rows * layout.row, 0i16) }
+
+    let start = if y > 0 { front.contexts_of(y - 1) } else { c.contexts }
+    let w = Workbench {
+        s: [0; 28128], pads: [[], []], source: [0; 28128], probe: [0; 4096], held: [[0; 1024]; 4], leaves: [0; 64], order: [], crossing: [0; 1024], plain: [0; 1024], search: CtuSource.new(), seeds: [], pairs: PairErrors.new(),
+        work: SearchWork.new(), scratch: QuantScratch.new(), running: AdaptiveCost { ctx: start }, frozen: FrozenCost { ctx: start }, costs: ResidualCosts.of(c.params, start),
+        near: Neighbours.start(), run: QpState.start(c.qp),
+    }
+    let above = if y > 0 { front.take(0, y - 1) } else { NO_EDGE }
+    let corner = [0i16; 3]
+    for x in 0..wide {
+        let above_right = if y > 0 && x + 1 < wide { front.take(x + 1, y - 1) } else { NO_EDGE }
+        let cur = Current {
+            x: x * size, y: y * size, size,
+            sides: Sides {
+                left: x > 0, up: y > 0, up_right: y > 0 && x + 1 < wide, up_left: y > 0 && x > 0, wide: c.sps.width - x * size, high: c.sps.height - y * size,
+            },
+            scope: transfuse.hevc.MotionScope {
+                wide: units_wide.to_i32(), high: (c.sps.height / 4).to_i32(), ctb_x: x.to_i32(), ctb_y: y.to_i32(), shift: (c.sps.log2_ctb - 2).to_i32(),
+                open: 16 | (if x > 0 { 8u32 } else { 0 }) | (if y > 0 { 2 } else { 0 }) | (if y > 0 && x > 0 { 1 } else { 0 }) | (if y > 0 && x + 1 < wide { 4 } else { 0 }),
+                first: (y * size / 4).to_i32() * units_wide.to_i32() - units_wide.to_i32(),
+            },
+        }
+        w.enter(c, cur, above, above_right, mut corner)
+        put_motion(mut job.motion, x * size / 4, units_wide, above)
+        put_motion(mut job.motion, (x + 1) * size / 4, units_wide, above_right)
+        w.near.next_ctb(if y > 0 { .Some(above.near) } else { .None })
+        let from = job.marks()
+        let _ = choose_tree(c, cur, mut job, mut w, Quad { x: 0, y: 0, size, log2: c.sps.log2_ctb, depth: 0, qp: c.qp_at(cur.x, cur.y, size) })
+        job.ctbs.push(transfuse.hevc.Ctb {
+            slice: 0, pus_at: from.pus.to_u32(), pus_len: (job.pus.len() - from.pus).to_u32(), tbs_at: from.tbs.to_u32(), tbs_len: (job.tbs.len() - from.tbs).to_u32(),
+        })
+        if x == std.num.min(1, wide - 1) { front.leave_contexts(y, w.running.ctx) }
+        w.leave(c, cur, mut job)
+        front.put(x, y, w.edge(c.shape, job.motion, cur, units_wide))
+        above = above_right
+    }
+    mark_units(c, mut job, y * size)
+}

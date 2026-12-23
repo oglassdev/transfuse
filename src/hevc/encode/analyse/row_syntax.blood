@@ -1,0 +1,58 @@
+namespace transfuse.hevc.encode
+
+/// What analysing one row of coding tree blocks leaves. Rows keep their buffers from picture to picture.
+struct RowJob {
+    /// Their ranges count from the start of the row's own vectors.
+    ctbs: Vec<transfuse.hevc.Ctb>
+    cus: Vec<CodingUnit>
+    pus: Vec<transfuse.hevc.Pu>
+    tbs: Vec<transfuse.hevc.Tb>
+    levels: Vec<i32>
+    /// 4x4 units: the last row of the blocks above, then the row's own.
+    motion: Vec<transfuse.hevc.MotionUnit>
+    /// As in `PictureSyntax`, for this row only.
+    units: Vec<u8>
+    /// The reconstruction before the in-loop filters: a chunk of the picture's buffer.
+    samples: Vec<i16>
+    /// Ways to code a block that wait for better ones, by depth.
+    saved: Vec<[i16; 28128]>
+}
+
+fn RowJob.new() -> RowJob {
+    RowJob { ctbs: [], cus: [], pus: [], tbs: [], levels: [], motion: [], units: [], samples: [], saved: [[0i16; 28128] for _ in 0..5u64] }
+}
+
+/// How much of a row's syntax there is.
+@derive(Copy)
+struct Marks { cus: u64, pus: u64, tbs: u64, levels: u64 }
+
+fn RowJob.marks(j: RowJob) -> Marks { Marks { cus: j.cus.len(), pus: j.pus.len(), tbs: j.tbs.len(), levels: j.levels.len() } }
+
+fn RowJob.cut(mut j: RowJob, to: Marks) {
+    j.cus.truncate(to.cus)
+    j.pus.truncate(to.pus)
+    j.tbs.truncate(to.tbs)
+    j.levels.truncate(to.levels)
+}
+
+/// Drops the syntax between two marks.
+@overflow(wrap)
+fn RowJob.splice(mut j: RowJob, from: Marks, to: Marks) {
+    let moved = (to.levels - from.levels).to_u32()
+    if moved == 0 && to.cus == from.cus && to.tbs == from.tbs && to.pus == from.pus { return }
+    for i in to.tbs..j.tbs.len() { j.tbs[i].levels_at -= moved }
+    for i in to.cus..j.cus.len() {
+        j.cus[i].pus_at -= (to.pus - from.pus).to_u32()
+        j.cus[i].tbs_at -= (to.tbs - from.tbs).to_u32()
+    }
+    drop_range(mut j.cus, from.cus, to.cus)
+    drop_range(mut j.pus, from.pus, to.pus)
+    drop_range(mut j.tbs, from.tbs, to.tbs)
+    drop_range(mut j.levels, from.levels, to.levels)
+}
+
+priv fn drop_range<T: std.Copy>(mut v: Vec<T>, from: u64, to: u64) {
+    let rest = v.len() - to
+    v.copy_within(from, to, rest)
+    v.truncate(from + rest)
+}

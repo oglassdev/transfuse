@@ -1,0 +1,124 @@
+namespace transfuse.hevc.encode
+
+// Rate-distortion optimised quantisation. From sub-block to sub-block two candidates go on: nothing coded yet, and
+// the best way with something coded. Contexts that depend on earlier sub-blocks follow the choices of the latter.
+
+/// Chooses levels for the coefficients in `t.x`, where `t.l` and `t.sig` have them rounded to nearest, and leaves
+/// them there. `weight` is the squared error of one step in 1/256 bit. Returns whether any are left.
+@overflow(wrap)
+fn ResidualCosts.search(c: ResidualCosts, mut t: QuantScratch, b: BlockKind, weight: f32) -> bool {
+    let order = (b.log2 - 2).to_u64() * 192 + b.scan * 64
+    // Costs count from rounding everything to nearest. `none` is that of coding nothing so far.
+    let none = 0.0f32
+    let best = std.f32.INFINITY
+    let start = 0u64
+    let coded = 0u64
+    let after_greater1 = 0u64
+    let paths = [0u32; 64]
+    let i = 1u64 << (2 * (b.log2 - 2))
+    while i > 0 {
+        i -= 1
+        let sig = t.sig[i & 63].to_u32()
+        if sig == 0 && coded == 0 { continue }
+        let xy = transfuse.hevc.SCAN_BLOCKS[(order + i) & 1023].to_u64()
+        let near = coded_beside(coded, xy)
+        let flags = [0.0f32; 2]
+        if i > 0 { flags = c.bins[(transfuse.hevc.CTX_CODED_SUB + 2 * b.chroma + bit_of(near != 0)) & 255] }
+        let row = c.flags[b.chroma & 1][flag_row(b.log2, b.scan, i == 0, near)]
+        if sig == 0 {
+            best += if i == 0 { row.below[16] } else { flags[0] }
+            continue
+        }
+        let (s, lost) = t.sub_block(b, i, xy, weight)
+        // Going on with what is coded already.
+        let with = std.f32.INFINITY
+        let path = 0u32
+        if coded != 0 {
+            let own = s
+            own.greater1 += 4 * after_greater1
+            own.greater2 += after_greater1
+            let (cost, found) = c.search_sub(t, own, row, .None, b.sign_hiding)
+            with = best + flags[1] + cost
+            path = found
+            if i > 0 && best + flags[0] + lost <= with { with = best + flags[0] + lost; path = 0 }
+        }
+        // Starting here instead. Costs only grow from `none`.
+        if none < with {
+            let row = c.flags[b.chroma & 1][flag_row(b.log2, b.scan, i == 0, 0)]
+            let (cost, found) = c.search_sub(t, s, row, .Some(c.entry_bits(b, s, row)), b.sign_hiding)
+            if none + cost < with {
+                with = none + cost
+                path = found
+                start = i
+                coded = 0
+            }
+        }
+        best = with
+        paths[i & 63] = path
+        if path != 0 || i == 0 { coded |= 1u64 << xy }
+        if path != 0 { after_greater1 = bit_of(t.has_greater1(s, path)) }
+        none += lost
+    }
+    if coded == 0 { return false }
+    t.keep_paths(b, paths, start)
+    true
+}
+
+/// Sub-block `i` in coding order, at `xy`, and what it costs in squared error to leave out all its levels.
+@inline(always) @overflow(wrap)
+priv fn QuantScratch.sub_block(t: QuantScratch, b: BlockKind, i: u64, xy: u64, weight: f32) -> (SubBlock, f32) {
+    let set = if i == 0 || b.chroma == 1 { 0u64 } else { 2 }
+    let s = SubBlock {
+        cells: [0; 16], sig: t.sig[i & 63].to_u32(), weight, implied: i > 0,
+        greater1: transfuse.hevc.CTX_GREATER1 + 16 * b.chroma + 4 * set, greater2: transfuse.hevc.CTX_GREATER2 + 4 * b.chroma + set,
+    }
+    let lost = 0.0f32
+    let left = s.sig
+    while left != 0 {
+        let n = left.trailing_zeros().to_u64() & 15
+        left &= left - 1
+        let cell = cell_at(b, xy, n) & 1023
+        s.cells[n] = cell.to_u16()
+        let u = std.f32.abs(t.x[cell])
+        let d = u - t.l[cell]
+        lost += weight * (u * u - d * d)
+    }
+    (s, lost)
+}
+
+/// What it costs to have the last coefficient of the block at each position of a sub-block.
+@inline(always) @overflow(wrap)
+priv fn ResidualCosts.entry_bits(c: ResidualCosts, b: BlockKind, s: SubBlock, row: FlagRow) -> [f32; 16] {
+    let enter = [0.0f32; 16]
+    let left = s.sig
+    while left != 0 {
+        let n = left.trailing_zeros().to_u64() & 15
+        left &= left - 1
+        let cell = s.cells[n].to_u64()
+        enter[n] = c.last_bits(b, cell >> b.log2, cell & ((1u64 << b.log2) - 1)) + row.below[n]
+    }
+    enter
+}
+
+/// Lowers the levels as the paths of the sub-blocks up to `start` say, and drops those of the others.
+@inline(always) @overflow(wrap)
+priv fn QuantScratch.keep_paths(mut t: QuantScratch, b: BlockKind, paths: [u32; 64], start: u64) {
+    let order = (b.log2 - 2).to_u64() * 192 + b.scan * 64
+    for i in 0..1u64 << (2 * (b.log2 - 2)) {
+        let sig = t.sig[i & 63].to_u32()
+        let path = if i <= start { paths[i & 63] } else { 0 }
+        let xy = transfuse.hevc.SCAN_BLOCKS[(order + i) & 1023].to_u64()
+        let kept = 0u32
+        while sig != 0 {
+            let n = sig.trailing_zeros()
+            sig &= sig - 1
+            let cell = cell_at(b, xy, n.to_u64()) & 1023
+            let code = (path >> (2 * n)) & 3
+            if code == 0 { t.l[cell] = 0.0 } else {
+                kept |= 1u32 << n
+                if code == 2 { t.l[cell] -= 1.0 }
+            }
+        }
+        t.sig[i & 63] = kept.to_u16()
+    }
+}

@@ -1,0 +1,41 @@
+namespace transfuse.hevc.encode
+
+/// The prediction modes of an intra unit. Its later quadrants see the modes of the earlier ones.
+priv fn put_intra_modes<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, near: Neighbours, cu: CodingUnit) {
+    let x = cu.x.to_u64()
+    let y = cu.y.to_u64()
+    let m = cu.luma_modes
+    let first = near.luma_candidates(x, y)
+    if cu.part is .PNxN {
+        let half = 1u64 << (cu.log2 - 1).to_u64()
+        let above = near.top_mode[((x + half) >> 2) & 15]
+        let beside = near.left_mode[((y + half) >> 2) & 15]
+        put_luma_modes(mut s, m, [first, candidates(m[0], above), candidates(beside, m[0]), candidates(m[2], m[1])])
+    } else { put_luma_modes(mut s, m[0..1], [first; 4]) }
+    if !p.has_chroma() { return }
+    for i in 0..(if p.chroma is .C444 && cu.part is .PNxN { 4u64 } else { 1 }) { put_chroma_mode(mut s, cu.chroma_modes[i]) }
+}
+
+/// The luma prediction modes of an intra unit: one, or four if it is split, given each one's candidates.
+@overflow(wrap)
+pub fn put_luma_modes<S: transfuse.bits.BinSink>(mut s: S, modes: [u8], candidates: [[u8; 3]; 4]) {
+    for i in 0..modes.len() {
+        let c = candidates[i]
+        s.bin(transfuse.hevc.CTX_PREV_INTRA.to_u32(), bit(modes[i] == c[0] || modes[i] == c[1] || modes[i] == c[2]))
+    }
+    for i in 0..modes.len() {
+        let c = candidates[i]
+        let mode = modes[i]
+        // mpm_idx is a truncated unary code.
+        if mode == c[0] { s.bypass(0, 1) }
+        else if mode == c[1] { s.bypass(2, 2) }
+        else if mode == c[2] { s.bypass(3, 2) }
+        else { s.bypass(mode.to_u32() - bit(c[0] < mode) - bit(c[1] < mode) - bit(c[2] < mode), 5) }
+    }
+}
+
+/// `intra_chroma_pred_mode` (table 9-46).
+pub fn put_chroma_mode<S: transfuse.bits.BinSink>(mut s: S, coded: u8) {
+    s.bin(transfuse.hevc.CTX_CHROMA_MODE.to_u32(), bit(coded != 4))
+    if coded != 4 { s.bypass(coded.to_u32(), 2) }
+}

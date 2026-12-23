@@ -1,0 +1,41 @@
+namespace transfuse.hevc.encode
+
+/// How full-sample places are searched, after the candidates.
+@derive(Copy, Eq)
+pub enum SearchPattern { Diamond, Hexagon, MultiHexagon, Exhaustive }
+
+@derive(Copy, Eq)
+pub struct SearchEffort {
+    pub pattern: SearchPattern
+    /// Blocks with a shorter side than this use `Hexagon` in place of `MultiHexagon`.
+    pub wide_from: u64 = 0
+    /// Farthest a pattern looks from the best candidate, in full samples.
+    pub reach: i32
+    /// Most steps of the half and the quarter sample refinement. Even without the latter, one quarter position
+    /// is tried where the errors of the half positions suggest it.
+    pub half_steps: u32 = 3
+    pub quarter_steps: u32
+    /// Refine quarters with all 8 neighbours instead of 4.
+    pub square: bool = false
+    /// How many starting vectors compete at their exact place too, the predictors first.
+    pub exact: u64
+    /// Count chroma error below full samples.
+    pub chroma: bool
+    /// How often `search_pair` goes through the two vectors in turn, how many quarter samples it moves one each
+    /// time, and before that how many full samples.
+    pub pair_rounds: u32
+    pub pair_steps: u32
+    pub pair_reach: i32
+}
+
+/// `level` from 0, the fastest, to 5, exhaustive.
+pub fn SearchEffort.of(level: u32) -> SearchEffort {
+    match level {
+        0 => SearchEffort { pattern: .Diamond, reach: 8, quarter_steps: 0, exact: 1, chroma: false, pair_rounds: 1, pair_steps: 1, pair_reach: 0 },
+        1 => SearchEffort { pattern: .MultiHexagon, wide_from: 64, reach: 16, quarter_steps: 0, exact: 2, chroma: false, pair_rounds: 2, pair_steps: 2, pair_reach: 0 },
+        2 => SearchEffort { pattern: .MultiHexagon, wide_from: 32, reach: 16, quarter_steps: 1, exact: 4, chroma: true, pair_rounds: 2, pair_steps: 2, pair_reach: 0 },
+        3 => SearchEffort { pattern: .MultiHexagon, reach: 16, quarter_steps: 2, exact: 16, chroma: true, pair_rounds: 4, pair_steps: 2, pair_reach: 4 },
+        4 => SearchEffort { pattern: .MultiHexagon, reach: 32, quarter_steps: 4, square: true, exact: 16, chroma: true, pair_rounds: 6, pair_steps: 3, pair_reach: 8 },
+        _ => SearchEffort { pattern: .Exhaustive, reach: 32, quarter_steps: 4, square: true, exact: 16, chroma: true, pair_rounds: 8, pair_steps: 4, pair_reach: 8 },
+    }
+}

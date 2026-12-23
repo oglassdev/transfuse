@@ -1,0 +1,119 @@
+namespace transfuse.hevc.encode
+
+/// A coding unit, or a quarter of the tree: position in the coding tree block and size, in luma samples.
+@derive(Copy)
+struct Quad { x: u64, y: u64, size: u64, log2: u32, depth: u32, qp: i32 }
+
+@inline @overflow(wrap)
+fn Quad.child(n: Quad, i: u64, c: PictureContext, cur: Current) -> Quad {
+    let half = n.size / 2
+    let (x, y) = (n.x + (i & 1) * half, n.y + (i >> 1) * half)
+    Quad { x, y, size: half, log2: n.log2 - 1, depth: n.depth + 1, qp: if n.log2 <= c.group_log2() { n.qp } else { c.qp_at(cur.x + x, cur.y + y, half) } }
+}
+
+/// The best way found so far to code a unit. Its syntax is in the row's vectors and its samples in `RowJob.saved`.
+@derive(Copy)
+struct Best {
+    /// In bits: its own, and those the squared error is worth by `Lambda.ssd`. So costs of blocks with different
+    /// QPs add up.
+    cost: f32
+    /// The lowest estimate of inter prediction by `Lambda.sad`.
+    estimate: u32
+    skip: bool
+    part: transfuse.hevc.PartMode
+    /// By prediction unit.
+    motion: [transfuse.hevc.MotionUnit; 2]
+}
+
+/// Codes a node as one unit or as four smaller nodes, whichever costs less, and returns that cost. Leaves
+/// syntax, motion, samples and neighbours as after coding the node.
+@overflow(wrap)
+fn choose_tree(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad) -> f32 {
+    if n.log2 >= c.group_log2() { w.run.start_group(c.params, cur.x + n.x, cur.y + n.y) }
+    if n.x + n.size > cur.sides.wide || n.y + n.size > cur.sides.high { return code_children(c, cur, mut job, mut w, n, HUGE) }
+    let before = job.marks()
+    let near = w.near
+    let run = w.run
+    let best = if n.log2 == 6 && c.effort.trust_near && near.all_smaller() { NO_WAY } else { choose_unit(c, cur, mut job, mut w, n) }
+    let can_split = n.log2 > c.sps.log2_min_cb
+    if can_split { best.cost += w.split_cost(c, cur, near, n, false) }
+    let contexts = w.running.ctx
+    if best.cost < HUGE && (!can_split || best.skip) {
+        w.settle_on(c, cur, mut job, n, best, near, run)
+        return best.cost
+    }
+
+    let single = job.marks()
+    w.near = near
+    w.run = run
+    fill_motion(mut job.motion, cur, whole_of(cur, n), transfuse.hevc.NO_MOTION)
+    let flag = w.split_cost(c, cur, near, n, true)
+    put_split(mut w.running, c.params, near, cur.x + n.x, cur.y + n.y, n.log2, true)
+    let split = flag + code_children(c, cur, mut job, mut w, n, best.cost - flag)
+    if split < best.cost {
+        job.splice(before, single)
+        return split
+    }
+    job.cut(single)
+    w.running.ctx = contexts
+    w.settle_on(c, cur, mut job, n, best, near, run)
+    best.cost
+}
+
+/// More than anything costs.
+const HUGE: f32 = 1.0e30
+priv const NO_WAY: Best = Best { cost: HUGE, estimate: 0xffff_ffff, skip: false, part: .P2Nx2N, motion: [transfuse.hevc.NO_MOTION; 2] }
+
+/// Whether all units beside and above the next coding tree block are smaller than 64x64.
+priv fn Neighbours.all_smaller(near: Neighbours) -> bool {
+    for i in 0..8u64 { if near.left.depth[i] == 0 || near.top.depth[i] == 0 { return false } }
+    true
+}
+
+/// Codes the four quarters of a node as far as they are in the picture. Gives up once they cost more than `limit`.
+@overflow(wrap)
+priv fn code_children(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad, limit: f32) -> f32 {
+    let cost = 0.0f32
+    for i in 0..4u64 {
+        let child = n.child(i, c, cur)
+        if child.x >= cur.sides.wide || child.y >= cur.sides.high { continue }
+        cost += choose_tree(c, cur, mut job, mut w, child)
+        if cost > limit { return HUGE }
+    }
+    cost
+}
+
+/// Makes the best way to code a unit the current state. `near` and `run` are those before it.
+@overflow(wrap)
+priv fn Workbench.settle_on(mut w: Workbench, c: PictureContext, cur: Current, mut job: RowJob, n: Quad, best: Best, near: Neighbours, run: QpState) {
+    copy_square(job.saved[n.depth.to_u64()], mut w.s, c.shape, n.x, n.y, n.size)
+    let (count, blocks) = blocks_of(cur, n, best.part)
+    for i in 0..count { fill_motion(mut job.motion, cur, blocks[i], best.motion[i]) }
+    w.near = near
+    w.run = run
+    if n.log2 > c.sps.log2_min_cb { put_split(mut w.running, c.params, near, cur.x + n.x, cur.y + n.y, n.log2, false) }
+    let cu = job.cus[job.cus.len() - 1]
+    put_coding_unit(mut w.running, c.params, mut w.near, mut w.run, cu, job.pus.view_of()[cu.pus_at.to_u64()..], job.tbs.view_of()[cu.tbs_at.to_u64()..], job.levels)
+    w.frozen.ctx = w.running.ctx
+    w.costs = ResidualCosts.of(c.params, w.running.ctx)
+}
+
+fn fill_motion(mut m: Vec<transfuse.hevc.MotionUnit>, cur: Current, b: SearchBlock, unit: transfuse.hevc.MotionUnit) {
+    let wide = cur.scope.wide.to_u64()
+    for r in 0..b.h / 4 {
+        let at = ((b.y - cur.y) / 4 + r + 1) * wide + b.x / 4
+        let row = m.slice_mut(at, at + b.w / 4)
+        for u in mut row { u = unit }
+    }
+}
+
+/// The luma samples of a node.
+@inline @overflow(wrap)
+fn whole_of(cur: Current, n: Quad) -> SearchBlock { SearchBlock { x: cur.x + n.x, y: cur.y + n.y, w: n.size, h: n.size } }
+
+@overflow(wrap)
+priv fn Workbench.split_cost(mut w: Workbench, c: PictureContext, cur: Current, near: Neighbours, n: Quad, split: bool) -> f32 {
+    w.frozen.bits = 0
+    put_split(mut w.frozen, c.params, near, cur.x + n.x, cur.y + n.y, n.log2, split)
+    w.frozen.bits.to_f32() / 256.0
+}

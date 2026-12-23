@@ -29,13 +29,13 @@ impl transfuse.bits.BinSink for AdaptiveCost {
 
     @inline(always) @overflow(wrap)
     fn terminate(mut s: Self, bin: bool) { s.bits += (if bin { transfuse.bits.STOP_COST } else { transfuse.bits.CONTINUE_COST }).to_u64() }
-
-    @overflow(wrap)
-    fn samples(mut s: Self, values: [i32], bits: u32) { s.bits += 256 * values.len() * bits.to_u64() }
 }
 
 impl LevelSink for AdaptiveCost {
     fn levels(mut s: Self, cat: u32, end: u32, map: u64, list: [i32; 64]) { put_levels(mut s, cat, end, map, list) }
+
+    @overflow(wrap)
+    fn samples(mut s: Self, values: [i32], bits: u32) { s.bits += 256 * values.len() * bits.to_u64() }
 }
 
 /// The same with contexts that stay as they are, so one value serves any number of estimates: `bits`
@@ -62,14 +62,14 @@ impl transfuse.bits.BinSink for FrozenCost {
 
     @inline(always) @overflow(wrap)
     fn terminate(mut s: Self, bin: bool) { s.bits += (if bin { transfuse.bits.STOP_COST } else { transfuse.bits.CONTINUE_COST }).to_u64() }
-
-    @overflow(wrap)
-    fn samples(mut s: Self, values: [i32], bits: u32) { s.bits += 256 * values.len() * bits.to_u64() }
 }
 
 impl LevelSink for FrozenCost {
     @overflow(wrap)
     fn levels(mut s: Self, cat: u32, end: u32, map: u64, list: [i32; 64]) { s.bits += frozen_levels(s.ctx, cat, end, map, list).to_u64() }
+
+    @overflow(wrap)
+    fn samples(mut s: Self, values: [i32], bits: u32) { s.bits += 256 * values.len() * bits.to_u64() }
 }
 
 /// The cost of one bin with the contexts as they are.

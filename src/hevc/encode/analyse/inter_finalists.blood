@@ -1,0 +1,74 @@
+namespace transfuse.hevc.encode
+
+/// A way to predict a unit, with its estimated cost. An undivided one has the same guess twice.
+@derive(Copy)
+struct Finalist { part: transfuse.hevc.PartMode, units: [Guess; 2], cost: u32, coded: bool }
+
+/// The best ways so far, best first.
+struct Finalists {
+    list: [Finalist; 4]
+    /// The best estimate without a division.
+    limit: u32
+    /// The references that divisions search, as bits by list.
+    refs: [u32; 2]
+}
+
+fn Finalists.offer(mut f: Finalists, part: transfuse.hevc.PartMode, units: [Guess; 2], cost: u32) {
+    if cost >= f.list[3].cost { return }
+    let i = 3u64
+    while i > 0 && f.list[i - 1].cost > cost {
+        f.list[i] = f.list[i - 1]
+        i -= 1
+    }
+    f.list[i] = Finalist { part, units, cost, coded: false }
+}
+
+/// Codes the best `count` in full if they come close to the best of all.
+fn Finalists.finish(mut f: Finalists, c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, whole: Prospect, base: Marks, count: u64, mut best: Best) {
+    best.estimate = f.list[0].cost
+    for i in 0..std.num.min(count, 4) {
+        let g = f.list[i]
+        if !comes_close(g.cost, f.list[0].cost, c.effort.full_margin) { break }
+        if g.coded { continue }
+        f.list[i].coded = true
+        let (_, blocks) = blocks_of(cur, whole.n, g.part)
+        code_guesses(c, cur, mut job, mut w, Prospect { part: g.part, blocks, ..whole }, base, g.units, mut best)
+    }
+}
+
+/// Estimates divisions into halves, then those into unequal parts in the better direction.
+fn Finalists.divide(mut f: Finalists, c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad) {
+    let across = f.estimate(c, cur, mut job, mut w, n, .P2NxN)
+    let down = f.estimate(c, cur, mut job, mut w, n, .PNx2N)
+    if n.log2 > c.effort.amp_to || n.log2 <= c.sps.log2_min_cb || !comes_close(std.num.min(across, down), f.limit, c.effort.amp_margin) { return }
+    for part in (if across <= down { [transfuse.hevc.PartMode.P2NxnU, .P2NxnD] } else { [transfuse.hevc.PartMode.PnLx2N, .PnRx2N] }) { let _ = f.estimate(c, cur, mut job, mut w, n, part) }
+}
+
+/// Whether a cost is at most `margin` 16ths of another.
+@inline @overflow(wrap)
+priv fn comes_close(cost: u32, of: u32, margin: u64) -> bool { cost != 0xffff_ffff && cost.to_u64() * 16 <= of.to_u64() * margin }
+
+/// Estimates a division into two units. Returns its cost, or part of it if that is too much already.
+@overflow(wrap)
+fn Finalists.estimate(mut f: Finalists, c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad, part: transfuse.hevc.PartMode) -> u32 {
+    let (_, blocks) = blocks_of(cur, n, part)
+    let p = Prospect { n, price: c.price(n.qp), part, blocks, refs: f.refs }
+    let zero = Guess { pu: p.pu(cur, 0), unit: transfuse.hevc.NO_MOTION, cost: 0xffff_ffff }
+    let units = [zero; 2]
+    let total = p.bits(2)
+    for i in 0..2u64 {
+        let merges = [zero; 5]
+        let count = merge_guesses(c, cur, job, mut w, p, i, mut merges)
+        let (own, _) = search_guess(c, cur, job, mut w, p, i, merges[0..count])
+        units[i] = if own.cost < merges[0].cost { own } else { merges[0] }
+        total += units[i].cost
+        // The second unit's candidates depend on the first.
+        if i == 0 {
+            if !comes_close(total, f.limit, c.effort.division_margin) { return total }
+            fill_motion(mut job.motion, cur, blocks[0], units[0].unit)
+        }
+    }
+    fill_motion(mut job.motion, cur, blocks[0], transfuse.hevc.NO_MOTION)
+    f.offer(part, units, total)
+    total
+}

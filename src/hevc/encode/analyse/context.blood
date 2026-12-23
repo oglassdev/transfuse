@@ -1,0 +1,94 @@
+namespace transfuse.hevc.encode
+
+/// Everything that choosing the modes of a picture reads. All its rows share one.
+struct PictureContext {
+    sps: view transfuse.hevc.Sps
+    pps: view transfuse.hevc.Pps
+    slice: view transfuse.hevc.Slice
+    /// Decoded pictures by slot, and planes for searching. `plane_of` says which are whose, by list and `ref_idx`.
+    frames: [transfuse.media.Canvas]
+    planes: [RefPlanes]
+    plane_of: [[u8; 16]; 2]
+    motion: transfuse.hevc.SliceMotion
+    /// Motion of `ColPic`, or empty.
+    col: [transfuse.hevc.MotionUnit]
+    source: view transfuse.media.Picture
+    params: CodeParams
+    shape: PlaneShape
+    prices: [Price; 64]
+    /// `SliceQpY`, and what to add to it by 16x16 block, or empty.
+    qp: i32
+    qp_offsets: [i8]
+    /// By list, a guess at each 16x16 block's vector to `ref_idx` 0, or empty.
+    hints: [[transfuse.encode.Shift]; 2]
+    /// Contexts at the start of the slice.
+    contexts: [u8; 256]
+    /// List 1 has the same pictures as list 0.
+    mirrored: bool
+    effort: Effort
+}
+
+/// The QP of a block of luma samples: the mean of its 16x16 blocks', or the slice's outside the picture.
+@overflow(wrap)
+fn PictureContext.qp_at(c: PictureContext, x: u64, y: u64, size: u64) -> i32 {
+    if c.qp_offsets.len() == 0 { return c.qp }
+    let wide = (c.sps.width + 15) / 16
+    let high = (c.sps.height + 15) / 16
+    let sum = 0i32
+    let count = 0i32
+    for by in y / 16..std.num.min((y + size + 15) / 16, high) {
+        for bx in x / 16..std.num.min((x + size + 15) / 16, wide) {
+            sum += c.qp_offsets[by * wide + bx].to_i32()
+            count += 1
+        }
+    }
+    if count == 0 { return c.qp }
+    let mean = (2 * (sum + 64 * count) + count) / (2 * count) - 64
+    std.num.clamp(c.qp + mean, -6 * (c.sps.luma_bits.to_i32() - 8), 51)
+}
+
+/// Size of the blocks that can have a QP of their own.
+@inline
+fn PictureContext.group_log2(c: PictureContext) -> u32 { c.sps.log2_ctb - c.pps.qg_depth }
+
+@inline
+fn PictureContext.price(c: PictureContext, qp: i32) -> Price { c.prices[((qp + 6 * (c.sps.luma_bits.to_i32() - 8)) & 63).to_u64()] }
+
+/// What a bit is worth at some luma QP.
+@derive(Copy)
+pub struct Lambda {
+    /// In squared error.
+    pub ssd: f32
+    /// In absolute error, times 256.
+    pub sad: u32
+    /// What squared error of chroma counts for against that of luma, which makes up for chroma's own QP.
+    pub chroma: f32
+}
+
+/// For `QpY` at `bits` per sample. `chroma_qp` is `QpC` without a bit depth offset. One more bit per sample
+/// makes the same QP mean twice the step.
+pub fn Lambda.of(qp: i32, chroma_qp: i32, bits: u32) -> Lambda {
+    let deeper = std.f64.exp2(2.0 * (bits - 8).to_f64())
+    let l = 0.85 * std.f64.exp2((qp.to_f64() - 12.0) / 3.0) * deeper
+    Lambda { ssd: l.to_f32(), sad: (std.f64.sqrt(l) * 256.0 + 0.5).to_u32(), chroma: std.f64.exp2((qp - chroma_qp).to_f64() / 3.0).to_f32() }
+}
+
+/// What coding at some luma QP involves.
+@derive(Copy)
+struct Price {
+    lambda: Lambda
+    /// `Qp'` by plane.
+    qps: [i32; 3]
+}
+
+/// By `Qp'Y`, with `pps_cb_qp_offset` and `pps_cr_qp_offset` as `offset`.
+fn prices(bits: u32, chroma: transfuse.media.Chroma, offset: i32) -> [Price; 64] {
+    let lead = 6 * (bits.to_i32() - 8)
+    let out = [Price { lambda: Lambda { ssd: 0.0, sad: 0, chroma: 0.0 }, qps: [0; 3] }; 64]
+    for i in 0..64u64 {
+        let qp = i.to_i32() - lead
+        let other = if chroma is .C420 { transfuse.hevc.chroma_qp(qp) } else { std.num.clamp(qp + offset, -lead, 51) }
+        out[i] = Price { lambda: Lambda.of(qp, other, bits), qps: [qp + lead, other + lead, other + lead] }
+    }
+    out
+}

@@ -1,0 +1,64 @@
+namespace transfuse.hevc.encode
+
+/// A square transform block of one plane: position in the coding tree block, in the plane's samples. `depth` is
+/// that of its transform unit.
+@derive(Copy)
+struct PlaneSpot { plane: u64, x: u64, y: u64, log2: u32, depth: u32 }
+
+@inline @overflow(wrap)
+priv fn spec_of(c: PictureContext, price: Price, b: PlaneSpot, intra: u8) -> TbSpec {
+    let luma = b.plane == 0
+    TbSpec {
+        log2: b.log2, plane: b.plane.to_u8(), intra, qp: price.qps[b.plane], bits: if luma { c.sps.luma_bits } else { c.sps.chroma_bits },
+        cbf_ctx: if luma { transfuse.hevc.CTX_CBF_LUMA + bit_of(b.depth == 0) } else { transfuse.hevc.CTX_CBF_CHROMA + b.depth.to_u64() },
+        sign_hiding: c.pps.sign_hiding, skip_allowed: c.pps.transform_skip, full_chroma: c.params.chroma is .C444,
+    }
+}
+
+/// Codes one block, whose prediction is in place, and reconstructs it. Appends its levels, and its record if it needs one.
+fn code_block(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, price: Price, b: PlaneSpot, intra: u8) -> Coded {
+    let coded = code_levels(c, cur, mut job, mut w, price, b, intra)
+    if !(coded.residual is .None) { reconstruct(c, cur, mut w, job.tbs[job.tbs.len() - 1], job.levels) }
+    coded
+}
+
+/// Codes one block without reconstructing it.
+@overflow(wrap)
+fn code_levels(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, price: Price, b: PlaneSpot, intra: u8) -> Coded {
+    let at = canvas_at(b.plane, b.x, b.y)
+    let stride = CANVAS_ROW
+    let first = job.levels.len()
+    let q = Quantizer { costs: w.costs, lambda: if b.plane == 0 { price.lambda.ssd } else { price.lambda.ssd / price.lambda.chroma } }
+    let spec = spec_of(c, price, b, intra)
+    let coded = if !c.params.lossless { q.code(mut w.scratch, spec, Samples { data: w.source, at, stride }, Samples { data: w.s, at, stride }, mut job.levels) } else {
+        q.code_exact(mut w.scratch, spec, Samples { data: w.source, at, stride }, Samples { data: w.s, at, stride }, c.sps.explicit_rdpcm, mut job.levels)
+    }
+    if coded.residual is .None && intra == transfuse.hevc.INTER { return coded }
+    job.tbs.push(transfuse.hevc.Tb {
+        residual: coded.residual, rdpcm: coded.rdpcm, levels_at: first.to_u32(), levels_len: (job.levels.len() - first).to_u32(), ..c.record_of(cur, price, b, intra)
+    })
+    coded
+}
+
+/// The record of a block without a residual.
+@inline @overflow(wrap)
+fn PictureContext.record_of(c: PictureContext, cur: Current, price: Price, b: PlaneSpot, intra: u8) -> transfuse.hevc.Tb {
+    let f = c.shape
+    transfuse.hevc.Tb {
+        x: ((cur.x >> f.x[b.plane]) + b.x).to_u16(), y: ((cur.y >> f.y[b.plane]) + b.y).to_u16(), plane: b.plane.to_u8(), log2: b.log2.to_u8(), intra,
+        residual: .None, qp: price.qps[b.plane].to_i8(),
+    }
+}
+
+/// Adds the residual of a coded block to its prediction.
+@overflow(wrap)
+fn reconstruct(c: PictureContext, cur: Current, mut w: Workbench, t: transfuse.hevc.Tb, levels: [i32]) {
+    let plane = t.plane.to_u64()
+    let f = c.shape
+    let at = canvas_at(plane, t.x.to_u64() - (cur.x >> f.x[plane]), t.y.to_u64() - (cur.y >> f.y[plane]))
+    w.scratch.reconstruct(t, if plane == 0 { c.sps.luma_bits } else { c.sps.chroma_bits }, levels, mut w.s, at, CANVAS_ROW)
+}
+
+/// What `code_block` made of a luma block, in bits.
+@inline
+fn cost_of(coded: Coded, price: Price) -> f32 { coded.error / price.lambda.ssd + coded.bits / 256.0 }

@@ -1,0 +1,99 @@
+namespace transfuse.hevc.encode
+
+/// A vector with its cost: `error`, the prediction's `block_satd`, plus the bits of `mvd` times lambda.
+/// `mvp` tells which predictor is cheaper. `chroma` is the part of `error` that both chroma planes have.
+@derive(Copy, Eq)
+pub struct Found { pub mv: transfuse.hevc.Mv, pub mvp: u8, pub cost: u32, pub error: u32, pub chroma: u32 }
+
+/// Buffers for one thread, so that no block needs its own.
+pub struct SearchWork {
+    pred: [i16; 4096]
+    /// First pass of a 16 samples wide strip.
+    mid: [i16; 1136]
+    /// The other side of a pair, for `draw_double`.
+    kept: [i16; 4096]
+    kept_cb: [i16; 4096]
+    kept_cr: [i16; 4096]
+    /// What one side of a pair should predict, given the other: twice the source less the other.
+    target: [i16; 4096]
+    /// Errors by tile where nobody needs them.
+    shares: [u32; 64]
+}
+pub fn SearchWork.new() -> SearchWork {
+    SearchWork { pred: [0; 4096], mid: [0; 1136], kept: [0; 4096], kept_cb: [0; 4096], kept_cr: [0; 4096], target: [0; 4096], shares: [0; 64] }
+}
+
+/// Finds a vector for a square block of 16, 32 or 64, and notes in `seeds` what it learns about the
+/// smaller blocks inside. So search larger blocks first. The result costs no more than the first of the
+/// predictors, the vector 0, seeds and `candidates`, as many as the effort's `exact` says. At most 10 candidates
+/// count.
+pub fn search_square(
+    src: CtuSource, r: RefPlanes, block: SearchBlock, goal: SearchGoal, effort: SearchEffort, candidates: [transfuse.hevc.Mv],
+    mut seeds: SearchSeeds, mut work: SearchWork,
+) -> Found {
+    run_search(src, r, block, goal, effort, candidates, true, mut seeds, mut work)
+}
+
+/// The same for blocks of every other size and shape, which leave no seeds.
+pub fn search_part(
+    src: CtuSource, r: RefPlanes, block: SearchBlock, goal: SearchGoal, effort: SearchEffort, candidates: [transfuse.hevc.Mv],
+    mut seeds: SearchSeeds, mut work: SearchWork,
+) -> Found {
+    run_search(src, r, block, goal, effort, candidates, false, mut seeds, mut work)
+}
+
+/// Distinct starting vectors, and distinct full-sample places among them.
+priv struct Starts { v: [transfuse.hevc.Mv; 16], n: u64, x: [i32; 16], y: [i32; 16], whole: u64 }
+
+@overflow(wrap)
+priv fn Starts.add(mut s: Starts, v: transfuse.hevc.Mv) {
+    if s.n == 16 { return }
+    for k in 0..s.n { if s.v[k & 15] == v { return } }
+    s.v[s.n & 15] = v
+    s.n += 1
+    let x = (v.x.to_i32() + 2) >> 2
+    let y = (v.y.to_i32() + 2) >> 2
+    for k in 0..s.whole { if s.x[k & 15] == x && s.y[k & 15] == y { return } }
+    s.x[s.whole & 15] = x
+    s.y[s.whole & 15] = y
+    s.whole += 1
+}
+
+@overflow(wrap)
+priv fn run_search(
+    src: CtuSource, r: RefPlanes, block: SearchBlock, goal: SearchGoal, effort: SearchEffort, candidates: [transfuse.hevc.Mv],
+    square: bool, mut seeds: SearchSeeds, mut work: SearchWork,
+) -> Found {
+    let s = Starts { v: [vector(0, 0); 16], n: 0, x: [0; 16], y: [0; 16], whole: 0 }
+    s.add(goal.preds[0])
+    s.add(goal.preds[1])
+    s.add(vector(0, 0))
+    let (cx, cy) = (block.x - src.x, block.y - src.y)
+    let known = seeds.of(cx, cy, block.w, block.h)
+    for v in known { s.add(v) }
+    for i in 0..std.num.min(candidates.len(), 10) { s.add(candidates[i]) }
+    let t = Hunt.of(r, block, src.from(block), goal, square)
+    let i = 0u64
+    while i < s.whole {
+        // The last place repeats.
+        let k = [i & 15, std.num.min(i + 1, s.whole - 1) & 15, std.num.min(i + 2, s.whole - 1) & 15, std.num.min(i + 3, s.whole - 1) & 15]
+        t.try4(src.luma, r, std.simd.i32x4.from_array([s.x[k[0]], s.x[k[1]], s.x[k[2]], s.x[k[3]]]), std.simd.i32x4.from_array([s.y[k[0]], s.y[k[1]], s.y[k[2]], s.y[k[3]]]))
+        i += 4
+    }
+    match effort.pattern {
+        .Diamond => t.diamond(src.luma, r, effort.reach),
+        .Hexagon => { let _ = t.hexagon(src.luma, r, effort.reach) }
+        .MultiHexagon => { if std.num.min(block.w, block.h) >= effort.wide_from { t.multi_hexagon(src.luma, r, effort.reach) } else { let _ = t.hexagon(src.luma, r, effort.reach) } }
+        .Exhaustive => t.exhaustive(src.luma, r, effort.reach),
+    }
+    let f = Fine { block, goal, chroma: effort.chroma && r.cb.len() > 0, x: 0, y: 0, cost: 4294967295, error: 0, colour: 0 }
+    let _ = f.offer(src, r, t.x * 4, t.y * 4, mut seeds, mut work)
+    for k in 0..std.num.min(s.n, effort.exact) {
+        let v = s.v[k & 15]
+        if v != vector(t.x * 4, t.y * 4) { let _ = f.offer(src, r, v.x.to_i32(), v.y.to_i32(), mut seeds, mut work) }
+    }
+    let placed = f.halves(src, r, effort.half_steps, mut seeds, mut work)
+    f.refine(src, r, 1, if placed { effort.quarter_steps } else { std.num.max(effort.quarter_steps, 1) }, effort.square, mut seeds, mut work)
+    if block.w == block.h { seeds.keep(cx, cy, block.w, vector(f.x, f.y), if square { .Some(t.parts) } else { .None }) }
+    Found { mv: vector(f.x, f.y), mvp: goal.cheaper(f.x, f.y), cost: f.cost, error: f.error, chroma: f.colour }
+}

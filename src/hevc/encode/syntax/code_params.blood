@@ -1,0 +1,55 @@
+namespace transfuse.hevc.encode
+
+// Syntax elements of slice data as the inverses of the decoder's `Entropy` functions (binarizations of
+// 9.3.3, contexts of 9.3.4.2), over any sink: a slice (`SliceWriter`) or an estimate (`AdaptiveCost`,
+// `FrozenCost`). Sinks take contexts at the decoder's `CTX_*` offsets.
+
+/// The parameters of SPS, PPS and slice header that slice data depends on.
+@derive(Copy)
+pub struct CodeParams {
+    log2_ctb: u32
+    log2_min_cb: u32
+    log2_min_tb: u32
+    log2_max_tb: u32
+    depth_inter: u32
+    depth_intra: u32
+    amp: bool
+    intra_only: bool
+    bidirectional: bool
+    max_merge: u32
+    num_ref: [u32; 2]
+    transform_skip: bool
+    sign_hiding: bool
+    qp_delta: bool
+    log2_qp_group: u32
+    /// `QpBdOffsetY`.
+    qp_bd: i32
+    sao: [bool; 2]
+    chroma: transfuse.media.Chroma
+    sao_max: [u32; 2]
+    /// Every unit has `cu_transquant_bypass_flag`.
+    lossless: bool
+    explicit_rdpcm: bool
+    skip_context: bool
+    persistent_rice: bool
+    cross_component: bool
+}
+
+/// The parameter sets must have what `Encoder` uses: no raw samples, tiles, wavefronts or implicit residual DPCM.
+@overflow(wrap)
+fn CodeParams.of(sps: transfuse.hevc.Sps, pps: transfuse.hevc.Pps, h: transfuse.hevc.SliceHeader) -> CodeParams {
+    assert sps.pcm is .None && !pps.tiles && !pps.wavefront && !sps.implicit_rdpcm && !h.mvd_l1_zero
+    CodeParams {
+        log2_ctb: sps.log2_ctb, log2_min_cb: sps.log2_min_cb, log2_min_tb: sps.log2_min_tb, log2_max_tb: sps.log2_max_tb,
+        depth_inter: sps.max_transform_depth_inter, depth_intra: sps.max_transform_depth_intra, amp: sps.amp,
+        intra_only: h.kind is .I, bidirectional: h.kind is .B, max_merge: h.max_merge, num_ref: h.num_ref,
+        transform_skip: pps.transform_skip, sign_hiding: pps.sign_hiding,
+        qp_delta: pps.cu_qp_delta, log2_qp_group: sps.log2_ctb - pps.qg_depth, qp_bd: 6 * (sps.luma_bits.to_i32() - 8),
+        sao: [h.sao_luma, h.sao_chroma], chroma: sps.chroma,
+        sao_max: [(1 << (std.num.min(sps.luma_bits, 10) - 5)) - 1, (1 << (std.num.min(sps.chroma_bits, 10) - 5)) - 1],
+        lossless: pps.transquant_bypass, explicit_rdpcm: sps.explicit_rdpcm, skip_context: sps.transform_skip_context, persistent_rice: sps.persistent_rice, cross_component: pps.cross_component,
+    }
+}
+
+@inline(always)
+fn CodeParams.has_chroma(p: CodeParams) -> bool { !(p.chroma is .Mono) }

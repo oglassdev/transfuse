@@ -1,0 +1,93 @@
+namespace transfuse.hevc.encode
+
+/// Bits of `residual_coding()` from the last position on, for the levels in `t`: exactly those of its bins if neither
+/// contexts nor `StatCoeff` change.
+@inline(never) @overflow(wrap)
+fn ResidualCosts.measure(c: ResidualCosts, t: QuantScratch, b: BlockKind) -> f32 {
+    let order = (b.log2 - 2).to_u64() * 192 + b.scan * 64
+    let i = (1u64 << (2 * (b.log2 - 2))) - 1
+    while i > 0 && t.sig[i & 63] == 0 { i -= 1 }
+    let last = i
+    let coded = 0u64
+    let after_greater1 = 0u64
+    let bits = 0.0f32
+    let first_rice = 0u32
+    let limit = 4u32
+    if c.stats is .Some(s) {
+        first_rice = (s[b.chroma & 1] >> 2).to_u32()
+        limit = transfuse.hevc.MAX_RICE
+    }
+    loop {
+        let xy = transfuse.hevc.SCAN_BLOCKS[(order + i) & 1023].to_u64()
+        let near = coded_beside(coded, xy)
+        let sig = t.sig[i & 63].to_u32()
+        if i < last && i > 0 { bits += c.bins[transfuse.hevc.CTX_CODED_SUB + 2 * b.chroma + bit_of(near != 0)][bit_of(sig != 0)] }
+        if sig == 0 && i > 0 { i -= 1; continue }
+        coded |= 1u64 << xy
+        let row = c.flags[b.chroma & 1][flag_row(b.log2, b.scan, i == 0, near)]
+        let rest = sig
+        if i == last {
+            let top = 31 - sig.leading_zeros()
+            let cell = cell_at(b, xy, top.to_u64())
+            bits += c.last_bits(b, cell >> b.log2, cell & ((1u64 << b.log2) - 1)) + row.below[top.to_u64()]
+            rest ^= 1u32 << top
+        } else {
+            bits += row.below[16]
+            // The flag of position 0 follows from the others.
+            if sig == 1 && i > 0 { bits -= row.below[1] + row.more[0] }
+        }
+        while rest != 0 {
+            bits += row.more[rest.trailing_zeros().to_u64() & 15]
+            rest &= rest - 1
+        }
+        if sig == 0 { return bits }
+        let set = (if i == 0 || b.chroma == 1 { 0u64 } else { 2 }) + after_greater1
+        let (own, greater1) = c.level_row_bits(t, b, xy, sig, set, first_rice, limit)
+        bits += own
+        after_greater1 = greater1
+        if i == 0 { return bits }
+        i -= 1
+    }
+}
+
+/// Bits of the magnitudes and signs of one sub-block's levels, with the contexts `set`, and 1 if a level that has its own
+/// flag for it is larger than 1.
+@inline(always) @overflow(wrap)
+priv fn ResidualCosts.level_row_bits(c: ResidualCosts, t: QuantScratch, b: BlockKind, xy: u64, sig: u32, set: u64, first_rice: u32, limit: u32) -> (f32, u64) {
+    let greater1 = transfuse.hevc.CTX_GREATER1 + 16 * b.chroma + 4 * set
+    let ctx1 = 1u64
+    let seen = 0u64
+    let rice = first_rice
+    let any = 0u64
+    let bits = 0.0f32
+    let rest = sig
+    while rest != 0 {
+        let n = 31 - rest.leading_zeros()
+        rest ^= 1u32 << n
+        let m = t.l[cell_at(b, xy, n.to_u64()) & 1023].to_u32()
+        let v = m
+        let escapes = seen >= 8
+        if escapes { v -= 1 } else {
+            bits += c.bins[(greater1 + ctx1) & 255][bit_of(m > 1)]
+            if m > 1 {
+                if any == 0 {
+                    bits += c.bins[(transfuse.hevc.CTX_GREATER2 + 4 * b.chroma + set) & 255][bit_of(m > 2)]
+                    escapes = m > 2
+                    v -= 3
+                } else {
+                    escapes = true
+                    v -= 2
+                }
+                any = 1
+                ctx1 = 0
+            } else if ctx1 > 0 && ctx1 < 3 { ctx1 += 1 }
+        }
+        if escapes {
+            bits += remaining_bits(v, rice)
+            if m > (3u32 << rice) && rice < limit { rice += 1 }
+        }
+        seen += 1
+    }
+    bits += 256.0 * (if b.sign_hiding && hides_sign(sig) { seen - 1 } else { seen }).to_f32()
+    (bits, any)
+}
