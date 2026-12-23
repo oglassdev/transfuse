@@ -2,13 +2,13 @@
 namespace transfuse.pipeline
 
 /// A buffer that another picture writes: number `writer - 1` in decoding order, or none any more if 0.
-/// `top` and `bottom` name its fields. A picture without fields counts all its lines as the top one's.
 @derive(Copy)
-pub struct Dep { pub at: u64, pub writer: u64, pub top: bool, pub bottom: bool }
+pub struct Dep { pub at: u64, pub writer: u64, pub fields: transfuse.media.Fields }
 
 /// A picture to hand over. With `single`, only that field was decoded, the bottom one if true.
 @derive(Copy)
 pub struct Due { pub at: u64, pub crop: transfuse.media.Crop, pub single: Option<bool> }
+fn Due.decoded(d: Due, pool: [transfuse.media.Canvas]) -> transfuse.media.Decoded from { pool } { transfuse.media.Decoded { canvas: pool[d.at], crop: d.crop, single: d.single } }
 
 /// What the board knows about a picture. All buffers are indices into the pool.
 pub struct Ticket {
@@ -109,7 +109,7 @@ pub fn Buffers.take(mut b: Buffers, slot: u64, crop: transfuse.media.Crop, mut t
     let to = b.free.pop() ?? 0
     b.crops[to] = crop
     b.writers[to] = 0
-    while b.names.len() <= slot { b.names.push(NO_BUFFER) }
+    for _ in b.names.len()..slot + 1 { b.names.push(NO_BUFFER) }
     b.drop_name(slot, mut t)
     b.names[slot] = to
     to
@@ -126,19 +126,19 @@ priv fn Buffers.drop_name(mut b: Buffers, slot: u64, mut t: Ticket) {
 }
 
 /// Records that a picture reads buffer `at`.
-pub fn Buffers.refer(b: Buffers, mut t: Ticket, at: u64, top: bool, bottom: bool) { add_dep(mut t.deps, Dep { at, writer: b.writers[at], top, bottom }) }
+pub fn Buffers.refer(b: Buffers, mut t: Ticket, at: u64, fields: transfuse.media.Fields) { add_dep(mut t.deps, Dep { at, writer: b.writers[at], fields }) }
 /// The same for its motion.
-pub fn Buffers.refer_motion(b: Buffers, mut t: Ticket, at: u64) { add_dep(mut t.cols, Dep { at, writer: b.writers[at], top: true, bottom: true }) }
+pub fn Buffers.refer_motion(b: Buffers, mut t: Ticket, at: u64) { add_dep(mut t.cols, Dep { at, writer: b.writers[at], fields: transfuse.media.Fields { top: true, bottom: true } }) }
 
 priv fn add_dep(mut deps: Vec<Dep>, d: Dep) {
     if deps.find_index({ x => x.at == d.at }) is .Some(i) {
-        deps[i].top = deps[i].top || d.top
-        deps[i].bottom = deps[i].bottom || d.bottom
+        let f = deps[i].fields
+        deps[i].fields = transfuse.media.Fields { top: f.top || d.fields.top, bottom: f.bottom || d.fields.bottom }
     } else { deps.push(d) }
 }
 
 /// Names the picture that may be copied from.
-pub fn Buffers.offer(b: Buffers, mut t: Ticket, at: u64, top: bool, bottom: bool) { t.stand_in = .Some(Dep { at, writer: b.writers[at], top, bottom }) }
+pub fn Buffers.offer(b: Buffers, mut t: Ticket, at: u64, fields: transfuse.media.Fields) { t.stand_in = .Some(Dep { at, writer: b.writers[at], fields }) }
 pub fn Ticket.use_stand_in(mut t: Ticket) { if t.stand_in is .Some(d) { add_dep(mut t.deps, d) } }
 
 /// The next picture in decoding order is the one that writes `t.to`. Call it after `refer`

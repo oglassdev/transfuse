@@ -2,6 +2,7 @@
 /// 8.7.3, on random pictures whose coding units are all 8x8.
 namespace transfuse.hevc
 
+@derive(Copy)
 struct FilterDice { state: u64 }
 
 @overflow(wrap)
@@ -349,12 +350,30 @@ priv fn filter_formats(luma_bits: u32, chroma_bits: u32) -> [transfuse.media.For
     ]
 }
 
-/// Filters every edge, with the passes the decoder runs.
-priv fn deblock_picture(ctx: FilterContext, mut samples: [i16]) needs { std.tasks.Tasks } {
-    if !needs_deblocking(ctx) { return }
-    let first = transfuse.media.LEAD_ROWS * ctx.layout.row
-    std.tasks.par_for_chunks_mut(mut samples[first..], ctx.layout.row << ctx.sps.log2_ctb) { row, mut chunk => deblock_vertical_edges(ctx, row, mut chunk) }
-    deblock_horizontal_edges(ctx, mut samples)
+/// What the encoder does with a whole picture.
+priv fn deblock_picture(ctx: FilterContext, mut samples: [i16]) needs { std.tasks.Tasks } { if needs_deblocking(ctx) { transfuse.hevc.encode.deblock_picture(ctx, mut samples) } }
+
+/// What the decoder does with its reconstruction, one row after the other. The lines that each row says are final
+/// must be those of `want`.
+priv fn finish_rows(s: FilterScene, want: [i16]) -> Vec<i16> {
+    let canvas = transfuse.media.Canvas.new(s.layout.format)
+    let flight = Flight.new()
+    let scratch = transfuse.pipeline.Scratch.new()
+    let ctx = s.context()
+    flight.reset(ctx)
+    let row = s.layout.row
+    let len = row << s.sps.log2_ctb
+    for y in 0..s.sps.ctbs_high {
+        scratch.part = Vec.filled(HEAD_ROWS * row + len + 64, 0i16)
+        let from = transfuse.media.LEAD_ROWS * row + y * len
+        let n = std.num.min(len, s.samples.len() - from)
+        let _ = std.slice.copy_from(mut scratch.part[HEAD_ROWS * row..HEAD_ROWS * row + n], s.samples[from..from + n])
+        let final = flight.finish_ctb_row(ctx, y, canvas, 0, mut scratch)
+        assert final <= s.layout.format.height && (final == s.layout.format.height || final + HELD_ROWS >= (y + 1) << s.sps.log2_ctb)
+        let shown = transfuse.media.Decoded { canvas, crop: s.sps.crop }.to_picture()
+        for l in 0..final { for x in 0..s.layout.planes[0].width { assert shown.samples[s.layout.planes[0].at + l * row + x] == want[s.layout.planes[0].at + l * row + x] } }
+    }
+    transfuse.media.Decoded { canvas, crop: s.sps.crop }.to_picture().samples
 }
 
 test "deblocking and sample adaptive offset match the equations at every bit depth and chroma format" {
@@ -375,8 +394,9 @@ test "deblocking and sample adaptive offset match the equations at every bit dep
                     assert needs_sao(s.context())
                     let want_sao = [0i16 for _ in 0..s.layout.len]
                     for i in 0..3u64 { reference_sao(s, i, want, mut want_sao) }
-                    sao_picture(s.context(), mut got)
+                    transfuse.hevc.encode.sao_picture(s.context(), mut got)
                     assert first_filter_difference(s.layout, got, want_sao) == .None
+                    assert first_filter_difference(s.layout, finish_rows(s, want_sao), want_sao) == .None
                 }
             }
         }
@@ -390,11 +410,11 @@ test "one thread filters like many" {
     let one = s.samples.clone()
     provide { std.tasks.PoolTasks } {
         deblock_picture(s.context(), mut many)
-        sao_picture(s.context(), mut many)
+        transfuse.hevc.encode.sao_picture(s.context(), mut many)
     }
     provide { std.tasks.Tasks.Deterministic } {
         deblock_picture(s.context(), mut one)
-        sao_picture(s.context(), mut one)
+        transfuse.hevc.encode.sao_picture(s.context(), mut one)
     }
     assert many == one
 }

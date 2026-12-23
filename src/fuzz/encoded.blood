@@ -89,6 +89,8 @@ priv fn Encoded.encode(mut e: Encoded, r: Recipe, parts: [Vec<u8>]) -> (u64, Opt
             e.bits = format.bits
             e.grey = grey_chroma(r.codec, format)
             if r.signal is .Some(s) { format.signal = s }
+            // FFmpeg refuses ratios that make the picture less than a sample wide or high.
+            if std.num.min(format.width, format.height) < 4 { format.signal.aspect = [0, 0] }
             signal = format.signal
             rate = format.rate
             let options = transfuse.h264.encode.EncodeOptions { format, ..r.options }
@@ -212,17 +214,18 @@ priv fn Encoded.check_buffer(mut e: Encoded, limit: transfuse.h264.encode.Buffer
 /// The encoder must have been given what the input stream shows. An error may have kept back the rest.
 priv fn Encoded.check_sources(mut e: Encoded, codec: transfuse.Codec, file: [u8], sources: [std.bytes.Bytes]) needs { std.tasks.Tasks } {
     let decoded: Vec<u64> = []
-    let _ = decode_all(codec, file) { p => decoded.push(hash_bytes(0, raw_bytes(p))) }
+    let _ = decode_all(codec, file) { raw => decoded.push(hash_bytes(0, raw)) }
     let given = [hash_bytes(0, s) for s in sources]
     if decoded.len() < given.len() || decoded[..given.len()] != given[..] { e.wrong("a picture was read wrongly", "${sources.len()} of ${decoded.len()}") }
 }
 
-/// Returns why decoding failed, if it did.
-pub fn decode_all(codec: transfuse.Codec, data: [u8], show: |transfuse.media.Picture| -> () from {}) -> Option<str> needs { std.tasks.Tasks } {
+/// Hands over every picture as raw video. Returns why decoding failed, if it did.
+pub fn decode_all(codec: transfuse.Codec, data: [u8], show: |[u8]| -> () from {}) -> Option<str> needs { std.tasks.Tasks } {
+    let raw = std.bytes.Bytes.new()
     try {
         match codec {
-            .H264 => transfuse.h264.decode<std.tasks.NoError>(data) { p => show(p) }?,
-            .Hevc => transfuse.hevc.decode<std.tasks.NoError>(data) { p => show(p) }?,
+            .H264 => transfuse.h264.decode<std.tasks.NoError>(data) { p => raw.clear(); p.write_raw(mut raw); show(raw) }?,
+            .Hevc => transfuse.hevc.decode<std.tasks.NoError>(data) { p => raw.clear(); p.write_raw(mut raw); show(raw) }?,
         }
         .None
     } catch { e => .Some(e.message()) }
@@ -270,8 +273,8 @@ priv fn Encoded.check_decoder(mut e: Encoded) needs { std.tasks.Tasks } {
     if e.stream.is_empty() { return }
     let count = 0u64
     let first: Option<str> = .None
-    let error = decode_all(e.codec, e.stream) { p =>
-        if count < e.shown.len() && first.is_none() { first = difference(e.shown[count], raw_bytes(p), count) }
+    let error = decode_all(e.codec, e.stream) { raw =>
+        if count < e.shown.len() && first.is_none() { first = difference(e.shown[count], raw, count) }
         count += 1
     }
     if error is .Some(what) { e.wrong("our decoder refuses the stream", what) }

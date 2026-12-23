@@ -211,8 +211,9 @@ priv fn direct_picture(k: Case) -> Vec<i16> {
                     let own = if k.pps.scaling is .Some(f) { f.sizes[tb.log2 - 2].clone() } else { sps.scaling.sizes[tb.log2 - 2].clone() }
                     for i in 0..n * n { factors.push(own[matrix * n * n + i]) }
                 }
-                res = direct_residual(all_levels(raw, tb.log2.to_u32(), deep), tb.log2.to_u32(), tb.residual, tb.rdpcm, intra && p == 0 && n == 4,
-                    intra && n == 4 && sps.transform_skip_rotation, Scaling { qp: tb.qp.to_i32(), bits, factors }, sps.extended_precision)
+                res = direct_residual(all_levels(raw, tb.log2.to_u32(), deep), tb.log2.to_u32(), tb.residual, tb.rdpcm,
+                    ResidualRules { dst: intra && p == 0 && n == 4, rotate: intra && n == 4 && sps.transform_skip_rotation, extended: sps.extended_precision },
+                    Scaling { qp: tb.qp.to_i32(), bits, factors })
             }
             if p == 0 {
                 luma = res.clone()
@@ -357,12 +358,13 @@ priv fn rebuild(k: Case, parallel: bool) -> Vec<i16> needs { std.tasks.Tasks } {
     let len = k.picture.layout.row << k.sps.log2_ctb
     let lead = transfuse.media.LEAD_ROWS * k.picture.layout.row
     if parallel {
-        std.tasks.par_for_chunks_mut(mut out[lead..], len) { row, mut chunk => recon_row(ctx, row, mut chunk) }
+        std.tasks.par_for_chunks_mut(mut out[lead..], len) { row, mut chunk => let pads: [Vec<i16>; 2] = [[], []]; recon_row(ctx, row, mut chunk, mut pads) }
     } else {
+        let pads: [Vec<i16>; 2] = [[], []]
         for row in 0..k.sps.ctbs_high {
             let from = lead + row * len
             let to = std.num.min(from + len, out.len())
-            recon_row(ctx, row, mut out[from..to])
+            recon_row(ctx, row, mut out[from..to], mut pads)
         }
     }
     out

@@ -94,8 +94,7 @@ fn neighbour_line(s: [i16; 28128], sides: Sides, f: PlaneShape, ctb: u64, plane:
     if left { transfuse.hevc.gather_left(s[at - 1..at + (n + below - 1) * row], row, n + below, mut line) }
     if corner { line[transfuse.hevc.CORNER] = s[at - row - 1] }
     if up { transfuse.hevc.copy_top(s[at - row..], n + right, mut line) }
-    if !(left && corner && up && below == n && right == n) {
-        transfuse.hevc.substitute(n, left, corner, up, below, right, bits, mut line)
-    }
+    let near = transfuse.hevc.Near { left, corner, up, below, right }
+    if !near.complete(n) { transfuse.hevc.substitute(n, near, bits, mut line) }
     line
 }

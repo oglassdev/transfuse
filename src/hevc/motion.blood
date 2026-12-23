@@ -59,21 +59,35 @@ struct MotionScope {
 }
 
 /// Vector prediction for a whole picture (8.5.3.2), after `Motion.reset`.
-/// `poc` is the current picture's; `slices` are those `Ctb.slice` refers to; `stored` is by slot.
-pub fn derive_motion(p: PictureSyntax, slices: [Slice], sps: Sps, pps: Pps, g: Geometry, poc: i32, stored: [StoredMotion], mut m: Motion) {
+/// `poc` is the current picture's; `slices` are those `Ctb.slice` refers to; `stored` has the motion of
+/// `ColPic`s, of which plane `plane` counts.
+pub fn derive_motion(p: PictureSyntax, slices: [Slice], sps: Sps, pps: Pps, g: Geometry, poc: i32, stored: transfuse.pipeline.MotionStore<Vec<Motion>>, plane: u64, mut m: Motion) {
+    let none: [Motion] = []
+    let i = 0u64
+    while i < g.ts_to_rs.len() {
+        // Blocks of one slice at a time.
+        let slice = p.ctbs[g.ts_to_rs[i].to_u64()].slice
+        let from = i
+        while i < g.ts_to_rs.len() && p.ctbs[g.ts_to_rs[i].to_u64()].slice == slice { i += 1 }
+        if slice.to_u64() >= slices.len() { continue }
+        let sm = slice_motion(slices[slice.to_u64()], pps, poc)
+        let at = stored.buffers.find_index { b => b == sm.col_slot }
+        if at is .Some(k) { std.sync.Shared.with(stored.motions[k]) { x => derive_blocks(p, sps, g.ts_to_rs[from..i], sm, if plane < x.len() { x[plane..] } else { none }, mut m) } }
+        else { derive_blocks(p, sps, g.ts_to_rs[from..i], sm, none, mut m) }
+    }
+}
+
+priv fn derive_blocks(p: PictureSyntax, sps: Sps, blocks: [u32], slice: SliceMotion, stored: [Motion], mut m: Motion) {
     let wide = m.units_wide
-    let current = NO_SLICE
-    let sm = no_slice_motion()
-    for rs32 in g.ts_to_rs {
+    // A grey substitute or a picture of another size has no usable motion.
+    let same = !stored.is_empty() && stored[0].units_wide == m.units_wide && stored[0].units.len() == m.units.len()
+    let col: [MotionUnit] = if same { stored[0].units.view_of() } else { [] }
+    let sm = SliceMotion { col_slot: if same { slice.col_slot } else { NO_COL }, ..slice }
+    for rs32 in blocks {
         let rs = rs32.to_u64()
         let ctb = p.ctbs[rs]
-        if ctb.pus_len == 0 || ctb.slice.to_u64() >= slices.len() { continue }
-        if ctb.slice != current {
-            current = ctb.slice
-            sm = slice_motion(slices[current.to_u64()], pps, poc, stored, m)
-        }
+        if ctb.pus_len == 0 { continue }
         let scope = ctb_scope(p.ctbs.view_of(), rs, sps, m)
-        let col: [MotionUnit] = if sm.col_slot == NO_COL { [] } else { stored[sm.col_slot].field.units.view_of() }
         let first = ctb.pus_at.to_u64()
         for pu in p.pus.view_of()[first..first + ctb.pus_len.to_u64()] {
             let b = PredBlock { x: (pu.x >> 2).to_i32(), y: (pu.y >> 2).to_i32(), w: (pu.w >> 2).to_i32(), h: (pu.h >> 2).to_i32() }
@@ -95,7 +109,16 @@ priv fn no_slice_motion() -> SliceMotion {
     }
 }
 
-fn slice_motion(s: Slice, pps: Pps, poc: i32, stored: [StoredMotion], m: Motion) -> SliceMotion {
+/// `ColPic` (8.5.3.2.8), unless there is none or it is missing.
+fn Slice.collocated(s: Slice) -> Option<RefPic> {
+    let from: u64 = if s.header.kind is .B && !s.header.collocated_from_l0 { 1 } else { 0 }
+    let at = s.header.collocated_ref.to_u64()
+    if !s.header.temporal_mvp || at >= s.refs.lists[from].len() || s.refs.lists[from][at].missing { return .None }
+    .Some(s.refs.lists[from][at])
+}
+
+/// `col_slot` is what the reference lists call `ColPic`, whose motion may still turn out to be of no use.
+fn slice_motion(s: Slice, pps: Pps, poc: i32) -> SliceMotion {
     let h = s.header
     let out = no_slice_motion()
     out.bipred = h.kind is .B
@@ -113,16 +136,9 @@ fn slice_motion(s: Slice, pps: Pps, poc: i32, stored: [StoredMotion], m: Motion)
         }
     }
     out.col_list = if h.collocated_from_l0 { 1 } else { 0 }
-    let from: u64 = if out.bipred && !h.collocated_from_l0 { 1 } else { 0 }
-    let at = h.collocated_ref.to_u64()
-    if h.temporal_mvp && at < s.refs.lists[from].len() && !s.refs.lists[from][at].missing {
-        let r = s.refs.lists[from][at]
-        let slot = r.slot.to_u64()
-        // A grey substitute or a picture of another size has no usable motion.
-        if slot < stored.len() && stored[slot].field.units_wide == m.units_wide && stored[slot].field.units.len() == m.units.len() {
-            out.col_slot = slot
-            out.col_poc = r.poc
-        }
+    if s.collocated() is .Some(r) {
+        out.col_slot = r.slot.to_u64()
+        out.col_poc = r.poc
     }
     out
 }

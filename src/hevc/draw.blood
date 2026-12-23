@@ -1,0 +1,117 @@
+namespace transfuse.hevc
+
+/// Buffer rows at the bottom of a CTB row that the row below still changes: deblocking its top edge changes three
+/// luma lines and one of chroma, and offsets need the line below them. In 4:2:0 two chroma lines take four rows.
+const HELD_ROWS: u64 = 4
+/// Buffer rows of the row above to have for the held rows: the offsets of chroma read one more line.
+const HEAD_ROWS: u64 = 6
+
+/// What the rows of one picture share while they are drawn.
+struct Flight {
+    deblocks: bool
+    offsets: bool
+    lines: RowLines
+    /// The last `HEAD_ROWS` of a few CTB rows, deblocked, but without offsets.
+    bottoms: Vec<std.sync.Atomic<u64>>
+    /// How many rows have left theirs.
+    left: Vec<std.sync.Atomic<u64>>
+}
+
+fn Flight.new() -> Flight { Flight { deblocks: false, offsets: false, lines: RowLines.new(), bottoms: [], left: std.Vec.zeroed_atomic_u64(1) } }
+
+fn Flight.reset(mut f: Flight, ctx: FilterContext) {
+    let l = ctx.layout
+    f.deblocks = needs_deblocking(ctx)
+    f.offsets = needs_sao(ctx)
+    f.lines.reset(l, ctx.sps)
+    if ctx.pps.current_ref { f.lines.keep_picture(l) }
+    let size = transfuse.pipeline.KEPT_ROWS * HEAD_ROWS * l.row / 4
+    if f.bottoms.len() != size { f.bottoms = std.Vec.zeroed_atomic_u64(size) }
+    let left: [std.sync.Atomic<u64>] = f.left
+    left[0].store(0, .Relaxed)
+}
+
+/// Raises `needs` to how many lines of its sources each CTB row reads.
+@overflow(wrap)
+fn need_lines(p: PictureSyntax, slices: [Slice], sps: Sps, m: Motion, mut needs: [u64]) {
+    let high = sps.height.to_i64()
+    for y in 0..sps.ctbs_high {
+        let most = 0i64
+        for c in p.ctbs[y * sps.ctbs_wide..(y + 1) * sps.ctbs_wide] {
+            if c.slice.to_u64() >= slices.len() { continue }
+            let refs = slices[c.slice.to_u64()].refs
+            for pu in p.pus[c.pus_at.to_u64()..(c.pus_at + c.pus_len).to_u64()] {
+                let unit = m.units[(pu.y >> 2).to_u64() * m.units_wide + (pu.x >> 2).to_u64()]
+                for l in 0..2u64 {
+                    if unit.refs[l] < 0 { continue }
+                    let at = unit.refs[l].to_u64()
+                    if at >= refs.lists[l].len() || refs.lists[l][at].current { continue }
+                    let my = unit.mvs[l].y.to_i32()
+                    // Half a chroma line of 4:2:0 is a whole luma line.
+                    let filter = if (my & 7) == 0 { 0i64 } else { 4 }
+                    most = std.num.max(most, std.num.clamp((pu.y + pu.h.to_u16()).to_i64() + (my >> 2).to_i64() + filter, 1, high))
+                }
+            }
+        }
+        needs[y] = std.num.max(needs[y], most.to_u64())
+    }
+}
+
+/// Reconstructs and filters one CTB row and puts it into plane `first_plane` of `canvas` and those after it. Returns how
+/// many luma lines of the picture are final once the rows above are in place too.
+@overflow(wrap)
+fn Flight.draw_ctb_row(f: Flight, ctx: ReconContext, y: u64, canvas: transfuse.media.Canvas, first_plane: u64, mut scratch: transfuse.pipeline.Scratch) -> u64 {
+    let len = (HEAD_ROWS + (1u64 << ctx.sps.log2_ctb)) * ctx.layout.row + 64
+    if scratch.part.len() != len { scratch.part = Vec.filled(len, 0i16) }
+    recon_row(ctx, y, mut scratch.part[HEAD_ROWS * ctx.layout.row..], mut scratch.pads)
+    let filters = FilterContext { sps: ctx.sps, pps: ctx.pps, slices: ctx.slices, syntax: ctx.syntax, motion: ctx.motion, layout: ctx.layout }
+    f.finish_ctb_row(filters, y, canvas, first_plane, mut scratch)
+}
+
+/// The part of `draw_ctb_row` after reconstruction, which is in `scratch.part` after `HEAD_ROWS`.
+@overflow(wrap)
+fn Flight.finish_ctb_row(f: Flight, ctx: FilterContext, y: u64, canvas: transfuse.media.Canvas, first_plane: u64, mut scratch: transfuse.pipeline.Scratch) -> u64 {
+    let l = ctx.layout
+    let high = ctx.sps.height
+    let size = 1u64 << ctx.sps.log2_ctb
+    let y0 = y * size
+    let y1 = std.num.min(y0 + size, high)
+    let last = y1 == high
+    let head = HEAD_ROWS * l.row
+    let left: [std.sync.Atomic<u64>] = f.left
+    if f.deblocks { deblock_vertical_edges(ctx, y, mut scratch.part[head..]) }
+    let held = if f.deblocks || f.offsets { HELD_ROWS } else { 0 }
+    if held > 0 {
+        if y > 0 {
+            transfuse.pipeline.wait_for(left, 0, y)
+            transfuse.media.load_samples(f.bottoms, transfuse.pipeline.kept(y - 1) * head / 4, mut scratch.part[0..head])
+        }
+        if f.deblocks { deblock_horizontal_edges(ctx, y, mut scratch.part[(HEAD_ROWS - transfuse.media.LEAD_ROWS) * l.row..]) }
+        if !last { transfuse.media.keep_samples(scratch.part[size * l.row..size * l.row + head], f.bottoms, transfuse.pipeline.kept(y) * head / 4) }
+        left[0].store(y + 1, .Release)
+    }
+    // The buffer row that `part` starts with, which wraps for the first CTB row.
+    let first_row = transfuse.media.LEAD_ROWS + y0 - HEAD_ROWS
+    if f.offsets {
+        if y > 0 {
+            let wide = 3 * line_length(l)
+            if scratch.line.len() != wide { scratch.line = Vec.filled(wide, 0i16) }
+            keep_edge_lines(ctx, y, .Above, scratch.part, first_row, mut scratch.line)
+            sao_row(ctx, y - 1, .Lower, mut scratch.part, first_row, [], [], mut scratch.kept)
+        }
+        sao_row(ctx, y, if last { .Whole } else { .Upper }, mut scratch.part, first_row, scratch.line, [], mut scratch.kept)
+    }
+    let from = if y == 0 { 0 } else { y0 - held }
+    let to = if last { high } else { y1 - held }
+    for p in 0..3u64 {
+        let plane = l.planes[p]
+        if plane.width == 0 { continue }
+        let sy = if p == 0 { 0 } else { l.format.chroma.shift_y() }
+        let wide = (plane.width + 7) / 8 * 8
+        for line in (from >> sy)..(to >> sy) {
+            let at = plane.at + line * plane.stride - first_row * l.row
+            canvas.put(canvas.line(first_plane + p, line), scratch.part[at..at + wide])
+        }
+    }
+    to
+}

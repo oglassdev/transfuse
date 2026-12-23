@@ -10,11 +10,10 @@ priv fn a_pair(f: Format, crop: Crop, mut r: std.rand.Rng) -> Pair {
         let bits = if i == 0 { f.luma_bits } else { f.chroma_bits }
         let from = picture.layout.planes[i]
         for y in 0..from.height {
-            let line: Vec<i16> = [(r.below(1u64 << bits.to_u64()).to_i32() - sample_offset(bits)).to_i16() for _ in 0..(from.width + 15) / 16 * 16]
-            for x in 0..from.width { picture.samples[from.at + y * from.stride + x] = line[x] }
-            canvas.put(canvas.line(i, y), line)
+            for x in 0..from.width { picture.samples[from.at + y * from.stride + x] = (r.below(1u64 << bits.to_u64()).to_i32() - sample_offset(bits)).to_i16() }
         }
     }
+    canvas.fill_from(picture)
     Pair { canvas, picture }
 }
 
@@ -77,28 +76,30 @@ test "a canvas writes the same raw video as a picture" {
                 if single is .Some(bottom) { both.picture.repeat_field(bottom) }
                 let (want, got) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
                 both.picture.write_raw(mut want)
-                both.canvas.write_raw(both.picture.crop, single, mut got)
+                let shown = Decoded { canvas: both.canvas, crop: both.picture.crop, single }
+                shown.write_raw(mut got)
                 assert got.view_of() == want.view_of()
+                assert shown.to_picture().samples == both.picture.samples
                 if !(single is .None) { both = a_pair(f, both.picture.crop, mut r) }
             }
             both.picture.fill_grey()
             both.canvas.fill_grey()
             let (want, got) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
             both.picture.write_raw(mut want)
-            both.canvas.write_raw(both.picture.crop, .None, mut got)
+            (Decoded { canvas: both.canvas, crop: both.picture.crop }).write_raw(mut got)
             assert got.view_of() == want.view_of()
-            assert both.canvas.has_lines(true, true, 48)
+            assert both.canvas.has_lines(Fields { top: true, bottom: true }, 48)
         }
     }
 }
 
 test "lines are final by field" {
     let c = Canvas.new(a_format(16, 16, .C420, 8))
-    assert !c.has_lines(true, false, 1)
+    assert !c.has_lines(FRAME, 1)
     c.set_lines(4, 0)
     c.set_field(true, 2)
-    assert c.has_lines(true, false, 4) && !c.has_lines(true, false, 5)
-    assert c.has_lines(true, true, 2) && !c.has_lines(true, true, 3)
+    assert c.has_lines(FRAME, 4) && !c.has_lines(FRAME, 5)
+    assert c.has_lines(Fields { top: true, bottom: true }, 2) && !c.has_lines(Fields { top: true, bottom: true }, 3)
 }
 
 test "samples kept for another thread come back" {

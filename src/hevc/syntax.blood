@@ -211,6 +211,3 @@ pub const NO_MOTION: MotionUnit = MotionUnit { mvs: [Mv { x: 0, y: 0 }; 2], pocs
 
 /// Raster 4x4 units, `units_wide` per row as in `PictureSyntax`.
 pub struct Motion { pub units: Vec<MotionUnit>, pub units_wide: u64 }
-
-/// The motion of the picture in one slot, for temporal prediction.
-pub struct StoredMotion { pub field: view Motion }

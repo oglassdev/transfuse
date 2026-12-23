@@ -38,12 +38,12 @@ fn drop_report<J, S, M>(move r: Report<J, S, M>) {
 
 /// Decodes a stream: `d` plans its pictures, which are drawn as far as their sources allow and handed to `emit`
 /// in output order. Of several failures the first in decoding order counts, and pictures before it are handed over.
-pub fn run<P: Source<J, S>, J: Body<S, M> + std.Portable + std.Shareable, S: std.Portable + std.Shareable, M: std.Portable + std.Shareable, E>(mut d: P, data: [u8], emit: |transfuse.media.Canvas, Due| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+pub fn run<P: Source<J, S>, J: Body<S, M> + std.Portable + std.Shareable, S: std.Portable + std.Shareable, M: std.Portable + std.Shareable, E>(mut d: P, data: [u8], emit: |transfuse.media.Decoded| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
     run_on<P, J, S, M, E>(mut d, data, std.tasks.Tasks.width(), emit)?
 }
 
 /// `run` on `width` threads.
-fn run_on<P: Source<J, S>, J: Body<S, M> + std.Portable + std.Shareable, S: std.Portable + std.Shareable, M: std.Portable + std.Shareable, E>(mut d: P, data: [u8], width: u64, emit: |transfuse.media.Canvas, Due| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+fn run_on<P: Source<J, S>, J: Body<S, M> + std.Portable + std.Shareable, S: std.Portable + std.Shareable, M: std.Portable + std.Shareable, E>(mut d: P, data: [u8], width: u64, emit: |transfuse.media.Decoded| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
     let pool: Vec<transfuse.media.Canvas> = []
     let buffers = Buffers.new()
     let motions: Vec<Option<std.sync.Shared<M>>> = Vec.new_linear()
@@ -54,7 +54,7 @@ fn run_on<P: Source<J, S>, J: Body<S, M> + std.Portable + std.Shareable, S: std.
     loop {
         let ended = run_session<P, J, S, M, E>(mut d, data, mut buffers, pool, mut motions, mut sets, window, width, emit)?
         if ended is .Some(end) {
-            for x in end.rest { emit(pool[x.at], x)? }
+            for x in end.rest { emit(x.decoded(pool))? }
             if end.failure is .Some(e) { fail e.clone() }
             return
         }
@@ -69,7 +69,7 @@ struct End { rest: Vec<Due>, failure: Option<transfuse.media.Error> }
 
 /// Runs the control thread and the workers until the stream ends, or there is no buffer for the next picture.
 /// No picture is on its way then.
-fn run_session<P: Source<J, S>, J: Body<S, M> + std.Portable + std.Shareable, S: std.Portable + std.Shareable, M: std.Portable + std.Shareable, E>(mut d: P, data: [u8], mut buffers: Buffers, pool: [transfuse.media.Canvas], mut motions: Vec<Option<std.sync.Shared<M>>>, mut sets: Option<std.sync.Shared<S>>, window: u64, width: u64, emit: |transfuse.media.Canvas, Due| -> () from {} fails E) -> Option<End> needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+fn run_session<P: Source<J, S>, J: Body<S, M> + std.Portable + std.Shareable, S: std.Portable + std.Shareable, M: std.Portable + std.Shareable, E>(mut d: P, data: [u8], mut buffers: Buffers, pool: [transfuse.media.Canvas], mut motions: Vec<Option<std.sync.Shared<M>>>, mut sets: Option<std.sync.Shared<S>>, window: u64, width: u64, emit: |transfuse.media.Decoded| -> () from {} fails E) -> Option<End> needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
     let old: Vec<Option<std.sync.Shared<M>>> = std.mem.replace(mut motions, Vec.new_linear())
     let start: Board<J, S, M> = Board.new<J, S, M>(window, pool.len(), buffers.planned, move old)
     let board: std.sync.Mutex<Board<J, S, M>> = std.sync.Mutex.new(move start)
@@ -171,7 +171,7 @@ fn derive<J: Body<S, M>, S, M>(mut j: Job<J>, sets: S, store: MotionStore<M>, mu
 }
 
 /// Plans pictures, hands over finished ones, and works like the others otherwise.
-fn control<P: Source<J, S>, J: Body<S, M> + std.Portable + std.Shareable, S: std.Portable + std.Shareable, M: std.Portable + std.Shareable, E>(mut d: P, data: [u8], mut buffers: Buffers, pool: [transfuse.media.Canvas], board: std.sync.Mutex<Board<J, S, M>>, gate: Gate<J, S, M>, mut sets: Option<std.sync.Shared<S>>, window: u64, emit: |transfuse.media.Canvas, Due| -> () from {} fails E) -> Option<End> fails { transfuse.media.Error, E } {
+fn control<P: Source<J, S>, J: Body<S, M> + std.Portable + std.Shareable, S: std.Portable + std.Shareable, M: std.Portable + std.Shareable, E>(mut d: P, data: [u8], mut buffers: Buffers, pool: [transfuse.media.Canvas], board: std.sync.Mutex<Board<J, S, M>>, gate: Gate<J, S, M>, mut sets: Option<std.sync.Shared<S>>, window: u64, emit: |transfuse.media.Decoded| -> () from {} fails E) -> Option<End> fails { transfuse.media.Error, E } {
     let scratch = Scratch.new()
     let first = 0u64
     let left = 0u64
@@ -236,7 +236,7 @@ fn start<J: Body<S, M> + std.Portable + std.Shareable, S: std.Portable + std.Sha
 }
 
 /// Hands over the first picture if it is finished.
-fn leave<P: Source<J, S>, J: std.Portable, S: std.Portable, M: std.Portable, E>(mut d: P, mut buffers: Buffers, pool: [transfuse.media.Canvas], board: std.sync.Mutex<Board<J, S, M>>, emit: |transfuse.media.Canvas, Due| -> () from {} fails E) -> bool fails { transfuse.media.Error, E } {
+fn leave<P: Source<J, S>, J: std.Portable, S: std.Portable, M: std.Portable, E>(mut d: P, mut buffers: Buffers, pool: [transfuse.media.Canvas], board: std.sync.Mutex<Board<J, S, M>>, emit: |transfuse.media.Decoded| -> () from {} fails E) -> bool fails { transfuse.media.Error, E } {
     let gone: Gone<J, S, M> = board.with { mut b => b.take_first() }
     let s = match move gone {
         .Nobody => { return false },
@@ -258,7 +258,7 @@ fn leave<P: Source<J, S>, J: std.Portable, S: std.Portable, M: std.Portable, E>(
                 if settled.err() is .Some(e) { ticket.failure = .Some(e.clone()) }
             }
             if !(ticket.failure is .None) { return give_up<E>(ticket, pool, emit)? }
-            for x in ticket.due { emit(pool[x.at], x)? }
+            for x in ticket.due { emit(x.decoded(pool))? }
             for b in ticket.freed { buffers.release(b, pool) }
         },
         .Err(still) => drop_drawn<J, S, M>(move still),
@@ -267,7 +267,7 @@ fn leave<P: Source<J, S>, J: std.Portable, S: std.Portable, M: std.Portable, E>(
 }
 
 /// Hands over what decoded before a picture that can't be, and fails.
-fn give_up<E>(t: Ticket, pool: [transfuse.media.Canvas], emit: |transfuse.media.Canvas, Due| -> () from {} fails E) -> bool fails { transfuse.media.Error, E } {
-    for x in t.lost { emit(pool[x.at], x)? }
+fn give_up<E>(t: Ticket, pool: [transfuse.media.Canvas], emit: |transfuse.media.Decoded| -> () from {} fails E) -> bool fails { transfuse.media.Error, E } {
+    for x in t.lost { emit(x.decoded(pool))? }
     fail t.failure.clone() ?? .Malformed { what: "a picture can't be decoded" }
 }

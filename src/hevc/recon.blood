@@ -32,8 +32,10 @@ pub fn RowLines.reset(mut l: RowLines, layout: transfuse.media.Layout, sps: Sps)
     }
     l.row_words = at
     l.keeps = false
-    l.done = std.Vec.zeroed_atomic_u64(sps.ctbs_high)
+    if l.done.len() != sps.ctbs_high { l.done = std.Vec.zeroed_atomic_u64(sps.ctbs_high) } else { clear_words(l.done) }
 }
+
+priv fn clear_words(words: [std.sync.Atomic<u64>]) { for i in 0..words.len() { words[i].store(0, .Relaxed) } }
 
 /// Everything `recon_row` reads. All rows of a picture share one.
 pub struct ReconContext {
@@ -43,7 +45,7 @@ pub struct ReconContext {
     pub syntax: view PictureSyntax
     pub motion: view Motion
     /// Decoded pictures by slot.
-    pub frames: [transfuse.media.Picture]
+    pub frames: [transfuse.media.Canvas]
     pub layout: transfuse.media.Layout
     pub lines: view RowLines
 }
@@ -84,7 +86,7 @@ priv struct RowState {
 /// Rows may run in parallel and wait for the row above where they need its samples. So a thread
 /// must not start a row before every earlier row has been started, by itself or another thread.
 @overflow(wrap)
-pub fn recon_row(ctx: ReconContext, row: u64, mut chunk: [i16]) {
+pub fn recon_row(ctx: ReconContext, row: u64, mut chunk: [i16], mut pads: [Vec<i16>; 2]) {
     let wide = ctx.sps.ctbs_wide
     if row >= ctx.sps.ctbs_high { return }
     let st = RowState {
@@ -108,10 +110,10 @@ pub fn recon_row(ctx: ReconContext, row: u64, mut chunk: [i16]) {
         st.up_right = row > 0 && col + 1 < wide && precedes(ctx.syntax.ctbs[addr - wide + 1], ctb)
         st.up_left = row > 0 && col > 0 && precedes(ctx.syntax.ctbs[addr - wide - 1], ctb)
         if screen {
-            if ctb.slice != NO_SLICE { recon_in_order(ctx, mut st, mut scratch, ctb, mut chunk) }
+            if ctb.slice != NO_SLICE { recon_in_order(ctx, mut st, mut scratch, ctb, mut chunk, mut pads) }
         } else if ctb.slice != NO_SLICE {
             for i in ctb.pus_at.to_u64()..(ctb.pus_at + ctb.pus_len).to_u64() {
-                predict_pu(ctx.frames, ctx.slices[ctb.slice.to_u64()], ctx.sps, ctx.pps, ctx.motion, ctx.layout, ctx.syntax.pus[i], mut chunk, st.chunk_at)
+                predict_pu(ctx.frames, ctx.slices[ctb.slice.to_u64()], ctx.sps, ctx.pps, ctx.motion, ctx.layout, ctx.syntax.pus[i], mut chunk, st.chunk_at, mut pads)
             }
             for i in ctb.tbs_at.to_u64()..(ctb.tbs_at + ctb.tbs_len).to_u64() {
                 recon_tb(ctx, mut st, ctx.syntax.tbs[i], mut chunk)
@@ -167,24 +169,13 @@ priv fn unpack_line(words: [std.sync.Atomic<u64>], at: u64, count: u64, mut dst:
     }
 }
 
-/// Waits until row `row` has finished `count` CTBs.
-@overflow(wrap)
-priv fn wait_for(done: [std.sync.Atomic<u64>], row: u64, count: u64) {
-    for _ in 0..4000u64 {
-        if done[row].load(.Acquire) >= count { return }
-    }
-    let nap = std.sync.WaitFlag.new()
-    while done[row].load(.Acquire) < count { let _ = nap.wait_timeout(20_000) }
-    std.sync.WaitFlag.close(move nap)
-}
-
 /// Copies the samples above the current CTB and its neighbours from the row above, once per CTB.
 @overflow(wrap)
 priv fn load_tops(ctx: ReconContext, mut st: RowState) {
     if st.tops_loaded { return }
     st.tops_loaded = true
     if !(st.up || st.up_right || st.up_left) { return }
-    wait_for(ctx.lines.done, st.row - 1, std.num.min(st.col + 2, ctx.sps.ctbs_wide))
+    transfuse.pipeline.wait_for(ctx.lines.done, st.row - 1, std.num.min(st.col + 2, ctx.sps.ctbs_wide))
     for i in 0..3u64 {
         let plane = ctx.layout.planes[i]
         if plane.width == 0 { continue }
@@ -423,12 +414,10 @@ priv fn predict_tb(ctx: ReconContext, mut st: RowState, tb: Tb, plane: u64, bits
         copy_top(st.tops[plane][from..160], n + right, mut line)
     }
 
+    let near = Near { left, corner, up, below, right }
     if ctx.pps.constrained_intra {
-        let near = Near { x, y, sx, sy, n, left, corner, up, below, right }
-        substitute_constrained(ctx, near, bits, mut line)
-    } else if !(left && corner && up && below == n && right == n) {
-        substitute(n, left, corner, up, below, right, bits, mut line)
-    }
+        substitute_constrained(ctx, x, y, plane, n, near, bits, mut line)
+    } else if !near.complete(n) { substitute(n, near, bits, mut line) }
 
     let luma = plane == 0
     let bypass = ctx.sps.implicit_rdpcm
@@ -473,10 +462,17 @@ fn copy_top(src: [i16], count: u64, mut line: [i16; 160]) {
     else { for k in 0..(count + 15) / 16 { std.simd.i16x16.load_slice(src, 16 * k).store_slice(mut line, CORNER + 1 + 16 * k) } }
 }
 
-/// Fills in unavailable neighbours (8.4.4.2.2). `below` and `right` count the available samples of
-/// the outer halves.
+/// Which neighbours of an intra block are available. `below` and `right` count samples of the outer halves.
+@derive(Copy)
+struct Near { left: bool, corner: bool, up: bool, below: u64, right: u64 }
+
+@inline(always)
+fn Near.complete(a: Near, n: u64) -> bool { a.left && a.corner && a.up && a.below == n && a.right == n }
+
+/// Fills in unavailable neighbours (8.4.4.2.2).
 @overflow(wrap)
-fn substitute(n: u64, left: bool, corner: bool, up: bool, below: u64, right: u64, bits: u32, mut line: [i16; 160]) {
+fn substitute(n: u64, near: Near, bits: u32, mut line: [i16; 160]) {
+    let Near { left, corner, up, below, right } = near
     let from = CORNER - 2 * n
     let end = CORNER + 2 * n + 1
     let first = if left { CORNER - n - below } else if corner { CORNER } else if up { CORNER + 1 }
@@ -497,33 +493,27 @@ fn substitute(n: u64, left: bool, corner: bool, up: bool, below: u64, right: u64
     std.slice.fill(mut line[known + 1..end], v)
 }
 
-/// An intra block's surroundings: its luma position, plane shifts and which neighbours are available.
-@derive(Copy)
-priv struct Near {
-    x: u64, y: u64, sx: u64, sy: u64, n: u64
-    left: bool, corner: bool, up: bool, below: u64, right: u64
-}
-
 /// The same with `constrained_intra_pred_flag`, where neighbours that aren't intra coded are
-/// unavailable too.
+/// unavailable too. `x` and `y` are in luma samples.
 @overflow(wrap)
-priv fn substitute_constrained(ctx: ReconContext, b: Near, bits: u32, mut line: [i16; 160]) {
-    let from = CORNER - 2 * b.n
-    let end = CORNER + 2 * b.n + 1
+priv fn substitute_constrained(ctx: ReconContext, x: u64, y: u64, plane: u64, n: u64, near: Near, bits: u32, mut line: [i16; 160]) {
+    let (sx, sy) = shifts(ctx, plane)
+    let from = CORNER - 2 * n
+    let end = CORNER + 2 * n + 1
     let known = [false; 160]
-    let step = 4u64 >> b.sy
+    let step = 4u64 >> sy
     let k = 0u64
-    while k < b.n + b.below {
-        if b.left && is_intra(ctx, b.x - 1, b.y + (k << b.sy)) {
+    while k < n + near.below {
+        if near.left && is_intra(ctx, x - 1, y + (k << sy)) {
             for i in k..k + step { known[CORNER - 1 - i] = true }
         }
         k += step
     }
-    known[CORNER] = b.corner && is_intra(ctx, b.x - 1, b.y - 1)
-    let step = 4u64 >> b.sx
+    known[CORNER] = near.corner && is_intra(ctx, x - 1, y - 1)
+    let step = 4u64 >> sx
     let k = 0u64
-    while k < b.n + b.right {
-        if (if k < b.n { b.up } else { true }) && is_intra(ctx, b.x + (k << b.sx), b.y - 1) {
+    while k < n + near.right {
+        if (if k < n { near.up } else { true }) && is_intra(ctx, x + (k << sx), y - 1) {
             for i in k..k + step { known[CORNER + 1 + i] = true }
         }
         k += step

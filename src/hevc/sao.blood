@@ -2,52 +2,15 @@
 namespace transfuse.hevc
 
 /// Whether any block of the picture uses sample adaptive offset. When none does, the deblocked
-/// picture is the decoded picture and `sao_picture` can be skipped.
+/// picture is the decoded picture.
 pub fn needs_sao(ctx: FilterContext) -> bool {
     if !ctx.sps.sao { return false }
     for c in ctx.syntax.ctbs { for s in c.sao { if !(s is .Off) { return true } } }
     false
 }
 
-/// Applies the offsets to a deblocked picture in place.
-pub fn sao_picture(ctx: FilterContext, mut samples: [i16]) needs { std.tasks.Tasks } {
-    let lines = SaoLines.of(ctx, samples)
-    let len = ctx.layout.row << ctx.sps.log2_ctb
-    let first = transfuse.media.LEAD_ROWS * ctx.layout.row
-    std.tasks.par_for_chunks_mut(mut samples[first..], len) { row, mut chunk => sao_row(ctx, lines, row, mut chunk) }
-}
-
-/// The deblocked sample rows on both sides of every CTB row boundary, so CTB rows can change
-/// independently while their neighbours still see the samples from before the offsets.
-pub struct SaoLines {
-    priv samples: Vec<i16>
-    /// Samples from one line to the next.
-    priv wide: u64
-}
-
 /// Samples around a line, so vectors that hang over its ends stay inside the buffer.
 priv const LINE_MARGIN: u64 = 32
-
-@overflow(wrap)
-pub fn SaoLines.of(ctx: FilterContext, samples: [i16]) -> SaoLines {
-    let wide = ctx.layout.planes[0].width + 2 * LINE_MARGIN
-    let high = ctx.sps.ctbs_high
-    let lines = SaoLines { samples: Vec.filled(6 * high * wide, 0i16), wide }
-    for i in 0..3u64 {
-        let plane = ctx.layout.planes[i]
-        if plane.width == 0 { continue }
-        let h = plane_ctb_height(ctx, i)
-        for row in 1..high {
-            copy_line(samples, plane.at + (row * h - 1) * plane.stride, plane.width, mut lines.samples, line_at(wide, i, row, 0))
-            copy_line(samples, plane.at + row * h * plane.stride, plane.width, mut lines.samples, line_at(wide, i, row, 1))
-        }
-    }
-    lines
-}
-
-/// Where the line above (`side` 0) or below (1) the top of CTB row `row` starts.
-@inline(always) @overflow(wrap)
-priv fn line_at(wide: u64, plane: u64, row: u64, side: u64) -> u64 { (6 * row + 2 * plane + side) * wide + LINE_MARGIN }
 
 @inline(always)
 priv fn plane_ctb_height(ctx: FilterContext, plane: u64) -> u64 {
@@ -64,16 +27,45 @@ priv fn copy_line(src: [i16], at: u64, w: u64, mut out: [i16], to: u64) {
     }
 }
 
-/// Applies the offsets of one CTB row. `chunk` starts at the row's first buffer row.
+/// The room that a line of any plane takes.
+@inline(always) @overflow(wrap)
+fn line_length(l: transfuse.media.Layout) -> u64 { l.planes[0].width + 2 * LINE_MARGIN }
+
+/// The line above the top of a CTB row, or the first one below it.
+@derive(Copy, Eq)
+enum EdgeSide { Above, Below }
+
+/// Keeps a line of each plane at the top of CTB row `row` in `lines`, from before the offsets. They take three times
+/// `line_length`. `part` starts at buffer row `first_row`.
 @overflow(wrap)
-pub fn sao_row(ctx: FilterContext, lines: SaoLines, row: u64, mut chunk: [i16]) {
+fn keep_edge_lines(ctx: FilterContext, row: u64, side: EdgeSide, part: [i16], first_row: u64, mut lines: [i16]) {
+    for i in 0..3u64 {
+        let plane = ctx.layout.planes[i]
+        if plane.width == 0 { continue }
+        let y = row * plane_ctb_height(ctx, i) - (if side is .Above { 1 } else { 0 })
+        copy_line(part, plane.at + y * plane.stride - first_row * ctx.layout.row, plane.width, mut lines, i * line_length(ctx.layout) + LINE_MARGIN)
+    }
+}
+
+/// Which lines of a CTB row to change: all but those the row below still has to filter, or only those.
+@derive(Copy, Eq)
+enum SaoPart { Whole, Upper, Lower }
+
+/// How many lines of a plane belong to `HELD_ROWS`.
+@inline(always)
+priv fn held_lines(l: transfuse.media.Layout, plane: u64) -> u64 { if plane > 0 && l.format.chroma is .C420 { HELD_ROWS / 2 } else { HELD_ROWS } }
+
+/// Applies the offsets to a part of one CTB row, in place. `part` starts at buffer row `first_row`. The deblocked lines
+/// next to the row come from `above` and `below`, as `keep_edge_lines` made them. If `below` is empty, that line is in `part`.
+@overflow(wrap)
+fn sao_row(ctx: FilterContext, row: u64, which: SaoPart, mut part: [i16], first_row: u64, above: [i16], below: [i16], mut kept: Vec<i16>) {
     let sps = ctx.sps
     if row >= sps.ctbs_high { return }
     let l = ctx.layout
     let restore = ctx.pps.transquant_bypass || (if sps.pcm is .Some(p) { p.loop_filter_disabled } else { false })
+    let line = line_length(l)
+    if kept.len() != 3 * line { kept = Vec.filled(3 * line, 0i16) }
     let work: Vec<SaoBlock> = []
-    // The rows above, at and below the current one, from before the offsets, in rotation.
-    let kept: Vec<i16> = []
     for i in 0..3u64 {
         let plane = l.planes[i]
         if plane.width == 0 { continue }
@@ -90,34 +82,34 @@ pub fn sao_row(ctx: FilterContext, lines: SaoLines, row: u64, mut chunk: [i16]) 
             }
         }
         if work.is_empty() { continue }
-        if kept.is_empty() { kept = Vec.filled(3 * lines.wide, 0i16) }
         let bits = if i == 0 { l.format.luma_bits } else { l.format.chroma_bits }
         let (low, high) = transfuse.media.sample_limits(bits)
         let limits = [low.to_i16(), high.to_i16()]
         // Half of the 32 bands lie below 0 if samples have an offset.
         let zero_band = if low < 0 { 16u8 } else { 0 }
         let rows = std.num.min(h, plane.height - row * h)
-        let first = plane.at + row * h * plane.stride - transfuse.media.LEAD_ROWS * l.row - (row << sps.log2_ctb) * l.row
-        if row > 0 { keep_line(work, restore, lines.samples, line_at(lines.wide, i, row, 0), mut kept, 2 * lines.wide + LINE_MARGIN) }
-        keep_line(work, restore, chunk, first, mut kept, LINE_MARGIN)
-        for y in 0..rows {
+        let held = held_lines(l, i)
+        let from = if which is .Lower { h - held } else { 0 }
+        let end = if which is .Upper { h - held } else { rows }
+        let first = plane.at + row * h * plane.stride - first_row * l.row
+        // The rows above, at and below the current one, from before the offsets, in rotation.
+        if from > 0 { keep_line(work, restore, part, first + (from - 1) * plane.stride, mut kept, (from + 2) % 3 * line + LINE_MARGIN) }
+        else if row > 0 { keep_line(work, restore, above, i * line + LINE_MARGIN, mut kept, 2 * line + LINE_MARGIN) }
+        keep_line(work, restore, part, first + from * plane.stride, mut kept, from % 3 * line + LINE_MARGIN)
+        for y in from..end {
             let to = first + y * plane.stride
-            // Where the kept rows start: above, at and below this one.
-            let at = [(y + 2) % 3 * lines.wide + LINE_MARGIN, y % 3 * lines.wide + LINE_MARGIN, (y + 1) % 3 * lines.wide + LINE_MARGIN]
-            if y + 1 < rows {
-                keep_line(work, restore, chunk, to + plane.stride, mut kept, at[2])
-            } else if row + 1 < sps.ctbs_high {
-                keep_line(work, restore, lines.samples, line_at(lines.wide, i, row + 1, 1), mut kept, at[2])
-            }
+            let at = [(y + 2) % 3 * line + LINE_MARGIN, y % 3 * line + LINE_MARGIN, (y + 1) % 3 * line + LINE_MARGIN]
+            if y + 1 < rows || (row + 1 < sps.ctbs_high && below.is_empty()) { keep_line(work, restore, part, to + plane.stride, mut kept, at[2]) }
+            else if row + 1 < sps.ctbs_high { keep_line(work, restore, below, i * line + LINE_MARGIN, mut kept, at[2]) }
             let side = if y == 0 { 0u64 } else if y + 1 == rows { 2 } else { 1 }
             for b in work {
                 match b.kind {
-                    .Band { first: band } => band_span(mut chunk, to + b.x, b.w, band ^ zero_band, b.offsets, bits.to_i16() - 5, limits),
+                    .Band { first: band } => band_span(mut part, to + b.x, b.w, band ^ zero_band, b.offsets, bits.to_i16() - 5, limits),
                     .Edge { rows, shift, usable } => {
-                        edge_span(kept, at[rows[0].to_u64() & 3] + b.x + 1 - shift, at[1] + b.x, at[rows[1].to_u64() & 3] + b.x + shift - 1, mut chunk, to + b.x, b.w, b.offsets, usable[side], limits)
+                        edge_span(kept, at[rows[0].to_u64() & 3] + b.x + 1 - shift, at[1] + b.x, at[rows[1].to_u64() & 3] + b.x + shift - 1, mut part, to + b.x, b.w, b.offsets, usable[side], limits)
                     },
                 }
-                if restore { restore_unfiltered(ctx, i, b.x, row * h + y, kept, at[1] + b.x, mut chunk, to + b.x, b.w) }
+                if restore { restore_unfiltered(ctx, i, b.x, row * h + y, kept, at[1] + b.x, mut part, to + b.x, b.w) }
             }
         }
     }

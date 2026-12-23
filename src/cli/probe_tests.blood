@@ -15,7 +15,7 @@ test "monochrome H.264 frames gain FFmpeg's grey chroma, monochrome H.265 frames
     let raw = std.bytes.Bytes.new()
     p.write_raw(mut raw)
     assert raw.len() == 512
-    pad_mono(p, mut raw)
+    pad_mono(p.layout.format, p.crop, mut raw)
     assert raw.len() == 768
     assert std.bytes.load_u16_le(raw, 766) == 512
 }

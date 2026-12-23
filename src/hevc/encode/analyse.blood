@@ -6,7 +6,7 @@ struct PictureContext {
     pps: view transfuse.hevc.Pps
     slice: view transfuse.hevc.Slice
     /// Decoded pictures by slot, and planes for searching. `plane_of` says which are whose, by list and `ref_idx`.
-    frames: [transfuse.media.Picture]
+    frames: [transfuse.media.Canvas]
     planes: [RefPlanes]
     plane_of: [[u8; 16]; 2]
     motion: transfuse.hevc.SliceMotion
@@ -115,6 +115,8 @@ priv fn drop_range<T: std.Copy>(mut v: Vec<T>, from: u64, to: u64) {
 struct Workbench {
     /// Reconstruction in progress.
     s: [i16; 28128]
+    /// Samples of references that a unit is predicted from.
+    pads: [Vec<i16>; 2]
     /// Source samples in the same places.
     source: [i16; 28128]
     /// Predictions that are only compared, `PROBE_ROW` apart.
@@ -179,7 +181,7 @@ fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
 
     let start = if y > 0 { front.contexts_of(y - 1) } else { c.contexts }
     let w = Workbench {
-        s: [0; 28128], source: [0; 28128], probe: [0; 4096], held: [[0; 1024]; 4], leaves: [0; 64], order: [], crossing: [0; 1024], plain: [0; 1024], search: CtuSource.new(), seeds: [], pairs: PairErrors.new(),
+        s: [0; 28128], pads: [[], []], source: [0; 28128], probe: [0; 4096], held: [[0; 1024]; 4], leaves: [0; 64], order: [], crossing: [0; 1024], plain: [0; 1024], search: CtuSource.new(), seeds: [], pairs: PairErrors.new(),
         work: SearchWork.new(), scratch: QuantScratch.new(), running: AdaptiveCost { ctx: start }, frozen: FrozenCost { ctx: start }, costs: ResidualCosts.of(c.params, start),
         near: Neighbours.start(), run: QpState.start(c.qp),
     }

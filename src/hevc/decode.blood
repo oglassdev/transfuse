@@ -2,14 +2,14 @@ namespace transfuse.hevc
 
 /// Decodes an Annex B stream and hands every picture to `emit` in output order. Pictures that decoded
 /// before a failure are still handed over.
-pub fn decode<E>(data: [u8], emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+pub fn decode<E>(data: [u8], emit: |transfuse.media.Decoded| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
     let _ = run<E>(data, false, false, emit)?
 }
 
 /// Like `decode`, but with `conceal` it leaves out what is damaged, copies what is then missing of a picture
 /// from the nearest other one, and only fails if nothing can be decoded or a damaged picture predicts from
 /// itself. Returns what it made up for.
-pub fn decode_with<E>(data: [u8], conceal: bool, emit: |transfuse.media.Picture| -> () from {} fails E) -> transfuse.media.Damage needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+pub fn decode_with<E>(data: [u8], conceal: bool, emit: |transfuse.media.Decoded| -> () from {} fails E) -> transfuse.media.Damage needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
     let (_, damage) = run<E>(data, false, conceal, emit)?
     damage.check()?
     damage
@@ -21,128 +21,235 @@ pub struct HashCount { pub pictures: u64, pub hashed: u64 }
 
 /// Like `decode`, but fails at the first plane that differs from its picture's decoded picture hash
 /// SEI message.
-pub fn decode_verified<E>(data: [u8], emit: |transfuse.media.Picture| -> () from {} fails E) -> HashCount needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+pub fn decode_verified<E>(data: [u8], emit: |transfuse.media.Decoded| -> () from {} fails E) -> HashCount needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
     let (count, _) = run<E>(data, true, false, emit)?
     count
 }
 
-/// One side of a step: the first lane parses a batch while the second reconstructs the batch before it.
-/// Each uses only its own field.
-priv struct Lane { batch: Batch, pool: Pool }
-
-/// What decodes all planes of the pictures, or one colour plane if they are separate.
-priv struct PlaneDecoder {
-    lanes: Vec<Lane>
-    parsed: Batch
-    /// Motion of the pictures before `parsed`, by slot.
-    store: Vec<Motion>
+priv fn run<E>(data: [u8], verify: bool, conceal: bool, emit: |transfuse.media.Decoded| -> () from {} fails E) -> (HashCount, transfuse.media.Damage) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+    let d = Decoder {
+        planner: Planner.new(data, conceal), verify, conceal, held: .None, failure: .None, ended: false, versions: [0; 2], spare: [],
+        count: HashCount { pictures: 0, hashed: 0 },
+    }
+    transfuse.pipeline.run<Decoder, Drawing, Parameters, Vec<Motion>, E>(mut d, data, emit)?
+    (d.count, move d.planner.damage)
 }
 
-fn PlaneDecoder.new() -> PlaneDecoder {
-    PlaneDecoder { lanes: [Lane { batch: Batch.new(), pool: Pool.new() } for _ in 0..2u64], parsed: Batch.new(), store: [] }
-}
-
-/// What has been handed over, and what still can be.
-priv struct Output {
-    /// By slot: the picture decoded and wasn't handed over yet.
-    waiting: Vec<bool>
-    count: HashCount
-    damage: transfuse.media.Damage
+/// Plans pictures for the pipeline and takes back what is left of them.
+struct Decoder {
+    planner: Planner
+    verify: bool
+    conceal: bool
+    /// A picture that waits for buffers.
+    held: Option<PicturePlan>
     failure: Option<transfuse.media.Error>
-    /// Where separate colour planes come together.
-    joined: transfuse.media.Picture
+    ended: bool
+    /// Which parameters the last picture had.
+    versions: [u64; 2]
+    spare: Vec<Drawing>
+    count: HashCount
 }
 
-priv fn run<E>(data: [u8], verify: bool, conceal: bool, emit: |transfuse.media.Picture| -> () from {} fails E) -> (HashCount, transfuse.media.Damage) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
-    let threads = std.tasks.Tasks.width()
-    let planner = Planner.new(data, conceal)
-    let planes: Vec<PlaneDecoder> = [PlaneDecoder.new()]
-    let out = Output { waiting: [], count: HashCount { pictures: 0, hashed: 0 }, damage: transfuse.media.Damage {}, failure: .None, joined: no_picture() }
-    let unplanned: Option<transfuse.media.Error> = .None
-    let ended = false
-    while !ended || planes[0].parsed.len > 0 {
-        for p in mut planes { p.lanes[0].batch.clear() }
-        if !ended {
-            ended = try { planes[0].plan(mut planner, threads)? } catch { e => { unplanned = .Some(move e); true } }
+/// A picture on its way, with memory that later ones reuse.
+struct Drawing {
+    plan: PicturePlan
+    conceal: bool
+    /// One, or three if colour planes are separate.
+    planes: Vec<PlaneDrawing>
+    damage: transfuse.media.Damage
+    /// How many rows are final.
+    done: Vec<std.sync.Atomic<u64>>
+    /// Compare the picture with its hash.
+    verify: bool
+    /// The first plane that differs, counted from 1, or 0.
+    wrong: Vec<std.sync.Atomic<u64>>
+}
+
+/// With `separate_colour_plane_flag`, a 4:4:4 picture is three monochrome pictures that share nothing but their
+/// headers and their place in the decoded picture buffer (8.1.1). They are drawn row by row, one plane after the other.
+struct PlaneDrawing { syntax: PictureSyntax, state: ParseState, flight: Flight }
+
+fn Drawing.new() -> Drawing {
+    let plan = PicturePlan {
+        parameters: 0, target: Target { slot: 0, poc: 0, skip: false }, segments: [], slices: [], before: [], after: [], rest: [], hash: .None,
+        stand_in: .None, lacks_reference: false, at: 0, end: 0,
+    }
+    Drawing { plan: move plan, conceal: false, planes: [], damage: transfuse.media.Damage {}, done: std.Vec.zeroed_atomic_u64(1), verify: false, wrong: std.Vec.zeroed_atomic_u64(1) }
+}
+
+fn plane_count(sps: Sps) -> u64 { if sps.separate_planes { 3 } else { 1 } }
+
+impl transfuse.pipeline.Source<Drawing, Parameters> for Decoder {
+    fn plan_picture(mut d: Decoder, data: [u8], mut b: transfuse.pipeline.Buffers, pool: [transfuse.media.Canvas]) -> transfuse.pipeline.Step<Drawing, Parameters> {
+        if d.held is .None && !d.ended {
+            let next = try d.planner.next_picture(data)
+            match move next {
+                .Ok(plan) => { d.held = move plan },
+                .Err(e) => {
+                    d.failure = .Some(move e)
+                    // The picture it belongs to still orders the output of those before it.
+                    d.held = d.planner.abandon()
+                },
+            }
+            d.ended = d.held is .None || !(d.failure is .None)
         }
-        if planner.has_separate_planes() { separate(mut planes) }
-        std.tasks.par_for_chunks_mut(mut planes, 1) { _, mut p => p[0].step(planner.parameters, verify, conceal) }
-        out.hand_over<E>(planes, emit)?
-        if out.failure is .Some(e) { fail e.clone() }
-        for p in mut planes { p.keep_parsed() }
+        let held = std.mem.take(mut d.held)
+        let .Some(plan) = move held else {
+            let rest: Vec<Action> = []
+            d.planner.finish(mut rest)
+            return .End { rest: [b.due(slot.to_u64(), .None) for slot in shown_slots(rest)], failure: d.failure.clone() }
+        }
+        let sps = d.planner.parameters[plan.parameters].sps.clone()
+        let taken = 1 + plan.before.count { a => a is .Grey { .. } }
+        if !b.fits(sps.shown_format(), sps.max_dec_buffering.to_u64(), taken) {
+            d.held = .Some(move plan)
+            return .Refill
+        }
+        .Picture { planned: d.place(move plan, sps, mut b, pool) }
     }
-    let rest: Vec<Action> = []
-    planner.finish(mut rest)
-    for a in rest { out.act<E>(a, planes, emit)? }
-    if unplanned is .Some(e) { fail e.clone() }
-    out.damage.add(planner.damage)
-    (out.count, out.damage)
-}
-
-/// Plans the batch after the parsed one. Returns whether the stream ended.
-priv fn PlaneDecoder.plan(mut d: PlaneDecoder, mut planner: Planner, threads: u64) -> bool fails { transfuse.media.Error } {
-    d.lanes[0].batch.plan(mut planner, d.parsed, threads)?
-}
-
-/// Parses the planned batch and reconstructs the parsed one.
-priv fn PlaneDecoder.step(mut d: PlaneDecoder, parameters: [Parameters], verify: bool, conceal: bool) needs { std.tasks.Tasks } {
-    let lanes = std.mem.take(mut d.lanes)
-    std.tasks.par_for_chunks_mut(mut lanes, 1) { i, mut lane =>
-        if i == 0 { lane[0].batch.parse(parameters, d.parsed, d.store, conceal) }
-        else { lane[0].pool.reconstruct(d.parsed, parameters, verify) }
+    fn settle(mut d: Decoder, move body: Drawing) fails { transfuse.media.Error } {
+        d.planner.damage.add(body.damage)
+        d.count.pictures += 1
+        if body.plan.hash is .Some(_) { d.count.hashed += 1 }
+        let wrong: [std.sync.Atomic<u64>] = body.wrong
+        let plane = wrong[0].load(.Relaxed)
+        let poc = body.plan.target.poc
+        d.spare.push(move body)
+        if plane > 0 { fail .Malformed { what: "plane ${plane - 1} of picture $poc, number ${d.count.pictures} in decoding order, differs from its hash" } }
     }
-    d.lanes = move lanes
 }
 
-/// Keeps the motion of the reconstructed batch and takes the one parsed meanwhile.
-priv fn PlaneDecoder.keep_parsed(mut d: PlaneDecoder) {
-    d.parsed.store_motion(mut d.store)
-    std.mem.swap(mut d.parsed, mut d.lanes[0].batch)
+priv fn shown_slots(actions: [Action]) -> Vec<u16> {
+    let slots: Vec<u16> = []
+    for a in actions { if a is .Output { slot } { slots.push(slot) } }
+    slots
 }
 
-/// Hands over what comes out around the pictures of a reconstructed batch, in decoding order. At a
-/// failure, hands over everything decoded before it and stops.
-priv fn Output.hand_over<E>(mut o: Output, planes: [PlaneDecoder], emit: |transfuse.media.Picture| -> () from {} fails E) fails E {
-    for i in 0..planes[0].parsed.len {
-        let plan = planes[0].parsed.jobs[i].plan
-        for a in plan.before { o.act<E>(a, planes, emit)? }
-        o.failure = o.settle(planes, i)
-        let slot = plan.target.slot.to_u64()
-        while o.waiting.len() <= slot { o.waiting.push(false) }
-        o.waiting[slot] = o.failure is .None
-        for a in plan.after { o.act<E>(a, planes, emit)? }
-        if o.failure is .Some(_) {
-            for a in plan.rest { o.act<E>(a, planes, emit)? }
-            return
+/// Gives a picture its buffers, and names those of its references instead of their slots.
+priv fn Decoder.place(mut d: Decoder, move plan: PicturePlan, sps: Sps, mut b: transfuse.pipeline.Buffers, pool: [transfuse.media.Canvas]) -> transfuse.pipeline.Fresh<Drawing, Parameters> {
+    let t = transfuse.pipeline.Ticket { failure: d.failure.clone() }
+    for a in plan.before {
+        match a {
+            .Output { slot } => { t.due.push(b.due(slot.to_u64(), .None)); t.lost.push(b.due(slot.to_u64(), .None)) },
+            .Grey { slot, .. } => {
+                let to = b.take(slot.to_u64(), sps.crop, mut t)
+                pool[to].fill_grey()
+                t.greys.push(to)
+            },
         }
     }
+    t.to = b.take(plan.target.slot.to_u64(), sps.crop, mut t)
+    pool[t.to].set_lines(0, 0)
+    for s in mut plan.slices {
+        for l in 0..2u64 {
+            for r in mut s.refs.lists[l] {
+                r.slot = b.name(r.slot.to_u64()).to_u16()
+                // What a picture copies from itself its rows wait for on their own.
+                if !r.current { b.refer(mut t, r.slot.to_u64(), transfuse.media.FRAME) }
+            }
+        }
+        if s.collocated() is .Some(r) { if !r.current { b.refer_motion(mut t, r.slot.to_u64()) } }
+    }
+    if plan.stand_in is .Some(r) {
+        let at = b.name(r.slot.to_u64())
+        plan.stand_in = .Some(RefPic { slot: at.to_u16(), ..r })
+        b.offer(mut t, at, transfuse.media.FRAME)
+    }
+    b.begin(t)
+    for slot in shown_slots(plan.after) { t.due.push(b.due(slot.to_u64(), .None)) }
+    // If it fails, everything before it that waits is shown, but not the picture itself.
+    for actions in [plan.after.view_of(), plan.rest.view_of()] {
+        for slot in shown_slots(actions) { if slot != plan.target.slot { t.lost.push(b.due(slot.to_u64(), .None)) } }
+    }
+    b.keep(d.planner.dpb.live(), mut t)
+    let par = d.planner.parameters[plan.parameters]
+    let sets: Option<Parameters> = if par.versions == d.versions { .None } else { .Some(par.clone()) }
+    d.versions = par.versions
+    let body = d.spare.pop() ?? Drawing.new()
+    body.conceal = d.conceal
+    body.verify = d.verify && plan.hash is .Some(_)
+    body.plan = move plan
+    transfuse.pipeline.Fresh { job: transfuse.pipeline.Job { ticket: move t, body: move body }, sets: move sets }
 }
 
-/// Counts picture `i` of the batch, unless it failed.
-priv fn Output.settle(mut o: Output, planes: [PlaneDecoder], i: u64) -> Option<transfuse.media.Error> {
-    for p in planes { if p.parsed.jobs[i].failure is .Some(e) { return .Some(e.clone()) } }
-    let damage = transfuse.media.Damage {}
-    for p in planes { damage.add(p.parsed.jobs[i].damage) }
-    // Its planes count as one picture.
-    damage.pictures = std.num.min(damage.pictures, 1)
-    o.damage.add(damage)
-    o.count.pictures += 1
-    let plan = planes[0].parsed.jobs[i].plan
-    if plan.hash is .Some(_) { o.count.hashed += 1 }
-    for c in 0..planes.len() {
-        let mismatches = planes[c].lanes[1].pool.mismatches.view_of()
-        if i < mismatches.len() && mismatches[i] is .Some(plane) {
-            return .Some(.Malformed { what: "plane ${c + plane} of picture ${plan.target.poc}, number ${o.count.pictures} in decoding order, differs from its hash" })
+impl transfuse.pipeline.Body<Parameters, Vec<Motion>> for Drawing {
+    fn no_motion(b: Drawing) -> Vec<Motion> { [] }
+    fn size_motion(b: Drawing, sets: Parameters, mut m: Vec<Motion>) {
+        for c in 0..plane_count(sets.sps) {
+            if c == m.len() { m.push(Motion.new()) }
+            m[c].reset(sets.sps)
         }
     }
-    .None
+    fn parse(mut b: Drawing, mut t: transfuse.pipeline.Ticket, data: [u8], sets: Parameters) fails { transfuse.media.Error } {
+        b.damage = transfuse.media.Damage {}
+        while b.planes.len() < plane_count(sets.sps) { b.planes.push(PlaneDrawing { syntax: PictureSyntax.new(), state: ParseState.new(), flight: Flight.new() }) }
+        // Where a picture predicts from itself, blocks can depend on any that came before.
+        for c in 0..plane_count(sets.sps) { b.parse_plane(c, sets, b.conceal && !sets.pps.current_ref)? }
+        if b.damage.blocks > 0 { t.use_stand_in() }
+    }
+    fn derive(mut b: Drawing, t: transfuse.pipeline.Ticket, sets: Parameters, store: transfuse.pipeline.MotionStore<Vec<Motion>>, mut m: Vec<Motion>, pool: [transfuse.media.Canvas]) -> Vec<u64> fails { transfuse.media.Error } {
+        b.size_motion(sets, mut m)
+        let needs: Vec<u64> = Vec.filled(sets.sps.ctbs_high, 0u64)
+        let layout = transfuse.media.Layout.of(sets.sps.format())
+        for c in 0..plane_count(sets.sps) {
+            let syntax = b.planes[c].syntax
+            if !syntax.pus.is_empty() {
+                derive_motion(syntax, b.plan.slices, sets.sps, sets.pps, sets.geometry, b.plan.target.poc, store, c, mut m[c])
+                if sets.pps.current_ref && !copies_decoded(syntax, b.plan.slices, sets.sps, m[c]) { fail .Malformed { what: "a block copies samples that aren't decoded yet" } }
+            }
+            if !t.deps.is_empty() { need_lines(syntax, b.plan.slices, sets.sps, m[c], mut needs) }
+            b.planes[c].flight.reset(FilterContext { sps: sets.sps, pps: sets.pps, slices: b.plan.slices, syntax, motion: m[c], layout })
+        }
+        for counter in [b.done.view_of(), b.wrong.view_of()] { counter[0].store(0, .Relaxed) }
+        needs
+    }
+    fn draw_row(b: Drawing, t: transfuse.pipeline.Ticket, sets: Parameters, m: Vec<Motion>, y: u64, pool: [transfuse.media.Canvas], mut scratch: transfuse.pipeline.Scratch) {
+        let canvas = pool[t.to]
+        let layout = transfuse.media.Layout.of(sets.sps.format())
+        let final = sets.sps.height
+        for c in 0..plane_count(sets.sps) {
+            let p = b.planes[c]
+            let ctx = ReconContext { sps: sets.sps, pps: sets.pps, slices: b.plan.slices, syntax: p.syntax, motion: m[c], frames: pool, layout, lines: p.flight.lines }
+            final = std.num.min(final, p.flight.draw_ctb_row(ctx, y, canvas, c, mut scratch))
+        }
+        let done: [std.sync.Atomic<u64>] = b.done
+        let wrong: [std.sync.Atomic<u64>] = b.wrong
+        transfuse.pipeline.wait_for(done, 0, y)
+        canvas.set_field(false, final)
+        if b.verify && y + 1 == sets.sps.ctbs_high && b.plan.hash is .Some(h) {
+            if h.mismatch(canvas) is .Some(plane) { wrong[0].store(plane + 1, .Relaxed) }
+        }
+        done[0].store(y + 1, .Release)
+    }
 }
 
-priv fn Output.act<E>(mut o: Output, a: Action, planes: [PlaneDecoder], emit: |transfuse.media.Picture| -> () from {} fails E) fails E {
-    let .Output { slot } = a else { return }
-    let at = slot.to_u64()
-    if at >= o.waiting.len() || !std.mem.replace(mut o.waiting[at], false) { return }
-    if planes.len() == 1 { emit(planes[0].lanes[1].pool.frames[at])?; return }
-    join(planes, at, mut o.joined)
-    emit(o.joined)?
+/// Entropy decoding of one plane, or all if they aren't separate.
+priv fn Drawing.parse_plane(mut b: Drawing, c: u64, par: Parameters, conceal: bool) fails { transfuse.media.Error } {
+    let separate = par.sps.separate_planes
+    b.planes[c].syntax.reset(par.sps, par.geometry)
+    b.planes[c].state.reset(par.sps)
+    if b.plan.lacks_reference {
+        let e: transfuse.media.Error = .Malformed { what: "missing reference picture" }
+        if !conceal { fail move e }
+        b.damage.note(b.plan.at, e)
+        b.damage.pictures = 1
+    }
+    for s in b.plan.segments {
+        if separate && s.header.colour_plane.to_u64() != c { continue }
+        let parsed = try parse_slice(mut b.planes[c].syntax, mut b.planes[c].state, s.payload, par.sps, par.pps, par.geometry, s.header, s.slice)
+        if parsed is .Err(e) {
+            if !conceal { fail e.clone() }
+            b.damage.note(s.at, e)
+            b.damage.units += 1
+        }
+    }
+    let missing = b.planes[c].syntax.ctbs.count { x => x.slice == NO_SLICE }
+    b.damage.decoded = b.damage.decoded || missing < b.planes[c].syntax.ctbs.len()
+    if missing == 0 { return }
+    let e: transfuse.media.Error = .Malformed { what: "a picture lacks some of its slices" }
+    if !conceal || b.plan.slices.is_empty() { fail move e }
+    b.damage.note(b.plan.end, e)
+    b.damage.blocks += missing
+    b.damage.pictures = 1
+    conceal_missing(mut b.planes[c].syntax, mut b.plan, par, c.to_u32())
 }

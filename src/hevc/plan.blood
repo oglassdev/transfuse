@@ -11,8 +11,8 @@ pub struct Parameters {
     pub geometry: Geometry
     /// Which stored parameter sets these came from.
     priv versions: [u64; 2]
-    /// The last batch that used them.
-    priv batch: u64
+    /// The last picture that used them, as `Planner.asked` counted then.
+    priv used: u64
 }
 
 /// One slice segment NAL unit, ready for entropy decoding.
@@ -48,11 +48,6 @@ pub struct PicturePlan {
     pub end: u64
 }
 
-/// Whether a slice of the picture can predict from the picture in `slot`.
-pub fn PicturePlan.refers_to(p: PicturePlan, slot: u16) -> bool {
-    p.slices.any { s => s.refs.lists[0].any({ r => r.slot == slot }) || s.refs.lists[1].any({ r => r.slot == slot }) }
-}
-
 /// `nal_unit_header()` (7.3.1.2), and `first_slice_segment_in_pic_flag` if this is a slice segment.
 @derive(Copy)
 priv struct NalHeader { kind: u32, layer: u32, temporal_id: u32, starts_picture: bool }
@@ -78,9 +73,10 @@ priv fn PictureKey.of(h: SliceHeader) -> PictureKey { PictureKey { kind: h.nal_t
 /// A parameter set as last received, and a number that changes whenever its content does.
 priv struct Stored { payload: Vec<u8>, version: u64 }
 
-/// The serial first phase: reads NAL units in order and turns them into picture plans.
+/// Reads NAL units in order and turns them into picture plans.
 pub struct Planner {
-    priv data: [u8]
+    /// Bytes in the stream.
+    priv size: u64
     priv nals: Vec<transfuse.bits.NalSpan>
     priv next: u64
     priv sps: Vec<Option<Sps>>
@@ -90,9 +86,9 @@ pub struct Planner {
     priv versions: u64
     /// Those in use, and some that later pictures may use again.
     pub parameters: Vec<Parameters>
-    /// Batches started.
-    priv batch: u64
-    priv dpb: Dpb
+    /// How often it was asked for a picture.
+    priv asked: u64
+    dpb: Dpb
     /// The picture being gathered, if any.
     priv open: Vec<PicturePlan>
     /// The open picture is one that can't be decoded, so its segments are dropped.
@@ -107,31 +103,24 @@ pub struct Planner {
     pub damage: transfuse.media.Damage
 }
 
-pub fn Planner.new(data: [u8], conceal: bool) -> Planner from { data } {
+pub fn Planner.new(data: [u8], conceal: bool) -> Planner {
     Planner {
-        data, nals: transfuse.bits.split_annexb(data), next: 0,
+        size: data.len(), nals: transfuse.bits.split_annexb(data), next: 0,
         sps: [.None for _ in 0..16u64], pps: [.None for _ in 0..64u64],
         stored_sps: [Stored { payload: [], version: 0 } for _ in 0..16u64],
         stored_pps: [Stored { payload: [], version: 0 } for _ in 0..64u64],
-        versions: 0, parameters: [], batch: 0, dpb: Dpb.new(), open: [], skipping: false, separate: .None,
+        versions: 0, parameters: [], asked: 0, dpb: Dpb.new(), open: [], skipping: false, separate: .None,
         last: .None, conceal, damage: transfuse.media.Damage {},
     }
 }
 
-/// Whether the pictures so far have separate colour planes, each with slices of its own.
-fn Planner.has_separate_planes(p: Planner) -> bool { p.separate ?? false }
-
-/// Starts a batch of pictures for `Dpb.start_batch`. From now on, the parameter sets that only batches
-/// before the last one used may be replaced.
-pub fn Planner.start_batch(mut p: Planner) {
-    p.batch += 1
+/// The next picture in decoding order, or `None` at the end of the stream. `data` is the same each time. Its
+/// parameters may be replaced once it is asked for another.
+pub fn Planner.next_picture(mut p: Planner, data: [u8]) -> Option<PicturePlan> fails { transfuse.media.Error } {
+    p.asked += 1
     p.dpb.start_batch()
-}
-
-/// The next picture in decoding order, or `None` at the end of the stream.
-pub fn Planner.next_picture(mut p: Planner) -> Option<PicturePlan> fails { transfuse.media.Error } {
     loop {
-        let next = try p.read_picture()
+        let next = try p.read_picture(data)
         match move next {
             .Ok(plan) => { return move plan },
             .Err(e) => {
@@ -143,33 +132,33 @@ pub fn Planner.next_picture(mut p: Planner) -> Option<PicturePlan> fails { trans
     }
 }
 
-priv fn Planner.read_picture(mut p: Planner) -> Option<PicturePlan> fails { transfuse.media.Error } {
+priv fn Planner.read_picture(mut p: Planner, data: [u8]) -> Option<PicturePlan> fails { transfuse.media.Error } {
     while p.next < p.nals.len() {
         let span = p.nals[p.next]
-        let nal = NalHeader.of(p.data[span.from..span.to])
+        let nal = NalHeader.of(data[span.from..span.to])
         let kind = nal.kind
         // Enhancement layers are ignored.
         let segment = nal.is_segment()
         if nal.layer != 0 { p.next += 1; continue }
         // The picture ends where the next one's NAL units may start (7.4.2.4.4).
         let first = segment && nal.starts_picture
-        if (first && !p.completes(span, nal)) || (kind >= 32 && kind <= 37) || kind == 39 {
+        if (first && !p.completes(data, span, nal)) || (kind >= 32 && kind <= 37) || kind == 39 {
             if p.close() is .Some(done) { return .Some(move done) }
         }
         p.next += 1
         if segment {
-            if !p.add_segment(span, nal)? {
+            if !p.add_segment(data, span, nal)? {
                 p.next -= 1
                 return p.close()
             }
         } else if kind == 33 {
-            let r = transfuse.bits.unescape(p.data[span.from + 2..span.to])
+            let r = transfuse.bits.unescape(data[span.from + 2..span.to])
             let s = parse_sps(r.bytes)?
             let at = s.id.to_u64()
             p.versions += 1
             if keep(mut p.stored_sps[at], move r.bytes, p.versions) { p.sps[at] = .Some(move s) }
         } else if kind == 34 {
-            let r = transfuse.bits.unescape(p.data[span.from + 2..span.to])
+            let r = transfuse.bits.unescape(data[span.from + 2..span.to])
             let s = parse_pps(r.bytes)?
             let at = s.id.to_u64()
             p.versions += 1
@@ -177,7 +166,7 @@ priv fn Planner.read_picture(mut p: Planner) -> Option<PicturePlan> fails { tran
         } else if kind == 36 || kind == 37 {
             p.dpb.end_sequence()
         } else if kind == 40 {
-            if parse_picture_hash(transfuse.bits.unescape(p.data[span.from + 2..span.to]).bytes) is .Some(h) {
+            if parse_picture_hash(transfuse.bits.unescape(data[span.from + 2..span.to]).bytes) is .Some(h) {
                 if !p.open.is_empty() { p.open[0].hash = .Some(h) }
             }
         }
@@ -202,7 +191,7 @@ priv fn Planner.close(mut p: Planner) -> Option<PicturePlan> {
     p.skipping = false
     if p.open.is_empty() { return .None }
     p.dpb.finish(mut p.open[0].after)
-    p.open[0].end = if p.next < p.nals.len() { std.num.max(p.nals[p.next].from, 1) - 1 } else { p.data.len() }
+    p.open[0].end = if p.next < p.nals.len() { std.num.max(p.nals[p.next].from, 1) - 1 } else { p.size }
     let end = p.dpb.clone()
     end.flush(mut p.open[0].rest)
     try { .Some(p.open.pop()?) } catch { std.NotFound { .. } => .None }
@@ -215,19 +204,18 @@ priv fn Planner.activate(mut p: Planner, pps_id: u64) -> u64 fails { transfuse.m
     let versions = [p.stored_sps[raw.sps_id.to_u64()].version, p.stored_pps[pps_id].version]
     for i in 0..p.parameters.len() {
         if p.parameters[i].versions == versions {
-            p.parameters[i].batch = p.batch
+            p.parameters[i].used = p.asked
             return i
         }
     }
     let pps = raw.clone()
     resolve_tiles(mut pps, sps)?
     let geometry = Geometry.of(sps, pps)
-    let made = Parameters { sps: sps.clone(), pps: move pps, geometry: move geometry, versions, batch: p.batch }
+    let made = Parameters { sps: sps.clone(), pps: move pps, geometry: move geometry, versions, used: p.asked }
     if p.parameters.len() >= KEPT_PARAMETERS {
         let oldest = 0u64
-        for i in 0..p.parameters.len() { if p.parameters[i].batch < p.parameters[oldest].batch { oldest = i } }
-        // The batch before may still be on its way.
-        if p.parameters[oldest].batch + 1 < p.batch {
+        for i in 0..p.parameters.len() { if p.parameters[i].used < p.parameters[oldest].used { oldest = i } }
+        if p.parameters[oldest].used < p.asked {
             p.parameters[oldest] = move made
             return oldest
         }
@@ -237,21 +225,21 @@ priv fn Planner.activate(mut p: Planner, pps_id: u64) -> u64 fails { transfuse.m
 }
 
 /// Which picture a slice segment belongs to, unless it is damaged or depends on others for that.
-priv fn Planner.key_of(p: Planner, span: transfuse.bits.NalSpan, nal: NalHeader) -> Option<PictureKey> {
-    let r = transfuse.bits.unescape(p.data[span.from + 2..span.to])
+priv fn Planner.key_of(p: Planner, data: [u8], span: transfuse.bits.NalSpan, nal: NalHeader) -> Option<PictureKey> {
+    let r = transfuse.bits.unescape(data[span.from + 2..span.to])
     let header = try parse_slice_header(r.bytes, r.removed, nal.kind, nal.temporal_id, p.sps, p.pps, .None)
     if header is .Ok(h) { .Some(PictureKey.of(h)) } else { .None }
 }
 
 /// Whether a first slice segment comes after others of the open picture.
-priv fn Planner.completes(p: Planner, span: transfuse.bits.NalSpan, nal: NalHeader) -> bool {
+priv fn Planner.completes(p: Planner, data: [u8], span: transfuse.bits.NalSpan, nal: NalHeader) -> bool {
     if !p.conceal || p.open.is_empty() || p.open[0].segments.any({ s => s.header.first_in_picture }) { return false }
-    p.last == p.key_of(span, nal)
+    p.last == p.key_of(data, span, nal)
 }
 
 /// Whether an independent segment that isn't its picture's first starts one all the same, since the first
 /// was lost. `payload` tells it from a repeated one.
-priv fn Planner.starts_late(p: Planner, h: SliceHeader, payload: [u8]) -> bool fails { transfuse.media.Error } {
+priv fn Planner.starts_late(p: Planner, data: [u8], h: SliceHeader, payload: [u8]) -> bool fails { transfuse.media.Error } {
     let same = p.last == .Some(PictureKey.of(h))
     let late = if p.open.is_empty() {
         // The rest of a picture that already ended is of no use, but instantaneous refreshes all look the same.
@@ -264,22 +252,22 @@ priv fn Planner.starts_late(p: Planner, h: SliceHeader, payload: [u8]) -> bool f
     // If the open picture goes on after this segment, its header is damaged.
     if !same && !p.open.is_empty() && p.next < p.nals.len() {
         let span = p.nals[p.next]
-        let nal = NalHeader.of(p.data[span.from..span.to])
-        if nal.is_segment() && !nal.starts_picture && p.key_of(span, nal) == p.last { fail .Malformed { what: "a slice of another picture" } }
+        let nal = NalHeader.of(data[span.from..span.to])
+        if nal.is_segment() && !nal.starts_picture && p.key_of(data, span, nal) == p.last { fail .Malformed { what: "a slice of another picture" } }
     }
     true
 }
 
 /// Adds a segment to its picture. Returns false if the open picture has to be closed before.
-priv fn Planner.add_segment(mut p: Planner, span: transfuse.bits.NalSpan, nal: NalHeader) -> bool fails { transfuse.media.Error } {
+priv fn Planner.add_segment(mut p: Planner, data: [u8], span: transfuse.bits.NalSpan, nal: NalHeader) -> bool fails { transfuse.media.Error } {
     if p.skipping && !nal.starts_picture && is_rasl(nal.kind) { return true }
-    let r = transfuse.bits.unescape(p.data[span.from + 2..span.to])
+    let r = transfuse.bits.unescape(data[span.from + 2..span.to])
     let header = {
         let prev: Option<view SliceHeader> = if p.open.is_empty() { .None } else { .Some(p.open[0].segments[p.open[0].segments.len() - 1].header) }
         parse_slice_header(r.bytes, r.removed, nal.kind, nal.temporal_id, p.sps, p.pps, prev)?
     }
     let first = nal.starts_picture && p.open.is_empty()
-    if !nal.starts_picture && !header.dependent && p.starts_late(header, r.bytes)? {
+    if !nal.starts_picture && !header.dependent && p.starts_late(data, header, r.bytes)? {
         if !p.open.is_empty() { return false }
         first = true
     }

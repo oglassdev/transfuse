@@ -57,7 +57,7 @@ pub fn Input.pictures(mut i: Input, fd: std.os.Fd, each: |move transfuse.media.P
     let refused: Option<transfuse.media.Error> = .None
     let decoded = match codec {
         .H264 => try transfuse.h264.decode<std.tasks.NoError>(i.stream) { p => if refused.is_none() { refused = pass_on(p, format, each) } },
-        .Hevc => try transfuse.hevc.decode<std.tasks.NoError>(i.stream) { p => if refused.is_none() { refused = pass_on(p, format, each) } },
+        .Hevc => try transfuse.hevc.decode<std.tasks.NoError>(i.stream) { p => if refused.is_none() { refused = pass_on(p.to_picture(), format, each) } },
     }
     if refused is .Some(e) { fail e.clone() }
     decoded?

@@ -68,7 +68,7 @@ struct Board<J, S, M> {
 
 // A variant with a linear field and others clones those when it is matched, so they travel as one.
 struct Parse<J, S> { job: std.sync.Shared<Job<J>>, sets: std.sync.Shared<S> }
-/// `greys` has the empty motion of the picture's grey buffers, and `spare` memory for one more motion. The control
+/// `greys` has the empty motion of each of the picture's grey buffers, and `spare` memory for one more motion. The control
 /// thread makes them, since methods of a type parameter can't run under the lock.
 struct Planned<J, S, M> { parse: Parse<J, S>, greys: Vec<std.sync.Shared<M>>, spare: Vec<std.sync.Shared<M>> }
 struct Move<J, S, M> { job: std.sync.Shared<Job<J>>, sets: std.sync.Shared<S>, cols: Vec<std.sync.Shared<M>>, buffers: Vec<u64>, motion: Option<std.sync.Shared<M>> }
@@ -105,7 +105,7 @@ fn Board.new<J: std.Portable, S: std.Portable, M: std.Portable>(window: u64, buf
         sets.push_linear(.None)
         drawn.push_linear(.None)
     }
-    while motions.len() < buffers { motions.push_linear(.None) }
+    for _ in motions.len()..buffers { motions.push_linear(.None) }
     let slots: Vec<Slot> = [Slot { stage: .Empty, deps: [], cols: [], needs: [], taken: 0, finished: 0 } for _ in 0..window]
     Board { slots: move slots, jobs: move jobs, sets: move sets, drawn: move drawn, motions: move motions, spare: move spare, first, end: first, idle: 0, control_idle: false, quit: false }
 }
@@ -140,7 +140,7 @@ fn Board.is_over<J: std.Portable, S: std.Portable, M: std.Portable>(b: Board<J, 
 @overflow(wrap)
 fn Board.sources_ready<J: std.Portable, S: std.Portable, M: std.Portable>(b: Board<J, S, M>, s: Slot, y: u64, pool: [transfuse.media.Canvas]) -> bool {
     for d in s.deps {
-        if !b.is_over(d.writer) && !pool[d.at].has_lines(d.top, d.bottom, s.needs[y]) { return false }
+        if !b.is_over(d.writer) && !pool[d.at].has_lines(d.fields, s.needs[y]) { return false }
     }
     true
 }
@@ -254,8 +254,8 @@ fn Board.add<J: std.Portable, S: std.Portable, M: std.Portable>(mut b: Board<J, 
     b.end += 1
     let t = job.with { j => Told.of(j.ticket) }
     let Told { deps, cols, greys: grey_buffers, failed } = move t
-    for g in grey_buffers { try { b.set_motion(g, greys.pop_linear()?) } catch { std.NotFound { .. } => {} } }
-    greys.drain_with { move g => std.sync.Shared.release(move g) }
+    let i = 0u64
+    greys.drain_with { move m => b.set_motion(grey_buffers[i], move m); i += 1 }
     spare.drain_with { move m => b.spare.push_linear(move m) }
     b.slots[at].deps = move deps
     b.slots[at].cols = move cols

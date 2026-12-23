@@ -63,8 +63,13 @@ pub fn all_levels(entries: [i32], log2: u32, pairs: bool) -> Vec<i64> {
     out
 }
 
+/// What else decides how `direct_residual` works: the 4x4 sine transform, rotation and extended precision.
+@derive(Copy)
+struct ResidualRules { dst: bool, rotate: bool, extended: bool = false }
+
 /// Residual of a block straight from the equations of 8.6.2 to 8.6.5, in raster order.
-pub fn direct_residual(level: [i64], log2: u32, kind: Residual, rdpcm: Rdpcm, dst: bool, rotate: bool, s: Scaling, extended: bool) -> Vec<i64> {
+pub fn direct_residual(level: [i64], log2: u32, kind: Residual, rdpcm: Rdpcm, rules: ResidualRules, s: Scaling) -> Vec<i64> {
+    let ResidualRules { dst, rotate, extended } = rules
     let n = 1u64 << log2
     let range = if extended { std.num.max(15, s.bits + 6) } else { 15 }.to_i64()
     let low = -(1i64 << range)
@@ -143,7 +148,7 @@ test "residuals match the matrix equations" {
                 .Bypass => t.bypass(levels, log2, rotate)
                 _ => t.transform(levels, log2, dst, s)
             }
-            let want = direct_residual(all_levels(levels, log2, false), log2, kind, .None, dst, rotate, s, false)
+            let want = direct_residual(all_levels(levels, log2, false), log2, kind, .None, ResidualRules { dst, rotate }, s)
             checked += 1
             if kind is .Transform && !dst && flat_residual(levels, log2, s) is .Some(v) {
                 for i in 0..n * n { if v.to_i64() != std.num.clamp(want[i], -32768, 32767) { wrong += 1 } }
@@ -169,7 +174,7 @@ test "extreme coefficients of one sign reach every clip" {
             }
             let s = Scaling { qp: 51, bits: 8, factors: [] }
             t.transform(levels, log2, false, s)
-            let want = direct_residual(all_levels(levels, log2, false), log2, .Transform, .None, false, false, s, false)
+            let want = direct_residual(all_levels(levels, log2, false), log2, .Transform, .None, ResidualRules { dst: false, rotate: false }, s)
             let same = true
             for i in 0..n * n { if t.residual[i].to_i64() != std.num.clamp(want[i], -32768, 32767) { same = false } }
             assert same

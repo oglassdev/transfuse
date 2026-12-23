@@ -12,6 +12,8 @@ pub struct Encoder {
     pushed: u64
     /// Reconstructed pictures and their motion, by slot.
     pool: Vec<transfuse.media.Picture>
+    /// The same for prediction, only up to date for those that others refer to.
+    canvases: Vec<transfuse.media.Canvas>
     motions: Vec<transfuse.hevc.Motion>
     /// What searching needs of them: `weighted` places for references of the current picture with weights applied,
     /// then one per slot.
@@ -48,7 +50,7 @@ pub fn Encoder.new(options: transfuse.h264.encode.EncodeOptions) -> Encoder {
     Encoder {
         lookahead: transfuse.h264.encode.Lookahead.new(planning(options)), order: SliceOrder.new(ref_frames(options)),
         setup: Setup { sps: move sps, pps: [move pps, move weighted], geometry: move geometry, effort: Effort.of(if options.draft { std.num.min(options.effort, DRAFT_EFFORT) } else { options.effort }) },
-        dpb: transfuse.hevc.Dpb.new(), sources: [], pushed: 0, pool: [], motions: [], weighted: ref_frames(options), planes: [], jobs: [], begun: 0, clock: move clock,
+        dpb: transfuse.hevc.Dpb.new(), sources: [], pushed: 0, pool: [], canvases: [], motions: [], weighted: ref_frames(options), planes: [], jobs: [], begun: 0, clock: move clock,
     }
 }
 
@@ -149,7 +151,7 @@ priv fn Encoder.code_begun<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse
             let more = e.lookahead.raise(8 * (sets + e.jobs[i].stream.len()))
             if more == 0 { break }
             transfuse.h264.encode.raise_qps(mut e.jobs[i].slices[0].header.qp, mut e.jobs[i].qp_offsets, more)
-            e.jobs[i].code(e.setup, e.pool.view_of(), e.motions.view_of(), e.planes.view_of())
+            e.jobs[i].code(e.setup, e.canvases.view_of(), e.motions.view_of(), e.planes.view_of())
         }
         out.push_bytes(e.jobs[i].stream)
         e.lookahead.report(8 * (sets + e.jobs[i].stream.len()))
@@ -162,7 +164,7 @@ priv fn Encoder.code_begun<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse
 /// Codes the first `count` jobs at the same time.
 priv fn Encoder.code_together(mut e: Encoder, count: u64) needs { std.tasks.Tasks } {
     let setup = e.setup
-    let pool = e.pool.view_of()
+    let pool = e.canvases.view_of()
     let motions = e.motions.view_of()
     let planes = e.planes.view_of()
     std.tasks.par_for_chunks_mut(mut e.jobs.slice_mut(0, count), 1) { _, mut one => for job in mut one { job.code(setup, pool, motions, planes) } }
@@ -174,11 +176,13 @@ priv fn Encoder.keep(mut e: Encoder, i: u64) needs { std.tasks.Tasks } {
     let format = e.setup.sps.format()
     while e.pool.len() <= slot {
         e.pool.push(transfuse.media.Picture.new(format, e.setup.sps.crop))
+        e.canvases.push(transfuse.media.Canvas.new(format))
         e.motions.push(transfuse.hevc.Motion.new())
     }
     std.mem.swap(mut e.pool[slot], mut e.jobs[i].picture)
     std.mem.swap(mut e.motions[slot], mut e.jobs[i].motion)
     if e.jobs[i].slices[0].header.nal_type == 0 { return }
+    e.canvases[slot].fill_from(e.pool[slot])
     // The weighted places stay almost empty until they are needed.
     while e.planes.len() < e.weighted { e.planes.push(RefPlanes.new(transfuse.media.Format { width: 0, height: 0, ..format })) }
     while e.planes.len() <= e.weighted + slot { e.planes.push(RefPlanes.new(format)) }

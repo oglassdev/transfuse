@@ -11,13 +11,13 @@ priv fn decode_file(file: str, output: Option<str>, format: OutputFormat, verify
     let sink = Sink { codec, format, raw: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), frames: 0, name: if path == "-" { "standard output" } else { path.clone() } }
     if verify {
         let quiet = output is .None
-        let n = transfuse.hevc.decode_verified<std.tasks.NoError>(data) { p => if !quiet { sink.put_or_exit(p, fd) } }?
+        let n = transfuse.hevc.decode_verified<std.tasks.NoError>(data) { p => if !quiet { sink.put_decoded(p, fd) } }?
         complain("${n.hashed} of ${n.pictures} pictures carry a hash, and all of those match")
         return
     }
     let damage = match codec {
         .H264 => transfuse.h264.decode_with<std.tasks.NoError>(data, !strict) { p => sink.put_or_exit(p, fd) }?,
-        .Hevc => transfuse.hevc.decode_with<std.tasks.NoError>(data, !strict) { p => sink.put_or_exit(p, fd) }?,
+        .Hevc => transfuse.hevc.decode_with<std.tasks.NoError>(data, !strict) { p => sink.put_decoded(p, fd) }?,
     }
     if damage.message() is .Some(m) { complain(m) }
 }

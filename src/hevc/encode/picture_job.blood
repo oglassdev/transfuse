@@ -33,14 +33,12 @@ fn PictureJob.new(s: Setup, move source: transfuse.media.Picture, target: transf
 }
 
 /// Analyses, reconstructs and filters the picture and writes its slice to `stream`. `pool` and `motions` hold the
-/// decoded pictures and their motion by slot, `planes` what the search needs of them by `plane_of`.
-fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.media.Picture], motions: [transfuse.hevc.Motion], planes: [RefPlanes]) needs { std.tasks.Tasks } {
+/// pictures it can refer to and their motion by slot, `planes` what the search needs of them by `plane_of`.
+fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.media.Canvas], motions: [transfuse.hevc.Motion], planes: [RefPlanes]) needs { std.tasks.Tasks } {
     j.motion.reset(s.sps)
     let h = j.slices[0].header
     let pps = s.pps[(h.pps_id & 1).to_u64()]
-    let stored: Vec<transfuse.hevc.StoredMotion> = []
-    for i in 0..motions.len() { stored.push(transfuse.hevc.StoredMotion { field: motions[i] }) }
-    let motion = transfuse.hevc.slice_motion(j.slices[0], pps, j.target.poc, stored, j.motion)
+    let motion = transfuse.hevc.slice_motion(j.slices[0], pps, j.target.poc)
     let none: [transfuse.hevc.MotionUnit] = []
     let contexts = transfuse.hevc.Contexts.new(transfuse.hevc.init_type(h.kind, h.cabac_init), h.qp).states
     let table = prices(s.sps.luma_bits, s.sps.chroma, pps.cb_qp_offset)

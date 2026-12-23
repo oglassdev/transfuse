@@ -19,7 +19,7 @@ priv fn encode_and_check(o: transfuse.h264.encode.EncodeOptions, pictures: [tran
 
     let at = 0u64
     let decoded = try transfuse.hevc.decode<std.tasks.NoError>(stream) { p =>
-        assert at < shown.len() && p.crop == shown[at].crop && raw_of(p).view_of() == raw_of(shown[at]).view_of()
+        assert at < shown.len() && p.crop == shown[at].crop && raw_of(p.to_picture()).view_of() == raw_of(shown[at]).view_of()
         at += 1
     }
     assert decoded.is_ok()
@@ -117,7 +117,7 @@ test "lossless HEVC coding shows the source, in every sample format" {
                 for effort in [0u32, 5] {
                     let stream = encode_and_check(transfuse.h264.encode.EncodeOptions { format, rate: .Lossless, max_key: 4, effort }, pictures)
                     let shown: Vec<transfuse.media.Picture> = []
-                    let decoded = try transfuse.hevc.decode<std.tasks.NoError>(stream) { p => shown.push(p.clone()) }
+                    let decoded = try transfuse.hevc.decode<std.tasks.NoError>(stream) { p => shown.push(p.to_picture()) }
                     assert decoded.is_ok() && shown.len() == pictures.len()
                     for i in 0..shown.len() { assert raw_of(shown[i]).view_of() == raw_of(pictures[i]).view_of() }
                 }

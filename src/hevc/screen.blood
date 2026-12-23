@@ -26,13 +26,13 @@ priv fn has_screen_tools(pps: Pps) -> bool { pps.current_ref || pps.colour_trans
 
 /// Reconstructs a coding tree block unit by unit, so that units can copy from earlier ones.
 @overflow(wrap)
-priv fn recon_in_order(ctx: ReconContext, mut st: RowState, mut x: ScreenScratch, ctb: Ctb, mut chunk: [i16]) {
+priv fn recon_in_order(ctx: ReconContext, mut st: RowState, mut x: ScreenScratch, ctb: Ctb, mut chunk: [i16], mut pads: [Vec<i16>; 2]) {
     let t = ctb.tbs_at.to_u64()
     let end = t + ctb.tbs_len.to_u64()
     for i in ctb.pus_at.to_u64()..(ctb.pus_at + ctb.pus_len).to_u64() {
         let before = if i < ctx.syntax.pu_tbs.len() { ctx.syntax.pu_tbs[i].to_u64() } else { 0 }
         while t < std.num.min(before, end) { t = recon_unit(ctx, mut st, mut x, t, end, mut chunk) }
-        predict_screen_pu(ctx, st, mut x, ctx.slices[ctb.slice.to_u64()], ctx.syntax.pus[i], mut chunk)
+        predict_screen_pu(ctx, st, mut x, ctx.slices[ctb.slice.to_u64()], ctx.syntax.pus[i], mut chunk, mut pads)
     }
     while t < end { t = recon_unit(ctx, mut st, mut x, t, end, mut chunk) }
 }
@@ -106,13 +106,13 @@ priv fn clip_residual(v: i32) -> i16 { std.num.clamp(v, -32768, 32767).to_i16() 
 
 /// `predict_pu`, where either list may refer to the current picture.
 @overflow(wrap)
-priv fn predict_screen_pu(ctx: ReconContext, st: RowState, mut x: ScreenScratch, slice: Slice, pu: Pu, mut chunk: [i16]) {
+priv fn predict_screen_pu(ctx: ReconContext, st: RowState, mut x: ScreenScratch, slice: Slice, pu: Pu, mut chunk: [i16], mut pads: [Vec<i16>; 2]) {
     let unit = ctx.motion.units[(pu.y >> 2).to_u64() * ctx.motion.units_wide + (pu.x >> 2).to_u64()]
     let s = [source(slice.refs.lists[0], unit.refs[0], unit.mvs[0]), source(slice.refs.lists[1], unit.refs[1], unit.mvs[1])]
     let own = [false; 2]
     for i in 0..2u64 { if s[i] is .Some(a) { own[i] = slice.refs.lists[i][a.idx].current } }
     if !own[0] && !own[1] {
-        return predict_pu(ctx.frames, slice, ctx.sps, ctx.pps, ctx.motion, ctx.layout, pu, mut chunk, st.chunk_at)
+        return predict_pu(ctx.frames, slice, ctx.sps, ctx.pps, ctx.motion, ctx.layout, pu, mut chunk, st.chunk_at, mut pads)
     }
     let weighted = if slice.header.kind is .P { ctx.pps.weighted_pred } else { ctx.pps.weighted_bipred }
     let j = UnitJob { frames: ctx.frames, header: slice.header, weighted, layout: ctx.layout, pu, to: ChunkSpot.of(ctx.layout, pu, st.chunk_at) }
@@ -122,24 +122,26 @@ priv fn predict_screen_pu(ctx: ReconContext, st: RowState, mut x: ScreenScratch,
         let first = UnitJob.block(j, std.num.min(p, 1))
         let b = if p == 2 { UnitJob.next_block(j, first) } else { first }
         let fractions = [[0u64; 2]; 2]
+        let none = Spot { at: 0, fx: 0, fy: 0 }
+        let spots = [none; 2]
         for i in 0..2u64 {
-            if s[i] is .Some(a) { if own[i] { fractions[i] = fetch(ctx, st, b, a.mv, chunk, mut x.fetched[i]) } }
+            if s[i] is .Some(a) {
+                if own[i] { fractions[i] = fetch(ctx, st, b, a.mv, chunk, mut x.fetched[i]) }
+                else { spots[i] = UnitJob.fetch_block(j, a, b, mut pads[i]) }
+            }
         }
         if s[0] is .Some(a) {
-            let r0 = if own[0] { fetched_reference(x.fetched[0], fractions[0]) } else { Reference.of(j.frames[a.slot], j.layout, b, a.mv) }
+            let r0 = if own[0] { fetched_reference(x.fetched[0], fractions[0]) } else { spots[0].reference(pads[0]) }
             if s[1] is .Some(c) {
-                let r1 = if own[1] { fetched_reference(x.fetched[1], fractions[1]) } else { Reference.of(j.frames[c.slot], j.layout, b, c.mv) }
+                let r1 = if own[1] { fetched_reference(x.fetched[1], fractions[1]) } else { spots[1].reference(pads[1]) }
                 two_plane(j, r0, r1, b, a, c, mut mid, mut kept, mut chunk)
             } else { one_plane(j, r0, b, a, 0, mut mid, mut chunk) }
-        } else if s[1] is .Some(c) { one_plane(j, fetched_reference(x.fetched[1], fractions[1]), b, c, 1, mut mid, mut chunk) }
+        } else if s[1] is .Some(c) { one_plane(j, if own[1] { fetched_reference(x.fetched[1], fractions[1]) } else { spots[1].reference(pads[1]) }, b, c, 1, mut mid, mut chunk) }
     }
 }
 
 priv fn fetched_reference(samples: [i16], fraction: [u64; 2]) -> Reference from { samples } {
-    Reference {
-        samples, plane: transfuse.media.Plane { at: 0, stride: FETCH_ROW, width: FETCH_ROW, height: FETCH_ROWS },
-        x: FETCH_LEFT.to_i32(), y: FETCH_TOP.to_i32(), fx: fraction[0], fy: fraction[1], inside: true, at: FETCH_TOP * FETCH_ROW + FETCH_LEFT,
-    }
+    Reference { samples, at: FETCH_TOP * FETCH_ROW + FETCH_LEFT, stride: FETCH_ROW, fx: fraction[0], fy: fraction[1] }
 }
 
 /// Copies the unfiltered samples that predicting `b` from the current picture takes, and returns the vector's
@@ -168,7 +170,7 @@ priv fn fetch(ctx: ReconContext, st: RowState, b: PlaneBlock, mv: Mv, chunk: [i1
             let _ = std.slice.copy_from(mut out[to..to + w], chunk[at..at + w])
             continue
         }
-        if row != waited { wait_for(ctx.lines.done, row, last_col + 1); waited = row }
+        if row != waited { transfuse.pipeline.wait_for(ctx.lines.done, row, last_col + 1); waited = row }
         let words = [0i16; 96]
         unpack_line(ctx.lines.kept, ctx.lines.kept_at[b.p] + (y + k) * ctx.lines.kept_words[b.p] + x / 4, (x % 4 + w + 3) / 4, mut words)
         let _ = std.slice.copy_from(mut out[to..to + w], words[x % 4..x % 4 + w])
@@ -236,6 +238,7 @@ pub fn copies_decoded(p: PictureSyntax, slices: [Slice], sps: Sps, m: Motion) ->
     true
 }
 
+@derive(Copy)
 priv struct CopyArea { ctbs: [Ctb], wide: i64, high: i64, ctbs_wide: u64, log2_ctb: u64 }
 
 /// Whether the sample is decoded before the coding unit of `pu`, in the same slice and tile. Everything left of

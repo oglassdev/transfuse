@@ -71,6 +71,9 @@ struct McScene {
     pps: Pps
     slice: Slice
     frames: Vec<transfuse.media.Picture>
+    /// The same.
+    canvases: Vec<transfuse.media.Canvas>
+    pads: [Vec<i16>; 2]
     motion: Motion
     layout: transfuse.media.Layout
 }
@@ -81,10 +84,13 @@ const MC_HEIGHT: u64 = 128
 fn mc_scene(chroma: transfuse.media.Chroma, bits: u32, kind: SliceKind, seed: u64) -> McScene {
     let f = transfuse.media.Format { width: MC_WIDTH, height: MC_HEIGHT, chroma, luma_bits: bits, chroma_bits: bits }
     let sps = Sps { chroma, width: MC_WIDTH, height: MC_HEIGHT, luma_bits: bits, chroma_bits: bits, log2_ctb: 6, ctbs_wide: 2, ctbs_high: 2, ..scene_sps() }
+    let frames: Vec<transfuse.media.Picture> = [mc_noise(f, seed * 2), mc_noise(f, seed * 2 + 1)]
+    let canvases: Vec<transfuse.media.Canvas> = [transfuse.media.Canvas.new(f), transfuse.media.Canvas.new(f)]
+    for i in 0..2u64 { canvases[i].fill_from(frames[i]) }
     McScene {
         sps: move sps, pps: scene_pps(),
         slice: Slice { header: scene_header(kind, [2, 2]), refs: SliceRefs { lists: [[short(0, 1), short(1, 2)], [short(1, 2), short(0, 1)]] } },
-        frames: [mc_noise(f, seed * 2), mc_noise(f, seed * 2 + 1)],
+        frames: move frames, canvases: move canvases, pads: [[], []],
         motion: Motion { units: Vec.filled(MC_WIDTH * MC_HEIGHT / 16, NO_MOTION), units_wide: MC_WIDTH / 4 },
         layout: transfuse.media.Layout.of(f),
     }
@@ -132,7 +138,7 @@ priv fn mc_matches(mut c: McScene, pu: Pu, u: MotionUnit) -> bool {
     let ctb = pu.y.to_u64() / 64
     let from = (transfuse.media.LEAD_ROWS + ctb * 64) * c.layout.row
     let chunk: Vec<i16> = Vec.filled(64 * c.layout.row, -7i16)
-    predict_pu(c.frames, c.slice, c.sps, c.pps, c.motion, c.layout, pu, mut chunk, from)
+    predict_pu(c.canvases, c.slice, c.sps, c.pps, c.motion, c.layout, pu, mut chunk, from, mut c.pads)
     let f = c.layout.format
     for p in 0..(if f.chroma is .Mono { 1u64 } else { 3 }) {
         let sx = if p == 0 { 0u64 } else { f.chroma.shift_x() }

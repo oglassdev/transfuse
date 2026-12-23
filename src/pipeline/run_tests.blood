@@ -63,10 +63,10 @@ impl Source<ToyBody, u64> for ToyPlanner {
             p.live[slot] = true
         }
         let refs = [b.name(r) for r in toy.refs]
-        for at in refs { b.refer(mut t, at, true, false) }
+        for at in refs { b.refer(mut t, at, transfuse.media.FRAME) }
         let col: Option<u64> = .None
         if toy.col is .Some(slot) { col = .Some(b.name(slot)); b.refer_motion(mut t, b.name(slot)) }
-        if toy.late is .Some(slot) { b.offer(mut t, b.name(slot), true, false) }
+        if toy.late is .Some(slot) { b.offer(mut t, b.name(slot), transfuse.media.FRAME) }
         if toy.show_old { t.due.push(b.due(toy.slot, .None)); t.lost.push(b.due(toy.slot, .None)) }
         p.waiting[toy.slot] = false
         for s in 0..SLOTS { if p.waiting[s] { t.lost.push(b.due(s, .None)) } }
@@ -102,7 +102,7 @@ impl Body<u64, Vec<u64>> for ToyBody {
         let canvas = pool[t.to]
         let above = 0u64
         if y > 0 {
-            while !canvas.has_lines(true, false, y * ROW) { std.tasks.fiber_yield() }
+            while !canvas.has_lines(transfuse.media.FRAME, y * ROW) { std.tasks.fiber_yield() }
             above = line_of(canvas, y * ROW - 1)
         }
         for l in y * ROW..(y + 1) * ROW {
@@ -172,7 +172,7 @@ priv fn decoded(mut p: ToyPlanner, width: u64) -> Shown needs { std.tasks.Tasks 
     let pictures: Vec<Vec<u64>> = []
     let failure = ""
     try {
-        run_on<ToyPlanner, ToyBody, u64, Vec<u64>, std.tasks.NoError>(mut p, [], width) { c, d => pictures.push([line_of(c, l) for l in 0..d.crop.height]) }?
+        run_on<ToyPlanner, ToyBody, u64, Vec<u64>, std.tasks.NoError>(mut p, [], width) { d => pictures.push([line_of(d.canvas, l) for l in 0..d.crop.height]) }?
     } catch { e => { if e is .Malformed { .. } { failure = e.message() } } }
     Shown { pictures, failure }
 }

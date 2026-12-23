@@ -37,7 +37,7 @@ pub fn Canvas.line(c: Canvas, p: u64, l: u64) -> u64 { c.planes[p].at + l * c.pl
 
 /// Copies `w` by `h` samples from `(x, y)` of plane `p`, which may be the lines of one field, to rows `row`
 /// apart. Coordinates are clamped into the plane, and `w` is at most 96. Returns where in each row the first
-/// sample is, at most 7. What is around the samples, up to a multiple of 16, is overwritten.
+/// sample is, at most 7. The samples before that and up to 15 after the block are overwritten.
 @inline @overflow(wrap)
 pub fn Canvas.window(c: Canvas, p: Plane, x: i32, y: i32, w: u64, h: u64, mut out: [i16], row: u64) -> u64 {
     if x < 0 || x + w.to_i32() > p.width.to_i32() { return c.window_padded(p, x, y, w, h, mut out, row) }
@@ -96,20 +96,34 @@ priv fn Canvas.deep_rows(c: Canvas, first: u64, stride: u64, w: u64, h: u64, mut
 @inline(never) @overflow(wrap)
 priv fn Canvas.window_padded(c: Canvas, p: Plane, x: i32, y: i32, w: u64, h: u64, mut out: [i16], row: u64) -> u64 {
     if p.width == 0 || p.height == 0 { return 0 }
-    let last = p.width.to_i32() - 1
-    // The columns to take samples from, inside the plane.
-    let from = if x < 0 { 0i32 } else if x > last { last } else { x }
-    let span = std.num.min(w, (last + 1 - from).to_u64())
+    let (last, bottom) = (p.width.to_i32() - 1, p.height.to_i32() - 1)
+    // Columns left of the plane, and the columns to take inside it, from `from`.
+    let left = std.num.min(std.num.max(-x, 0), w.to_i32()).to_u64()
+    let from = std.num.min(std.num.max(x, 0), last)
+    let inside = std.num.min(w - left, (last + 1 - from).to_u64())
+    // The first or last column is needed even if the block is all outside.
+    let read = std.num.max(inside, 1)
     let t = [0i16; 112]
+    let skew = (p.at + from.to_u64()) & (if c.deep { 3 } else { 7 })
     for j in 0..h {
-        let off = c.window(p, from, y + j.to_i32(), span, 1, mut t, 112)
-        for i in 0..w {
-            let col = x + i.to_i32()
-            let k = if col < 0 { 0i32 } else if col > last { last } else { col }
-            out[j * row + i] = t[off + (k - from).to_u64()]
-        }
+        let line = std.num.min(std.num.max(y + j.to_i32(), 0), bottom).to_u64()
+        let first = p.at + line * p.stride + from.to_u64()
+        if c.deep { c.deep_rows(first, p.stride, read, 1, mut t, 0, 112) } else { c.byte_rows(first, p.stride, read, 1, mut t, 0, 112) }
+        let to = j * row
+        // Each run may be written over by the next.
+        fill_run(mut out, to, to + left, t[skew])
+        let i = 0u64
+        while i < inside { std.simd.i16x16.store_slice(std.simd.i16x16.load_slice(t, skew + i), mut out, to + left + i); i += 16 }
+        if left + inside < w { fill_run(mut out, to + left + inside, to + w, t[skew + inside - 1]) }
     }
     0
+}
+
+/// Sets `from..end`, and up to 15 samples after that.
+@inline(always) @overflow(wrap)
+priv fn fill_run(mut out: [i16], from: u64, end: u64, v: i16) {
+    let i = from
+    while i < end { std.simd.i16x16.store_slice(std.simd.i16x16.splat(v), mut out, i); i += 16 }
 }
 
 @inline(always)
@@ -216,6 +230,12 @@ pub fn Canvas.put(c: Canvas, at: u64, s: [i16]) {
     }
 }
 
+/// Copies line `l` of plane `p` to `out`, whose length is a multiple of 16 that the line fits in.
+@overflow(wrap)
+pub fn Canvas.read_line(c: Canvas, p: u64, l: u64, mut out: [i16]) {
+    let _ = c.window(Plane { width: out.len(), ..c.planes[p] }, 0, l.to_i32(), out.len(), 1, mut out, out.len())
+}
+
 @overflow(wrap)
 priv fn Canvas.sample(c: Canvas, at: u64) -> i16 {
     let words: [std.sync.Atomic<u64>] = c.words
@@ -225,6 +245,19 @@ priv fn Canvas.sample(c: Canvas, at: u64) -> i16 {
     }
     let v = words[at / 8].load(.Relaxed)
     ((v >> (8 * (at & 7))) & 255).to_i16()
+}
+
+/// Copies a whole picture of the same format, which is then final. Nobody else may be using it.
+@overflow(wrap)
+pub fn Canvas.fill_from(c: Canvas, p: Picture) {
+    for i in 0..3u64 {
+        let plane = p.layout.planes[i]
+        for y in 0..plane.height {
+            let at = plane.at + y * plane.stride
+            c.put(c.line(i, y), p.samples[at..at + (plane.width + 7) / 8 * 8])
+        }
+    }
+    c.set_lines(c.layout.format.height, c.layout.format.height)
 }
 
 /// Makes a picture mid-grey and final. Nobody else may be using it.
@@ -241,31 +274,63 @@ pub fn Canvas.fill_grey(c: Canvas) {
     c.set_lines(c.layout.format.height, c.layout.format.height)
 }
 
-/// Whether `need` luma lines are final in each field that `top` and `bottom` ask for.
+/// Which fields of a picture something concerns.
+@derive(Copy, Eq)
+pub struct Fields { pub top: bool, pub bottom: bool }
+/// A picture without fields counts all its lines as the top one's.
+pub const FRAME: Fields = Fields { top: true, bottom: false }
+
+/// Whether `need` luma lines are final in each of the fields.
 @inline @overflow(wrap)
-pub fn Canvas.has_lines(c: Canvas, top: bool, bottom: bool, need: u64) -> bool {
+pub fn Canvas.has_lines(c: Canvas, f: Fields, need: u64) -> bool {
     let l: [std.sync.Atomic<u64>] = c.lines
-    (!top || l[0].load(.Acquire) >= need) && (!bottom || l[FIELD_STEP].load(.Acquire) >= need)
+    (!f.top || l[0].load(.Acquire) >= need) && (!f.bottom || l[FIELD_STEP].load(.Acquire) >= need)
 }
 
-/// How many lines of each field are final now. A picture without fields counts all its lines as the top one's.
-@overflow(wrap)
+/// How many lines of each field are final now, as `FRAME` counts them if there are none.
 pub fn Canvas.set_lines(c: Canvas, top: u64, bottom: u64) {
     let l: [std.sync.Atomic<u64>] = c.lines
     l[0].store(top, .Release)
     l[FIELD_STEP].store(bottom, .Release)
 }
 
-@overflow(wrap)
 pub fn Canvas.set_field(c: Canvas, bottom: bool, n: u64) {
     let l: [std.sync.Atomic<u64>] = c.lines
     if bottom { l[FIELD_STEP].store(n, .Release) } else { l[0].store(n, .Release) }
 }
 
-/// Appends the cropped picture like `Picture.write_raw`. With `single`, the lines of that field, the bottom one if
-/// true, stand in for the other's.
+/// A decoded picture to show.
+@derive(Copy)
+pub struct Decoded {
+    pub canvas: view Canvas
+    pub crop: Crop
+    /// Only this field was decoded, the bottom one if true. Its lines stand in for the other's.
+    pub single: Option<bool> = .None
+}
+
+/// The line to show at `y`.
+@inline
+priv fn Decoded.source_line(d: Decoded, y: u64) -> u64 { if d.single is .Some(bottom) { if bottom { y | 1 } else { y & 0xffff_fffe } } else { y } }
+
+pub fn Decoded.to_picture(d: Decoded) -> Picture {
+    let p = Picture.new(d.canvas.layout.format, d.crop)
+    for i in 0..3u64 {
+        let plane = p.layout.planes[i]
+        let line: Vec<i16> = Vec.filled((plane.width + 15) / 16 * 16, 0i16)
+        for y in 0..plane.height {
+            d.canvas.read_line(i, d.source_line(y), mut line)
+            let at = plane.at + y * plane.stride
+            let _ = std.slice.copy_from(mut p.samples[at..at + plane.width], line[..plane.width])
+        }
+    }
+    p
+}
+
+/// Appends the cropped picture like `Picture.write_raw`.
 @overflow(wrap)
-pub fn Canvas.write_raw(c: Canvas, crop: Crop, single: Option<bool>, mut out: std.bytes.Bytes) {
+pub fn Decoded.write_raw(d: Decoded, mut out: std.bytes.Bytes) {
+    let c = d.canvas
+    let crop = d.crop
     let f = c.layout.format
     let words: [std.sync.Atomic<u64>] = c.words
     let size = if c.deep { 2u64 } else { 1 }
@@ -278,8 +343,7 @@ pub fn Canvas.write_raw(c: Canvas, crop: Crop, single: Option<bool>, mut out: st
         let n = (crop.width >> sx) * size
         let line: Vec<u8> = Vec.filled(n + 16, 0u8)
         for y in (crop.top >> sy)..(crop.top + crop.height) >> sy {
-            let l = if single is .Some(bottom) { if bottom { y | 1 } else { y & 0xffff_fffe } } else { y }
-            let first = c.line(i, l) + (crop.left >> sx)
+            let first = c.line(i, d.source_line(y)) + (crop.left >> sx)
             if offset != 0 {
                 for x in 0..n / 2 {
                     let v = c.sample(first + x).to_i32() + offset

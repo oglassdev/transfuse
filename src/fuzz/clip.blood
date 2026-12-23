@@ -63,7 +63,7 @@ pub fn make_clip(codec: transfuse.Codec, mut rng: std.rand.Rng) -> (Recipe, Vec<
     if rng.below(5) == 0 { expected = harm(mut parts, raw, mut rng) }
     let twice = options.rate is .Bitrate { .. } && rng.below(3) == 0
     let first_pass: Option<i64> = if !twice { .None } else if rng.below(4) > 0 { .Some(0) } else { .Some(rng.range_i64(-6, 7)) }
-    (Recipe { codec, first_pass, raw: if raw { .Some(format) } else { .None }, options, signal: random_signal(width, height, mut rng), rate, expected, stream: .None }, move parts)
+    (Recipe { codec, first_pass, raw: if raw { .Some(format) } else { .None }, options, signal: random_signal(mut rng), rate, expected, stream: .None }, move parts)
 }
 
 priv fn random_rate(mut rng: std.rand.Rng) -> [u32; 2] {
@@ -72,7 +72,7 @@ priv fn random_rate(mut rng: std.rand.Rng) -> [u32; 2] {
 
 /// How to encode what is in a stream.
 pub fn transcoding(from: transfuse.Codec, to: transfuse.Codec, mut rng: std.rand.Rng) -> Recipe {
-    Recipe { codec: to, raw: .None, options: random_options(mut rng), first_pass: .None, signal: random_signal(16, 16, mut rng), rate: if rng.below(4) > 0 { .None } else { .Some(random_rate(mut rng)) }, expected: .Any, stream: .Some(from) }
+    Recipe { codec: to, raw: .None, options: random_options(mut rng), first_pass: .None, signal: random_signal(mut rng), rate: if rng.below(4) > 0 { .None } else { .Some(random_rate(mut rng)) }, expected: .Any, stream: .Some(from) }
 }
 
 priv fn even(most: u64, mut rng: std.rand.Rng) -> u64 { 2 + 2 * rng.below(most / 2) }
@@ -131,11 +131,10 @@ priv fn strain(mut o: transfuse.h264.encode.EncodeOptions, area: u64, rate: [u32
     o.max_key = 1 + rng.below(30)
 }
 
-priv fn random_signal(width: u64, height: u64, mut rng: std.rand.Rng) -> Option<transfuse.media.Signal> {
+priv fn random_signal(mut rng: std.rand.Rng) -> Option<transfuse.media.Signal> {
     if rng.below(3) > 0 { return .None }
     .Some(transfuse.media.Signal {
-        // FFmpeg shows nothing when the picture would become less than a sample wide or high.
-        aspect: if std.num.min(width, height) < 4 { [0, 0] } else if rng.below(2) == 0 { transfuse.media.aspect_of(rng.below(5), rng.below(5)) } else { transfuse.media.aspect_of(100 + rng.below(100), 100 + rng.below(100)) },
+        aspect: if rng.below(2) == 0 { transfuse.media.aspect_of(rng.below(5), rng.below(5)) } else { transfuse.media.aspect_of(100 + rng.below(100), 100 + rng.below(100)) },
         full_range: .Some(rng.below(2) == 0), primaries: rng.below(256).to_u32(), transfer: rng.below(20).to_u32(), matrix: rng.below(16).to_u32(),
         chroma_location: .Some(rng.below(6).to_u32()),
     })

@@ -31,12 +31,10 @@ pub fn deblock_vertical_edges(ctx: FilterContext, row: u64, mut chunk: [i16]) {
     filter_edges(ctx, row, (row << ctx.sps.log2_ctb) + transfuse.media.LEAD_ROWS, true, mut chunk)
 }
 
-/// Filters the horizontal edges of a picture whose vertical edges are done.
-pub fn deblock_horizontal_edges(ctx: FilterContext, mut samples: [i16]) needs { std.tasks.Tasks } {
-    // Chunks start `LEAD_ROWS` above their CTB row, so an edge between two rows is in one chunk.
-    std.tasks.par_for_chunks_mut(mut samples, ctx.layout.row << ctx.sps.log2_ctb) { row, mut chunk =>
-        filter_edges(ctx, row, row << ctx.sps.log2_ctb, false, mut chunk)
-    }
+/// Filters the horizontal edges of one CTB row, whose vertical edges and those of the row above are done.
+/// `chunk` starts `LEAD_ROWS` above the row.
+pub fn deblock_horizontal_edges(ctx: FilterContext, row: u64, mut chunk: [i16]) {
+    filter_edges(ctx, row, row << ctx.sps.log2_ctb, false, mut chunk)
 }
 
 /// `β` and `tC` of one slice by `qPL + 64`, so segments only look them up.

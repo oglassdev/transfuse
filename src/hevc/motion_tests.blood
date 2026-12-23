@@ -92,8 +92,11 @@ priv fn merged(x: u16, y: u16, log2: u8, merge_idx: u8) -> Pu { Pu { merge: true
 priv fn Scene.at(mut s: Scene, x: u64, y: u64) -> MotionUnit {
     s.m.reset(s.sps)
     let g = Geometry.of(s.sps, s.pps)
-    let sources: Vec<StoredMotion> = [StoredMotion { field: s.stored[i] } for i in 0..s.stored.len()]
-    derive_motion(s.p, s.slices.view_of(), s.sps, s.pps, g, 8, sources, mut s.m)
+    let buffers = [i for i in 0..s.stored.len()]
+    let motions: Vec<std.sync.Shared<Vec<Motion>>> = Vec.new_linear()
+    for m in s.stored { motions.push_linear(std.sync.Shared.new<Vec<Motion>>([Motion { units: m.units.clone(), units_wide: m.units_wide }])) }
+    derive_motion(s.p, s.slices.view_of(), s.sps, s.pps, g, 8, transfuse.pipeline.MotionStore { buffers, motions }, 0, mut s.m)
+    motions.drain_with { move m => std.sync.Shared.release(move m) }
     s.m.units[(y / 4) * 16 + x / 4]
 }
 

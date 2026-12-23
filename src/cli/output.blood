@@ -14,17 +14,18 @@ struct Sink {
     name: str
 }
 
-fn Sink.put(mut s: Sink, p: transfuse.media.Picture, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// `write` appends the samples inside `crop`.
+priv fn Sink.put(mut s: Sink, f: transfuse.media.Format, crop: transfuse.media.Crop, fd: std.os.Fd, write: |mut std.bytes.Bytes| -> () from {}) needs { std.sys.Fs } fails { std.sys.IoError } {
     if s.format == OutputFormat.Null { return }
     s.raw.clear()
-    p.write_raw(mut s.raw)
-    if s.codec is .H264 { pad_mono(p, mut s.raw) }
+    write(mut s.raw)
+    if s.codec is .H264 { pad_mono(f, crop, mut s.raw) }
     match s.format {
         .Null => (),
         .Yuv => std.sys.Fs.write_all(fd, s.raw)?,
         .Framemd5 => {
             s.text.clear()
-            if s.frames == 0 { transfuse.media.push_framemd5_header(mut s.text, p.crop.width, p.crop.height) }
+            if s.frames == 0 { transfuse.media.push_framemd5_header(mut s.text, crop.width, crop.height) }
             transfuse.media.push_framemd5_line(mut s.text, s.frames, s.raw)
             std.sys.Fs.write_all(fd, s.text)?
         },
@@ -34,8 +35,8 @@ fn Sink.put(mut s: Sink, p: transfuse.media.Picture, fd: std.os.Fd) needs { std.
 
 /// Ends the program when the output can't be written: Blood 0.0.19 rejects a callback that fails
 /// inside a function that needs `Tasks`.
-fn Sink.put_or_exit(mut s: Sink, p: transfuse.media.Picture, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
-    try { s.put(p, fd)? } catch {
+priv fn Sink.write_or_exit(mut s: Sink, f: transfuse.media.Format, crop: transfuse.media.Crop, fd: std.os.Fd, write: |mut std.bytes.Bytes| -> () from {}) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    try { s.put(f, crop, fd, write)? } catch {
         std.sys.IoError { kind, .. } => {
             if !(kind is .BrokenPipe) { complain("${s.name}: ${kind.message()}") }
             std.sys.Process.exit(1)
@@ -43,11 +44,18 @@ fn Sink.put_or_exit(mut s: Sink, p: transfuse.media.Picture, fd: std.os.Fd) need
     }
 }
 
+fn Sink.put_or_exit(mut s: Sink, p: transfuse.media.Picture, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    s.write_or_exit(p.layout.format, p.crop, fd) { mut out => p.write_raw(mut out) }
+}
+
+fn Sink.put_decoded(mut s: Sink, d: transfuse.media.Decoded, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    s.write_or_exit(d.canvas.layout.format, d.crop, fd) { mut out => d.write_raw(mut out) }
+}
+
 /// FFmpeg shows monochrome H.264 as 4:2:0 with mid-grey chroma, unlike H.265, which stays grey.
-priv fn pad_mono(p: transfuse.media.Picture, mut raw: std.bytes.Bytes) {
-    let f = p.layout.format
+priv fn pad_mono(f: transfuse.media.Format, crop: transfuse.media.Crop, mut raw: std.bytes.Bytes) {
     if !(f.chroma is .Mono) { return }
-    let samples = 2 * (p.crop.width / 2) * (p.crop.height / 2)
+    let samples = 2 * (crop.width / 2) * (crop.height / 2)
     let grey = 1u32 << (f.luma_bits - 1)
     if f.luma_bits == 8 && f.chroma_bits == 8 {
         raw.resize(raw.len() + samples, grey.to_u8())
@@ -56,7 +64,7 @@ priv fn pad_mono(p: transfuse.media.Picture, mut raw: std.bytes.Bytes) {
     }
 }
 
-/// See `Sink.put_or_exit`.
+/// See `Sink.write_or_exit`.
 priv fn write_or_exit(fd: std.os.Fd, data: [u8], name: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     try { std.sys.Fs.write_all(fd, data)? } catch {
         std.sys.IoError { kind, .. } => {

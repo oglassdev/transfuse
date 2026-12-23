@@ -77,18 +77,19 @@ priv fn samples_in(units: Units, codec: transfuse.Codec) -> u64 {
 
 /// What decoding gave: the pictures and the error, if any, as text two runs can compare.
 priv fn decode_outcome(codec: transfuse.Codec, data: [u8]) -> str needs { std.tasks.Tasks } {
-    let sum = Sum { pictures: 0, hash: 0, raw: std.bytes.Bytes.new() }
-    let error = decode_all(codec, data) { p => sum.add(p) } ?? "decoded"
+    let sum = Sum { pictures: 0, hash: 0 }
+    let error = decode_all(codec, data) { raw => sum.add(raw) } ?? "decoded"
     "${sum.pictures} ${sum.hash} $error"
 }
 
 /// The same for a decoder that conceals damage. It must say so if there is any.
 priv fn conceal_outcome(codec: transfuse.Codec, data: [u8], mut faults: Vec<Fault>) -> str needs { std.tasks.Tasks } {
-    let sum = Sum { pictures: 0, hash: 0, raw: std.bytes.Bytes.new() }
+    let sum = Sum { pictures: 0, hash: 0 }
+    let raw = std.bytes.Bytes.new()
     let damage: Option<str> = try {
         let found = match codec {
-            .H264 => transfuse.h264.decode_with<std.tasks.NoError>(data, true) { p => sum.add(p) }?.message(),
-            .Hevc => transfuse.hevc.decode_with<std.tasks.NoError>(data, true) { p => sum.add(p) }?.message(),
+            .H264 => transfuse.h264.decode_with<std.tasks.NoError>(data, true) { p => raw.clear(); p.write_raw(mut raw); sum.add(raw) }?.message(),
+            .Hevc => transfuse.hevc.decode_with<std.tasks.NoError>(data, true) { p => raw.clear(); p.write_raw(mut raw); sum.add(raw) }?.message(),
         }
         if found is .Some(m) { .Some("decoded around $m") } else { .None }
     } catch { e => .Some(e.message()) }
@@ -102,13 +103,12 @@ priv fn conceal_outcome(codec: transfuse.Codec, data: [u8], mut faults: Vec<Faul
     outcome
 }
 
-priv struct Sum { pictures: u64, hash: u64, raw: std.bytes.Bytes }
+@derive(Copy)
+priv struct Sum { pictures: u64, hash: u64 }
 
-priv fn Sum.add(mut s: Sum, p: transfuse.media.Picture) {
-    s.raw.clear()
-    p.write_raw(mut s.raw)
+priv fn Sum.add(mut s: Sum, raw: [u8]) {
     s.pictures += 1
-    s.hash = hash_bytes(s.hash, s.raw)
+    s.hash = hash_bytes(s.hash, raw)
 }
 
 /// Leaves out up to 7 bytes at the end, but not their number.

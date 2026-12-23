@@ -79,7 +79,7 @@ fn decoded_block(mut c: transfuse.hevc.McScene, b: SearchBlock, u: transfuse.hev
     c.motion.units[b.y / 4 * c.motion.units_wide + b.x / 4] = u
     let from = (transfuse.media.LEAD_ROWS + b.y / 64 * 64) * c.layout.row
     let chunk: Vec<i16> = Vec.filled(64 * c.layout.row, 0i16)
-    transfuse.hevc.predict_pu(c.frames, c.slice, c.sps, c.pps, c.motion, c.layout, transfuse.hevc.mc_pu(b.x, b.y, b.w, b.h), mut chunk, from)
+    transfuse.hevc.predict_pu(c.canvases, c.slice, c.sps, c.pps, c.motion, c.layout, transfuse.hevc.mc_pu(b.x, b.y, b.w, b.h), mut chunk, from, mut c.pads)
     let out: Vec<i16> = Vec.filled(3 * 4096, 0i16)
     for p in 0..3u64 {
         let plane = c.layout.planes[p]

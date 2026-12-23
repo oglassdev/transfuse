@@ -26,19 +26,18 @@ priv fn wide_block(r0: Reference, r1: Reference, b: PlaneBlock, k: Option<Weight
 /// `predSamplesLX` of 8.5.3.3.3, in rows of 64.
 @overflow(wrap)
 priv fn wide_predict(r: Reference, b: PlaneBlock, mut out: [i32]) {
-    if r.plane.width == 0 || r.plane.height == 0 { return }
     let taps = if b.chroma { 4u64 } else { 8 }
-    let before = if b.chroma { 1i32 } else { 3 }
+    let before = if b.chroma { 1u64 } else { 3 }
     let mid = [0i32; 4544]
-    let row = [0i16; 80]
     let offset = transfuse.media.sample_offset(b.bits)
-    for y in 0..b.h + taps - 1 {
-        transfuse.mc.pad_block(r.samples, r.plane, r.x - before, r.y - before + y.to_i32(), b.w + taps - 1, 1, mut row)
+    let above = if r.fy == 0 { 0 } else { before }
+    for y in 0..(if r.fy == 0 { b.h } else { b.h + taps - 1 }) {
+        let from = r.at + y * r.stride - above * r.stride
         for x in 0..b.w {
             let v = 0i32
-            if r.fx == 0 { v = (row[x + before.to_u64()].to_i32() + offset) << out_shift(b.bits) }
+            if r.fx == 0 { v = (r.samples[from + x].to_i32() + offset) << out_shift(b.bits) }
             else {
-                for n in 0..taps { v += tap(b, r.fx, n) * (row[x + n].to_i32() + offset) }
+                for n in 0..taps { v += tap(b, r.fx, n) * (r.samples[from + x + n - before].to_i32() + offset) }
                 v = v >> first_shift(b.bits)
             }
             mid[y * 64 + x] = v
@@ -47,7 +46,7 @@ priv fn wide_predict(r: Reference, b: PlaneBlock, mut out: [i32]) {
     for y in 0..b.h {
         for x in 0..b.w {
             let v = 0i32
-            if r.fy == 0 { v = mid[(y + before.to_u64()) * 64 + x] }
+            if r.fy == 0 { v = mid[y * 64 + x] }
             else if r.fx == 0 {
                 // A whole column position filters the samples themselves.
                 for n in 0..taps { v += tap(b, r.fy, n) * (mid[(y + n) * 64 + x] >> out_shift(b.bits)) }
