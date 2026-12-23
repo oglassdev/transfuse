@@ -107,11 +107,13 @@ priv fn Encoded.encode(mut e: Encoded, r: Recipe, parts: [Vec<u8>]) -> (u64, Opt
                 },
                 .Hevc => {
                     let encoder = transfuse.hevc.encode.Encoder.new(options)
+                    if r.first_pass is .Some(change) { encoder.follow(first_pass(r, options, change)?) }
                     let failure = every_picture(mut input, fd) { move picture =>
                         sources.push(raw_bytes(picture))
                         encoder.push<std.tasks.NoError>(move picture, mut stream) { p => shown.push(raw_bytes(p)) }
                     }
                     encoder.finish<std.tasks.NoError>(mut stream) { p => shown.push(raw_bytes(p)) }
+                    e.missed = encoder.missed()
                     failure
                 },
             }
@@ -129,7 +131,10 @@ priv fn Encoded.encode(mut e: Encoded, r: Recipe, parts: [Vec<u8>]) -> (u64, Opt
     }
     if r.options.rate is .Lossless && [hash_bytes(0, s) for s in sources] != [hash_bytes(0, s) for s in shown] { e.wrong("a lossless picture differs from its source", "${sources.len()} pictures") }
     e.check_signal(signal, rate, stream)
-    if r.options.limit is .Some(limit) { e.check_buffer(limit, rate, stream) }
+    if r.options.kept_limit() is .Some(limit) { e.check_buffer(limit, rate, stream) }
+    if r.options.hrd && r.options.limit is .Some(limit) {
+        if timing_fault(e.codec, limit, rate, e.missed > 0, stream) is .Some(what) { e.wrong("the times in the stream are wrong", what) }
+    }
     if r.stream is .Some(codec) { e.check_sources(codec, file, sources) }
     e.stream = move stream
     e.shown = move shown
@@ -154,11 +159,22 @@ priv fn first_pass(r: Recipe, options: transfuse.h264.encode.EncodeOptions, chan
     let fd = std.sys.Fs.open("clip", .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let input = transfuse.Input.open(fd, r.raw, r.rate)?
-    let encoder = transfuse.h264.encode.Encoder.new(transfuse.h264.encode.EncodeOptions { draft: true, ..options })
+    let draft = transfuse.h264.encode.EncodeOptions { draft: true, ..options }
     let out: Vec<u8> = []
-    let _ = every_picture(mut input, fd) { move picture => encoder.push<std.tasks.NoError>(move picture, mut out) { _ => {} } }
-    encoder.finish<std.tasks.NoError>(mut out) { _ => {} }
-    let learned = encoder.learned()
+    let learned = match r.codec {
+        .H264 => {
+            let encoder = transfuse.h264.encode.Encoder.new(draft)
+            let _ = every_picture(mut input, fd) { move picture => encoder.push<std.tasks.NoError>(move picture, mut out) { _ => {} } }
+            encoder.finish<std.tasks.NoError>(mut out) { _ => {} }
+            encoder.learned()
+        },
+        .Hevc => {
+            let encoder = transfuse.hevc.encode.Encoder.new(draft)
+            let _ = every_picture(mut input, fd) { move picture => encoder.push<std.tasks.NoError>(move picture, mut out) { _ => {} } }
+            encoder.finish<std.tasks.NoError>(mut out) { _ => {} }
+            encoder.learned()
+        },
+    }
     if change < 0 { learned.truncate(learned.len().saturating_sub((-change).to_u64())) }
     if !learned.is_empty() { for i in 0..change { learned.push(learned[i.to_u64() % learned.len()]) } }
     learned
@@ -184,7 +200,7 @@ priv fn Encoded.check_buffer(mut e: Encoded, limit: transfuse.h264.encode.Buffer
     let late: Option<str> = .None
     for n in transfuse.bits.split_annexb(stream) {
         // Every picture is one slice, with parameter sets before it at most.
-        if !((stream[n.from] & 31) is 1 | 5) { continue }
+        if !(if e.codec is .H264 { (stream[n.from] & 31) is 1 | 5 } else { stream[n.from] < 64 }) { continue }
         let size = 8.0 * (n.to - from).to_f64()
         if size > level * 1.000001 && late.is_none() { late = .Some("picture $number has $size bits, but only $level are there") }
         level = std.f64.min(level - size + limit.bits_per_second * rate[1].to_f64() / rate[0].to_f64(), limit.bits)

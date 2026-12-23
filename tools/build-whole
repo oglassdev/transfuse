@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# build-whole ENTRY OUT: an optimized program compiled as one module.
+#
+# `blood build --release` cuts a program into modules that LLVM optimizes one by one. Which calls it can
+# inline, even with `@inline(always)`, then depends on where the cuts fall, and any change may move them.
+# Here Blood writes the same modules as LLVM IR, and LLVM's own tools join them first.
+set -euo pipefail
+entry=$1; out=$2
+for tool in llvm-link opt clang; do
+    if ! command -v $tool > /dev/null; then
+        echo "build-whole: without $tool, $out will be slower, and its speed will vary from change to change" >&2
+        exec blood build "$entry" --release -o "$out"
+    fi
+done
+dir=$(mktemp -d "$out.XXXXXX"); trap 'rm -rf "$dir"' EXIT
+blood build "$entry" --release --emit ir -o "$dir/ir"
+if grep -q "^native-src:" "$dir/ir/MANIFEST.txt"; then echo "build-whole: native sources aren't supported" >&2; exit 1; fi
+cc=$(sed -n 's/^cc-path: //p' "$dir/ir/MANIFEST.txt"); command -v "$cc" >/dev/null || cc=clang
+read -ra flags < <(sed -n 's/^cflags: //p' "$dir/ir/MANIFEST.txt")
+llvm-link --suppress-warnings "$dir"/ir/*.ll -o "$dir/all.bc"
+opt -passes=internalize -internalize-public-api-list=main "$dir/all.bc" -o "$dir/one.bc"
+"$cc" -c "${flags[@]}" "$dir/one.bc" -o "$dir/one.o"
+"$cc" -o "$dir/program" "$dir/one.o" -lm -Wl,--gc-sections
+mv "$dir/program" "$out"

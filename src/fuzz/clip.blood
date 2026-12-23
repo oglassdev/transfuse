@@ -54,6 +54,7 @@ pub fn make_clip(codec: transfuse.Codec, mut rng: std.rand.Rng) -> (Recipe, Vec<
     // Raw video always has it given.
     let rate: Option<[u32; 2]> = if raw || rng.below(4) > 0 { .None } else { .Some(random_rate(mut rng)) }
     if rate is .Some(_) && format.rate[0] > 0x7fff_ffff { format.rate = [25, 1]; expected = if refused_size { .Error } else { .Pictures { count } } }
+    if options.limit is .Some(_) && rng.below(4) > 0 { strain(mut options, area, rate ?? format.rate, mut rng) }
     let parts: Vec<Vec<u8>> = [if raw { std.bytes.of_str("") } else { y4m_header(format, samples, mut rng) }]
     let mark = if raw { "" } else { ["FRAME\n", "FRAME\n", "FRAME Ip\n"][rng.below(3)] }
     for p in film(format, count, mut rng) {
@@ -62,7 +63,7 @@ pub fn make_clip(codec: transfuse.Codec, mut rng: std.rand.Rng) -> (Recipe, Vec<
         parts.push(move part)
     }
     if rng.below(5) == 0 { expected = harm(mut parts, raw, mut rng) }
-    let twice = codec is .H264 && options.rate is .Bitrate { .. } && rng.below(3) == 0
+    let twice = options.rate is .Bitrate { .. } && rng.below(3) == 0
     let first_pass: Option<i64> = if !twice { .None } else if rng.below(4) > 0 { .Some(0) } else { .Some(rng.range_i64(-6, 7)) }
     (Recipe { codec, first_pass, raw: if raw { .Some(format) } else { .None }, options, signal: random_signal(width, height, mut rng), rate, expected, stream: .None }, move parts)
 }
@@ -111,15 +112,25 @@ priv fn random_options(codec: transfuse.Codec, mut rng: std.rand.Rng) -> transfu
     if codec is .H264 && rng.below(5) == 0 { rate = .Lossless }
     // For tiny pictures, from far too little to more than they need, with buffers of a few pictures to seconds.
     let most = 1000.0 * (4u64 << rng.below(10)).to_f64()
-    let limited = codec is .H264 && !(rate is .Constant { .. } | .Lossless) && rng.below(3) == 0
+    let limited = !(rate is .Constant { .. } | .Lossless) && rng.below(3) == 0
     let limit: Option<transfuse.h264.encode.BufferLimit> = if limited { .Some(transfuse.h264.encode.BufferLimit { bits_per_second: most, bits: most * std.f64.exp2(rng.below(9).to_f64() - 6.0) }) } else { .None }
     transfuse.h264.encode.EncodeOptions {
-        format: NO_FORMAT, rate, limit, tune: if rng.below(2) == 0 { .Psnr } else { .Ssim },
+        format: NO_FORMAT, rate, limit, hrd: limited && rng.below(2) == 0, tune: if rng.below(2) == 0 { .Psnr } else { .Ssim },
         refs: if rng.below(3) == 0 { .None } else { .Some(1 + rng.below(16).to_u32()) },
         max_b: if rng.below(3) == 0 { .None } else { .Some(rng.below(17)) }, effort: rng.below(6).to_u32(),
         max_key: if rng.below(4) == 0 { 1 + rng.below(30) } else { 250 }, min_key: if rng.below(4) == 0 { .Some(rng.below(40)) } else { .None },
         scene_cuts: rng.below(4) > 0,
     }
+}
+
+/// Asks for more than a limit allows that pictures of this size can just keep to, with several key pictures.
+/// Streams can't describe a buffer that fills within a tick of 1/90000 s.
+priv fn strain(mut o: transfuse.h264.encode.EncodeOptions, area: u64, rate: [u32; 2], mut rng: std.rand.Rng) {
+    let picture = area.to_f64() * std.f64.exp2(rng.below(6).to_f64() - 3.0)
+    let speed = std.f64.clamp(picture * rate[0].to_f64() / rate[1].to_f64(), 1000.0, 8.0e8)
+    o.limit = .Some(transfuse.h264.encode.BufferLimit { bits_per_second: speed, bits: std.f64.clamp(picture * std.f64.exp2(rng.below(6).to_f64()), std.f64.max(speed / 45000.0, 1000.0), 8.0e8) })
+    if rng.below(2) == 0 { o.rate = .Crf { crf: rng.below(25).to_f64() } }
+    o.max_key = 1 + rng.below(30)
 }
 
 priv fn random_signal(width: u64, height: u64, mut rng: std.rand.Rng) -> Option<transfuse.media.Signal> {
@@ -155,7 +166,7 @@ pub fn Recipe.arguments(r: Recipe) -> str {
     }
     let size = if r.raw is .Some(f) { "--size ${f.width}x${f.height} --rate ${f.rate[0]}/${f.rate[1]} --samples ${samples_of(f)} " } else { "" }
     let rate_given = if r.rate is .Some(f) { "--rate ${f[0]}/${f[1]} " } else { "" }
-    let limit = if o.limit is .Some(l) { " --maxrate ${(l.bits_per_second / 1000.0).to_u64()} --bufsize ${std.f64.max(l.bits / 1000.0, 1.0).to_u64()}" } else { "" }
+    let limit = if o.limit is .Some(l) { " --maxrate ${(l.bits_per_second / 1000.0).to_u64()} --bufsize ${std.f64.max(l.bits / 1000.0, 1.0).to_u64()}${if o.hrd { " --hrd" } else { "" }}" } else { "" }
     let passes = if r.first_pass is .Some(_) { " --passes 2" } else { "" }
     let run = if o.max_b is .Some(n) { " --b-frames $n" } else { "" }
     let refs = if o.refs is .Some(n) { " --refs $n" } else { "" }

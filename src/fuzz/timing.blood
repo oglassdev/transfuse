@@ -1,0 +1,97 @@
+namespace transfuse.fuzz
+
+/// An access unit in a stream that describes the decoder's buffer.
+@derive(Copy)
+priv struct TimedUnit {
+    bits: u64
+    /// `initial_cpb_removal_delay` and its offset, in 1/90000 s, where a buffering period starts.
+    start: Option<[u64; 2]>
+    /// In clock ticks: from the start of the period, or of the one before if this starts one, to decoding.
+    removal: u64
+    /// From decoding to output.
+    output: u64
+}
+
+/// Runs the hypothetical reference decoder of annex C (the same in both codecs) over a stream that was made
+/// with `hrd`, and returns what it finds wrong. Pictures that are `late` by the encoder's own account may be.
+pub fn timing_fault(codec: transfuse.Codec, limit: transfuse.h264.encode.BufferLimit, rate: [u32; 2], late: bool, stream: [u8]) -> Option<str> {
+    if stream.is_empty() { return .None }
+    let parsed: Option<(transfuse.media.Hrd, Vec<TimedUnit>)> = try { timed_units(codec, stream)? }
+    let (h, units) = parsed ?? return .Some("the messages can't be read")
+    let speed = h.bits_per_second.to_f64()
+    if speed > std.f64.max(limit.bits_per_second, 64.0) || speed <= limit.bits_per_second - 64.0 { return .Some("a rate of $speed for a limit of ${limit.bits_per_second}") }
+    if h.bits.to_f64() > std.f64.max(limit.bits, 16.0) || h.bits.to_f64() <= limit.bits - 16.0 { return .Some("a buffer of ${h.bits} for a limit of ${limit.bits}") }
+    // A tick is a field in H.264.
+    let ticks = match codec { .H264 => 2u64, .Hevc => 1 }
+    let tick = rate[1].to_f64() / rate[0].to_f64() / ticks.to_f64()
+    // All times count from the first picture's decoding.
+    let first = 0.0
+    let period = 0u64
+    let window = 0.0
+    let arrived = 0.0
+    let shown: Vec<u64> = []
+    for n in 0..units.len() {
+        let u = units[n]
+        if n == 0 && u.start.is_none() { return .Some("no buffering period at the start") }
+        let decoded = if n == 0 { 0 } else { period + u.removal }
+        let removal = decoded.to_f64() * tick
+        let early = window
+        if u.start is .Some(s) {
+            let delay = s[0].to_f64() / 90000.0
+            window = (s[0] + s[1]).to_f64() / 90000.0
+            if s[0] == 0 { return .Some("picture $n: an initial delay of 0") }
+            if window * speed > h.bits.to_f64() * 1.000001 { return .Some("picture $n: the buffer holds less than arrives in $window s") }
+            if n == 0 { first = -delay; arrived = first } else if !late && delay > removal - arrived + 0.0000112 + 0.000000001 * removal { return .Some("picture $n: a delay of $delay s, but the one before arrives ${removal - arrived} s ahead") }
+            period = decoded
+            early = delay
+        }
+        arrived = std.f64.max(arrived, removal - early) + u.bits.to_f64() / speed
+        if !late && arrived > removal + 0.0000001 + 0.000000001 * removal { return .Some("picture $n arrives ${arrived - removal} s too late") }
+        shown.push(decoded + u.output)
+    }
+    shown.sort()
+    for i in 1..shown.len() { if shown[i] - shown[i - 1] != ticks { return .Some("${shown[i] - shown[i - 1]} ticks between two pictures") } }
+    .None
+}
+
+/// The first schedule and all access units of a stream with one slice per picture.
+priv fn timed_units(codec: transfuse.Codec, stream: [u8]) -> (transfuse.media.Hrd, Vec<TimedUnit>) fails { transfuse.media.Error } {
+    let units: Vec<TimedUnit> = []
+    let found: Option<transfuse.media.Hrd> = .None
+    let from = 0u64
+    let next = TimedUnit { bits: 0, start: .None, removal: 0, output: 0 }
+    let (sets, sei, header) = match codec { .H264 => (7u8, 6u8, 1u64), .Hevc => (33u8, 39u8, 2u64) }
+    for n in transfuse.bits.split_annexb(stream) {
+        let kind = match codec { .H264 => stream[n.from] & 31, .Hevc => stream[n.from] >> 1 }
+        let rbsp = if kind == sets || kind == sei { transfuse.bits.unescape(stream[n.from + header..n.to]).bytes } else { [] }
+        if kind == sets { found = match codec { .H264 => transfuse.h264.parse_sps(rbsp)?.hrd, .Hevc => transfuse.hevc.parse_sps(rbsp)?.hrd } }
+        if kind == sei {
+            let h = found ?? fail transfuse.media.Error.Malformed { what: "times without a buffer" }
+            let at = 0u64
+            // Until the stop bit.
+            while at + 2 < rbsp.len() {
+                let end = at + 2 + rbsp[at + 1].to_u64()
+                if end > rbsp.len() { fail transfuse.media.Error.Malformed { what: "SEI message" } }
+                let r = transfuse.bits.Reader.new(rbsp[at + 2..end])
+                if rbsp[at] == 0 {
+                    let _ = r.ue()?
+                    if codec is .Hevc {
+                        // `irap_cpb_params_present_flag`, `concatenation_flag` and `au_cpb_removal_delay_delta_minus1`.
+                        let _ = r.u(2)?
+                        let _ = r.u(h.removal_delay_len)?
+                    }
+                    next.start = .Some([r.u(h.initial_delay_len)?.to_u64(), r.u(h.initial_delay_len)?.to_u64()])
+                } else {
+                    next.removal = r.u(h.removal_delay_len)?.to_u64() + (match codec { .H264 => 0u64, .Hevc => 1 })
+                    next.output = r.u(h.output_delay_len)?.to_u64()
+                }
+                at = end
+            }
+        }
+        if !(match codec { .H264 => kind is 1 | 5, .Hevc => kind < 32 }) { continue }
+        units.push(TimedUnit { bits: 8 * (n.to - from), ..next })
+        from = n.to
+        next.start = .None
+    }
+    (found ?? fail transfuse.media.Error.Malformed { what: "no buffer" }, move units)
+}

@@ -21,11 +21,12 @@ lint:
 test *args:
     {{dev_cpu}} blood test {{args}}
 
-# Build the optimized program to out/transfuse, and the tools beside it. One at a time: Blood
-# cancels a build of changed source when another one starts, so don't make this parallel.
+# Build the optimized program to out/transfuse, and the tools beside it, whose own speed doesn't
+# matter. One at a time: Blood cancels a build of changed source when another one starts, so don't
+# make this parallel.
 build:
     mkdir -p out
-    blood build transfuse.main --release -o out/transfuse
+    tools/build-whole transfuse.main out/transfuse
     blood build transfuse.conform.main --release -o out/conform
     blood build transfuse.enc_bench.main --release -o out/bench-encode
     blood build transfuse.fuzz.main --release -o out/fuzz
@@ -47,6 +48,13 @@ build:
 [positional-arguments]
 @bench *args:
     python3 tools/bench.py --shared "{{shared}}" "$@"
+
+# Compare the instructions out/transfuse executes with the saved numbers, and name the functions
+# that changed. `just perf-check --save` saves new ones, for a commit that changes them on purpose.
+# Needs Linux perf. Run `just build` first.
+[positional-arguments]
+@perf-check *args:
+    python3 tools/perf_check.py --corpus "{{shared}}/corpus" "$@"
 
 # Decode damaged streams and encode generated pictures for about a minute, looking for traps, hangs,
 # runaway memory and streams that decode to something else than the encoder kept, e.g. `just fuzz`,
