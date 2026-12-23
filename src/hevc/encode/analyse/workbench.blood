@@ -25,8 +25,6 @@ struct Workbench {
     /// By place in `PictureContext.planes`.
     seeds: Vec<SearchSeeds>
     pairs: PairErrors
-    /// By depth, the references worth searching, as in `Prospect`.
-    wanted: [[u32; 2]; 5]
     work: SearchWork
     scratch: QuantScratch
     /// The contexts as if the row were coded so far, and prices with those before the current unit.
@@ -41,7 +39,7 @@ struct Workbench {
 fn Workbench.new(c: PictureContext, ctx: [u8; 256]) -> Workbench {
     Workbench {
         cur: Current.of(c.sps, 0, 0), job: RowJob.new(), s: [0; 28128], pads: [[], []], source: [0; 28128], probe: [0; 4096], held: [[0; 1024]; 4], leaves: [0; 64], order: [],
-        crossing: [0; 1024], plain: [0; 1024], search: CtuSource.new(), seeds: [], pairs: PairErrors.new(), wanted: [ALL_REFS; 5], work: SearchWork.new(), scratch: QuantScratch.new(),
+        crossing: [0; 1024], plain: [0; 1024], search: CtuSource.new(), seeds: [], pairs: PairErrors.new(), work: SearchWork.new(), scratch: QuantScratch.new(),
         running: AdaptiveCost { ctx }, frozen: FrozenCost { ctx }, costs: ResidualCosts.of(c.params, ctx), near: Neighbours.start(), run: QpState.start(c.qp),
     }
 }

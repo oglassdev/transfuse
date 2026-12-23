@@ -23,11 +23,15 @@ priv fn Workbench.choose_luma(mut w: Workbench, c: PictureContext, price: Price,
     let at = canvas_at(0, b.x, b.y)
     let lines = IntraLines.of(intra_block(c, 0, b.log2, 0), neighbour_line(w.s, w.cur.sides, c.shape, w.cur.size, 0, b.x, b.y, n, c.sps.luma_bits))
     let l = lines.rank(Samples { data: w.source, at, stride: CANVAS_ROW }, candidates, price.lambda.sad, limit, mut w.probe) ?? return .None
+    let count = 1u64
+    for i in 1..(if c.slice.header.kind is .I { 4 } else { std.num.min(c.effort.intra_tries, 4) }) {
+        if l.costs[i] == NEVER || l.costs[i].to_u64() * 16 > l.costs[0].to_u64() * c.effort.intra_margin { break }
+        count += 1
+    }
     let base = w.job.marks()
     let best = HUGE
     let mode = l.modes[0]
-    for i in 0..(if c.slice.header.kind is .I { 4 } else { std.num.min(c.effort.intra_tries, 4) }) {
-        if l.costs[i] == NEVER || l.costs[i].to_u64() * 16 > l.costs[0].to_u64() * c.effort.intra_margin { break }
+    for i in 0..(if count > 1 { count } else { 0 }) {
         lines.predict(l.modes[i], mut w.s, at, CANVAS_ROW)
         let cost = w.code_block(c, price, b, l.modes[i]).bits() + mode_bits(candidates, l.modes[i]).to_f32()
         w.job.cut(base)

@@ -22,15 +22,13 @@ struct Effort {
     full_tries: u64
     full_margin: u64
     /// Divisions of a unit into two that are estimated, up to 6. Full samples have to save this many 256ths of the undivided
-    /// unit's cost.
+    /// unit's cost, or if it is negative may add that much, since parts can also merge.
     divisions: u64
-    division_gain: u64
+    division_gain: i64
     /// Divide 8x8 units even where their 4x4 cells don't agree along a cut.
     divide_unclear: bool
     /// Divide units into unequal parts up to this size, as a power of 2.
     amp_to: u32
-    /// Leave out 64x64 units where everything beside and above is smaller.
-    trust_near: bool
     /// How often the transform tree of an inter unit may split.
     inter_depth: u32
 }
@@ -39,14 +37,15 @@ struct Effort {
 fn Effort.of(level: u32) -> Effort {
     let e = Effort {
         search: SearchEffort.of(3), part_search: SearchEffort.of(3), pairs: PairEffort { rounds: 2, steps: 3, reach: 4 }, ref_frames: 5, chroma: true,
-        merge_tries: 3, merge_margin: 20, merge_first: true, intra_tries: 2, intra_margin: 28, doubt_inter: false, full_tries: 3, full_margin: 18,
-        divisions: 2, division_gain: 0, divide_unclear: true, amp_to: 6, trust_near: true, inter_depth: 2,
+        merge_tries: 3, merge_margin: 20, merge_first: true, intra_tries: 4, intra_margin: 28, doubt_inter: false, full_tries: 3, full_margin: 18,
+        divisions: 2, division_gain: 0, divide_unclear: true, amp_to: 6, inter_depth: 2,
     }
     if level < 3 {
         e.search = SearchEffort.of(2)
         e.part_search = SearchEffort.of(2)
         e.pairs = PairEffort { rounds: 2, steps: 2, reach: 0 }
         e.merge_tries = 2
+        e.intra_tries = 2
         e.full_tries = 2
         e.division_gain = 4
         e.divide_unclear = false
@@ -66,14 +65,16 @@ fn Effort.of(level: u32) -> Effort {
         e.division_gain = 8
     }
     if level > 3 {
-        e.intra_tries = 4
-        e.trust_near = false
+        e.division_gain = -8
+        e.divisions = 3
     }
     if level > 4 {
         e.merge_margin = 26
         e.full_tries = 4
         e.full_margin = 22
-        e.divisions = 3
+        e.divisions = 4
+        e.division_gain = -16
+        e.doubt_inter = true
     }
     e
 }

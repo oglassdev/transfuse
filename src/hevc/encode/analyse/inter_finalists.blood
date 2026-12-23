@@ -53,7 +53,7 @@ fn Finalists.divide(mut f: Finalists, c: PictureContext, mut w: Workbench, p: Pr
     for _ in 0..c.effort.divisions {
         let k = 0u64
         for i in 1..count { if left[i] < left[k % 6] { k = i } }
-        if left[k % 6] == NEVER || left[k % 6].to_u64() * 256 > found.full.to_u64() * (256 - c.effort.division_gain) { return }
+        if left[k % 6] == NEVER || left[k % 6].to_u64() * 256 > found.full.to_u64() * (256 - c.effort.division_gain).to_u64() { return }
         left[k % 6] = NEVER
         f.estimate(c, mut w, p, DIVISIONS[k % 6], limit)
     }
