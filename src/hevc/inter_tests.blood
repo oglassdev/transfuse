@@ -86,7 +86,7 @@ fn mc_scene(chroma: transfuse.media.Chroma, bits: u32, kind: SliceKind, seed: u6
     let sps = Sps { chroma, width: MC_WIDTH, height: MC_HEIGHT, luma_bits: bits, chroma_bits: bits, log2_ctb: 6, ctbs_wide: 2, ctbs_high: 2, ..scene_sps() }
     let frames: Vec<transfuse.media.Picture> = [mc_noise(f, seed * 2), mc_noise(f, seed * 2 + 1)]
     let canvases: Vec<transfuse.media.Canvas> = [transfuse.media.Canvas.new(f), transfuse.media.Canvas.new(f)]
-    for i in 0..2u64 { canvases[i].fill_lines(frames[i], 0, f.height) }
+    for i in 0..2u64 { canvases[i].fill_from(frames[i]) }
     McScene {
         sps: move sps, pps: scene_pps(),
         slice: Slice { header: scene_header(kind, [2, 2]), refs: SliceRefs { lists: [[short(0, 1), short(1, 2)], [short(1, 2), short(0, 1)]] } },

@@ -219,7 +219,7 @@ fn a_scene(f: transfuse.media.Format, kind: SliceKind, structure: Structure, mut
     }
     let frames: Vec<transfuse.media.Picture> = [noise(f, r.below(1000) * 2), noise(f, r.below(1000) * 2 + 1)]
     let canvases = [transfuse.media.Canvas.new(f) for _ in 0..2u64]
-    for i in 0..2u64 { canvases[i].fill_lines(frames[i], 0, f.height) }
+    for i in 0..2u64 { canvases[i].fill_from(frames[i]) }
     Scene {
         frames: move frames, canvases: move canvases,
         slice: Slice { header: a_header(kind, structure), refs: SliceRefs { lists: move lists } },

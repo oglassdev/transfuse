@@ -24,6 +24,7 @@ linear struct Lent { planes: Vec<Option<std.sync.Shared<RefPlanes>>>, copies: Ve
 linear struct Desk { board: Board, lent: Lent }
 
 /// What workers share. Those without work sleep at `gate`.
+@derive(Copy)
 struct Hall {
     setup: view Setup
     flights: [Flight]

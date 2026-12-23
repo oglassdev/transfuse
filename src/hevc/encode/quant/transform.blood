@@ -30,11 +30,22 @@ priv fn fold(mut r: [simd<i16, 8>; 32], half: u64) -> [simd<i16, 16>; 8] {
     odd
 }
 
+/// By row of the 32-point matrix and pair of columns below 16: both entries, repeated over a vector. Vectors made from entries
+/// one by one took half the time of a transform.
+priv const FACTORS: [i16; 4096] = factors()
+
+@overflow(wrap)
+priv fn factors() -> [i16; 4096] {
+    let t = [0i16; 4096]
+    for i in 0..32u64 { for p in 0..8u64 { for k in 0..16u64 { t[(i * 8 + p) * 16 + k] = entry(i, 2 * p + (k & 1)) } } }
+    t
+}
+
 /// Row `i` of the 32-point matrix times `2 * pairs` input rows.
 @inline(always) @overflow(wrap)
 priv fn dot(v: [simd<i16, 16>; 8], pairs: u64, i: u64) -> simd<i32, 8> {
     let sum = std.simd.i32x8.splat(0)
-    for p in 0..pairs { sum = sum + std.simd.i16x16.madd(v[p], transfuse.mc.pairs(entry(i, 2 * p), entry(i, 2 * p + 1))) }
+    for p in 0..pairs { sum = sum + std.simd.i16x16.madd(v[p], std.simd.i16x16.load_slice(FACTORS, ((i * 8 + p) * 16) & 4080)) }
     sum
 }
 
