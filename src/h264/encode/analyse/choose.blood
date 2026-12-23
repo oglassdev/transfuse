@@ -48,8 +48,8 @@ priv fn Current.fill_samples(cur: Current, c: PictureContext, mut w: Workbench, 
 
 /// Try intra only if Intra 16x16 predicts at most this many 16ths as badly as inter. B pictures predict from
 /// both sides, so intra has to come closer to have a chance there.
-priv const INTRA_GAP_P: u64 = 32
-priv const INTRA_GAP_B: u64 = 18
+priv const INTRA_GAP_P: u64 = 24
+priv const INTRA_GAP_B: u64 = 16
 
 /// Modes tried in full for each Intra 4x4 and 8x8 block of an I picture.
 priv const STILL_TRIES: u64 = 4
