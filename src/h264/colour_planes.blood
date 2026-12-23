@@ -10,8 +10,9 @@ priv struct PlaneMerger {
     filled: [u64; 3]
     /// Buffers to use again.
     spare: Vec<transfuse.media.Picture>
-    /// The first failure of a plane.
-    failure: Option<transfuse.media.Error>
+    /// Complete pictures so far, of which the first `skip` aren't handed over.
+    handed: u64
+    skip: u64
 }
 
 /// Whether the first valid sequence parameter set announces separate colour planes.
@@ -24,42 +25,61 @@ fn has_separate_planes(data: [u8], spans: [transfuse.bits.NalSpan]) -> bool {
     false
 }
 
-/// Like `decode`, for a stream with separate colour planes.
+/// Like `decode_with`, for a stream with separate colour planes.
 fn decode_planes<E>(data: [u8], spans: [transfuse.bits.NalSpan], conceal: bool, emit: |transfuse.media.Picture| -> () from {} fails E) -> transfuse.media.Damage needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+    let m = PlaneMerger { waiting: [], filled: [0; 3], spare: [], handed: 0, skip: 0 }
+    let (damage, fault) = run_planes<E>(data, spans, conceal, mut m, emit)?
+    if fault is .Some(first) {
+        // A plane that fails hands over what waits, out of step with the others. So decode the pictures
+        // before the failure again to hand over the rest of them.
+        let next = fault.clone()
+        while next is .Some(f) {
+            m = PlaneMerger { waiting: [], filled: [0; 3], spare: [], handed: 0, skip: std.num.max(m.handed, m.skip) }
+            let kept = [s for s in spans if s.from < f.cut]
+            let (_, again) = run_planes<E>(data, kept, conceal, mut m, emit)?
+            next = move again
+        }
+        fail first.error.clone()
+    }
+    damage.check()?
+    damage
+}
+
+/// Decodes every plane until the first failure of one, and returns that.
+priv fn run_planes<E>(data: [u8], spans: [transfuse.bits.NalSpan], conceal: bool, mut m: PlaneMerger, emit: |transfuse.media.Picture| -> () from {} fails E) -> (transfuse.media.Damage, Option<Fault>) needs { std.tasks.Tasks } fails E {
     let decoders = [Decoder.new(std.tasks.Tasks.width(), conceal, .Some(c)) for c in 0..3u32]
-    let m = PlaneMerger { waiting: [], filled: [0; 3], spare: [], failure: .None }
-    for span in spans {
-        take_in_planes(mut decoders, mut m, data, span)
-        if m.failure is .Some(_) { break }
+    for i in 0..spans.len() + 1 {
+        let failed = take_in_planes(mut decoders, mut m, data, if i < spans.len() { .Some(spans[i]) } else { .None })
+        if failed {
+            // The planes notice failures at different times, so the others may have an earlier one.
+            if i < spans.len() { let _ = take_in_planes(mut decoders, mut m, data, .None) }
+            break
+        }
         PlaneMerger.hand_over<E>(mut m, emit)?
     }
-    finish_planes(mut decoders, mut m, data)
-    PlaneMerger.hand_over<E>(mut m, emit)?
-    if m.failure is .Some(e) { fail e.clone() }
     let damage = transfuse.media.Damage {}
     let pictures = 0u64
+    let fault: Option<Fault> = .None
     for d in decoders {
         damage.add(d.damage)
         pictures = std.num.max(pictures, d.damage.pictures)
+        if d.fault is .Some(f) && (if fault is .Some(least) { f.at < least.at } else { true }) { fault = .Some(f.clone()) }
     }
-    damage.check()?
-    transfuse.media.Damage { pictures, ..damage }
+    (transfuse.media.Damage { pictures, ..damage }, move fault)
 }
 
-/// Gives every plane the next NAL unit.
-priv fn take_in_planes(mut decoders: [Decoder], mut m: PlaneMerger, data: [u8], span: transfuse.bits.NalSpan) needs { std.tasks.Tasks } {
+/// Gives every plane the next NAL unit, or the end of the stream. Returns whether one failed.
+priv fn take_in_planes(mut decoders: [Decoder], mut m: PlaneMerger, data: [u8], span: Option<transfuse.bits.NalSpan>) -> bool needs { std.tasks.Tasks } {
+    let failed = false
     for c in 0..3u64 {
-        let taken = try Decoder.take<std.tasks.NoError>(mut decoders[c], data, span) { p => m.put(c, p) }
-        if m.failure is .None { m.failure = taken.err() }
+        let taken = if span is .Some(s) {
+            try Decoder.take<std.tasks.NoError>(mut decoders[c], data, s) { p => m.put(c, p) }
+        } else {
+            try Decoder.finish<std.tasks.NoError>(mut decoders[c], data) { p => m.put(c, p) }
+        }
+        failed = failed || taken.is_err()
     }
-}
-
-/// Ends the stream for every plane.
-priv fn finish_planes(mut decoders: [Decoder], mut m: PlaneMerger, data: [u8]) needs { std.tasks.Tasks } {
-    for c in 0..3u64 {
-        let ended = try Decoder.finish<std.tasks.NoError>(mut decoders[c], data) { p => m.put(c, p) }
-        if m.failure is .None { m.failure = ended.err() }
-    }
+    failed
 }
 
 /// Takes the next picture of plane `c`. The planes have the same pictures in the same order.
@@ -88,7 +108,8 @@ priv fn PlaneMerger.hand_over<E>(mut m: PlaneMerger, emit: |transfuse.media.Pict
     let complete = std.num.min(m.filled[0], std.num.min(m.filled[1], m.filled[2]))
     for _ in 0..complete {
         let p = m.waiting.remove(0) ?? break
-        emit(p)?
+        if m.handed >= m.skip { emit(p)? }
+        m.handed += 1
         m.spare.push(move p)
     }
     for c in 0..3u64 { m.filled[c] -= complete }

@@ -48,6 +48,15 @@ priv struct SliceUnits {
 /// Pictures on their way through the decoder together. Jobs past `count` only keep their buffers.
 priv struct Batch { jobs: Vec<Job>, count: u64, samples: u64, bytes: u64 }
 
+/// Why decoding stopped.
+priv struct Fault {
+    /// The byte of the stream it belongs to.
+    at: u64
+    /// The stream decodes up to this byte: where the picture or parameter set begins.
+    cut: u64
+    error: transfuse.media.Error
+}
+
 /// What planning a NAL unit led to.
 @derive(Copy, Eq)
 priv enum Plan {
@@ -88,6 +97,8 @@ priv struct Decoder {
     /// Fill in what damage leaves out instead of failing.
     conceal: bool
     damage: transfuse.media.Damage
+    /// The first failure, when not concealing.
+    fault: Option<Fault>
     /// The byte of the stream at which the current NAL unit starts.
     at: u64
 }
@@ -100,7 +111,7 @@ fn Decoder.new(width: u64, conceal: bool, plane: Option<u32> = .None) -> Decoder
         sps_bytes: [[] for _ in 0..32], pps_bytes: [[] for _ in 0..256],
         scales: [.None for _ in 0..256], stale_scales: false,
         dpb, format: .None, planned: Batch.new(), parsed: Batch.new(), open: false, last: .None, chain: transfuse.media.Chain.new(), width, renderer: Renderer.new(), plane,
-        conceal, damage: transfuse.media.Damage {}, at: 0,
+        conceal, damage: transfuse.media.Damage {}, fault: .None, at: 0,
     }
 }
 
@@ -152,6 +163,7 @@ fn Decoder.take<E>(mut d: Decoder, data: [u8], span: transfuse.bits.NalSpan, emi
                 // The last picture may be complete. If not, this is why.
                 if d.open { d.planned.jobs[d.planned.count - 1].failure = .Some(e.clone()) }
                 d.finish<E>(data, emit)?
+                d.fault = .Some(Fault { at: span.from, cut: span.from, error: e.clone() })
                 fail e.clone()
             },
         }
@@ -351,13 +363,13 @@ priv fn Decoder.advance<E>(mut d: Decoder, data: [u8], emit: |transfuse.media.Pi
     let sets = ParameterSets { sps: d.sps, pps: d.pps, scales: d.scales }
     if d.width < 2 {
         next.parse(data, sets, d.conceal)
-        next.report(mut d.damage)
+        d.report(next)
         Renderer.render<E>(mut d.renderer, mut next.jobs.slice_mut(0, next.count), sets, emit)?
         next.empty()
         d.planned = move next
         return
     }
-    ready.report(mut d.damage)
+    d.report(ready)
     let conceal = d.conceal
     // A task can't take a local with it, but it can receive one.
     let lent = std.sync.Channel.new<Batch>(1)
@@ -393,8 +405,13 @@ priv fn Decoder.build_scales(mut d: Decoder) {
 }
 
 /// Adds up the damage of a parsed batch.
-priv fn Batch.report(b: Batch, mut total: transfuse.media.Damage) {
-    for job in b.jobs[0..b.count] { total.add(job.damage) }
+priv fn Decoder.report(mut d: Decoder, b: Batch) {
+    for job in b.jobs[0..b.count] {
+        d.damage.add(job.damage)
+        if d.fault is .None && job.failure is .Some(e) {
+            d.fault = .Some(Fault { at: if job.damage.first is .Some((at, _)) { at } else { job.end }, cut: job.payloads[0].main.from - 1, error: e.clone() })
+        }
+    }
 }
 
 priv fn Batch.parse(mut b: Batch, data: [u8], sets: ParameterSets, conceal: bool) needs { std.tasks.Tasks } {

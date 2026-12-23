@@ -239,8 +239,8 @@ priv fn Planner.activate(mut p: Planner, pps_id: u64) -> u64 fails { transfuse.m
 /// Which picture a slice segment belongs to, unless it is damaged or depends on others for that.
 priv fn Planner.key_of(p: Planner, span: transfuse.bits.NalSpan, nal: NalHeader) -> Option<PictureKey> {
     let r = transfuse.bits.unescape(p.data[span.from + 2..span.to])
-    let header = try { parse_slice_header(r.bytes, r.removed, nal.kind, nal.temporal_id, p.sps, p.pps, .None)? } catch { _ => return .None }
-    .Some(PictureKey.of(header))
+    let header = try parse_slice_header(r.bytes, r.removed, nal.kind, nal.temporal_id, p.sps, p.pps, .None)
+    if header is .Ok(h) { .Some(PictureKey.of(h)) } else { .None }
 }
 
 /// Whether a first slice segment comes after others of the open picture.

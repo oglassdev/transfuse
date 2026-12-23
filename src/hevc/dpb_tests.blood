@@ -63,12 +63,37 @@ test "a random access picture mid-stream keeps its leading pictures" {
     assert output_order(mut d, headers, true) == [0, 4, 8]
 }
 
-test "no_output_of_prior_pics_flag drops waiting pictures" {
+/// Restarts with a picture of type `nal_type` while one waits, and returns whether that one still comes out.
+priv fn survives_restart(nal_type: u32, drop: bool, end_sequence: bool, wide: bool) -> bool {
     let d = Dpb.new()
-    let last = picture_header(19, 0, [])
-    last.no_output_of_prior_pics = true
-    let headers = [picture_header(19, 0, []), picture_header(1, 4, [-4]), move last]
-    assert output_order(mut d, headers, true) == [0, 0]
+    let sps = small_sps()
+    let out: Vec<Action> = []
+    let _ = d.begin(sps, picture_header(19, 0, []), mut out)
+    d.finish(mut out)
+    let waiting = d.begin(sps, picture_header(1, 4, [-4]), mut out).slot
+    d.finish(mut out)
+    if end_sequence { d.end_sequence() }
+    if wide { sps.width *= 2 }
+    let h = picture_header(nal_type, 0, [])
+    h.no_output_of_prior_pics = drop
+    let _ = d.begin(sps, h, mut out)
+    d.finish(mut out)
+    d.flush(mut out)
+    out.any { a => a == .Output { slot: waiting } }
+}
+
+// FFmpeg shows the same pictures as C.5.2.2 in all of these.
+test "a restart drops waiting pictures if no_output_of_prior_pics_flag says so, or at a CRA picture" {
+    // IDR and BLA pictures, also with a new picture size, where the decoder may choose.
+    for nal_type in [16u32, 17, 18, 19, 20] {
+        for wide in [false, true] {
+            assert survives_restart(nal_type, false, false, wide)
+            assert !survives_restart(nal_type, true, false, wide)
+        }
+    }
+    // A CRA picture only restarts after an end of sequence, and then the flag counts as set.
+    assert !survives_restart(21, false, true, false) && !survives_restart(21, true, true, false)
+    assert survives_restart(21, true, false, false)
 }
 
 test "a batch never reuses a slot" {

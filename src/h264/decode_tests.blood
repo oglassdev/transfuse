@@ -137,3 +137,21 @@ test "h264 a missing colour plane is an error" {
         assert shown.is_empty() && failure is .Some(_)
     }
 }
+
+test "h264 the first failure in the stream counts, whichever colour plane has it" {
+    let whole = separate_stream([0, 1, 2])
+    let spans = transfuse.bits.split_annexb(whole)
+    let data = whole.clone()
+    // An access unit delimiter, the picture again with plane 1 cut off, and a parameter set that ends early.
+    data.push_bytes([0, 0, 1, 9, 0x10])
+    for i in 2..5u64 {
+        data.push_bytes([0, 0, 1])
+        data.push_bytes(whole[spans[i].from..(if i == 3 { spans[i].from + 100 } else { spans[i].to })])
+    }
+    data.push_bytes([0, 0, 1, 0x67, 244, 0, 10, 0x80])
+    provide { std.tasks.PoolTasks } {
+        let (shown, failure) = raw_pictures(data)
+        assert shown.len() == 1 && shown[0].len() == 768
+        assert failure is .Some(.Truncated { what: "PCM samples" })
+    }
+}
