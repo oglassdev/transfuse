@@ -3,7 +3,6 @@ namespace transfuse.h264.encode
 /// Encodes a video picture by picture. It plans references with the decoder's own picture buffer, so
 /// both sides always agree on them.
 pub struct Encoder {
-    options: EncodeOptions
     setup: Setup
     lookahead: Lookahead
     order: SliceOrder
@@ -49,7 +48,7 @@ pub fn Encoder.new(options: EncodeOptions) -> Encoder {
     let none = transfuse.media.Format { width: 0, height: 0, ..coded_format(options.format) }
     let clock = PictureClock.new((sps.reorder_frames ?? 0).to_u64())
     Encoder {
-        options, lookahead: Lookahead.new(options.planning()), order: SliceOrder.new(sps.max_ref_frames),
+        lookahead: Lookahead.new(options.planning()), order: SliceOrder.new(sps.max_ref_frames),
         setup: Setup { sps: move sps, pps: [.Some(move pps), .Some(move weighted)], scales: move scales, quants: move quants, effort: Effort.of(if options.draft { std.num.min(options.effort, DRAFT_EFFORT) } else { options.effort }) },
         dpb: transfuse.h264.Dpb.new(), sources: [], pushed: 0, pool: [], planes: [RefPlanes.new(none) for _ in 0..WEIGHTED], jobs: [], begun: 0, clock: move clock,
     }
@@ -177,25 +176,4 @@ priv fn Encoder.apply_weights(mut e: Encoder, i: u64) needs { std.tasks.Tasks } 
         e.planes[r].build(weigh(picture, weight.w, weight.o))
         e.jobs[i].plane_of[0][r] = r
     }
-}
-
-/// The picture as explicit weighted prediction (8-274) sees it, with a denominator of 64. Weights and offsets are by
-/// plane, offsets on the 8-bit scale.
-@overflow(wrap)
-fn weigh(p: transfuse.media.Picture, weights: [i32; 3], offsets: [i32; 3]) -> transfuse.media.Picture {
-    let out = p.clone()
-    let shape = transfuse.h264.Shape.of(p.layout.format)
-    for i in 0..3u64 {
-        let plane = p.layout.planes[i]
-        let offset = offsets[i] << (shape.bits[i] - 8).to_i32()
-        for y in 0..plane.height {
-            let at = plane.at + y * plane.stride
-            weigh_row(mut out.samples.slice_mut(at, at + plane.width), weights[i], offset, shape.max[i])
-        }
-    }
-    out
-}
-@overflow(wrap)
-priv fn weigh_row(mut row: [i16], w: i32, o: i32, max: i32) {
-    for v in mut row { v = std.num.clamp((v.to_i32() * w + 32 >> 6) + o, 0, max).to_i16() }
 }

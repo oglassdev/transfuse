@@ -1,0 +1,75 @@
+namespace transfuse.h264.encode
+
+/// What analysing one macroblock row leaves. Rows keep their buffers from picture to picture.
+struct RowJob {
+    mbs: Vec<transfuse.h264.Mb>
+    levels: Vec<i32>
+    mvds: Vec<transfuse.h264.Mv>
+    /// By column; the macroblocks above the current one follow, for vector prediction.
+    motion: transfuse.h264.Motion
+    /// The reconstructed samples, a chunk of the picture's buffer.
+    samples: Vec<i16>
+}
+
+fn RowJob.new() -> RowJob { RowJob { mbs: [], levels: [], mvds: [], motion: transfuse.h264.Motion.new(), samples: [] } }
+
+/// What analysing a row works with besides the macroblock itself.
+struct Workbench {
+    scratch: QuantScratch
+    /// The contexts as if the row were coded so far.
+    running: AdaptiveCost
+    /// Prices with the contexts before the current macroblock.
+    frozen: FrozenCost
+    costs: ResidualCosts
+    /// The cheapest inter prediction so far of the current macroblock.
+    inter_cost: u32
+}
+
+/// Empties the job and sizes its buffers.
+@overflow(wrap)
+priv fn RowJob.reset(mut job: RowJob, wide: u64, samples: u64) {
+    job.mbs.clear()
+    job.levels.clear()
+    job.mvds.clear()
+    if job.samples.len() != samples { job.samples = [0i16 for _ in 0..samples] }
+    for l in 0..2u64 {
+        transfuse.h264.refill(mut job.motion.mvs[l], (wide + ABOVE_PLACES) * 16, STILL)
+        transfuse.h264.refill(mut job.motion.refs[l], (wide + ABOVE_PLACES) * 4, -1)
+        transfuse.h264.refill(mut job.motion.pics[l], (wide + ABOVE_PLACES) * 4, -1)
+    }
+}
+
+/// Chooses modes for macroblock row `y`, codes and reconstructs it.
+@overflow(wrap)
+fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
+    let wide = c.sps.mbs_wide
+    let layout = c.source.layout
+    let rows = transfuse.h264.RowGeometry.of(layout, .Frame, false)
+    job.reset(wide, rows.rows * layout.row)
+    let cur = Current.new(c, y)
+    let start = if y > 0 { front.contexts_of(y - 1) } else { c.contexts }
+    let kind = c.slice.header.kind
+    let w = Workbench {
+        scratch: QuantScratch.new(), running: AdaptiveCost { ctx: start }, frozen: FrozenCost { ctx: start }, costs: ResidualCosts.build(start, kind, c.params.chroma), inter_cost: 0,
+    }
+    let above_left = MbEdge.none()
+    let best = cur.trial(.I16x16)
+    let above = if y > 0 { front.take(0, y - 1) } else { MbEdge.none() }
+    for x in 0..wide {
+        let above_right = if y > 0 && x + 1 < wide { front.take(x + 1, y - 1) } else { MbEdge.none() }
+        cur.enter(c, x, above_left, above, above_right)
+        put_above(mut job.motion, wide, above)
+        put_above(mut job.motion, wide + 1, above_right)
+        put_above(mut job.motion, wide + 2, above_left)
+        choose(c, cur, mut job.motion, mut w, mut best)
+        let run = cur.run
+        let _ = put_macroblock(mut w.running, c.params, cur.left, cur.top, best.mb, best.levels.view_of(), best.mvds, mut run)
+        w.frozen.ctx = w.running.ctx
+        if best.levels.len() > 0 { w.costs.rebuild(w.running.ctx, kind, c.params.chroma) }
+        if x == std.num.min(1, wide - 1) { front.leave_contexts(y, w.running.ctx) }
+        cur.commit(c.shape, best, mut job, rows)
+        front.put(x, y, edge_of(c.shape, best, job.motion, x))
+        above_left = move above
+        above = move above_right
+    }
+}

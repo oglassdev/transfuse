@@ -2,6 +2,7 @@ namespace transfuse.h264.encode
 
 /// When decoders take coded pictures out of their buffer and show them, one at a time. Buffering periods
 /// start with IDR pictures.
+@derive(Copy)
 pub struct PictureClock {
     coded: u64
     /// Coding order numbers of the first picture of this period and of the last reference picture.

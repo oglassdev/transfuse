@@ -1,0 +1,150 @@
+namespace transfuse.h264.encode
+
+/// The macroblock being analysed.
+struct Current {
+    x: u64
+    y: u64
+    /// `QPY`, and `QP'Y`, which selects steps and prices.
+    qp: i32
+    full_qp: u64
+    /// `full_qp`, and `QP'c` of both chroma planes.
+    plane_qp: [u64; 3]
+    /// Squared error of chroma worth one bit.
+    chroma_lambda: f32
+    lambda: Lambda
+    lossless: bool
+    /// Source samples, laid out like `Trial.s`.
+    source: [i16; 1632]
+    /// Neighbouring samples around an empty macroblock.
+    around: [i16; 1632]
+    sides: transfuse.h264.Sides
+    near: transfuse.h264.Around
+    left: MbBorder
+    top: MbBorder
+    run: QpRun
+}
+
+fn Current.new(c: PictureContext, y: u64) -> Current {
+    Current {
+        x: 0, y, qp: c.qp, full_qp: 0, plane_qp: [0; 3], chroma_lambda: 0.0, lambda: c.lambdas[0], lossless: c.sps.lossless,
+        source: [0; 1632], around: [128; 1632], sides: transfuse.h264.NO_SIDES,
+        near: transfuse.h264.Around { a: transfuse.h264.NONE, b: transfuse.h264.NONE, c: transfuse.h264.NONE, d: transfuse.h264.NONE },
+        left: MbBorder {}, top: MbBorder {}, run: QpRun { qp: c.qp },
+    }
+}
+
+/// Moves to macroblock `x`, given those above it.
+@overflow(wrap)
+fn Current.enter(mut cur: Current, c: PictureContext, x: u64, above_left: MbEdge, above: MbEdge, above_right: MbEdge) {
+    cur.x = x
+    cur.set_prices(c)
+    cur.load_samples(c, above_left, above, above_right)
+    cur.top = above.border
+    let up = above.border.available
+    let up_right = above_right.border.available
+    cur.sides = transfuse.h264.Sides {
+        left: if x > 0 { transfuse.h264.ALL_ROWS } else { 0 }, corners: (if x > 0 { 14u32 } else { 0 }) | one_if(up && x > 0),
+        top: up, top_right: up_right,
+    }
+    let none = transfuse.h264.NONE
+    let wide = c.sps.mbs_wide
+    cur.near = transfuse.h264.Around {
+        a: if x > 0 { x - 1 } else { none }, b: if up { wide } else { none }, c: if up_right { wide + 1 } else { none },
+        d: if up && x > 0 { wide + 2 } else { none },
+    }
+}
+
+/// Settles the QP and what bits are worth.
+@inline(always) @overflow(wrap)
+priv fn Current.set_prices(mut cur: Current, c: PictureContext) {
+    let addr = cur.y * c.sps.mbs_wide + cur.x
+    cur.qp = std.num.clamp(c.qp + (if addr < c.qp_offsets.len() { c.qp_offsets[addr].to_i32() } else { 0 }), -c.qp_lead, 51)
+    cur.full_qp = (cur.qp + c.qp_lead).to_u64()
+    cur.lambda = c.lambdas[cur.full_qp]
+    let bits = c.shape.bits[1]
+    cur.plane_qp = [cur.full_qp, transfuse.h264.chroma_qp(cur.qp, c.pps.chroma_qp_offset[0], bits), transfuse.h264.chroma_qp(cur.qp, c.pps.chroma_qp_offset[1], bits)]
+    cur.chroma_lambda = (cur.lambda.ssd.to_f32() / 256.0) * (256.0 / cur.lambda.chroma.to_f32())
+}
+
+/// Copies the source, and the samples above into the row before the macroblock.
+@inline(always) @overflow(wrap)
+priv fn Current.load_samples(mut cur: Current, c: PictureContext, above_left: MbEdge, above: MbEdge, above_right: MbEdge) {
+    let from = 0u64
+    for p in 0..c.shape.planes {
+        let to = transfuse.h264.PLANE_AT[p]
+        let w = c.shape.width[p]
+        let plane = c.source.layout.planes[p]
+        let at = plane.at + cur.y * c.shape.height[p] * plane.stride + cur.x * w
+        for r in 0..c.shape.height[p] {
+            transfuse.h264.put_row(mut cur.source, to + r * transfuse.h264.STRIDE, c.source.samples, at + r * plane.stride, w)
+        }
+        let line = to - transfuse.h264.STRIDE
+        cur.around[line - 1] = above_left.samples[from + w - 1]
+        for i in 0..w { cur.around[line + i] = above.samples[from + i] }
+        if w == 16 { for i in 0..8u64 { cur.around[line + 16 + i] = above_right.samples[from + i] } }
+        from += w
+    }
+}
+
+/// Stores the chosen macroblock and moves on.
+@overflow(wrap)
+fn Current.commit(mut cur: Current, shape: transfuse.h264.Shape, best: Trial, mut job: RowJob, rows: transfuse.h264.RowGeometry) {
+    let mb = best.mb
+    mb.levels_at = job.levels.len().to_u32()
+    mb.levels_len = best.levels.len().to_u32()
+    mb.mvds_at = job.mvds.len().to_u32()
+    job.levels.append_copy(best.levels)
+    for v in best.mvds[0..best.mvd_count] { job.mvds.push(v) }
+    job.mbs.push(mb)
+    for p in 0..shape.planes {
+        let w = shape.width[p]
+        let from = transfuse.h264.PLANE_AT[p]
+        for r in 0..shape.height[p] {
+            transfuse.h264.put_row(mut job.samples, rows.at[p] + r * rows.stride[p] + cur.x * w, best.s, from + r * transfuse.h264.STRIDE, w)
+            cur.around[from + r * transfuse.h264.STRIDE - 1] = best.s[from + r * transfuse.h264.STRIDE + w - 1]
+        }
+    }
+    cur.left = best.right
+    cur.run = best.run
+}
+
+/// What the row below needs of `best`, whose motion is in place `at` of `m`.
+@overflow(wrap)
+priv fn edge_of(shape: transfuse.h264.Shape, best: Trial, m: transfuse.h264.Motion, at: u64) -> MbEdge {
+    let e = MbEdge.none()
+    e.border = best.bottom
+    let to = 0u64
+    for p in 0..shape.planes {
+        let w = shape.width[p]
+        let from = transfuse.h264.PLANE_AT[p] + (shape.height[p] - 1) * transfuse.h264.STRIDE
+        transfuse.h264.put_row(mut e.samples, to, best.s, from, w)
+        to += w
+    }
+    for l in 0..2u64 {
+        for i in 0..4u64 { e.mvs[l][i] = m.mvs[l][at * 16 + 12 + i] }
+        for i in 0..2u64 { e.refs[l][i] = m.refs[l][at * 4 + 2 + i] }
+    }
+    e
+}
+
+@inline @overflow(wrap)
+fn Current.search_source(cur: Current) -> SearchSource from { cur } { SearchSource { samples: cur.source, at: transfuse.h264.PLANE_AT, x: cur.x * 16, y: cur.y * 16 } }
+
+/// The error's size in the transform domain, half the sum of 4x4 Hadamard coefficients, of the `w` by `h`
+/// samples at `at`.
+@inline
+fn Current.satd_of(cur: Current, s: [i16], at: u64, w: u64, h: u64) -> u32 {
+    block_satd(cur.source, at, s, Spot { a: at, b: at }, transfuse.h264.STRIDE, w, h)
+}
+
+/// Bits, times 256, as absolute error.
+@inline(always) @overflow(wrap)
+fn Current.bits_cost(cur: Current, bits: u32) -> u32 { (bits * cur.lambda.sad + 32768) >> 16 }
+
+/// A few bins as absolute error.
+@inline @overflow(wrap)
+fn Current.bins_cost(cur: Current, mut w: Workbench, put: |mut FrozenCost| -> () from {}) -> u32 {
+    w.frozen.bits = 0
+    put(mut w.frozen)
+    cur.bits_cost(w.frozen.bits.to_u32())
+}

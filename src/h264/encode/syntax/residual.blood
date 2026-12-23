@@ -99,7 +99,7 @@ priv fn put_like_luma<S: BinSink>(
 ) {
     let absent = if mb.kind is .Inter { 0u8 } else { 1u8 }
     let all = p.chroma is .C444
-    let grid = FlagGrid.of(left, top, mb.kind is .Inter, plane, all && transform8)
+    let grid = FlagGrid.of(left, top, plane, absent, all && transform8)
     let block = plane.to_u32() * 32
     let cats = CATS[plane]
     let cat = cats[2].to_u32()

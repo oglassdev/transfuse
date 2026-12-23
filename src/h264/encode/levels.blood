@@ -1,0 +1,51 @@
+namespace transfuse.h264.encode
+
+/// A row of table A-1: `level_idc`, `MaxMBPS`, `MaxFS`, `MaxDpbMbs`, `MaxBR` and `MaxCPB`.
+@derive(Copy)
+struct Level { idc: u32, speed: u64, mbs: u64, decoded_mbs: u64, rate: u64, buffer: u64 }
+
+priv const LEVELS: [Level; 19] = [
+    Level { idc: 10, speed: 1485, mbs: 99, decoded_mbs: 396, rate: 64, buffer: 175 },
+    Level { idc: 11, speed: 3000, mbs: 396, decoded_mbs: 900, rate: 192, buffer: 500 },
+    Level { idc: 12, speed: 6000, mbs: 396, decoded_mbs: 2376, rate: 384, buffer: 1000 },
+    Level { idc: 13, speed: 11880, mbs: 396, decoded_mbs: 2376, rate: 768, buffer: 2000 },
+    Level { idc: 20, speed: 11880, mbs: 396, decoded_mbs: 2376, rate: 2000, buffer: 2000 },
+    Level { idc: 21, speed: 19800, mbs: 792, decoded_mbs: 4752, rate: 4000, buffer: 4000 },
+    Level { idc: 22, speed: 20250, mbs: 1620, decoded_mbs: 8100, rate: 4000, buffer: 4000 },
+    Level { idc: 30, speed: 40500, mbs: 1620, decoded_mbs: 8100, rate: 10000, buffer: 10000 },
+    Level { idc: 31, speed: 108000, mbs: 3600, decoded_mbs: 18000, rate: 14000, buffer: 14000 },
+    Level { idc: 32, speed: 216000, mbs: 5120, decoded_mbs: 20480, rate: 20000, buffer: 20000 },
+    Level { idc: 40, speed: 245760, mbs: 8192, decoded_mbs: 32768, rate: 20000, buffer: 25000 },
+    Level { idc: 41, speed: 245760, mbs: 8192, decoded_mbs: 32768, rate: 50000, buffer: 62500 },
+    Level { idc: 42, speed: 522240, mbs: 8704, decoded_mbs: 34816, rate: 50000, buffer: 62500 },
+    Level { idc: 50, speed: 589824, mbs: 22080, decoded_mbs: 110400, rate: 135000, buffer: 135000 },
+    Level { idc: 51, speed: 983040, mbs: 36864, decoded_mbs: 184320, rate: 240000, buffer: 240000 },
+    Level { idc: 52, speed: 2073600, mbs: 36864, decoded_mbs: 184320, rate: 240000, buffer: 240000 },
+    Level { idc: 60, speed: 4177920, mbs: 139264, decoded_mbs: 696320, rate: 240000, buffer: 240000 },
+    Level { idc: 61, speed: 8355840, mbs: 139264, decoded_mbs: 696320, rate: 480000, buffer: 480000 },
+    Level { idc: 62, speed: 16711680, mbs: 139264, decoded_mbs: 696320, rate: 800000, buffer: 800000 },
+]
+
+/// `MaxFS` of the highest level.
+const MOST_MBS: u64 = 139264
+
+/// The lowest level for the picture size, speed, bitrate and number of references, or the highest.
+fn EncodeOptions.level(o: EncodeOptions, refs: u32) -> Level {
+    let coded = coded_format(o.format)
+    let (wide, high) = (coded.width / 16, coded.height / 16)
+    let mbs = wide * high
+    let rate = o.format.rate
+    let speed = (mbs * rate[0].to_u64() + rate[1].to_u64() - 1) / rate[1].to_u64()
+    let limit = o.needed_limit()
+    let unit = o.rate_unit()
+    for l in LEVELS {
+        let fast = speed <= l.speed && limit.bits_per_second <= l.rate.to_f64() * unit && limit.bits <= l.buffer.to_f64() * unit
+        if fast && mbs <= l.mbs && mbs * refs.to_u64() <= l.decoded_mbs && wide * wide <= 8 * l.mbs && high * high <= 8 * l.mbs { return l }
+    }
+    LEVELS[LEVELS.len() - 1]
+}
+
+/// `cpbBrVclFactor` of the profile (table A-2), the smaller of the two factors.
+priv fn EncodeOptions.rate_unit(o: EncodeOptions) -> f64 {
+    match o.profile() { 100 => 1250.0, 110 => 3000.0, _ => 4000.0 }
+}

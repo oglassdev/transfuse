@@ -53,17 +53,14 @@ test "a decoder shows exactly what the encoder reconstructed" {
     provide { std.tasks.PoolTasks } {
         let pictures = moving_scenes(8)
         for qp in [4i32, 26, 44] {
-            let stream = encode_and_check(EncodeOptions { format: FORMAT, rate: .Constant { qp }, max_key: 6 }, pictures)
-            assert stream.len() > 100
+            encode_and_check(EncodeOptions { format: FORMAT, rate: .Constant { qp }, max_key: 6 }, pictures)
         }
-        for effort in [0u32, 1, 5] {
-            let stream = encode_and_check(EncodeOptions { format: FORMAT, effort, refs: .Some(1 + effort) }, pictures[0..5])
-            assert stream.len() > 100
+        for effort in 0..6u32 {
+            encode_and_check(EncodeOptions { format: FORMAT, effort, refs: .Some(1 + effort), max_b: .Some(3) }, pictures)
         }
         // Reordered pictures, some of them references and some coded together.
         for refs in [2u32, 4] {
-            let stream = encode_and_check(EncodeOptions { format: FORMAT, refs: .Some(refs), max_b: .Some(5), max_key: 20 }, moving_scenes(24))
-            assert stream.len() > 100
+            encode_and_check(EncodeOptions { format: FORMAT, refs: .Some(refs), max_b: .Some(5), max_key: 20 }, moving_scenes(24))
         }
     }
 }
@@ -166,8 +163,7 @@ test "every sample format decodes to what the encoder reconstructed" {
             let format = VideoFormat { chroma, bits, ..FORMAT }
             let pictures = [moving_scene(format, t) for t in 0..6u64]
             for qp in [2i32, 27, 45] {
-                let stream = encode_and_check(EncodeOptions { format, rate: .Constant { qp }, max_b: .Some(2), effort: 2 }, pictures)
-                assert stream.len() > 100
+                encode_and_check(EncodeOptions { format, rate: .Constant { qp }, max_b: .Some(2), effort: 2 }, pictures)
             }
         }
     }

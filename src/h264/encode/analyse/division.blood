@@ -1,0 +1,123 @@
+namespace transfuse.h264.encode
+
+/// An inter macroblock with vectors and references for each of its parts, but no residual yet.
+struct Division {
+    mb: transfuse.h264.Mb
+    /// Vector differences by list, in coding order.
+    mvds: [[transfuse.h264.Mv; 16]; 2]
+    mvd_count: [u64; 2]
+    motion: transfuse.h264.Direct
+    /// Error of the prediction and rough bits.
+    cost: u32
+}
+
+fn Current.division(cur: Current, part: transfuse.h264.Part) -> Division {
+    Division { mb: transfuse.h264.Mb { kind: .Inter, part, qp: cur.qp.to_i8(), bypass: cur.lossless }, mvds: [[STILL; 16]; 2], mvd_count: [0; 2], motion: NO_MOTION, cost: 0 }
+}
+
+/// Predicts a part as `f` says.
+@overflow(wrap)
+fn Division.add(mut d: Division, part: SearchPart, f: PartFound) {
+    for l in 0..2u64 {
+        if f.ref[l] < 0 { continue }
+        d.mvds[l][d.mvd_count[l] & 15] = transfuse.h264.Mv { x: f.mv[l].x - f.pred[l].x, y: f.mv[l].y - f.pred[l].y }
+        d.mvd_count[l] += 1
+        for y in part.y >> 2..(part.y + part.h) >> 2 {
+            for x in part.x >> 2..(part.x + part.w) >> 2 {
+                d.motion.mvs[l][(y * 4 + x) & 15] = f.mv[l]
+                let q = ((y & 2) + (x >> 1)) & 3
+                d.motion.refs[l][q] = f.ref[l]
+                d.mb.refs[l][q] = f.ref[l].to_i8()
+            }
+        }
+    }
+}
+
+/// What a skipped macroblock would show.
+struct Skipped { motion: transfuse.h264.Direct, s: [i16; 1632] }
+
+/// Codes a division with the better transform. `skip` lends its prediction if it moves the same way.
+@overflow(wrap)
+priv fn Current.try_division(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, d: Division, skip: Skipped) -> Trial {
+    let t = cur.trial(.Inter)
+    t.mb = d.mb
+    for l in 0..2u64 {
+        for i in 0..d.mvd_count[l] {
+            t.mvds[t.mvd_count & 31] = d.mvds[l][i & 15]
+            t.mvd_count += 1
+        }
+    }
+    t.motion = d.motion
+    if moves_like(d.motion, skip.motion) { t.s = skip.s } else { cur.predict(c, mut m, mut t) }
+    let q = cur.quantizer(c, w.costs, true)
+    // Direct quadrants count as 8x8 since direct_8x8_inference_flag is set.
+    let large = true
+    for i in 0..4u64 { if !(d.mb.sub[i] is .S8x8) && ((d.mb.direct >> i.to_u8()) & 1) == 0 { large = false } }
+    if large { cur.code_luma(q, w.frozen.ctx, mut w.scratch, mut t) } else { t.take(q.luma4(mut w.scratch, cur.source, t.s, mut t.levels)) }
+    cur.code_chroma(c, q, mut w.scratch, mut t)
+    cur.finish(c, mut w, mut t)
+    move t
+}
+
+/// Codes the residual of luma with the cheaper of both transforms.
+@inline(always) @overflow(wrap)
+priv fn Current.code_luma(cur: Current, q: Quantizer, ctx: [u8; 1024], mut scratch: QuantScratch, mut t: Trial) {
+    let rate = cur.lambda.ssd.to_f32() / 65536.0
+    let flag = 399 + transform8_inc(cur.left, cur.top)
+    let r4 = q.luma4(mut scratch, cur.source, t.s, mut t.levels)
+    let levels: Vec<i32> = Vec.with_capacity(MOST_LEVELS)
+    let r8 = q.luma8(mut scratch, cur.source, t.s, mut levels)
+    let cost4 = r4.error + rate * (r4.bits + (if r4.cbp != 0 { bin_cost(ctx, flag, 0).to_f32() } else { 0.0 }))
+    let cost8 = r8.error + rate * (r8.bits + (if r8.cbp != 0 { bin_cost(ctx, flag, 1).to_f32() } else { 0.0 }))
+    if cost8 < cost4 {
+        t.levels = move levels
+        t.mb.transform8 = r8.cbp != 0
+        t.take(r8)
+    } else { t.take(r4) }
+}
+
+priv fn moves_like(a: transfuse.h264.Direct, b: transfuse.h264.Direct) -> bool {
+    for l in 0..2u64 {
+        if a.refs[l] != b.refs[l] { return false }
+        for i in 0..16u64 { if a.mvs[l][i] != b.mvs[l][i] { return false } }
+    }
+    true
+}
+
+/// Codes the divisions whose predictions cost little more than the best, which costs `least` or less.
+/// Replaces `best` if one is cheaper.
+@overflow(wrap)
+fn Current.try_divisions(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, ways: [Division], skip: Skipped, least: u32, mut best: Trial) {
+    let floor = least
+    for d in ways { floor = std.num.min(floor, d.cost) }
+    w.inter_cost = floor
+    for d in ways {
+        if d.cost.to_u64() * 16 > floor.to_u64() * (16 + c.effort.margin) { continue }
+        let t = cur.try_division(c, mut w, mut m, d, skip)
+        if t.cost < best.cost { best = move t }
+    }
+}
+
+/// Whether a skipped macroblock is good enough: `errors`, those of its prediction, are small and none of its
+/// residual is worth coding.
+@overflow(wrap)
+fn Current.settles(cur: Current, c: PictureContext, mut w: Workbench, skip: Trial, errors: [u32; 4]) -> bool {
+    if (errors[0] + errors[1] + errors[2] + errors[3]).to_u64() * 256 >= cur.lambda.sad.to_u64() * c.effort.skip_worth { return false }
+    let q = cur.quantizer(c, w.costs, true)
+    if q.estimate8(mut w.scratch, cur.source, skip.s).cbp != 0 { return false }
+    if q.estimate4(mut w.scratch, cur.source, skip.s).cbp != 0 { return false }
+    let levels: Vec<i32> = []
+    !has_own_chroma(c.sps.chroma) || q.chroma_planes(mut w.scratch, cur.source, skip.s, mut levels).cbp == 0
+}
+
+/// The error of a prediction by quadrant, measured like the searches do.
+@overflow(wrap)
+priv fn quad_errors(cur: Current, s: [i16], shape: transfuse.h264.Shape, chroma: bool) -> [u32; 4] {
+    let out = [0u32; 4]
+    for p in 0..(if chroma { shape.planes } else { 1 }) {
+        let w = shape.width[p] >> 1
+        let h = shape.height[p] >> 1
+        for q in 0..4u64 { out[q] += cur.satd_of(s, transfuse.h264.PLANE_AT[p] + (q >> 1) * h * transfuse.h264.STRIDE + (q & 1) * w, w, h) }
+    }
+    out
+}

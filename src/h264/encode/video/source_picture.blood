@@ -1,0 +1,63 @@
+namespace transfuse.h264.encode
+
+/// A picture from planar samples, Y then Cb then Cr.
+pub fn frame_from(data: [u8], f: VideoFormat) -> transfuse.media.Picture {
+    let crop = transfuse.media.Crop { left: 0, top: 0, width: f.width, height: f.height }
+    let p = transfuse.media.Picture.new(coded_format(f), crop)
+    let from = 0u64
+    for i in 0..3u64 {
+        let plane = p.layout.planes[i]
+        let (w, h) = f.plane_size(i)
+        let bytes = if f.bits > 8 { 2 * w } else { w }
+        for y in 0..plane.height {
+            let row = from + std.num.min(y, h - 1) * bytes
+            let at = plane.at + y * plane.stride
+            let samples = p.samples.slice_mut(at, at + plane.width)
+            if f.bits > 8 { join_row(data[row..row + bytes], ((1i32 << f.bits.to_i32()) - 1), mut samples) } else { widen_row(data[row..row + bytes], mut samples) }
+        }
+        from += bytes * h
+    }
+    p
+}
+
+/// The shown part of a decoded picture, extended to whole macroblocks by repeating its last column and row.
+pub fn source_from(p: transfuse.media.Picture) -> transfuse.media.Picture {
+    let f = p.layout.format
+    let crop = transfuse.media.Crop { left: 0, top: 0, ..p.crop }
+    let out = transfuse.media.Picture.new(transfuse.media.Format { width: (crop.width + 15) / 16 * 16, height: (crop.height + 15) / 16 * 16, ..f }, crop)
+    for i in 0..3u64 {
+        let from = p.layout.planes[i]
+        let to = out.layout.planes[i]
+        let (sx, sy) = if i == 0 { (0u64, 0u64) } else { (f.chroma.shift_x(), f.chroma.shift_y()) }
+        let w = crop.width >> sx
+        let h = crop.height >> sy
+        for y in 0..to.height {
+            let row = from.at + ((p.crop.top >> sy) + std.num.min(y, h - 1)) * from.stride + (p.crop.left >> sx)
+            let at = to.at + y * to.stride
+            extend_row(p.samples[row..row + w], mut out.samples.slice_mut(at, at + to.width))
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn extend_row(src: [i16], mut dst: [i16]) {
+    let w = src.len()
+    for x in 0..std.num.min(w, dst.len()) { dst[x] = src[x] }
+    for x in w..dst.len() { dst[x] = src[w - 1] }
+}
+
+@overflow(wrap)
+priv fn widen_row(src: [u8], mut dst: [i16]) {
+    let w = src.len()
+    for x in 0..std.num.min(w, dst.len()) { dst[x] = src[x].to_i16() }
+    for x in w..dst.len() { dst[x] = src[w - 1].to_i16() }
+}
+
+/// The same for two bytes per sample. Values over `max` have no meaning, and become `max`.
+@overflow(wrap)
+priv fn join_row(src: [u8], max: i32, mut dst: [i16]) {
+    let w = src.len() / 2
+    for x in 0..std.num.min(w, dst.len()) { dst[x] = std.num.min(src[2 * x].to_i32() | (src[2 * x + 1].to_i32() << 8), max).to_i16() }
+    for x in w..dst.len() { dst[x] = dst[w - 1] }
+}

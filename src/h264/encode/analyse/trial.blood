@@ -74,13 +74,6 @@ priv fn Current.error_of(cur: Current, s: [i16], shape: transfuse.h264.Shape, p:
     block_ssd(cur.source, s, transfuse.h264.PLANE_AT[p], shape.width[p], shape.height[p]).to_u64()
 }
 
-/// The error's size in the transform domain, half the sum of 4x4 Hadamard coefficients, of the `w` by `h`
-/// samples at `at`.
-@inline
-fn Current.satd_of(cur: Current, s: [i16], at: u64, w: u64, h: u64) -> u32 {
-    block_satd(cur.source, at, s, Spot { a: at, b: at }, transfuse.h264.STRIDE, w, h)
-}
-
 /// Reconstructs a trial from its prediction and levels, and works out its cost.
 @overflow(wrap)
 fn Current.finish(cur: Current, c: PictureContext, mut w: Workbench, mut t: Trial) {
@@ -95,4 +88,10 @@ fn Current.finish(cur: Current, c: PictureContext, mut w: Workbench, mut t: Tria
     t.right = right
     t.bottom = bottom
     t.cost = if cur.lossless && error > 0 { 0xffff_ffff_ffff_ffff } else { (error << 16) + cur.lambda.ssd * w.frozen.bits }
+}
+
+/// Predicts all planes of a trial from its motion.
+fn Current.predict(cur: Current, c: PictureContext, mut m: transfuse.h264.Motion, mut t: Trial) {
+    transfuse.h264.store_direct(mut m, cur.x, t.motion, c.motion)
+    transfuse.h264.predict_inter(c.frames, c.slice, c.pps, m, c.target, t.mb, cur.x, cur.x, cur.y, mut t.s, transfuse.h264.PLANE_AT)
 }

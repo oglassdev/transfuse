@@ -1,0 +1,175 @@
+namespace transfuse.h264.encode
+
+/// Whether a block has the neighbours that a 4x4 or 8x8 mode reads.
+@inline
+priv fn has_edges(e: transfuse.h264.Edges, mode: u8) -> bool {
+    match mode {
+        0 | 3 | 7 => e.top,
+        1 | 8 => e.left,
+        2 => true,
+        _ => e.left && e.top && e.top_left,
+    }
+}
+
+/// What the mode of an Intra 4x4 or 8x8 block costs in bits, times 256, given the predicted mode.
+@inline
+priv fn mode_bits(ctx: [u8; 1024], mode: u32, predicted: u32) -> u32 {
+    if mode == predicted { return bin_cost(ctx, 68, 1) }
+    let rem = if mode < predicted { mode } else { mode - 1 }
+    bin_cost(ctx, 68, 0) + bin_cost(ctx, 69, rem & 1) + bin_cost(ctx, 69, (rem >> 1) & 1) + bin_cost(ctx, 69, rem >> 2)
+}
+
+/// A 4x4 block or, if `eight`, an 8x8 one that is about to be coded.
+@derive(Copy)
+struct IntraBlock {
+    /// Its first 4x4 block in decoding order.
+    n: u64
+    eight: bool
+    near: transfuse.h264.Edges
+    /// The mode that costs least to send.
+    predicted: u32
+}
+
+@inline(always)
+priv fn IntraBlock.size(b: IntraBlock) -> u64 { if b.eight { 8 } else { 4 } }
+
+@overflow(wrap)
+priv fn Current.intra_block(cur: Current, n: u64, eight: bool, modes: ModeGrid) -> IntraBlock {
+    let raster = transfuse.h264.Z_TO_RASTER[n & 15].to_u64()
+    let (x, y) = (raster & 3, raster >> 2)
+    let near = if eight { cur.sides.block(x >> 1, y >> 1, 1, n != 12) } else { cur.sides.block(x, y, 0, ((transfuse.h264.NO_TOP_RIGHT >> n.to_u32()) & 1) == 0) }
+    IntraBlock { n, eight, near, predicted: modes.predicted(n) }
+}
+
+/// Predicts a block in all planes coded like luma.
+@inline(always) @overflow(wrap)
+priv fn Current.predict_block(cur: Current, shape: transfuse.h264.Shape, mut s: [i16], b: IntraBlock, mode: u8) {
+    for p in 0..planes_like_luma(shape.chroma) {
+        let at = block_at(p, b.n)
+        if b.eight { transfuse.h264.predict8(mut s, at, mode, b.near, shape.bits[p]) } else { transfuse.h264.predict4(mut s, at, mode, b.near, shape.bits[p]) }
+        if cur.lossless && mode < 2 { cur.chain(mut s, at, b.size(), b.size(), mode == 0) }
+    }
+}
+
+/// The modes that predict a block best, and the error and rough bits of each, the best first.
+@derive(Copy)
+struct RankedModes { modes: [u8; 4], costs: [u32; 4], count: u64 }
+
+/// Ranks up to `count` modes. Overwrites the block in `s`.
+@inline(always) @overflow(wrap)
+priv fn Current.rank_modes(cur: Current, shape: transfuse.h264.Shape, ctx: [u8; 1024], mut s: [i16], b: IntraBlock, count: u64) -> RankedModes {
+    let r = RankedModes { modes: [2; 4], costs: [0xffff_ffff; 4], count: std.num.min(count, 4) }
+    for mode in 0..9u8 {
+        if !has_edges(b.near, mode) { continue }
+        cur.predict_block(shape, mut s, b, mode)
+        let cost = cur.bits_cost(mode_bits(ctx, mode.to_u32(), b.predicted))
+        for p in 0..planes_like_luma(shape.chroma) { cost += cur.satd_of(s, block_at(p, b.n), b.size(), b.size()) }
+        let to = r.count
+        while to > 0 && cost < r.costs[to - 1] {
+            if to < r.count { r.costs[to] = r.costs[to - 1]; r.modes[to] = r.modes[to - 1] }
+            to -= 1
+        }
+        if to < r.count { r.costs[to] = cost; r.modes[to] = mode }
+    }
+    r
+}
+
+/// The cheapest way so far to code a block, while others are tried in its place.
+struct KeptBlock {
+    levels: [i32; 200]
+    count: u64
+    /// 16 samples to a row, with one 8x8 block of each plane from `KEPT_AT`.
+    samples: [i16; 256]
+}
+
+priv const KEPT_AT: [u64; 3] = [0, 8, 128]
+
+/// Copies the block and its levels, which start at `from`.
+@inline(always) @overflow(wrap)
+priv fn KeptBlock.save(mut k: KeptBlock, t: Trial, planes: u64, b: IntraBlock, from: u64) {
+    k.count = t.levels.len() - from
+    for v in 0..k.count { k.levels[v] = t.levels[from + v] }
+    for p in 0..planes {
+        let at = block_at(p, b.n)
+        for y in 0..b.size() { for x in 0..b.size() { k.samples[KEPT_AT[p] + y * 16 + x] = t.s[at + y * transfuse.h264.STRIDE + x] } }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn KeptBlock.restore(k: KeptBlock, mut t: Trial, planes: u64, b: IntraBlock, from: u64) {
+    t.levels.truncate(from)
+    for v in 0..k.count { t.levels.push(k.levels[v]) }
+    for p in 0..planes {
+        let at = block_at(p, b.n)
+        for y in 0..b.size() { for x in 0..b.size() { t.s[at + y * transfuse.h264.STRIDE + x] = k.samples[KEPT_AT[p] + y * 16 + x] } }
+    }
+}
+
+/// `cost` is in squared error.
+@derive(Copy)
+struct CodedBlock { mode: u8, residual: Residual, cost: f32 }
+
+/// Codes a block in each of the ranked modes and leaves the cheapest in `t`. `incs` are those of `FlagGrid` by plane.
+@inline(always) @overflow(wrap)
+priv fn Current.code_block(cur: Current, c: PictureContext, mut w: Workbench, mut t: Trial, mut kept: KeptBlock, b: IntraBlock, ranked: RankedModes, incs: [u64; 3]) -> CodedBlock {
+    let q = cur.quantizer(c, w.costs, false)
+    let planes = planes_like_luma(c.shape.chroma)
+    let rate = cur.lambda.ssd.to_f32() / 65536.0
+    let from = t.levels.len()
+    let best = CodedBlock { mode: ranked.modes[0], residual: Residual { coded: 0, cbp: 0, error: 0.0, bits: 0.0 }, cost: 1.0e30 }
+    let last = best.mode
+    for k in 0..ranked.count {
+        // Modes far behind don't catch up.
+        if ranked.costs[k] == 0xffff_ffff || (k > 0 && ranked.costs[k] > ranked.costs[0] + ranked.costs[0] / 4 + 8) { break }
+        last = ranked.modes[k]
+        t.levels.truncate(from)
+        cur.predict_block(c.shape, mut t.s, b, last)
+        let r = if b.eight { q.block8(mut w.scratch, c.scales, cur.source, mut t.s, b.n >> 2, incs, t.mb.cbp, c.shape.max[0], mut t.levels) }
+            else { q.block4(mut w.scratch, c.scales, cur.source, mut t.s, b.n, incs, c.shape.max[0], mut t.levels) }
+        let cost = r.error + rate * (r.bits + mode_bits(w.frozen.ctx, last.to_u32(), b.predicted).to_f32())
+        if cost < best.cost {
+            best = CodedBlock { mode: last, residual: r, cost }
+            if ranked.count > 1 { kept.save(t, planes, b, from) }
+        }
+    }
+    if last != best.mode { kept.restore(mut t, planes, b, from) }
+    best
+}
+
+/// Intra 4x4 or, if `eight`, 8x8, with `tries` modes of each block tried in full. Gives up once it costs more than
+/// `limit`, or after a quadrant more than `lead` 16ths of its share of it.
+@overflow(wrap)
+fn Current.try_blocks(cur: Current, c: PictureContext, mut w: Workbench, eight: bool, limit: u64, lead: u64, tries: u64) -> Trial {
+    let t = cur.trial(if eight { .I8x8 } else { .I4x4 })
+    t.mb.transform8 = eight
+    let planes = planes_like_luma(c.shape.chroma)
+    let flags = [FlagGrid.of(cur.left, cur.top, 0, 1, eight); 3]
+    for p in 1..planes { flags[p] = FlagGrid.of(cur.left, cur.top, p, 1, eight) }
+    let modes = ModeGrid.of(cur.left, cur.top)
+    let kept = KeptBlock { levels: [0; 200], count: 0, samples: [0; 256] }
+    let spent = 0.0f32
+    let budget = limit.to_f32() / 65536.0
+    for i in 0..(if eight { 4u64 } else { 16 }) {
+        let n = if eight { 4 * i } else { i }
+        let b = cur.intra_block(n, eight, modes)
+        let ranked = cur.rank_modes(c.shape, w.frozen.ctx, mut t.s, b, tries)
+        let done = cur.code_block(c, mut w, mut t, mut kept, b, ranked, [flags[0].inc(n), flags[1].inc(n), flags[2].inc(n)])
+        t.take(done.residual)
+        for p in 0..planes {
+            let coded = ((done.residual.planes >> p.to_u8()) & 1) != 0
+            if eight { flags[p].set8(i, coded) } else { flags[p].set(n, coded) }
+        }
+        modes.set(n, eight, done.mode)
+        let raster = transfuse.h264.Z_TO_RASTER[n & 15].to_u64()
+        for k in (if eight { [0u64, 1, 4, 5] } else { [0u64, 0, 0, 0] }) { t.mb.modes[raster + k] = done.mode }
+        spent += done.cost
+        if spent > budget { return move t }
+        if (eight || (n & 3) == 3) && spent * 64.0 > budget * (lead * ((n >> 2) + 1)).to_f32() { return move t }
+    }
+    if planes > 1 { group_planes(mut t.levels) }
+    t.mb.chroma_mode = cur.predict_chroma(c.shape, mut t.s)
+    let q = cur.quantizer(c, w.costs, false)
+    cur.code_chroma(c, q, mut w.scratch, mut t)
+    cur.finish(c, mut w, mut t)
+    move t
+}

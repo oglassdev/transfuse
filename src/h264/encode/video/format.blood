@@ -1,0 +1,59 @@
+namespace transfuse.h264.encode
+
+/// The size, sample format, speed and look of progressive input video.
+@derive(Copy, Eq)
+pub struct VideoFormat {
+    pub width: u64
+    pub height: u64
+    pub chroma: transfuse.media.Chroma = .C420
+    /// Bits per sample: 8 or 10. Above 8, a sample takes two bytes, the lower one first.
+    pub bits: u32 = 8
+    /// Frames per second, as a fraction.
+    pub rate: [u32; 2]
+    pub signal: transfuse.media.Signal = transfuse.media.Signal {}
+}
+
+/// Fails unless the encoder has room for such video.
+pub fn VideoFormat.check(f: VideoFormat) fails { transfuse.media.Error } {
+    if !(f.bits is 8 | 10) { fail .Unsupported { what: "sample format of the input" } }
+    let whole = f.width % (1 << f.chroma.shift_x()) == 0 && f.height % (1 << f.chroma.shift_y()) == 0
+    if f.width == 0 || f.height == 0 || !(whole || f.chroma is .Mono) || f.width > 16384 || f.height > 16384 {
+        fail .Unsupported { what: "picture size" }
+    }
+    let coded = coded_format(f)
+    if coded.width * coded.height > 256 * MOST_MBS { fail .Unsupported { what: "picture size" } }
+    // The stream counts fields, two for every frame, in 32 bits.
+    if f.rate[0] == 0 || f.rate[1] == 0 || f.rate[0] > 0x7fff_ffff { fail .Unsupported { what: "frame rate" } }
+}
+
+/// Chroma format and bits per sample by their name in YUV4MPEG2 headers.
+pub fn sample_format(name: str) -> Option<(transfuse.media.Chroma, u32)> {
+    match name {
+        "420" | "420jpeg" | "420mpeg2" | "420paldv" => .Some((.C420, 8)),
+        "420p10" => .Some((.C420, 10)),
+        "422" => .Some((.C422, 8)),
+        "422p10" => .Some((.C422, 10)),
+        "444" => .Some((.C444, 8)),
+        "444p10" => .Some((.C444, 10)),
+        "mono" => .Some((.Mono, 8)),
+        "mono10" => .Some((.Mono, 10)),
+        _ => .None,
+    }
+}
+
+/// The format of the coded pictures, which are whole macroblocks.
+pub fn coded_format(f: VideoFormat) -> transfuse.media.Format {
+    transfuse.media.Format {
+        width: (f.width + 15) / 16 * 16, height: (f.height + 15) / 16 * 16, chroma: f.chroma, luma_bits: f.bits, chroma_bits: f.bits,
+    }
+}
+
+/// Width and height of plane `p` as shown.
+fn VideoFormat.plane_size(f: VideoFormat, p: u64) -> (u64, u64) {
+    if p == 0 { (f.width, f.height) } else if f.chroma is .Mono { (0, 0) } else { (f.width >> f.chroma.shift_x(), f.height >> f.chroma.shift_y()) }
+}
+
+pub fn VideoFormat.frame_bytes(f: VideoFormat) -> u64 {
+    let (w, h) = f.plane_size(1)
+    (f.width * f.height + 2 * w * h) * (if f.bits > 8 { 2 } else { 1 })
+}

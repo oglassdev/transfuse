@@ -20,7 +20,7 @@ pub fn Quantizer.luma16(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i1
         let block = (32 * plane).to_u32()
         let at = DC_AT + 16 * plane
         let q = if c.plain { c.quants.whole() } else { c.quants.for_dc(plane, c.qp[plane]) }
-        let inc = dc_flag_inc(c.left, c.top, plane, one_if(!c.inter).to_u8())
+        let inc = dc_flag_inc(c.left, c.top, plane, c.absent())
         let dc = c.pick4(mut t, c.rule_of(plane), q, CATS[plane][0].to_u64(), at, 0, inc.to_u64())
         r.bits += dc.bits
         total += dc.error
@@ -43,7 +43,7 @@ pub fn Quantizer.luma16(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i1
 priv fn Quantizer.pick_luma16_ac(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], plane: u64, mut sum: Picked) -> [u64; 16] {
     let q = c.steps4(plane)
     let rule = c.rule_of(plane)
-    let grid = FlagGrid.of(c.left, c.top, false, plane, false)
+    let grid = FlagGrid.of(c.left, c.top, plane, 1, false)
     let maps = [0u64; 16]
     let dc = [0.0f32; 16]
     for n in 0..16u64 {

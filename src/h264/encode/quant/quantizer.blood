@@ -72,3 +72,7 @@ fn Quantizer.pick4(c: Quantizer, mut t: QuantScratch, rule: QuantRule, q: Steps,
 fn Quantizer.steps4(c: Quantizer, plane: u64) -> Steps { if c.plain { c.quants.whole() } else { c.quants.for4((if c.inter { 3 } else { 0 }) + plane, c.qp[plane]) } }
 @inline(always) @overflow(wrap)
 fn Quantizer.steps8(c: Quantizer, plane: u64) -> Steps { if c.plain { c.quants.whole() } else { c.quants.for8(2 * plane + (if c.inter { 1 } else { 0 }), c.qp[plane]) } }
+
+/// `coded_block_flag` of neighbours outside the slice: blocks there count as coded for intra macroblocks (9.3.3.1.1.9).
+@inline(always)
+fn Quantizer.absent(c: Quantizer) -> u8 { if c.inter { 0 } else { 1 } }

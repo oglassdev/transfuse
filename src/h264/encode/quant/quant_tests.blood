@@ -1,32 +1,24 @@
 namespace transfuse.h264.encode
 
-struct Random { state: u64 }
-
-@overflow(wrap)
-fn Random.below(mut r: Random, n: u64) -> u64 {
-    r.state = r.state * 6364136223846793005 + 1442695040888963407
-    (r.state >> 33) % n
-}
-
 /// From `-size` to `size`.
-fn Random.around(mut r: Random, size: i32) -> i32 { r.below((2 * size + 1).to_u64()).to_i32() - size }
+fn around(mut r: std.rand.Rng, size: i32) -> i32 { r.below((2 * size + 1).to_u64()).to_i32() - size }
 
 /// A source macroblock over a prediction of 128: a slope and an edge with noise on top, up to `size` off.
-fn a_source(mut r: Random, size: i32) -> [i16; 1632] {
+fn a_source(mut r: std.rand.Rng, size: i32) -> [i16; 1632] {
     let s = [128i16; 1632]
     for p in 0..3u64 {
         let w = 16u64
-        let (dx, dy, edge, step) = (r.around(size), r.around(size), r.below(w), r.around(size))
+        let (dx, dy, edge, step) = (around(mut r, size), around(mut r, size), r.below(w), around(mut r, size))
         let noise = 1 + r.below(1 + (size / 4).to_u64()).to_i32()
         for y in 0..w { for x in 0..w {
-            let v = 128 + dx * (x.to_i32() - 8) / 16 + dy * (y.to_i32() - 8) / 16 + (if x > edge { step } else { 0 }) + r.around(noise)
+            let v = 128 + dx * (x.to_i32() - 8) / 16 + dy * (y.to_i32() - 8) / 16 + (if x > edge { step } else { 0 }) + around(mut r, noise)
             s[transfuse.h264.PLANE_AT[p] + y * transfuse.h264.STRIDE + x] = std.num.clamp(v, 0, 255).to_i16()
         } }
     }
     s
 }
 
-fn some_lists(mut r: Random, flat: bool) -> transfuse.h264.ScalingLists {
+fn some_lists(mut r: std.rand.Rng, flat: bool) -> transfuse.h264.ScalingLists {
     let l = transfuse.h264.ScalingLists { l4: [[16; 16]; 6], l8: [[16; 64]; 6] }
     if flat { return l }
     for i in 0..6u64 {
@@ -65,7 +57,7 @@ impl BinSink for ResidualBits {
     fn samples(mut s: Self, values: [i32], bits: u32) {}
 }
 
-fn a_border(mut r: Random) -> MbBorder {
+fn a_border(mut r: std.rand.Rng) -> MbBorder {
     let b = MbBorder { available: r.below(4) != 0, inter: true, cbp: (r.below(16) + 16 * r.below(3)).to_u8(), dc: r.below(8).to_u8() }
     for i in 0..12u64 { b.flags[i] = r.below(2).to_u8() }
     b
@@ -75,8 +67,8 @@ fn close(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) <= by }
 
 /// Quantises and reconstructs random macroblocks of every kind, and compares errors and bits with
 /// those of the decoder's reconstruction and of the slice writer.
-fn check_macroblocks(seed: u64, trellis: bool, flat: bool, format: transfuse.media.Chroma) {
-    let r = Random { state: seed }
+priv fn check_macroblocks(seed: u64, trellis: bool, flat: bool, format: transfuse.media.Chroma) {
+    let r = std.rand.seeded(seed)
     let scales = transfuse.h264.Scales.build(some_lists(mut r, flat))
     let quants = Quants.build(scales)
     let t = QuantScratch.new()
@@ -151,7 +143,7 @@ test "trellis levels reconstruct and cost what the quantiser says" {
 }
 
 test "a fine quantiser keeps every sample, and a plain one keeps it exactly" {
-    let r = Random { state: 5 }
+    let r = std.rand.seeded(5)
     let scales = transfuse.h264.Scales.build(some_lists(mut r, true))
     let quants = Quants.build(scales)
     for i in 0..100u64 {
@@ -165,7 +157,7 @@ test "a fine quantiser keeps every sample, and a plain one keeps it exactly" {
         let most = if plain { 0.0 } else { 40.0 }
         let source = a_source(mut r, 127)
         let s = [128i16; 1632]
-        let grids = [FlagGrid.of(c.left, c.top, true, 0, false); 3]
+        let grids = [FlagGrid.of(c.left, c.top, 0, 0, false); 3]
         let levels: Vec<i32> = []
         for n in 0..16u64 {
             let b = c.block4(mut t, scales, source, mut s, n, [grids[0].inc(n), grids[1].inc(n), grids[2].inc(n)], 255, mut levels)
@@ -207,7 +199,7 @@ fn least_cost(costs: LevelCosts, mut t: QuantScratch, square: [f32], scale: f32,
 }
 
 test "the trellis finds the cheapest levels and never loses to a dead zone" {
-    let r = Random { state: 9 }
+    let r = std.rand.seeded(9)
     let quants = Quants.build(transfuse.h264.Scales.build(some_lists(mut r, false)))
     for round in 0..400u64 {
         let qp = r.below(52)
@@ -216,10 +208,10 @@ test "the trellis finds the cheapest levels and never loses to a dead zone" {
         let q = quants.for4(0, qp)
         let t = QuantScratch.new()
         let x = [0.0f32; 16]
-        // In steps; one block in eight has levels past the escape code, and two have none above 1.
+        // In steps, never halfway between two. One block in eight has levels past the escape code, and two have none above 1.
         for _ in 0..1 + r.below(6) {
             let size = if round % 8 == 0 { 2400 } else if round % 4 == 1 { 149 } else { 260 }
-            x[r.below(16)] = r.around(size).to_f32() / 100.0
+            x[r.below(16)] = around(mut r, size).to_f32() / 101.0
         }
         let rule = QuantRule { lambda: 0.85 * std.f32.exp2((qp.to_f32() - 12.0) / 3.0), trellis: true, keep: 0.0 }
         for i in 0..16u64 { t.x[i] = x[i] / (q.per[i] * q.down) }
@@ -233,11 +225,8 @@ test "the trellis finds the cheapest levels and never loses to a dead zone" {
             let cell = CELLS_4[k].to_u64()
             if std.f32.abs(t.x[cell]) >= 0.5 { map |= 1u64 << k } else { rest += q.square[cell] * scale * t.x[cell] * t.x[cell] }
         }
-        if map != 0 {
-            let least = least_cost(costs, mut t, q.square, scale, map, map) + rest
-            let found = p.bits + p.error
-            assert (p.map == 0 && least == std.f32.INFINITY) || close(found, least, 0.01 + 0.0001 * least)
-        }
+        let least = rest + (if map != 0 { least_cost(costs, mut t, q.square, scale, map, map) } else { 0.0 })
+        assert (p.map == 0 && least == std.f32.INFINITY) || close(p.bits + p.error, least, 0.01 + 0.0001 * least)
         for keep in [0.16f32, 0.33, 0.5] {
             t.x = raw
             let d = t.pick(QuantRule { trellis: false, keep, ..rule }, costs, q, 0, 16, CELL_INDEX_4, CELLS_4, 0, std.f32.INFINITY)

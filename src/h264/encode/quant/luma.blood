@@ -90,7 +90,7 @@ priv fn Quantizer.add4_any(c: Quantizer, mut t: QuantScratch, source: [i16], s: 
 priv fn Quantizer.add4(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], plane: u64, plain: bool, mut l: LumaChoice) {
     let q = c.steps4(plane)
     let rule = c.rule_of(plane)
-    let grid = FlagGrid.of(c.left, c.top, c.inter, plane, false)
+    let grid = FlagGrid.of(c.left, c.top, plane, c.absent(), false)
     for pair in 0..8u64 {
         forward4x2(source, s, block_at(plane, 2 * pair), plain, mut t.x, 256 * plane + 32 * pair)
         for n in 2 * pair..2 * pair + 2 {
@@ -120,7 +120,7 @@ priv fn Quantizer.add8_any(c: Quantizer, mut t: QuantScratch, source: [i16], s: 
 @inline(always) @overflow(wrap)
 priv fn Quantizer.add8(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], plane: u64, plain: bool, flagged: bool, mut l: LumaChoice) {
     let q = c.steps8(plane)
-    let grid = FlagGrid.of(c.left, c.top, c.inter, plane, true)
+    let grid = FlagGrid.of(c.left, c.top, plane, c.absent(), true)
     for i in 0..4u64 {
         let at = 256 * plane + 64 * i
         forward8(source, s, block_at(plane, 4 * i), plain, mut t.x, at)

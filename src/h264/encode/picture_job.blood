@@ -68,7 +68,7 @@ fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.h264.Frame], pl
     }
     let wide = s.sps.mbs_wide
     let high = s.sps.mbs_high
-    let edges = [std.sync.Mutex.new(NO_EDGE) for _ in 0..wide * high]
+    let edges = [std.sync.Mutex.new(MbEdge.none()) for _ in 0..wide * high]
     let progress = std.Vec.zeroed_atomic_u64(high * transfuse.h264.PROGRESS_STEP)
     let starts = [std.sync.Mutex.new(contexts) for _ in 0..high]
     let front = Wavefront { edges, contexts: starts, progress, wide }

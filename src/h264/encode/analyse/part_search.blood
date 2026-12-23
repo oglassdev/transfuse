@@ -1,0 +1,135 @@
+namespace transfuse.h264.encode
+
+/// How one part is predicted: from list 0, list 1 or both. `ref` is -1 for a list that isn't used.
+@derive(Copy)
+struct PartFound { mv: [transfuse.h264.Mv; 2], pred: [transfuse.h264.Mv; 2], ref: [i32; 2], cost: u32 }
+
+const NOT_FOUND: PartFound = PartFound { mv: [STILL; 2], pred: [STILL; 2], ref: [-1; 2], cost: 0xffff_ffff }
+
+/// The lists a part uses, list 0 in bit 0.
+@inline
+fn PartFound.lists(f: PartFound) -> u32 { one_if(f.ref[0] >= 0) + 2 * one_if(f.ref[1] >= 0) }
+
+/// Takes a vector for reference `r` of list `l` if it costs less.
+@inline(always)
+priv fn PartFound.offer(mut f: PartFound, l: u64, r: u64, mv: transfuse.h264.Mv, pred: transfuse.h264.Mv, cost: u32) {
+    if cost >= f.cost { return }
+    f.cost = cost
+    f.mv[l] = mv
+    f.pred[l] = pred
+    f.ref[l] = r.to_i32()
+}
+
+/// Most reference frames of a list that are searched.
+priv const MAX_REFS: u64 = 16
+
+/// What the search of the whole macroblock leaves for its parts.
+struct Search {
+    range: MvRange
+    /// By list and reference.
+    seeds: [[PartSeeds; 16]; 2]
+    whole: [[transfuse.h264.Mv; 16]; 2]
+    /// `ref_idx` as absolute error.
+    ref_cost: [[u32; 16]; 2]
+    /// How many each list has.
+    refs: [u64; 2]
+    /// The least absolute differences and bits of a whole macroblock.
+    rough: u32
+}
+
+/// Both lists' vectors for the prediction of later parts.
+@overflow(wrap)
+fn settle(mut grids: [transfuse.h264.Grid; 2], part: SearchPart, f: PartFound) {
+    for l in 0..2u64 { grids[l].fill(part.x >> 2, part.y >> 2, part.w >> 2, part.h >> 2, f.mv[l], f.ref[l]) }
+}
+
+/// The best vector for a part in list `l` over the references in `mask`. `near` is another candidate.
+@overflow(wrap)
+fn Current.search_list(
+    cur: Current, c: PictureContext, s: Search, grids: [transfuse.h264.Grid; 2], l: u64, part: SearchPart, mask: u32, near: transfuse.h264.Mv
+) -> PartFound {
+    let best = NOT_FOUND
+    for r in 0..s.refs[l] {
+        if ((mask >> r.to_u32()) & 1) == 0 { continue }
+        let pred = grids[l].predicted(part.x >> 2, part.y >> 2, part.w >> 2, part.h >> 2, r.to_i32())
+        let goal = SearchGoal { pred, lambda: cur.lambda.sad, range: s.range }
+        let f = search(cur.search_source(), c.planes[c.plane_of[l][r]], part, goal, c.effort.part_search, [s.seeds[l][r].of(part), s.whole[l][r], near])
+        best.offer(l, r, f.mv, pred, f.cost + s.ref_cost[l][r])
+    }
+    best
+}
+
+/// Searches the whole macroblock in every reference of both lists. Returns the best of each list, without
+/// the cost of `mb_type`. `more` has further candidates by list.
+@overflow(wrap)
+fn Current.search_lists(
+    cur: Current, c: PictureContext, m: transfuse.h264.Motion, mut w: Workbench, more: [[transfuse.h264.Mv; 2]; 2]
+) -> (Search, [PartFound; 2]) {
+    let from = cur.search_source()
+    let refs = if c.params.kind is .B { std.num.min(c.effort.pair_refs, MAX_REFS) } else { MAX_REFS }
+    let s = Search {
+        range: MvRange.of(c.sps.level, c.planes[c.plane_of[0][0]], from.x, from.y), seeds: [[PartSeeds.new(); 16]; 2],
+        whole: [[STILL; 16]; 2], ref_cost: [[0; 16]; 2], rough: 0xffff_ffff,
+        refs: [std.num.min(c.params.num_ref[0].to_u64(), refs), if c.params.kind is .B { std.num.min(c.params.num_ref[1].to_u64(), refs) } else { 0 }],
+    }
+    let addr = cur.y * c.sps.mbs_wide + cur.x
+    let found = [NOT_FOUND; 2]
+    for l in 0..2u64 {
+        if s.refs[l] > 1 {
+            let inc = cur.left.refs[2 * l].to_u32() + 2 * cur.top.refs[2 * l].to_u32()
+            for r in 0..s.refs[l] {
+                s.ref_cost[l][r] = cur.bins_cost(mut w) { mut b => put_ref_idx(mut b, inc, r.to_u32()) }
+            }
+        }
+        let n = transfuse.h264.trio(m, cur.near, l)
+        let hint = if addr < c.hints[l].len() { c.hints[l][addr] } else { STILL }
+        let rough = 0xffff_ffffu32
+        for r in 0..s.refs[l] {
+            if r > 0 && s.rough.to_u64() * 256 < cur.lambda.sad.to_u64() * c.effort.enough {
+                s.refs[l] = r
+                break
+            }
+            let pred = transfuse.h264.median(n.a, n.b, n.c, r.to_i32())
+            let below = std.num.min(rough.to_u64() * c.effort.ref_gap / 16, 0xffff_ffff).to_u32()
+            let goal = SearchGoal { pred, lambda: cur.lambda.sad, range: s.range, refine_below: below }
+            let near = [n.a.mv, n.b.mv, n.c.mv, more[l][0], more[l][1], hint, found[l].mv[l]]
+            let f = search_whole(from, c.planes[c.plane_of[l][r]], goal, c.effort.search, near, mut s.seeds[l][r])
+            s.whole[l][r] = f.mv
+            rough = std.num.min(rough, f.rough)
+            s.rough = std.num.min(s.rough, f.rough + s.ref_cost[l][r])
+            found[l].offer(l, r, f.mv, pred, f.cost + s.ref_cost[l][r])
+        }
+    }
+    (s, found)
+}
+
+@overflow(wrap)
+fn half_part(wide: bool, i: u64) -> SearchPart {
+    if wide { SearchPart { x: 0, y: 8 * i, w: 16, h: 8 } } else { SearchPart { x: 8 * i, y: 0, w: 8, h: 16 } }
+}
+
+@overflow(wrap)
+fn quad_part(q: u64) -> SearchPart { SearchPart { x: (q & 1) * 8, y: (q & 2) * 4, w: 8, h: 8 } }
+
+/// The best of one part predicted from list 0, list 1 or both. `types` is what saying which costs, by
+/// `PartFound.lists() - 1`.
+@overflow(wrap)
+fn Current.search_both(cur: Current, c: PictureContext, s: Search, one: [PartFound; 2], part: SearchPart, effort: SearchEffort, types: [u32; 3]) -> PartFound {
+    let best = one[0]
+    best.cost += types[0]
+    if one[1].cost + types[1] < best.cost {
+        best = one[1]
+        best.cost += types[1]
+    }
+    if one[0].ref[0] < 0 || one[1].ref[1] < 0 { return best }
+    if std.num.max(one[0].cost, one[1].cost).to_u64() * 16 > std.num.min(one[0].cost, one[1].cost).to_u64() * c.effort.pair_gap { return best }
+    let at = [one[0].ref[0].to_u64() & 15, one[1].ref[1].to_u64() & 15]
+    let extra = s.ref_cost[0][at[0]] + s.ref_cost[1][at[1]] + types[2]
+    let goals = [
+        SearchGoal { pred: one[0].pred[0], lambda: cur.lambda.sad, range: s.range }, SearchGoal { pred: one[1].pred[1], lambda: cur.lambda.sad, range: s.range },
+    ]
+    let below = std.num.min(best.cost.to_u64() * c.effort.pair_lead / 16, 0xffff_ffff).to_u32()
+    let f = search_pair(cur.search_source(), c.planes[c.plane_of[0][at[0]]], c.planes[c.plane_of[1][at[1]]], part, goals, PairWeight { second: 32 }, effort, [one[0].mv[0], one[1].mv[1]], if below > extra { below - extra } else { 0 })
+    if f.cost + extra >= best.cost { return best }
+    PartFound { mv: f.mv, pred: [one[0].pred[0], one[1].pred[1]], ref: [one[0].ref[0], one[1].ref[1]], cost: f.cost + extra }
+}

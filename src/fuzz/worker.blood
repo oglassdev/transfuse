@@ -1,6 +1,5 @@
 namespace transfuse.fuzz
 
-@derive(Copy)
 pub enum Job {
     /// Decode the parts: NAL units with start codes.
     Decode { codec: transfuse.Codec, conceal: bool },

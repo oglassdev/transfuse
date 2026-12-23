@@ -1,0 +1,76 @@
+namespace transfuse.h264.encode
+
+/// Whether 16x16 modes that look up, left or both have their neighbours.
+@inline
+priv fn Current.has_sides(cur: Current, vertical: bool, horizontal: bool) -> bool {
+    let e = cur.sides.whole()
+    (!vertical || e.top) && (!horizontal || e.left) && (!(vertical && horizontal) || e.top_left)
+}
+
+/// Lossless residuals add up along vertical and horizontal modes (8.5.15). That amounts to predicting every sample but the first
+/// from the one before it, which is as in the source.
+@inline(never) @overflow(wrap)
+fn Current.chain(cur: Current, mut s: [i16], at: u64, w: u64, h: u64, vertical: bool) {
+    for y in one_if(vertical).to_u64()..h {
+        for x in one_if(!vertical).to_u64()..w {
+            let o = at + y * transfuse.h264.STRIDE + x
+            s[o] = cur.source[o - (if vertical { transfuse.h264.STRIDE } else { 1 })]
+        }
+    }
+}
+
+/// Intra 16x16 with the mode that predicts best. Returns the prediction's error and rough bits.
+@overflow(wrap)
+fn Current.predict_whole(cur: Current, shape: transfuse.h264.Shape, mut t: Trial) -> u32 {
+    let best = 0xffff_ffffu32
+    for mode in 0..4u8 {
+        if !cur.has_sides(mode == 0 || mode == 3, mode == 1 || mode == 3) { continue }
+        let s = cur.around
+        let cost = 0u32
+        for p in 0..planes_like_luma(shape.chroma) {
+            let at = transfuse.h264.PLANE_AT[p]
+            transfuse.h264.predict16(mut s, at, mode, cur.sides.whole(), shape.bits[p])
+            if cur.lossless && mode < 2 { cur.chain(mut s, at, 16, 16, mode == 0) }
+            cost += cur.satd_of(s, at, 16, 16)
+        }
+        if cost < best {
+            best = cost
+            t.s = s
+            t.mb.luma16_mode = mode
+        }
+    }
+    best + cur.bits_cost(3 * 256)
+}
+
+/// Finishes an Intra 16x16 trial that `predict_whole` started.
+fn Current.finish_whole(cur: Current, c: PictureContext, mut w: Workbench, mut t: Trial) {
+    t.mb.chroma_mode = cur.predict_chroma(c.shape, mut t.s)
+    let q = cur.quantizer(c, w.costs, false)
+    t.take(q.luma16(mut w.scratch, cur.source, t.s, mut t.levels))
+    cur.code_chroma(c, q, mut w.scratch, mut t)
+    cur.finish(c, mut w, mut t)
+}
+
+/// Predicts chroma that has a mode of its own in the one that fits best, and returns it.
+@overflow(wrap)
+fn Current.predict_chroma(cur: Current, shape: transfuse.h264.Shape, mut out: [i16; 1632]) -> u8 {
+    if !has_own_chroma(shape.chroma) { return 0 }
+    let best = 0xffff_ffffu32
+    let chosen = 0u8
+    for mode in 0..4u8 {
+        if !cur.has_sides(mode >= 2, mode == 1 || mode == 3) { continue }
+        let s = out
+        let cost = cur.bits_cost(if mode == 0 { 128 } else if mode == 1 { 512 } else { 768 })
+        for p in 1..3u64 {
+            transfuse.h264.predict_chroma(mut s, transfuse.h264.PLANE_AT[p], shape.height[p], mode, cur.sides, shape.bits[p])
+            if cur.lossless && (mode == 1 || mode == 2) { cur.chain(mut s, transfuse.h264.PLANE_AT[p], 8, shape.height[p], mode == 2) }
+            cost += cur.satd_of(s, transfuse.h264.PLANE_AT[p], 8, shape.height[p])
+        }
+        if cost < best {
+            best = cost
+            chosen = mode
+            out = s
+        }
+    }
+    chosen
+}

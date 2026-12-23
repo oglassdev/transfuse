@@ -11,7 +11,6 @@ fn block_sad4(src: [i16], from: u64, ref: [i16], at: [u64; 4], stride: u64, w: u
 }
 
 /// A source block and four places it is compared with, equally long.
-@derive(Copy)
 priv struct FourPlaces { src: [i16], r0: [i16], r1: [i16], r2: [i16], r3: [i16], stride: u64 }
 
 @inline(always) @overflow(wrap)

@@ -1,0 +1,141 @@
+namespace transfuse.h264.encode
+
+/// P_L0_L0_16x8 or P_L0_L0_8x16.
+@overflow(wrap)
+priv fn Current.search_halves(cur: Current, c: PictureContext, mut w: Workbench, s: Search, grids: [transfuse.h264.Grid; 2], wide: bool, mask: u32) -> Division {
+    let d = cur.division(if wide { .P16x8 } else { .P8x16 })
+    d.cost = cur.bins_cost(mut w) { mut b => put_mb_type_p(mut b, if wide { 1 } else { 2 }) }
+    let g = grids
+    for i in 0..2u64 {
+        let part = half_part(wide, i)
+        let f = cur.search_list(c, s, g, 0, part, mask, STILL)
+        settle(mut g, part, f)
+        d.add(part, f)
+        d.cost += f.cost
+    }
+    d
+}
+
+/// P_8x8, with smaller parts if the effort allows.
+@overflow(wrap)
+priv fn Current.search_quads(cur: Current, c: PictureContext, mut w: Workbench, s: Search, grids: [transfuse.h264.Grid; 2], mask: u32) -> Division {
+    let d = cur.division(.P8x8)
+    d.cost = cur.bins_cost(mut w) { mut b => put_mb_type_p(mut b, 3) }
+    let g = grids
+    let types = [0u32; 4]
+    for k in 0..4u64 { types[k] = cur.bins_cost(mut w) { mut b => put_sub_type_p(mut b, k.to_u32()) } }
+    for q in 0..4u64 {
+        let quad = quad_part(q)
+        let f = cur.search_list(c, s, g, 0, quad, mask, STILL)
+        let (shape, chosen, cost) = if c.effort.small_parts { cur.divide_quad(c, s, g, quad, f, types) } else { (0u64, [f; 4], f.cost + types[0]) }
+        d.mb.sub[q] = match shape { 0 => .S8x8, 1 => .S8x4, 2 => .S4x8, _ => .S4x4 }
+        for n in 0..SMALL_PARTS[shape] {
+            let part = small_part(quad, shape, n)
+            settle(mut g, part, chosen[n])
+            d.add(part, chosen[n])
+        }
+        d.cost += cost
+    }
+    d
+}
+
+/// Tries smaller parts for a quadrant, given its best prediction `f` as a whole and what each `sub_mb_type` costs.
+/// Returns the best type, its parts and their cost.
+@overflow(wrap)
+priv fn Current.divide_quad(
+    cur: Current, c: PictureContext, s: Search, grids: [transfuse.h264.Grid; 2], quad: SearchPart, f: PartFound, types: [u32; 4]
+) -> (u64, [PartFound; 4], u32) {
+    let shape = 0u64
+    let chosen = [f; 4]
+    let least = f.cost + types[0]
+    // Costs of smaller parts are those of luma, plus what the 8x8 one has on top.
+    let more = f.cost.to_i64() - cur.luma_error(c, quad, f).to_i64() - cur.vector_cost(f).to_i64()
+    for k in 1..4u64 {
+        let g = grids
+        let found = [f; 4]
+        let cost = more + types[k].to_i64()
+        for n in 0..SMALL_PARTS[k] {
+            let part = small_part(quad, k, n)
+            let p = cur.search_list(c, s, g, 0, part, 1u32 << f.ref[0].to_u32(), if n == 0 { f.mv[0] } else { found[n - 1].mv[0] })
+            p.cost -= s.ref_cost[0][p.ref[0].to_u64() & 15]
+            cost += p.cost.to_i64()
+            settle(mut g, part, p)
+            found[n] = p
+        }
+        if cost < least.to_i64() {
+            least = std.num.max(cost, 0).to_u32()
+            chosen = found
+            shape = k
+        }
+    }
+    (shape, chosen, least)
+}
+
+/// The bits of a part's list 0 vector as absolute error.
+@overflow(wrap)
+priv fn Current.vector_cost(cur: Current, f: PartFound) -> u32 {
+    mv_cost(f.pred[0], cur.lambda.sad, f.mv[0].x.to_i32(), f.mv[0].y.to_i32())
+}
+
+/// Part `n` of a quadrant by `sub_mb_type` in P slices, and how many there are.
+@inline @overflow(wrap)
+priv fn small_part(q: SearchPart, shape: u64, n: u64) -> SearchPart {
+    match shape {
+        0 => q,
+        1 => SearchPart { x: q.x, y: q.y + 4 * n, w: 8, h: 4 },
+        2 => SearchPart { x: q.x + 4 * n, y: q.y, w: 4, h: 8 },
+        _ => SearchPart { x: q.x + 4 * (n & 1), y: q.y + 4 * (n >> 1), w: 4, h: 4 },
+    }
+}
+priv const SMALL_PARTS: [u64; 4] = [1, 2, 2, 4]
+
+/// Luma error alone, by which parts too small for chroma compare with larger ones.
+@overflow(wrap)
+priv fn Current.luma_error(cur: Current, c: PictureContext, part: SearchPart, f: PartFound) -> u32 {
+    let r = c.planes[c.plane_of[0][f.ref[0].to_u64() & 15]]
+    let to = r.spot(((cur.x * 16 + part.x) * 4).to_i32() + f.mv[0].x.to_i32(), ((cur.y * 16 + part.y) * 4).to_i32() + f.mv[0].y.to_i32())
+    block_satd(cur.source, transfuse.h264.PLANE_AT[0] + part.y * transfuse.h264.PRED_STRIDE + part.x, r.samples, to, r.row, part.w, part.h)
+}
+
+/// P_Skip, into an empty trial.
+priv fn Current.try_skip(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, mut t: Trial) {
+    t.mb.skip = true
+    t.mb.refs[0] = [0; 4]
+    let n = transfuse.h264.trio(m, cur.near, 0)
+    let mv = if transfuse.h264.skips_still(n.a, n.b) { STILL } else { transfuse.h264.median(n.a, n.b, n.c, 0) }
+    t.motion.mvs[0] = [mv; 16]
+    t.motion.refs[0] = [0; 4]
+    cur.predict(c, mut m, mut t)
+    cur.finish(c, mut w, mut t)
+}
+
+/// Makes `best`, an empty trial, the best macroblock of a P slice that isn't intra.
+@overflow(wrap)
+fn Current.try_p(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, mut best: Trial) {
+    cur.try_skip(c, mut w, mut m, mut best)
+    if cur.settles(c, mut w, best, quad_errors(cur, best.s, c.shape, true)) { return }
+    let skip = Skipped { motion: best.motion, s: best.s }
+    let before = c.frames[c.slice.refs.lists[0][0].slot.to_u64()].motion
+    let at = (cur.y * c.sps.mbs_wide + cur.x) * 16
+    let then = if at + 16 <= before.mvs[0].len() { [before.mvs[0][at + 5], before.mvs[0][at + 15]] } else { [STILL; 2] }
+    let (s, found) = cur.search_lists(c, m, mut w, [then, [STILL; 2]])
+    let whole = cur.division(.P16x16)
+    whole.add(WHOLE_PART, found[0])
+    whole.cost = found[0].cost + cur.bins_cost(mut w) { mut b => put_mb_type_p(mut b, 0) }
+    let least = whole.cost
+    cur.try_divisions(c, mut w, mut m, [move whole], skip, least, mut best)
+    if c.effort.settle && best.mb.cbp == 0 { return }
+
+    // Parts look at the best references of the whole macroblock's search.
+    let grids = [transfuse.h264.Grid.around(m, cur.near, 0), transfuse.h264.Grid.around(m, cur.near, 1)]
+    let mask = if c.effort.all_refs { 0xffffu32 } else { 1u32 | (1u32 << found[0].ref[0].to_u32()) }
+    let quads = cur.search_quads(c, mut w, s, grids, mask)
+    if quads.cost.to_u64() * 16 > least.to_u64() * c.effort.halves {
+        cur.try_divisions(c, mut w, mut m, [quads], skip, least, mut best)
+        return
+    }
+    for q in 0..4u64 { mask |= 1u32 << quads.mb.refs[0][q].to_u32() }
+    let across = cur.search_halves(c, mut w, s, grids, true, mask)
+    let down = cur.search_halves(c, mut w, s, grids, false, mask)
+    cur.try_divisions(c, mut w, mut m, [across, down, quads], skip, least, mut best)
+}

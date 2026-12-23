@@ -1,0 +1,65 @@
+namespace transfuse.h264.encode
+
+/// Everything that choosing the modes of a picture reads. All its rows share one.
+struct PictureContext {
+    sps: view transfuse.h264.Sps
+    pps: view transfuse.h264.Pps
+    slice: view transfuse.h264.Slice
+    target: transfuse.h264.RefPic
+    frames: [transfuse.h264.Frame]
+    planes: [RefPlanes]
+    /// Where in `planes` each list's references are, by `ref_idx`. Their weights are applied already.
+    plane_of: [[u64; 16]; 2]
+    /// By list, a guess at each macroblock's vector to `ref_idx` 0, or empty.
+    hints: [[transfuse.h264.Mv]; 2]
+    source: view transfuse.media.Picture
+    scales: view transfuse.h264.Scales
+    quants: view Quants
+    /// By `QP'Y`.
+    lambdas: [Lambda; 64]
+    effort: view Effort
+    params: CodeParams
+    shape: transfuse.h264.Shape
+    motion: transfuse.h264.SliceMotion
+    /// `QpBdOffsetY`: what `QP'Y` is above `QPY`.
+    qp_lead: i32
+    /// Contexts at the start of the slice.
+    contexts: [u8; 1024]
+    qp: i32
+    /// Added to `qp` by macroblock address, or empty.
+    qp_offsets: [i8]
+}
+
+/// What a bit is worth at some QP.
+@derive(Copy)
+struct Lambda {
+    /// In squared error, times 256.
+    ssd: u64
+    /// In absolute error, times 256.
+    sad: u32
+    /// What squared error of chroma counts for against that of luma, times 256. It makes up for chroma's
+    /// own QP, which stays lower.
+    chroma: u64
+}
+
+/// For lossless coding, where only bits count: a bit is about as much as one or two units of absolute error
+/// add to the residual's levels.
+const LOSSLESS: Lambda = Lambda { ssd: 256, sad: 384, chroma: 256 }
+
+/// By `QP'Y`, which goes up to 63 with samples of 10 bits. Two more bits make squared errors 16 times as large, just as
+/// 12 more steps of QP do. So prices only depend on `QP'Y`.
+fn lambdas(pps: transfuse.h264.Pps, bits: u32) -> [Lambda; 64] {
+    let out = [Lambda { ssd: 0, sad: 0, chroma: 0 }; 64]
+    let lead = qp_lead(bits)
+    for qp in 0..(52 + lead).to_u64() {
+        let l = 0.85 * std.f64.exp2((qp.to_f64() - 12.0) / 3.0)
+        let behind = qp.to_i32() - transfuse.h264.chroma_qp(qp.to_i32() - lead, pps.chroma_qp_offset[0], bits).to_i32()
+        out[qp] = Lambda {
+            ssd: (l * 256.0 + 0.5).to_u64(), sad: (std.f64.sqrt(l) * 256.0 + 0.5).to_u32(), chroma: (256.0 * std.f64.exp2(behind.to_f64() / 3.0)).to_u64(),
+        }
+    }
+    out
+}
+
+/// `QpBdOffset` (7-4).
+fn qp_lead(bits: u32) -> i32 { 6 * (bits.to_i32() - 8) }

@@ -1,0 +1,46 @@
+namespace transfuse.h264.encode
+
+/// The references asked for, as far as the highest level allows them, or as many as the effort can use without
+/// raising the stream's level: many players stop at the level that the picture size and rate need.
+fn EncodeOptions.ref_frames(o: EncodeOptions) -> u32 {
+    let coded = coded_format(o.format)
+    let (wide, high) = (coded.width / 16, coded.height / 16)
+    if o.refs is .Some(n) { return std.num.min(n, std.num.max(LEVELS[LEVELS.len() - 1].decoded_mbs / (wide * high), 1).to_u32()) }
+    // Every player in use decodes level 3.1.
+    let room = std.num.max(o.level(1).decoded_mbs, 18000)
+    std.num.clamp(room / (wide * high), 1, Effort.of(o.effort).ref_frames.to_u64()).to_u32()
+}
+
+/// The parameter sets of a stream.
+fn EncodeOptions.sets(o: EncodeOptions) -> (transfuse.h264.Sps, transfuse.h264.Pps) {
+    let f = o.format
+    let coded = coded_format(f)
+    let wide = coded.width / 16
+    let high = coded.height / 16
+    let refs = o.ref_frames()
+    let reordered = if o.longest_run() == 0 || refs < 2 { 0 } else { std.num.min(refs - 1, (PYRAMID + 1).to_u32()) }
+    // RGB is only allowed at 4:4:4.
+    let signal = transfuse.media.Signal { matrix: if f.signal.matrix == 0 && !(f.chroma is .C444) { transfuse.media.UNSPECIFIED } else { f.signal.matrix }, ..f.signal }
+    let sps = transfuse.h264.Sps {
+        id: 0, profile: o.profile(), constraints: 0, level: o.level(refs).idc, chroma: f.chroma, separate_planes: false,
+        luma_bits: f.bits, chroma_bits: f.bits, lossless: o.rate is .Lossless, scaling: [], frame_num_bits: 8, poc_type: 0, poc_lsb_bits: 8,
+        delta_poc_always_zero: false, offset_non_ref: 0, offset_top_to_bottom: 0, poc_cycle: [], max_ref_frames: refs,
+        gaps_allowed: false, mbs_wide: wide, mbs_high: high, frame_mbs_only: true, mbaff: false, direct_8x8_inference: true,
+        crop: transfuse.media.Crop { left: 0, top: 0, width: f.width, height: f.height },
+        reorder_frames: .Some(reordered), max_dec_buffering: .Some(refs), frame_rate: .Some(f.rate), signal,
+        hrd: o.hrd_of(2, o.longest_run(), reordered.to_u64()),
+    }
+    let pps = transfuse.h264.Pps {
+        id: 0, sps_id: 0, cabac: true, bottom_poc: false, slice_groups: 1, num_ref: [refs, 1], weighted_pred: false,
+        weighted_bipred: 0, qp: 26, chroma_qp_offset: [0, 0], deblocking_control: true, constrained_intra: false,
+        redundant_pic_cnt: false, transform_8x8: true, scaling: [],
+    }
+    (move sps, move pps)
+}
+
+/// `profile_idc` of the least demanding profile that has the format: High, High 10, High 4:2:2 or High 4:4:4
+/// Predictive, the only one with lossless coding (A.2.4 to A.2.7).
+fn EncodeOptions.profile(o: EncodeOptions) -> u32 {
+    let f = o.format
+    if f.chroma is .C444 || o.rate is .Lossless { 244 } else if f.chroma is .C422 { 122 } else if f.bits > 8 { 110 } else { 100 }
+}

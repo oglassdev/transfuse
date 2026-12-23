@@ -1,6 +1,7 @@
 namespace transfuse.h264.encode
 
 /// What a stream says about one access unit, and its size.
+@derive(Copy)
 pub struct TimedUnit {
     pub bits: u64
     /// `initial_cpb_removal_delay` and its offset, where a buffering period starts.

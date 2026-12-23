@@ -4,10 +4,9 @@ namespace transfuse.h264.encode
 @derive(Copy)
 pub struct FlagGrid { priv cells: [u8; 40] }
 
-/// For plane `p`. `only8` is for the 8x8 blocks of 4:4:4 video.
+/// For plane `p`. Blocks outside the slice count as `absent`. `only8` is for the 8x8 blocks of 4:4:4 video.
 @overflow(wrap)
-pub fn FlagGrid.of(left: MbBorder, top: MbBorder, inter: bool, p: u64, only8: bool) -> FlagGrid {
-    let absent = if inter { 0u8 } else { 1u8 }
+pub fn FlagGrid.of(left: MbBorder, top: MbBorder, p: u64, absent: u8, only8: bool) -> FlagGrid {
     let g = FlagGrid { cells: [0; 40] }
     let l = left.near_flags(p, absent, only8)
     let t = top.near_flags(p, absent, only8)
@@ -40,5 +39,5 @@ priv fn pattern_of(b: MbBorder) -> u32 { if b.available { b.cbp.to_u32() } else 
 @inline(always) @overflow(wrap)
 fn dc_flag_inc(left: MbBorder, top: MbBorder, p: u64, absent: u8) -> u32 { near_dc(left, p, absent) + 2 * near_dc(top, p, absent) }
 
-@inline(always)
+@inline(always) @overflow(wrap)
 priv fn near_dc(b: MbBorder, p: u64, absent: u8) -> u32 { if b.available { (b.dc.to_u32() >> p.to_u32()) & 1 } else { absent.to_u32() } }

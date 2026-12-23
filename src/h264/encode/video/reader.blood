@@ -1,0 +1,134 @@
+namespace transfuse.h264.encode
+
+@derive(Copy, Eq)
+pub enum VideoKind {
+    /// Every frame starts with a `FRAME` line.
+    Y4m,
+    Raw,
+    /// Something else, without a format or frames: see `rest`.
+    Unknown,
+}
+
+/// Reads YUV4MPEG2, or raw planar video, one frame at a time.
+pub struct VideoReader {
+    pub format: VideoFormat
+    pub kind: VideoKind
+    /// Bytes read from the file; those before `at` are used up.
+    priv buffer: std.bytes.Bytes
+    priv at: u64
+}
+
+priv const READ_BYTES: u64 = 1 << 20
+
+/// Reads the header of a YUV4MPEG2 file. A file that doesn't start like one is raw video in the
+/// format `raw`, if given.
+pub fn VideoReader.open(fd: std.os.Fd, raw: Option<VideoFormat>) -> VideoReader needs { std.sys.Fs } fails { std.sys.IoError, transfuse.media.Error } {
+    let r = VideoReader {
+        format: raw ?? VideoFormat { width: 0, height: 0, rate: [25, 1] }, kind: if raw.is_none() { .Unknown } else { .Raw }, buffer: std.bytes.Bytes.new(), at: 0,
+    }
+    let magic = std.bytes.of_str("YUV4MPEG2")
+    r.fill(fd, magic.len())?
+    if r.buffer.len() >= magic.len() && r.buffer.view_of()[0..magic.len()] == magic {
+        r.kind = .Y4m
+        let line = r.take_line(fd)?
+        r.format = parse_y4m(line)?
+    }
+    if !(r.kind is .Unknown) { r.format.check()? }
+    r
+}
+
+/// The whole file, if no frame has been read.
+pub fn VideoReader.rest(mut r: VideoReader, fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    while std.sys.Fs.read_some(fd, mut r.buffer)? > 0 {}
+    std.mem.replace(mut r.buffer, std.bytes.Bytes.new())
+}
+
+/// The next frame, extended to whole macroblocks by repeating its last column and row. `None` at the end
+/// of the file.
+pub fn VideoReader.next(mut r: VideoReader, fd: std.os.Fd) -> Option<transfuse.media.Picture> needs { std.sys.Fs } fails { std.sys.IoError, transfuse.media.Error } {
+    let f = r.format
+    if r.kind is .Y4m {
+        r.fill(fd, 1)?
+        if r.buffer.len() == r.at { return .None }
+        let line = r.take_line(fd)?
+        if !line.starts_with("FRAME") { fail .Malformed { what: "YUV4MPEG2 frame header" } }
+    }
+    let bytes = f.frame_bytes()
+    r.fill(fd, bytes)?
+    let have = r.buffer.len() - r.at
+    if have == 0 && r.kind is .Raw { return .None }
+    if have < bytes { fail .Truncated { what: "video frame" } }
+    let p = frame_from(r.buffer.view_of()[r.at..r.at + bytes], f)
+    r.at += bytes
+    .Some(p)
+}
+
+/// Reads until `need` unused bytes are there or the file ends.
+priv fn VideoReader.fill(mut r: VideoReader, fd: std.os.Fd, need: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if r.buffer.len() - r.at >= need { return }
+    let rest = std.bytes.Bytes.with_capacity(need + READ_BYTES)
+    rest.push_bytes(r.buffer.view_of()[r.at..])
+    r.buffer = move rest
+    r.at = 0
+    while r.buffer.len() < need { if std.sys.Fs.read_some(fd, mut r.buffer)? == 0 { return } }
+}
+
+/// The header line up to its line feed.
+priv fn VideoReader.take_line(mut r: VideoReader, fd: std.os.Fd) -> str needs { std.sys.Fs } fails { std.sys.IoError, transfuse.media.Error } {
+    let need = 256u64
+    loop {
+        r.fill(fd, need)?
+        let data = r.buffer.view_of()[r.at..]
+        let end = std.bytes.find_byte(data, 0, data.len(), 10)
+        if end < data.len() {
+            let line = try { std.text.from_utf8_slice(data[0..end])? } catch { std.Malformed { .. } => fail .Malformed { what: "YUV4MPEG2 header" } }
+            r.at += end + 1
+            return line
+        }
+        if data.len() < need || need > 65536 { fail .Malformed { what: "YUV4MPEG2 header" } }
+        need *= 2
+    }
+}
+
+priv fn parse_y4m(line: str) -> VideoFormat fails { transfuse.media.Error } {
+    let f = VideoFormat { width: 0, height: 0, rate: [25, 1] }
+    for word in line.split(" ") {
+        // All known words start with an ASCII letter.
+        if word.len() < 2 || !word.is_char_boundary(1) { continue }
+        let value = word[1..].clone()
+        match word.byte(0) {
+            87 => f.width = number(value)?,
+            72 => f.height = number(value)?,
+            70 => {
+                let parts = value.split(":")
+                if parts.len() != 2 { fail .Malformed { what: "YUV4MPEG2 frame rate" } }
+                f.rate = [number(parts[0])?.to_u32(), number(parts[1])?.to_u32()]
+                if f.rate[0] == 0 || f.rate[1] == 0 { f.rate = [25, 1] }
+            },
+            73 => if value != "p" && value != "?" { fail .Unsupported { what: "interlaced input" } },
+            67 => {
+                let .Some((chroma, bits)) = sample_format(value) else { fail .Unsupported { what: "sample format of the input" } }
+                f.chroma = chroma
+                f.bits = bits
+                f.signal.chroma_location = match value { "420mpeg2" => .Some(0), "420jpeg" => .Some(1), "420paldv" => .Some(2), _ => .None }
+            },
+            65 => {
+                let parts = value.split(":")
+                if parts.len() != 2 { fail .Malformed { what: "YUV4MPEG2 aspect ratio" } }
+                f.signal.aspect = transfuse.media.aspect_of(number(parts[0])?, number(parts[1])?)
+            },
+            88 => if value == "COLORRANGE=FULL" { f.signal.full_range = .Some(true) } else if value == "COLORRANGE=LIMITED" { f.signal.full_range = .Some(false) },
+            _ => {},
+        }
+    }
+    f
+}
+
+priv fn number(s: str) -> u64 fails { transfuse.media.Error } {
+    let v = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => fail .Malformed { what: "number in YUV4MPEG2 header" },
+        std.Overflow => fail .Malformed { what: "number in YUV4MPEG2 header" },
+    }
+    if v > 0xffff_ffff { fail .Malformed { what: "number in YUV4MPEG2 header" } }
+    v
+}
