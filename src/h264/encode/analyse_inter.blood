@@ -40,7 +40,7 @@ struct Search {
 }
 
 fn Current.division(cur: Current, part: transfuse.h264.Part) -> Division {
-    Division { mb: transfuse.h264.Mb { kind: .Inter, part, qp: cur.qp.to_i8() }, mvds: [[STILL; 16]; 2], mvd_count: [0; 2], motion: NO_MOTION, cost: 0 }
+    Division { mb: transfuse.h264.Mb { kind: .Inter, part, qp: cur.qp.to_i8(), bypass: cur.lossless }, mvds: [[STILL; 16]; 2], mvd_count: [0; 2], motion: NO_MOTION, cost: 0 }
 }
 
 /// Predicts a part as `f` says.

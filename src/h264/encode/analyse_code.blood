@@ -14,7 +14,7 @@ struct Trial {
     right: MbBorder
     bottom: MbBorder
     run: QpRun
-    /// Squared error plus bits by `Lambda.ssd`, times 65536.
+    /// Squared error plus bits by `Lambda.ssd`, times 65536. Not less than any other if lossless coding has an error.
     cost: u64
 }
 
@@ -26,14 +26,14 @@ const NO_MOTION: transfuse.h264.Direct = transfuse.h264.Direct { refs: [[-1; 4];
 /// A trial of nothing yet.
 fn Current.trial(cur: Current, kind: transfuse.h264.MbKind) -> Trial {
     Trial {
-        mb: transfuse.h264.Mb { kind, qp: cur.qp.to_i8() }, mvds: [STILL; 32], mvd_count: 0, motion: NO_MOTION, levels: Vec.with_capacity(MOST_LEVELS), s: cur.around,
+        mb: transfuse.h264.Mb { kind, qp: cur.qp.to_i8(), bypass: cur.lossless }, mvds: [STILL; 32], mvd_count: 0, motion: NO_MOTION, levels: Vec.with_capacity(MOST_LEVELS), s: cur.around,
         right: MbBorder {}, bottom: MbBorder {}, run: cur.run, cost: 0xffff_ffff_ffff_ffff,
     }
 }
 
 /// Makes `t` a trial of nothing yet, in place.
 fn Current.restart(cur: Current, kind: transfuse.h264.MbKind, mut t: Trial) {
-    t.mb = transfuse.h264.Mb { kind, qp: cur.qp.to_i8() }
+    t.mb = transfuse.h264.Mb { kind, qp: cur.qp.to_i8(), bypass: cur.lossless }
     t.mvds = [STILL; 32]
     t.mvd_count = 0
     t.motion = NO_MOTION
@@ -94,5 +94,5 @@ fn Current.finish(cur: Current, c: PictureContext, mut w: Workbench, mut t: Tria
     let (right, bottom) = put_macroblock(mut w.frozen, c.params, cur.left, cur.top, t.mb, t.levels.view_of(), t.mvds, mut t.run)
     t.right = right
     t.bottom = bottom
-    t.cost = (error << 16) + cur.lambda.ssd * w.frozen.bits
+    t.cost = if cur.lossless && error > 0 { 0xffff_ffff_ffff_ffff } else { (error << 16) + cur.lambda.ssd * w.frozen.bits }
 }

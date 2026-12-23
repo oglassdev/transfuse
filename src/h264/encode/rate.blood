@@ -4,6 +4,8 @@ namespace transfuse.h264.encode
 pub enum RateMode {
     /// The same QP for all P pictures, without per-macroblock offsets.
     Constant { qp: i32 },
+    /// H.264 only: decoders show exactly the source, however many bits that takes.
+    Lossless,
     /// Constant quality on libx264's scale.
     Crf { crf: f64 },
     /// Average over the whole stream.
@@ -105,6 +107,7 @@ priv fn RateControl.planned_count(r: RateControl) -> u64 { r.learned.len() + r.i
 fn RateControl.base_qp(r: RateControl, ahead: RateWindow, complexity: f64) -> f64 {
     let qp = match r.mode {
         .Constant { qp } => qp.to_f64(),
+        .Lossless => 0.0,
         .Crf { crf } => crf + r.shift + complexity,
         .Bitrate { .. } => r.average_qp(ahead),
     }

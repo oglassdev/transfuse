@@ -99,7 +99,8 @@ priv fn VideoReader.take_line(mut r: VideoReader, fd: std.os.Fd) -> str needs { 
 priv fn parse_y4m(line: str) -> VideoFormat fails { transfuse.media.Error } {
     let f = VideoFormat { width: 0, height: 0, rate: [25, 1] }
     for word in line.split(" ") {
-        if word.len() < 2 { continue }
+        // All known words start with an ASCII letter.
+        if word.len() < 2 || !word.is_char_boundary(1) { continue }
         let value = word[1..].clone()
         match word.byte(0) {
             87 => f.width = number(value)?,

@@ -125,6 +125,7 @@ pub fn Recipe.arguments(r: Recipe) -> str {
     let o = r.options
     let rate = match o.rate {
         .Constant { qp } => "--qp $qp",
+        .Lossless => "--qp 0",
         .Crf { crf } => "--crf $crf",
         .Bitrate { bits_per_second } => "--bitrate ${(bits_per_second / 1000.0).to_u64()}",
     }

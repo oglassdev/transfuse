@@ -172,3 +172,26 @@ test "every sample format decodes to what the encoder reconstructed" {
         }
     }
 }
+
+priv fn looks_like(a: transfuse.media.Picture, b: transfuse.media.Picture) -> bool { a.crop == b.crop && a.samples == b.samples }
+
+test "lossless coding shows the source, in every sample format" {
+    provide { std.tasks.PoolTasks } {
+        for name in ["420", "420p10", "422", "422p10", "444", "444p10", "mono", "mono10"] {
+            let .Some((chroma, bits)) = sample_format(name) else { assert false; return }
+            let format = VideoFormat { chroma, bits, ..FORMAT }
+            let pictures = [moving_scene(format, t) for t in 0..6u64]
+            // Noise over the whole range takes fewer bits as samples than as residuals.
+            let noise = pictures[3].layout.planes[0]
+            for y in 16..48u64 { for x in 32..80u64 { pictures[3].samples[noise.at + y * noise.stride + x] = ((x * 7919 + y * 104_729 + x * y * 31) % (1 << bits.to_u64())).to_i16() } }
+            for effort in [0u32, 5] {
+                let stream = encode_and_check(EncodeOptions { format, rate: .Lossless, max_b: .Some(2), max_key: 4, effort }, pictures)
+                let shown: Vec<transfuse.media.Picture> = []
+                let decoded = try transfuse.h264.decode<std.tasks.NoError>(stream) { p => shown.push(p.clone()) }
+                assert decoded.is_ok()
+                assert shown.len() == pictures.len()
+                for i in 0..pictures.len() { assert looks_like(shown[i], pictures[i]) }
+            }
+        }
+    }
+}

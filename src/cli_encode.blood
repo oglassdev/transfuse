@@ -28,7 +28,7 @@ pub struct EncodeRequest {
     maxrate: Option<u64>,
     @cli.Command(value_name: "KBIT", help: "The decoder's buffer for --maxrate (default: one second)")
     bufsize: Option<u64>,
-    @cli.Command(short: "q", value_name: "QP", help: "The same quantiser for all P pictures, 0 to 51, instead of constant quality")
+    @cli.Command(short: "q", value_name: "QP", help: "The same quantiser for all P pictures, 0 to 51, instead of constant quality. For H.264, 0 is lossless")
     qp: Option<u64>,
     @cli.Command(default: "ssim", help: "The measure of quality to optimise for")
     tune: transfuse.h264.encode.Tune,
@@ -181,6 +181,7 @@ priv fn EncodeRequest.override_signal(r: EncodeRequest, mut s: transfuse.media.S
 
 priv fn rate_mode(r: EncodeRequest) -> transfuse.h264.encode.RateMode fails { transfuse.media.Error } {
     if one_if(r.qp.is_none()) + one_if(r.crf.is_none()) + one_if(r.bitrate.is_none()) < 2 { fail .Unsupported { what: "more than one of --qp, --crf and --bitrate" } }
+    if r.qp is .Some(0) && r.codec is .H264 { return .Lossless }
     if r.qp is .Some(qp) { return .Constant { qp: std.num.min(qp, 51).to_i32() } }
     if r.bitrate is .Some(kilobits) { return .Bitrate { bits_per_second: std.num.max(kilobits, 1).to_f64() * 1000.0 } }
     .Crf { crf: std.f64.clamp(r.crf ?? 23.0, 0.0, 51.0) }

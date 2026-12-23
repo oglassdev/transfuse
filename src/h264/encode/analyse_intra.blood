@@ -7,6 +7,18 @@ priv fn Current.has_sides(cur: Current, vertical: bool, horizontal: bool) -> boo
     (!vertical || e.top) && (!horizontal || e.left) && (!(vertical && horizontal) || e.top_left)
 }
 
+/// Lossless residuals add up along vertical and horizontal modes (8.5.15). That amounts to predicting every sample but the first
+/// from the one before it, which is as in the source.
+@inline(never) @overflow(wrap)
+priv fn Current.chain(cur: Current, mut s: [i16], at: u64, w: u64, h: u64, vertical: bool) {
+    for y in one_if(vertical).to_u64()..h {
+        for x in one_if(!vertical).to_u64()..w {
+            let o = at + y * transfuse.h264.STRIDE + x
+            s[o] = cur.source[o - (if vertical { transfuse.h264.STRIDE } else { 1 })]
+        }
+    }
+}
+
 /// Intra 16x16 with the mode that predicts best. Returns the prediction's error and rough bits.
 @overflow(wrap)
 fn Current.predict_whole(cur: Current, shape: transfuse.h264.Shape, mut t: Trial) -> u32 {
@@ -18,6 +30,7 @@ fn Current.predict_whole(cur: Current, shape: transfuse.h264.Shape, mut t: Trial
         for p in 0..planes_like_luma(shape.chroma) {
             let at = transfuse.h264.PLANE_AT[p]
             transfuse.h264.predict16(mut s, at, mode, cur.sides.whole(), shape.bits[p])
+            if cur.lossless && mode < 2 { cur.chain(mut s, at, 16, 16, mode == 0) }
             cost += cur.satd_of(s, at, 16, 16)
         }
         if cost < best {
@@ -54,6 +67,7 @@ priv fn Current.predict_chroma(cur: Current, shape: transfuse.h264.Shape, mut ou
         let cost = cur.bits_cost(if mode == 0 { 128 } else if mode == 1 { 512 } else { 768 })
         for p in 1..3u64 {
             transfuse.h264.predict_chroma(mut s, transfuse.h264.PLANE_AT[p], shape.height[p], mode, cur.sides, shape.bits[p])
+            if cur.lossless && (mode == 1 || mode == 2) { cur.chain(mut s, transfuse.h264.PLANE_AT[p], 8, shape.height[p], mode == 2) }
             cost += cur.satd_of(s, transfuse.h264.PLANE_AT[p], 8, shape.height[p])
         }
         if cost < best {
@@ -86,10 +100,11 @@ priv fn mode_bits(ctx: [u8; 1024], mode: u32, predicted: u32) -> u32 {
 
 /// Predicts block `n` in decoding order, of 4x4 or if `eight` 8x8 samples, in all planes coded like luma.
 @inline(always) @overflow(wrap)
-priv fn predict_blocks(shape: transfuse.h264.Shape, mut s: [i16], n: u64, eight: bool, mode: u8, near: transfuse.h264.Edges) {
+priv fn Current.predict_blocks(cur: Current, shape: transfuse.h264.Shape, mut s: [i16], n: u64, eight: bool, mode: u8, near: transfuse.h264.Edges) {
     for p in 0..planes_like_luma(shape.chroma) {
         let at = block_at(p, n)
         if eight { transfuse.h264.predict8(mut s, at, mode, near, shape.bits[p]) } else { transfuse.h264.predict4(mut s, at, mode, near, shape.bits[p]) }
+        if cur.lossless && mode < 2 { cur.chain(mut s, at, if eight { 8 } else { 4 }, if eight { 8 } else { 4 }, mode == 0) }
     }
 }
 
@@ -131,7 +146,7 @@ fn Current.try_blocks(cur: Current, c: PictureContext, mut w: Workbench, eight: 
         let keep = std.num.min(tries, 4)
         for mode in 0..9u8 {
             if !has_edges(near, mode) { continue }
-            predict_blocks(c.shape, mut t.s, n, eight, mode, near)
+            cur.predict_blocks(c.shape, mut t.s, n, eight, mode, near)
             let cost = cur.bits_cost(mode_bits(w.frozen.ctx, mode.to_u32(), predicted))
             for p in 0..planes { cost += cur.satd_of(t.s, block_at(p, n), size, size) }
             let to = keep
@@ -157,7 +172,7 @@ fn Current.try_blocks(cur: Current, c: PictureContext, mut w: Workbench, eight: 
             if costs[k] == 0xffff_ffff || (k > 0 && costs[k] > costs[0] + costs[0] / 4 + 8) { break }
             let mode = order[k]
             t.levels.truncate(base)
-            predict_blocks(c.shape, mut t.s, n, eight, mode, near)
+            cur.predict_blocks(c.shape, mut t.s, n, eight, mode, near)
             let r = if eight { q.block8(mut w.scratch, c.scales, cur.source, mut t.s, i, incs, t.mb.cbp, c.shape.max[0], mut t.levels) }
                 else { q.block4(mut w.scratch, c.scales, cur.source, mut t.s, n, incs, c.shape.max[0], mut t.levels) }
             let j = r.error + rate * (r.bits + mode_bits(w.frozen.ctx, mode.to_u32(), predicted).to_f32())

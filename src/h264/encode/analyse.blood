@@ -42,6 +42,10 @@ struct Lambda {
     chroma: u64
 }
 
+/// For lossless coding, where only bits count: a bit is about as much as one or two units of absolute error
+/// add to the residual's levels.
+const LOSSLESS: Lambda = Lambda { ssd: 256, sad: 384, chroma: 256 }
+
 /// By `QP'Y`, which goes up to 63 with samples of 10 bits. Two more bits make squared errors 16 times as large, just as 12 more steps of QP do. So prices only depend on `QP'Y`.
 fn lambdas(pps: transfuse.h264.Pps, bits: u32) -> [Lambda; 64] {
     let out = [Lambda { ssd: 0, sad: 0, chroma: 0 }; 64]
@@ -96,6 +100,7 @@ struct Current {
     /// Squared error of chroma worth one bit.
     chroma_lambda: f32
     lambda: Lambda
+    lossless: bool
     /// Source samples, laid out like `Trial.s`.
     source: [i16; 1632]
     /// Neighbouring samples around an empty macroblock.
@@ -124,7 +129,7 @@ fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
     }
 
     let cur = Current {
-        x: 0, y, qp: c.qp, full_qp: 0, plane_qp: [0; 3], chroma_lambda: 0.0, lambda: c.lambdas[0], source: [0; 1632], around: [128; 1632], sides: transfuse.h264.NO_SIDES,
+        x: 0, y, qp: c.qp, full_qp: 0, plane_qp: [0; 3], chroma_lambda: 0.0, lambda: c.lambdas[0], lossless: c.sps.lossless, source: [0; 1632], around: [128; 1632], sides: transfuse.h264.NO_SIDES,
         near: transfuse.h264.Around { a: transfuse.h264.NONE, b: transfuse.h264.NONE, c: transfuse.h264.NONE, d: transfuse.h264.NONE },
         left: MbBorder {}, top: MbBorder {}, run: QpRun { qp: c.qp },
     }
@@ -243,11 +248,30 @@ priv fn choose(c: PictureContext, cur: Current, mut m: transfuse.h264.Motion, mu
     cur.restart(if inter { .Inter } else { .I16x16 }, mut best)
     if inter { cur.try_inter(c, mut w, mut m, mut best) }
     if !inter || c.effort.doubt_inter || best.mb.cbp != 0 { cur.try_intra(c, mut w, inter, mut best) }
+    cur.try_samples(c, mut w, mut best)
     transfuse.h264.store_direct(mut m, cur.x, best.motion, c.motion)
 }
 
 priv fn Current.try_inter(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, mut best: Trial) {
     if c.params.kind is .P { cur.try_p(c, mut w, mut m, mut best) } else { cur.try_b(c, mut w, mut m, mut best) }
+}
+
+/// Stores the samples themselves in place of a `best` that costs more than they do.
+@overflow(wrap)
+priv fn Current.try_samples(cur: Current, c: PictureContext, mut w: Workbench, mut best: Trial) {
+    let bits = 0u64
+    for p in 0..c.shape.planes { bits += c.shape.width[p] * c.shape.height[p] * c.shape.bits[p].to_u64() }
+    if best.cost <= cur.lambda.ssd * 256 * bits { return }
+    let t = cur.trial(.Pcm)
+    t.mb.coded = 0xffff
+    for p in 0..c.shape.planes {
+        let at = transfuse.h264.PLANE_AT[p]
+        for y in 0..c.shape.height[p] {
+            for v in cur.source[at + y * transfuse.h264.STRIDE..at + y * transfuse.h264.STRIDE + c.shape.width[p]] { t.levels.push(v.to_i32()) }
+        }
+    }
+    cur.finish(c, mut w, mut t)
+    if t.cost < best.cost { best = move t }
 }
 
 /// Try intra only if Intra 16x16 predicts at most this many 16ths as badly as inter. B pictures predict from

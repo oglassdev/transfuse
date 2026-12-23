@@ -59,3 +59,12 @@ test "a frame rate or picture size that H.264 has no room for is refused" {
         assert !is_accepted(VideoFormat { width: 8192, height: 4354, rate: [25, 1] })
     }
 }
+
+test "unknown words in a header are skipped, whatever characters they start with" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("in.y4m", std.bytes.of_str("YUV4MPEG2 W16 H16 \u{e9}x \u{e9} Zz\n"))?
+        let fd = std.sys.Fs.open("in.y4m", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert VideoReader.open(fd, .None)?.format == VideoFormat { width: 16, height: 16, rate: [25, 1] }
+    }
+}
