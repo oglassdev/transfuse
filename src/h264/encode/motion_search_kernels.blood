@@ -365,10 +365,15 @@ priv fn Compared.blend_difference(c: Compared, held: [i16], weight: i16, max: i1
     let b = if w == 16 { row16(c.b, k) } else { narrow_rows(c.b, k, 4 * c.stride, w, paired) }
     let new = transfuse.mc.mean16(a, b)
     if weight == 32 { return src - transfuse.mc.mean16(new, other) }
+    src - blend_rows(new, other, weight, max)
+}
+
+@inline(always) @overflow(wrap)
+priv fn blend_rows(new: simd<i16, 16>, other: simd<i16, 16>, weight: i16, max: i16) -> simd<i16, 16> {
     let weights = transfuse.mc.pairs(weight, 64 - weight)
     let round = std.simd.i32x8.splat(32)
     let shift = std.simd.i32x8.splat(6)
     let low = (std.simd.i16x16.madd(transfuse.mc.zip_low(new, other), weights) + round) >> shift
     let high = (std.simd.i16x16.madd(transfuse.mc.zip_high(new, other), weights) + round) >> shift
-    src - transfuse.mc.clip_pack(low, high, max)
+    transfuse.mc.clip_pack(low, high, max)
 }

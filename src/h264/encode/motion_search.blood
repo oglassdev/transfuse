@@ -456,9 +456,6 @@ priv fn Fine.offer(mut f: Fine, r: RefPlanes, x: i32, y: i32) -> bool {
 /// Error of both chroma planes. The part is at least 8x8.
 @overflow(wrap)
 priv fn chroma_satd(src: SearchSource, r: RefPlanes, part: SearchPart, x: i32, y: i32) -> u32 {
-    let pred = [0i16; 256]
-    r.chroma_to(src.x + part.x, src.y + part.y, part.w >> 1, part.h >> 1, x, y, mut pred, 0, 16)
     let from = (part.y >> 1) * transfuse.h264.PRED_STRIDE + (part.x >> 1)
-    block_satd(src.samples, src.at[1] + from, pred, Spot { a: 0, b: 0 }, transfuse.h264.PRED_STRIDE, part.w >> 1, part.h >> 1)
-        + block_satd(src.samples, src.at[2] + from, pred, Spot { a: 16, b: 16 }, transfuse.h264.PRED_STRIDE, part.w >> 1, part.h >> 1)
+    r.chroma_error(src.samples, src.at[1] + from, src.at[2] + from, src.x + part.x, src.y + part.y, part, [x, y])
 }

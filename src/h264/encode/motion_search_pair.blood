@@ -101,13 +101,9 @@ priv fn PairHunt.offer(mut p: PairHunt, r: RefPlanes, held: [i16], list: u64, v:
     let error = blended_satd(p.src.samples, from, r.samples, r.spot((x * 4).to_i32() + vx, (y * 4).to_i32() + vy), r.row, held, 0, blend, max, p.part.w, p.part.h)
     if error + extra >= p.cost { return false }
     if p.chroma {
-        let w = p.part.w >> 1
-        let h = p.part.h >> 1
-        let pred = [0i16; 256]
-        r.chroma_to(x, y, w, h, vx, vy, mut pred, 0, 16)
         let c = (p.part.y >> 1) * transfuse.h264.PRED_STRIDE + (p.part.x >> 1)
-        error += blended_satd(p.src.samples, p.src.at[1] + c, pred, Spot { a: 0, b: 0 }, transfuse.h264.PRED_STRIDE, held, PAIR_CB, blend, max, w, h)
-            + blended_satd(p.src.samples, p.src.at[2] + c, pred, Spot { a: 16, b: 16 }, transfuse.h264.PRED_STRIDE, held, PAIR_CB + 16, blend, max, w, h)
+        let other = ChromaBlend { samples: held, at: PAIR_CB, weight: blend, max }
+        error += r.blended_chroma_error(p.src.samples, p.src.at[1] + c, p.src.at[2] + c, x, y, p.part, [vx, vy], other)
         if error + extra >= p.cost { return false }
     }
     p.mv[list] = v

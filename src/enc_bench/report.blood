@@ -24,16 +24,26 @@ pub fn list_text(clips: [Clip]) -> str {
 /// SSIM on a logarithmic scale, so that equal steps are about equally visible.
 priv fn ssim_db(ssim: f64) -> f64 { -10.0 * std.f64.max(1.0 - ssim, 1.0e-9).log10() }
 
+/// What a column of the summary compares, each on streams made for it.
+@derive(Copy, Eq)
+priv enum Metric { PsnrY, PsnrAll, SsimY }
+
+priv const METRICS: [Metric; 3] = [.PsnrY, .PsnrAll, .SsimY]
+
+priv fn Metric.title(m: Metric) -> str { match m { .PsnrY => "PSNR-Y, tune psnr", .PsnrAll => "PSNR all planes, tune psnr", .SsimY => "SSIM-Y, tune ssim" } }
+priv fn Metric.tune(m: Metric) -> Tune { match m { .PsnrY | .PsnrAll => .Psnr, .SsimY => .Ssim } }
+priv fn Metric.of(m: Metric, p: Point) -> f64 { match m { .PsnrY => p.psnr_y, .PsnrAll => p.psnr, .SsimY => ssim_db(p.ssim) } }
+
 /// The rate-distortion curve and total CPU time of one encoder on one clip.
 priv struct Series { points: Vec<RatePoint>, cpu: f64 }
 
-priv fn series(todo: [Job], results: [Result<Point, str>], clip: u64, encoder: u64, uses_tune: bool, metric: Tune) -> Series {
+priv fn series(todo: [Job], results: [Result<Point, str>], clip: u64, encoder: u64, uses_tune: bool, metric: Metric) -> Series {
     let s = Series { points: [], cpu: 0.0 }
     for i in 0..todo.len() {
         let j = todo[i]
-        if j.clip != clip || j.encoder != encoder || (uses_tune && j.tune != metric) { continue }
+        if j.clip != clip || j.encoder != encoder || (uses_tune && j.tune != metric.tune()) { continue }
         if results[i] is .Ok(p) {
-            s.points.push(RatePoint { bytes: p.bytes, db: if metric is .Psnr { p.psnr_y } else { ssim_db(p.ssim) } })
+            s.points.push(RatePoint { bytes: p.bytes, db: metric.of(p) })
             s.cpu += p.cpu
         }
     }
@@ -63,49 +73,54 @@ priv fn report(clips: [Clip], encoders: [Encoder], todo: [Job], results: [Result
     let anchors = encoders.len() - 1
     text.push("\nBD-rate, % more bits than libx264 at equal quality (negative is better); speed from CPU time, above 1 is faster\n")
     let head = pad("", 12)
-    for title in ["PSNR-Y, tune psnr", "SSIM-Y, tune ssim", "speed"] { head.push("  ${pad(title, 10 * anchors)}") }
+    // Wide enough for the longest title.
+    let width = std.num.max(10, 28 / anchors)
+    for m in METRICS { head.push("  ${pad(m.title(), width * anchors)}") }
+    head.push("  speed")
     text.push("$head\n${pad("clip", 12)}")
-    for _ in 0..3u32 { text.push("  "); for k in 1..encoders.len() { text.push(pad_left(encoders[k].name.replace("x264 ", ""), 10)) } }
+    for _ in 0..METRICS.len() + 1 { text.push("  "); for k in 1..encoders.len() { text.push(pad_left(encoders[k].name.replace("x264 ", ""), width)) } }
     text.push("\n")
 
-    let sums: Vec<f64> = [0.0 for _ in 0..3 * anchors]
-    let counts: Vec<f64> = [0.0 for _ in 0..3 * anchors]
+    let speeds = METRICS.len() * anchors
+    let sums: Vec<f64> = [0.0 for _ in 0..speeds + anchors]
+    let counts: Vec<f64> = [0.0 for _ in 0..speeds + anchors]
     for c in 0..clips.len() {
         text.push(pad(clips[c].name, 12))
-        let cells = ["n/a" for _ in 0..3 * anchors]
+        let cells = ["n/a" for _ in 0..speeds + anchors]
         let cpu: Vec<f64> = [0.0 for _ in 0..encoders.len()]
-        for metric in [Tune.Psnr, .Ssim] {
+        for m in 0..METRICS.len() {
+            let metric = METRICS[m]
             let ours = series(todo, results, c, 0, encoders[0].uses_tune(), metric)
             for k in 1..encoders.len() {
                 let theirs = series(todo, results, c, k, true, metric)
-                let at = (if metric is .Psnr { 0 } else { anchors }) + k - 1
+                let at = m * anchors + k - 1
                 if ours.points.len() >= 3 && bd_rate(theirs.points, ours.points) is .Some(bd) {
                     cells[at] = signed(bd)
                     sums[at] += bd
                     counts[at] += 1.0
                 }
-                if ours.points.len() == theirs.points.len() && ours.cpu > 0.0 { cpu[0] += ours.cpu / anchors.to_f64(); cpu[k] += theirs.cpu }
+                if metric != .PsnrAll && ours.points.len() == theirs.points.len() && ours.cpu > 0.0 { cpu[0] += ours.cpu / anchors.to_f64(); cpu[k] += theirs.cpu }
             }
         }
         for k in 1..encoders.len() {
             if cpu[0] > 0.0 && cpu[k] > 0.0 {
                 let ratio = cpu[k] / cpu[0]
-                let at = 2 * anchors + k - 1
+                let at = speeds + k - 1
                 cells[at] = "${fixed(ratio, 2)}x"
                 sums[at] += ratio.ln()
                 counts[at] += 1.0
             }
         }
-        push_cells(mut text, cells, anchors)
+        push_cells(mut text, cells, anchors, width)
     }
     let means: Vec<str> = []
-    for i in 0..3 * anchors {
+    for i in 0..speeds + anchors {
         if counts[i] == 0.0 { means.push("n/a"); continue }
         let mean = sums[i] / counts[i]
-        means.push(if i >= 2 * anchors { "${fixed(mean.exp(), 2)}x" } else { signed(mean) })
+        means.push(if i >= speeds { "${fixed(mean.exp(), 2)}x" } else { signed(mean) })
     }
     text.push(pad("average", 12))
-    push_cells(mut text, means, anchors)
+    push_cells(mut text, means, anchors, width)
     (text, table, failures)
 }
 
@@ -114,10 +129,10 @@ priv fn signed(x: f64) -> str {
     if x.abs() < 0.005 { "0.00" } else if x > 0.0 { "+${fixed(x, 2)}" } else { fixed(x, 2) }
 }
 
-priv fn push_cells(mut text: str, cells: [str], anchors: u64) {
+priv fn push_cells(mut text: str, cells: [str], anchors: u64, width: u64) {
     for i in 0..cells.len() {
         if i % anchors == 0 { text.push("  ") }
-        text.push(pad_left(cells[i], 10))
+        text.push(pad_left(cells[i], width))
     }
     text.push("\n")
 }

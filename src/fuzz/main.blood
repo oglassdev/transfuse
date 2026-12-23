@@ -19,7 +19,7 @@ pub struct Cli {
     pub jobs: Option<u64>
     @cli.Command(default: "10", value_name: "SECONDS", help: "Time limit per case")
     pub timeout: u64
-    @cli.Command(default: "1000", value_name: "MB", help: "Peak memory limit per case")
+    @cli.Command(default: "1000", value_name: "MB", help: "Peak memory limit per case, or 0 for none, which a build with --tsan or --asan needs")
     pub memory: u64
     @cli.Command(default: "corpus", value_name: "DIR", help: "Folder with the conformance streams")
     pub corpus: str

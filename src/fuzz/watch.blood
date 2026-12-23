@@ -7,7 +7,7 @@ pub struct Setup {
     /// Arguments that select the streams and the seed.
     pub selection: Vec<str>
     pub timeout_ns: u64
-    /// Peak resident memory above this is a failure.
+    /// Peak resident memory above this is a failure. 0 for no limit.
     pub limit_mb: u64
 }
 
@@ -65,8 +65,8 @@ pub fn watch(lane: Lane, setup: Setup, stop_ns: u64) -> Log needs { std.sys.Proc
 priv fn follow(args: [str], threads: u64, setup: Setup, stop_ns: u64, mut log: Log) -> bool needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let cmd = std.sys.command("bash")
     // Address space beyond this makes an allocation trap instead of taking the machine's memory.
-    let kb = 1024 * (3 * setup.limit_mb + 1024)
-    for a in ["-c", "ulimit -c 0; ulimit -v $kb; export BLOOD_THREADS=$threads; exec \"$$@\"", "bash", setup.program.clone()] { cmd.args.push(a.clone()) }
+    let space = if setup.limit_mb == 0 { "unlimited" } else { "${1024 * (3 * setup.limit_mb + 1024)}" }
+    for a in ["-c", "ulimit -c 0; ulimit -v $space; export BLOOD_THREADS=$threads; exec \"$$@\"", "bash", setup.program.clone()] { cmd.args.push(a.clone()) }
     for a in args { cmd.args.push(a.clone()) }
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(cmd, options)?
@@ -148,5 +148,5 @@ priv fn Log.add(mut l: Log, words: [str], limit_mb: u64) {
     if ms > l.slowest.0 { l.slowest = (ms, number) }
     if kb > l.largest.0 { l.largest = (kb, number) }
     l.outcomes.push((number, std.text.join(words[4..].to_vec(), " ")))
-    if kb > 1024 * limit_mb { l.failures.push(Failure { kind: "memory", text: "peak ${kb / 1024} MB", number }) }
+    if limit_mb > 0 && kb > 1024 * limit_mb { l.failures.push(Failure { kind: "memory", text: "peak ${kb / 1024} MB", number }) }
 }

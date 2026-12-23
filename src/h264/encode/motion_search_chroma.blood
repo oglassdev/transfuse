@@ -1,0 +1,83 @@
+namespace transfuse.h264.encode
+
+// The error of a chroma prediction, measured while it's interpolated. A vector holds a row of Cb in its
+// lower half and the same row of Cr in its upper half.
+
+/// The other prediction of a blend: Cb from `at` in `samples` and Cr 16 samples later, rows `PRED_STRIDE`
+/// apart. `weight` is that of the prediction measured, in 64ths.
+@derive(Copy)
+struct ChromaBlend { samples: [i16], at: u64, weight: i32, max: i16 }
+
+/// `block_satd` of both chroma planes for a part of at least 8x8 at `(x, y)` in the picture and at `cb` and
+/// `cr` in the source.
+fn RefPlanes.chroma_error(r: RefPlanes, src: [i16], cb: u64, cr: u64, x: u64, y: u64, part: SearchPart, mv: [i32; 2]) -> u32 {
+    r.chroma_rows(src, cb, cr, x, y, part, mv, .None)
+}
+
+/// The same for the prediction blended with another.
+fn RefPlanes.blended_chroma_error(r: RefPlanes, src: [i16], cb: u64, cr: u64, x: u64, y: u64, part: SearchPart, mv: [i32; 2], other: ChromaBlend) -> u32 {
+    r.chroma_rows(src, cb, cr, x, y, part, mv, .Some(other))
+}
+
+/// (8-266), with the sum over `x` first.
+@inline(always) @overflow(wrap)
+priv fn RefPlanes.chroma_rows(r: RefPlanes, src: [i16], cb: u64, cr: u64, x: u64, y: u64, part: SearchPart, mv: [i32; 2], other: Option<ChromaBlend>) -> u32 {
+    let cx = (x * 4).to_i32() + mv[0]
+    let cy = (y * 4).to_i32() + mv[1]
+    let pad = (REF_PAD >> 1).to_i32()
+    let stride = (2 * r.row) & 65535
+    let from = ((cy >> 3) + pad).to_u64() * 2 * r.row + 4 * r.plane + ((cx >> 3) + pad).to_u64()
+    let fx = (cx & 7).to_i16()
+    let fy = (cy & 7).to_i16()
+    let h = if part.h == 16 { 8u64 } else { 4 }
+    let a = r.samples[from..from + h * stride + 9]
+    let b = r.samples[from + r.row..from + r.row + h * stride + 9]
+    let p = src[cb..cb + (h - 1) * transfuse.h264.PRED_STRIDE + 8]
+    let q = src[cr..cr + (h - 1) * transfuse.h264.PRED_STRIDE + 8]
+    // Columns past a narrow part count as equal.
+    let own = std.simd.i16x8.from_array(if part.w == 16 { [-1; 8] } else { [-1, -1, -1, -1, 0, 0, 0, 0] })
+    let mask = join(own, own)
+    let near = transfuse.mc.splat16(8 - fx)
+    let far = transfuse.mc.splat16(fx)
+    let upper = transfuse.mc.splat16(8 - fy)
+    let lower = transfuse.mc.splat16(fy)
+    let above = both_rows(a, b, 0) * near + both_rows(a, b, 1) * far
+    let sum = transfuse.mc.splat16(0)
+    for strip in 0..h / 4 {
+        let d = [sum; 4]
+        for i in 0..4u64 {
+            let row = strip * 4 + i
+            let k = (row + 1) * stride
+            let below = both_rows(a, b, k) * near + both_rows(a, b, k + 1) * far
+            // Sums reach 16 bits unsigned, hence the mask after the signed shift.
+            let pred = ((above * upper + below * lower + transfuse.mc.splat16(32)) >> transfuse.mc.splat16(6)) & transfuse.mc.splat16(1023)
+            above = below
+            if other is .Some(o) { pred = o.with(pred, row) }
+            let s = row * transfuse.h264.PRED_STRIDE
+            d[i] = (both_rows(p, q, s) - pred) & mask
+        }
+        sum = sum + transformed4(d[0], d[1], d[2], d[3])
+    }
+    total_of(sum)
+}
+
+@inline(always)
+priv fn join(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]])
+}
+
+@inline(always) @overflow(wrap)
+priv fn both_rows(cb: [i16], cr: [i16], at: u64) -> simd<i16, 16> {
+    join(std.simd.i16x8.load_slice(cb[at..at + 8], 0), std.simd.i16x8.load_slice(cr[at..at + 8], 0))
+}
+
+/// (8-273) and (8-276).
+@inline(always) @overflow(wrap)
+priv fn ChromaBlend.with(o: ChromaBlend, pred: simd<i16, 16>, row: u64) -> simd<i16, 16> {
+    let at = o.at + row * transfuse.h264.PRED_STRIDE
+    let other = both_rows(o.samples, o.samples[16..], at)
+    if o.weight == 32 { return transfuse.mc.mean16(pred, other) }
+    blend_rows(pred, other, o.weight.to_i16(), o.max)
+}
