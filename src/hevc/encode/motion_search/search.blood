@@ -14,8 +14,7 @@ struct Found {
 }
 
 /// Finds a vector for a block. Squares of 16, 32 and 64 note in `seeds` what they learn about the smaller
-/// blocks inside, so search larger blocks first. The result costs no more than the first of the predictors, the
-/// vector 0, seeds and `candidates`, as many as the effort's `exact` says. At most 10 candidates count.
+/// blocks inside, so search larger blocks first. The result costs no more than the predictors. At most 10 candidates count.
 @overflow(wrap)
 fn search(
     src: CtuSource, r: RefPlanes, block: SearchBlock, goal: SearchGoal, effort: SearchEffort, candidates: [transfuse.hevc.Mv],
@@ -28,14 +27,14 @@ fn search(
     let t = Hunt.of(src.luma, src.from(block), r, block, goal, square)
     transfuse.encode.visit(mut t, starts.places)
     // The search of a larger block has looked around this place already.
-    if t.is_at(known[0]) || block.w == block.h && t.is_at(known[1]) { transfuse.encode.diamond(mut t, effort.reach) } else { t.follow(effort) }
+    if t.is_at(known[0]) || block.w == block.h && t.is_at(known[1]) { transfuse.encode.diamond(mut t, REACH) }
+    else if std.num.min(block.w, block.h) >= effort.wide_from { t.multi_hexagon() }
+    else { let _ = transfuse.encode.hexagon(mut t, REACH) }
 
     let full = vector(t.x * 4, t.y * 4)
     let f = Fine.of(src, block, goal, full)
     let _ = f.offer(r, f.x, f.y, mut seeds, mut work)
-    for v in starts.mvs[0..std.num.min(starts.count, effort.exact)] {
-        if v != full { let _ = f.offer(r, v.x.to_i32(), v.y.to_i32(), mut seeds, mut work) }
-    }
+    for v in goal.preds { if v != full { let _ = f.offer(r, v.x.to_i32(), v.y.to_i32(), mut seeds, mut work) } }
     let placed = f.halves(r, mut seeds, mut work)
     f.quarters(r, if placed { effort.quarter_steps } else { std.num.max(effort.quarter_steps, 1) }, mut seeds, mut work)
     let divided = if square { t.parts.division_costs() } else { [NEVER; 6] }

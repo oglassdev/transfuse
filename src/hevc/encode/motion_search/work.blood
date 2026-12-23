@@ -9,11 +9,9 @@ struct SearchWork {
     kept: [i16; 4096]
     kept_cb: [i16; 4096]
     kept_cr: [i16; 4096]
-    /// What one side of a pair should predict, given the other: twice the source less the other.
-    target: [i16; 4096]
     /// Errors by tile where nobody needs them.
     shares: [u32; 64]
 }
 fn SearchWork.new() -> SearchWork {
-    SearchWork { pred: [0; 4096], mid: [0; 1136], kept: [0; 4096], kept_cb: [0; 4096], kept_cr: [0; 4096], target: [0; 4096], shares: [0; 64] }
+    SearchWork { pred: [0; 4096], mid: [0; 1136], kept: [0; 4096], kept_cb: [0; 4096], kept_cr: [0; 4096], shares: [0; 64] }
 }

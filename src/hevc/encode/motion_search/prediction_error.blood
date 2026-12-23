@@ -134,21 +134,20 @@ priv fn chroma_satd(src: CtuSource, b: SearchBlock, plane: u64, mut pred: [i16],
     tile_satds4(src.chroma, from, WORK_ROW, pred, 0, WORK_ROW, wide, high, src.sx, src.sy, mut shares)
 }
 
-/// Luma error of a whole prediction unit's motion, one-sided or a pair, and unless `chroma` is off that of chroma.
+/// Luma error of a whole prediction unit's motion, one-sided or a pair.
 /// `slots[X][refIdxLX]` is the index in `planes` and `seeds` of each reference.
 fn motion_error(
-    src: CtuSource, planes: [std.sync.Shared<RefPlanes>], slots: [[u8; 16]; 2], b: SearchBlock, unit: transfuse.hevc.MotionUnit, chroma: bool,
+    src: CtuSource, planes: [std.sync.Shared<RefPlanes>], slots: [[u8; 16]; 2], b: SearchBlock, unit: transfuse.hevc.MotionUnit,
     mut seeds: [SearchSeeds], mut pairs: PairErrors, mut work: SearchWork,
 ) -> u32 {
     let sides = sides_of(slots, unit)
-    let error = if unit.refs[0] >= 0 && unit.refs[1] >= 0 {
+    if unit.refs[0] >= 0 && unit.refs[1] >= 0 {
         let kept = false
         double_luma(src, planes, b, sides, mut kept, mut pairs.luma, mut work)
     } else {
         let s = if unit.refs[0] >= 0 { sides[0] } else { sides[1] }
         planes[s.slot].with { r => single_luma(src, r, b, s.mv, mut seeds[s.slot].luma, mut work) }
     }
-    if chroma { error + chroma_error(src, planes, slots, b, unit, mut seeds, mut pairs, mut work) } else { error }
 }
 
 /// Error of both chroma planes, or 0 without any.

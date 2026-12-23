@@ -30,7 +30,7 @@ fn PlaneShape.of(c: transfuse.media.Chroma) -> PlaneShape {
 
 /// Copies a block of luma size `size` at luma position `(x, y)`, with its chroma.
 @overflow(wrap)
-fn copy_square(from: [i16; 28128], mut to: [i16; 28128], f: PlaneShape, x: u64, y: u64, size: u64) {
+fn copy_square(from: [i16], mut to: [i16], f: PlaneShape, x: u64, y: u64, size: u64) {
     for p in 0..f.count {
         let (at, h) = (canvas_at(p, x >> f.x[p], y >> f.y[p]), size >> f.y[p])
         match size >> f.x[p] {
@@ -45,11 +45,11 @@ fn copy_square(from: [i16; 28128], mut to: [i16; 28128], f: PlaneShape, x: u64, 
 
 /// Copies `h` rows of `w` samples. Without a call for each row if `w` is known.
 @inline(always) @overflow(wrap)
-priv fn copy_columns(from: [i16; 28128], mut to: [i16; 28128], at: u64, w: u64, h: u64) {
+priv fn copy_columns(from: [i16], mut to: [i16], at: u64, w: u64, h: u64) {
     for r in 0..h {
         let i = at + r * CANVAS_ROW
         if w < 16 { for k in 0..w { to[i + k] = from[i + k] } }
-        else { for k in 0..w / 16 { std.simd.i16x16.load_slice(from[..], i + 16 * k).store_slice(mut to[..], i + 16 * k) } }
+        else { for k in 0..w / 16 { std.simd.i16x16.load_slice(from, i + 16 * k).store_slice(mut to, i + 16 * k) } }
     }
 }
 

@@ -89,7 +89,7 @@ priv fn Workbench.code_children(mut w: Workbench, c: PictureContext, n: Quad, li
 /// Makes the best way to code a unit the current state. `near` and `run` are those before it.
 @overflow(wrap)
 priv fn Workbench.settle_on(mut w: Workbench, c: PictureContext, n: Quad, best: Best, near: Neighbours, run: QpState) {
-    copy_square(w.saved[n.depth.to_u64()], mut w.s, c.shape, n.x, n.y, n.size)
+    copy_square(w.saved[n.depth.to_u64()][..], mut w.s[..], c.shape, n.x, n.y, n.size)
     let (count, blocks) = blocks_of(w.cur, n, best.part)
     for i in 0..count { fill_motion(mut w.job.motion, w.cur, blocks[i], best.motion[i]) }
     w.near = near

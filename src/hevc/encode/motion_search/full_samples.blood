@@ -77,28 +77,21 @@ priv fn Hunt.offer(mut t: Hunt, x: i32, y: i32, cost: i32) {
 @inline(always) @overflow(wrap)
 fn Hunt.is_at(t: Hunt, v: transfuse.hevc.Mv) -> bool { v.x.to_i32() == t.x * 4 && v.y.to_i32() == t.y * 4 && (t.x | t.y) != 0 }
 
-/// Follows a pattern from the best place so far.
-fn Hunt.follow(mut t: Hunt, effort: SearchEffort) {
-    match effort.pattern {
-        .Diamond => transfuse.encode.diamond(mut t, effort.reach),
-        .MultiHexagon { wide_from } => {
-            if std.num.min(t.w, t.h) >= wide_from { t.multi_hexagon(effort.reach) } else { let _ = transfuse.encode.hexagon(mut t, effort.reach) }
-        }
-    }
-}
+/// Farthest a pattern looks from the best place so far, in full samples.
+const REACH: i32 = 16
 
 /// A hexagon, then unless that matched well the unsymmetrical cross and widening rings of the UMHexagonS
 /// method, and a hexagon again if they moved.
 @overflow(wrap)
-priv fn Hunt.multi_hexagon(mut t: Hunt, reach: i32) {
+fn Hunt.multi_hexagon(mut t: Hunt) {
     let start = (t.x, t.y)
-    let _ = transfuse.encode.hexagon(mut t, reach)
+    let _ = transfuse.encode.hexagon(mut t, REACH)
     // A part starts from the best place for it that the larger block's search tried, so only one that moves
     // differently needs a wide search of its own.
     if !t.track && (t.x, t.y) == start { return }
     // An error worth a bit per two samples leaves little to gain.
     if (t.cost.to_u64() << 9) < t.w * t.h * t.goal.lambda.to_u64() { return }
-    transfuse.encode.cross(mut t, reach)
-    transfuse.encode.rings(mut t, t.x, t.y, reach)
-    if (t.x, t.y) != start { let _ = transfuse.encode.hexagon(mut t, reach) }
+    transfuse.encode.cross(mut t, REACH)
+    transfuse.encode.rings(mut t, t.x, t.y, REACH)
+    if (t.x, t.y) != start { let _ = transfuse.encode.hexagon(mut t, REACH) }
 }

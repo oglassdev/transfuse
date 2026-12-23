@@ -4,12 +4,16 @@ namespace transfuse.hevc.encode
 @derive(Copy)
 struct FoundPair { mvs: [transfuse.hevc.Mv; 2], mvps: [u8; 2], cost: u32 }
 
+/// How often the two vectors take turns, and most quarter samples one moves each time.
+priv const PAIR_TURNS: u64 = 2
+priv const PAIR_STEPS: u32 = 3
+
 /// Refines the vectors of a bi-predicted block, one by one with the other held. The result costs no more
 /// than `start`, which best comes from a search in each reference. `slots` are their indices in `planes`.
 /// If `start` costs more than `limit`, it is returned as it is.
 @overflow(wrap)
 fn search_pair(
-    src: CtuSource, planes: [std.sync.Shared<RefPlanes>], slots: [u64; 2], block: SearchBlock, goals: [SearchGoal; 2], effort: PairEffort, start: [transfuse.hevc.Mv; 2], limit: u32,
+    src: CtuSource, planes: [std.sync.Shared<RefPlanes>], slots: [u64; 2], block: SearchBlock, goals: [SearchGoal; 2], start: [transfuse.hevc.Mv; 2], limit: u32,
     mut pairs: TileErrors, mut work: SearchWork,
 ) -> FoundPair {
     let mvs = start
@@ -17,13 +21,13 @@ fn search_pair(
     let kept = false
     let _ = f.offer_pair(planes, [Side { slot: slots[0], mv: mvs[0] }, Side { slot: slots[1], mv: mvs[1] }], f.x, f.y, mut kept, mut pairs, mut work)
     let near = f.cost + goals[0].cost_of(mvs[0]) <= limit
-    for round in 0..(if near { effort.rounds } else { 0 }) {
+    for round in 0..(if near { PAIR_TURNS } else { 0 }) {
         let l = (round + 1) & 1
         f.goal = goals[l]
         f.x = mvs[l].x.to_i32()
         f.y = mvs[l].y.to_i32()
         if round > 0 { f.cost = f.error + goals[l].cost_of(mvs[l]) }
-        f.turn(planes, Side { slot: slots[1 - l], mv: mvs[1 - l] }, slots[l], effort, round, mut pairs, mut work)
+        f.turn(planes, Side { slot: slots[1 - l], mv: mvs[1 - l] }, slots[l], mut pairs, mut work)
         // The other vector already suits this one.
         if round > 0 && f.mv() == mvs[l] { break }
         mvs[l] = f.mv()
@@ -36,14 +40,10 @@ fn search_pair(
 
 /// Moves this vector, in the reference `slot`, while the other side stays.
 @overflow(wrap)
-priv fn Fine.turn(mut f: Fine, planes: [std.sync.Shared<RefPlanes>], held: Side, slot: u64, effort: PairEffort, round: u64, mut pairs: TileErrors, mut work: SearchWork) {
+priv fn Fine.turn(mut f: Fine, planes: [std.sync.Shared<RefPlanes>], held: Side, slot: u64, mut pairs: TileErrors, mut work: SearchWork) {
     let sides = [held, Side { slot, mv: vector(0, 0) }]
     let kept = false
-    if round < 2 && effort.reach > 0 {
-        let (x, y) = planes[held.slot].with { other => planes[slot].with { r => f.best_mate(other, held.mv, r, effort.reach, mut work) } }
-        let _ = f.offer_pair(planes, sides, x, y, mut kept, mut pairs, mut work)
-    }
-    let w = Walk.of(f, effort.steps)
+    let w = Walk.of(f, PAIR_STEPS)
     while w.next(f) is .Some((x, y)) { w.tell(f.offer_pair(planes, sides, x, y, mut kept, mut pairs, mut work)) }
 }
 
@@ -54,30 +54,3 @@ priv fn Fine.offer_pair(mut f: Fine, planes: [std.sync.Shared<RefPlanes>], sides
     let both = [sides[0], Side { mv: vector(x, y), ..sides[1] }]
     f.offer_measured(x, y, double_luma(f.src, planes, f.block, both, mut kept, mut pairs, mut work))
 }
-
-/// The full-sample place in `r` near this vector that comes nearest to the source together with the vector `held`
-/// in `other`.
-@overflow(wrap)
-priv fn Fine.best_mate(f: Fine, other: RefPlanes, held: transfuse.hevc.Mv, r: RefPlanes, reach: i32, mut work: SearchWork) -> (i32, i32) {
-    let b = f.block
-    let (x, y) = other.place(b, held)
-    other.draw_luma(x, y, b.w, b.h, mut work.pred)
-    aim(f.src.luma[f.src.from(b)..], work.pred, b.w, b.h, mut work.target)
-    // Differences from the target are twice those of the mean.
-    let t = Hunt.of(work.target, 0, r, b, SearchGoal { lambda: 2 * f.goal.lambda, ..f.goal }, false)
-    transfuse.encode.around(mut t, (f.x + 2) >> 2, (f.y + 2) >> 2, [0, -1, 1, 0], [0, 0, 0, -1])
-    transfuse.encode.diamond(mut t, reach)
-    (t.x * 4, t.y * 4)
-}
-
-/// Twice the source less the prediction.
-@inline @overflow(wrap)
-priv fn aim(src: [i16], pred: [i16], w: u64, h: u64, mut out: [i16]) {
-    for y in 0..h {
-        let i = y * WORK_ROW
-        aim_row(src[i..i + w], pred[i..i + w], mut out[i..i + w])
-    }
-}
-
-@inline(always) @overflow(wrap)
-priv fn aim_row(s: [i16], p: [i16], mut out: [i16]) { for x in 0..std.num.min(out.len(), std.num.min(s.len(), p.len())) { out[x] = 2 * s[x] - p[x] } }

@@ -1,37 +1,20 @@
 namespace transfuse.hevc.encode
 
-/// How full-sample places are searched, after the candidates.
-@derive(Copy, Eq)
-enum SearchPattern {
-    Diamond
-    /// Unsymmetrical cross and rings between hexagons, for blocks with sides of at least `wide_from`. Others use
-    /// a hexagon alone.
-    MultiHexagon { wide_from: u64 }
-}
-
 @derive(Copy, Eq)
 struct SearchEffort {
-    pattern: SearchPattern
-    /// Farthest a pattern looks from the best candidate, in full samples.
-    reach: i32
+    /// Blocks with sides of at least this are searched with an unsymmetrical cross and rings between hexagons, others with
+    /// a hexagon alone.
+    wide_from: u64
     /// Most steps of the quarter sample refinement. Even without any, one quarter position is tried where the
     /// errors of the half positions suggest it.
     quarter_steps: u32
-    /// How many starting vectors compete at their exact place too, the predictors first.
-    exact: u64
 }
 
-/// How often `search_pair` goes through the two vectors in turn, how many quarter samples it moves one each
-/// time, and before that how many full samples.
-@derive(Copy, Eq)
-struct PairEffort { rounds: u64, steps: u32, reach: i32 }
-
-/// `level` from 0, the fastest, to 3.
+/// `level` from 0, the fastest, to 2.
 fn SearchEffort.of(level: u32) -> SearchEffort {
     match level {
-        0 => SearchEffort { pattern: .Diamond, reach: 8, quarter_steps: 0, exact: 1 },
-        1 => SearchEffort { pattern: .MultiHexagon { wide_from: 64 }, reach: 16, quarter_steps: 0, exact: 2 },
-        2 => SearchEffort { pattern: .MultiHexagon { wide_from: 32 }, reach: 16, quarter_steps: 1, exact: 4 },
-        _ => SearchEffort { pattern: .MultiHexagon { wide_from: 0 }, reach: 16, quarter_steps: 2, exact: 4 },
+        0 => SearchEffort { wide_from: 64, quarter_steps: 0 },
+        1 => SearchEffort { wide_from: 32, quarter_steps: 1 },
+        _ => SearchEffort { wide_from: 0, quarter_steps: 2 },
     }
 }
