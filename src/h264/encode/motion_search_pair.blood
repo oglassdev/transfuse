@@ -12,11 +12,12 @@ pub struct PairWeight { pub second: i32 }
 priv const PAIR_CB: u64 = 512
 
 /// Improves both vectors of a bi-predicted part together, from the best of each list. The result costs no
-/// more than `start`, moved into range. `goals` and `refs` are by list.
+/// more than `start`, moved into range, and is just that if it doesn't cost less than `refine_below`.
+/// `goals` and the references are by list.
 @overflow(wrap)
 pub fn search_pair(
     src: SearchSource, r0: RefPlanes, r1: RefPlanes, part: SearchPart, goals: [SearchGoal; 2], weight: PairWeight,
-    effort: SearchEffort, start: [transfuse.h264.Mv; 2],
+    effort: SearchEffort, start: [transfuse.h264.Mv; 2], refine_below: u32 = 4294967295,
 ) -> FoundPair {
     let p = PairHunt {
         src, part, goals, weight: weight.second, chroma: effort.chroma && part.w >= 8 && part.h >= 8,
@@ -26,6 +27,7 @@ pub fn search_pair(
     let held = [0i16; 768]
     p.render(r1, p.mv[1], mut held)
     p.offer(r0, held, 0, p.mv[0], p.mv[1])
+    if p.cost >= refine_below { return FoundPair { mv: p.mv, cost: p.cost, error: p.error } }
     // Each list in turn, with the other's prediction held, until neither moves.
     let still = 0u32
     for i in 0..(2 * effort.quarter_steps + 2).to_u64() {

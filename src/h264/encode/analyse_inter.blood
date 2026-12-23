@@ -27,7 +27,6 @@ priv const MAX_REFS: u64 = 16
 
 /// What the search of the whole macroblock leaves for its parts.
 struct Search {
-    from: SearchSource
     range: MvRange
     /// By list and reference.
     seeds: [[PartSeeds; 16]; 2]
@@ -66,6 +65,9 @@ fn settle(mut grids: [transfuse.h264.Grid; 2], part: SearchPart, f: PartFound) {
     for l in 0..2u64 { grids[l].fill(part.x >> 2, part.y >> 2, part.w >> 2, part.h >> 2, f.mv[l], f.ref[l]) }
 }
 
+@inline @overflow(wrap)
+fn Current.search_source(cur: Current) -> SearchSource from { cur } { SearchSource { samples: cur.source, at: transfuse.h264.PLANE_AT, x: cur.x * 16, y: cur.y * 16 } }
+
 /// The best vector for a part in list `l` over the references in `mask`. `near` is another candidate.
 @overflow(wrap)
 fn Current.search_list(
@@ -76,7 +78,7 @@ fn Current.search_list(
         if ((mask >> r.to_u32()) & 1) == 0 { continue }
         let pred = grids[l].predicted(part.x >> 2, part.y >> 2, part.w >> 2, part.h >> 2, r.to_i32())
         let goal = SearchGoal { pred, lambda: cur.lambda.sad, range: s.range }
-        let f = search(s.from, c.planes[c.plane_of[l][r]], part, goal, c.effort.part_search, [s.seeds[l][r].of(part), s.whole[l][r], near])
+        let f = search(cur.search_source(), c.planes[c.plane_of[l][r]], part, goal, c.effort.part_search, [s.seeds[l][r].of(part), s.whole[l][r], near])
         let cost = f.cost + s.ref_cost[l][r]
         if cost < best.cost {
             best.cost = cost
@@ -100,13 +102,13 @@ priv fn Current.luma_error(cur: Current, c: PictureContext, part: SearchPart, f:
 /// the cost of `mb_type`. `more` has further candidates by list.
 @overflow(wrap)
 fn Current.search_lists(
-    cur: Current, c: PictureContext, m: transfuse.h264.Motion, w: Workbench, more: [[transfuse.h264.Mv; 2]; 2]
+    cur: Current, c: PictureContext, m: transfuse.h264.Motion, mut w: Workbench, more: [[transfuse.h264.Mv; 2]; 2]
 ) -> (Search, [PartFound; 2]) {
-    let from = SearchSource { samples: cur.source, at: transfuse.h264.PLANE_AT, x: cur.x * 16, y: cur.y * 16 }
+    let from = cur.search_source()
     let s = Search {
-        from, range: MvRange.of(c.sps.level, c.planes[c.plane_of[0][0]], from.x, from.y), seeds: [[PartSeeds.new(); 16]; 2],
+        range: MvRange.of(c.sps.level, c.planes[c.plane_of[0][0]], from.x, from.y), seeds: [[PartSeeds.new(); 16]; 2],
         whole: [[STILL; 16]; 2], ref_cost: [[0; 16]; 2],
-        refs: [std.num.min(c.params.num_ref[0].to_u64(), MAX_REFS), if c.params.kind is .B { std.num.min(c.params.num_ref[1].to_u64(), MAX_REFS) } else { 0 }],
+        refs: [std.num.min(c.params.num_ref[0].to_u64(), std.num.min(c.effort.refs, MAX_REFS)), if c.params.kind is .B { std.num.min(c.params.num_ref[1].to_u64(), std.num.min(c.effort.refs, MAX_REFS)) } else { 0 }],
     }
     let addr = cur.y * c.sps.mbs_wide + cur.x
     let found = [NOT_FOUND; 2]
@@ -114,19 +116,20 @@ fn Current.search_lists(
         if s.refs[l] > 1 {
             let inc = cur.left.refs[2 * l].to_u32() + 2 * cur.top.refs[2 * l].to_u32()
             for r in 0..s.refs[l] {
-                let bits = FrozenCost { ctx: w.frozen.ctx }
-                put_ref_idx(mut bits, inc, r.to_u32())
-                s.ref_cost[l][r] = cur.bits_cost(bits.bits.to_u32())
+                s.ref_cost[l][r] = cur.bins_cost(mut w) { mut b => put_ref_idx(mut b, inc, r.to_u32()) }
             }
         }
         let n = transfuse.h264.trio(m, cur.near, l)
         let hint = if addr < c.hints[l].len() { c.hints[l][addr] } else { STILL }
+        let rough = 0xffff_ffffu32
         for r in 0..s.refs[l] {
             let pred = transfuse.h264.median(n.a, n.b, n.c, r.to_i32())
-            let goal = SearchGoal { pred, lambda: cur.lambda.sad, range: s.range }
+            let below = std.num.min(rough.to_u64() * c.effort.ref_gap / 16, 0xffff_ffff).to_u32()
+            let goal = SearchGoal { pred, lambda: cur.lambda.sad, range: s.range, refine_below: below }
             let near = [n.a.mv, n.b.mv, n.c.mv, more[l][0], more[l][1], hint, found[l].mv[l]]
             let f = search_whole(from, c.planes[c.plane_of[l][r]], goal, c.effort.search, near, mut s.seeds[l][r])
             s.whole[l][r] = f.mv
+            rough = std.num.min(rough, f.rough)
             let cost = f.cost + s.ref_cost[l][r]
             if cost < found[l].cost {
                 found[l].cost = cost
@@ -141,10 +144,10 @@ fn Current.search_lists(
 
 /// A few bins as absolute error.
 @inline @overflow(wrap)
-fn Current.bins_cost(cur: Current, w: Workbench, put: |mut FrozenCost| -> () from {}) -> u32 {
-    let bits = FrozenCost { ctx: w.frozen.ctx }
-    put(mut bits)
-    cur.bits_cost(bits.bits.to_u32())
+fn Current.bins_cost(cur: Current, mut w: Workbench, put: |mut FrozenCost| -> () from {}) -> u32 {
+    w.frozen.bits = 0
+    put(mut w.frozen)
+    cur.bits_cost(w.frozen.bits.to_u32())
 }
 
 @overflow(wrap)
@@ -157,9 +160,9 @@ fn quad_part(q: u64) -> SearchPart { SearchPart { x: (q & 1) * 8, y: (q & 2) * 4
 
 /// P_L0_L0_16x8 or P_L0_L0_8x16.
 @overflow(wrap)
-priv fn Current.search_halves(cur: Current, c: PictureContext, w: Workbench, s: Search, grids: [transfuse.h264.Grid; 2], wide: bool, mask: u32) -> Division {
+priv fn Current.search_halves(cur: Current, c: PictureContext, mut w: Workbench, s: Search, grids: [transfuse.h264.Grid; 2], wide: bool, mask: u32) -> Division {
     let d = cur.division(if wide { .P16x8 } else { .P8x16 })
-    d.cost = cur.bins_cost(w) { mut b => put_mb_type_p(mut b, if wide { 1 } else { 2 }) }
+    d.cost = cur.bins_cost(mut w) { mut b => put_mb_type_p(mut b, if wide { 1 } else { 2 }) }
     let g = grids
     for i in 0..2u64 {
         let part = half_part(wide, i)
@@ -173,12 +176,12 @@ priv fn Current.search_halves(cur: Current, c: PictureContext, w: Workbench, s: 
 
 /// P_8x8, with smaller parts if the effort allows.
 @overflow(wrap)
-priv fn Current.search_quads(cur: Current, c: PictureContext, w: Workbench, s: Search, grids: [transfuse.h264.Grid; 2], mask: u32) -> Division {
+priv fn Current.search_quads(cur: Current, c: PictureContext, mut w: Workbench, s: Search, grids: [transfuse.h264.Grid; 2], mask: u32) -> Division {
     let d = cur.division(.P8x8)
-    d.cost = cur.bins_cost(w) { mut b => put_mb_type_p(mut b, 3) }
+    d.cost = cur.bins_cost(mut w) { mut b => put_mb_type_p(mut b, 3) }
     let g = grids
     let types = [0u32; 4]
-    for k in 0..4u64 { types[k] = cur.bins_cost(w) { mut b => put_sub_type_p(mut b, k.to_u32()) } }
+    for k in 0..4u64 { types[k] = cur.bins_cost(mut w) { mut b => put_sub_type_p(mut b, k.to_u32()) } }
     for q in 0..4u64 {
         let quad = quad_part(q)
         let f = cur.search_list(c, s, g, 0, quad, mask, STILL)
@@ -192,14 +195,13 @@ priv fn Current.search_quads(cur: Current, c: PictureContext, w: Workbench, s: S
                 let trial = g
                 let found = [f; 4]
                 let cost = more + types[k].to_i64()
-                let n = 0u64
-                for part in parts_of(quad, k) {
+                for n in 0..SMALL_PARTS[k] {
+                    let part = small_part(quad, k, n)
                     let p = cur.search_list(c, s, trial, 0, part, 1u32 << f.ref[0].to_u32(), if n == 0 { f.mv[0] } else { found[n - 1].mv[0] })
                     p.cost -= s.ref_cost[0][p.ref[0].to_u64() & 15]
                     cost += p.cost.to_i64()
                     settle(mut trial, part, p)
                     found[n] = p
-                    n += 1
                 }
                 if cost < least.to_i64() {
                     least = std.num.max(cost, 0).to_u32()
@@ -209,11 +211,10 @@ priv fn Current.search_quads(cur: Current, c: PictureContext, w: Workbench, s: S
             }
         }
         d.mb.sub[q] = match shape { 0 => .S8x8, 1 => .S8x4, 2 => .S4x8, _ => .S4x4 }
-        let n = 0u64
-        for part in parts_of(quad, shape) {
+        for n in 0..SMALL_PARTS[shape] {
+            let part = small_part(quad, shape, n)
             settle(mut g, part, chosen[n])
             d.add(part, chosen[n])
-            n += 1
         }
         d.cost += least
     }
@@ -226,15 +227,17 @@ priv fn Current.vector_cost(cur: Current, f: PartFound) -> u32 {
     SearchGoal { pred: f.pred[0], lambda: cur.lambda.sad, range: MvRange { min_x: 0, max_x: 0, min_y: 0, max_y: 0 } }.vector_cost(f.mv[0].x.to_i32(), f.mv[0].y.to_i32())
 }
 
-/// The parts of a quadrant by `sub_mb_type` in P slices.
-@overflow(wrap)
-priv fn parts_of(q: SearchPart, shape: u64) -> Vec<SearchPart> {
-    let w = if shape < 2 { 8u64 } else { 4 }
-    let h = if (shape & 1) == 0 && shape < 3 { 8u64 } else { 4 }
-    let out: Vec<SearchPart> = []
-    for y in 0..8 / h { for x in 0..8 / w { out.push(SearchPart { x: q.x + x * w, y: q.y + y * h, w, h }) } }
-    out
+/// Part `n` of a quadrant by `sub_mb_type` in P slices, and how many there are.
+@inline @overflow(wrap)
+priv fn small_part(q: SearchPart, shape: u64, n: u64) -> SearchPart {
+    match shape {
+        0 => q,
+        1 => SearchPart { x: q.x, y: q.y + 4 * n, w: 8, h: 4 },
+        2 => SearchPart { x: q.x + 4 * n, y: q.y, w: 4, h: 8 },
+        _ => SearchPart { x: q.x + 4 * (n & 1), y: q.y + 4 * (n >> 1), w: 4, h: 4 },
+    }
 }
+priv const SMALL_PARTS: [u64; 4] = [1, 2, 2, 4]
 
 /// Predicts all planes of a trial from its motion.
 fn Current.predict(cur: Current, c: PictureContext, mut m: transfuse.h264.Motion, mut t: Trial) {
@@ -256,9 +259,9 @@ fn Current.try_skip(cur: Current, c: PictureContext, mut w: Workbench, mut m: tr
     t
 }
 
-/// Codes a division with the better transform.
+/// Codes a division with the better transform. `skip` lends its prediction if it moves the same way.
 @overflow(wrap)
-fn Current.try_division(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, d: Division) -> Trial {
+priv fn Current.try_division(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, d: Division, skip: Trial) -> Trial {
     let t = cur.trial(.Inter)
     t.mb = d.mb
     for l in 0..2u64 {
@@ -268,14 +271,14 @@ fn Current.try_division(cur: Current, c: PictureContext, mut w: Workbench, mut m
         }
     }
     t.motion = d.motion
-    cur.predict(c, mut m, mut t)
+    if moves_like(d.motion, skip.motion) { t.s = skip.s } else { cur.predict(c, mut m, mut t) }
     let q = cur.quantizer(c, w.costs, true)
+    let rate = cur.lambda.ssd.to_f32() / 65536.0
     // Direct quadrants count as 8x8 since direct_8x8_inference_flag is set.
     let large = true
     for i in 0..4u64 { if !(d.mb.sub[i] is .S8x8) && ((d.mb.direct >> i.to_u8()) & 1) == 0 { large = false } }
     if c.effort.both_transforms && large {
         let inc = one_if(cur.left.available && cur.left.transform8) + one_if(cur.top.available && cur.top.transform8)
-        let rate = cur.lambda.ssd.to_f32() / 65536.0
         let r4 = q.luma4(mut w.scratch, cur.source, t.s, cur.qp.to_u64(), mut t.levels)
         let levels = NO_LEVELS
         let r8 = q.luma8(mut w.scratch, cur.source, t.s, cur.qp.to_u64(), mut levels)
@@ -294,40 +297,69 @@ fn Current.try_division(cur: Current, c: PictureContext, mut w: Workbench, mut m
     t
 }
 
-/// Codes the divisions whose predictions cost little more than the best and returns the cheapest, or
-/// `skip` if that is.
+priv fn moves_like(a: transfuse.h264.Direct, b: transfuse.h264.Direct) -> bool {
+    for l in 0..2u64 {
+        if a.refs[l] != b.refs[l] { return false }
+        for i in 0..16u64 { if a.mvs[l][i] != b.mvs[l][i] { return false } }
+    }
+    true
+}
+
+/// Codes the divisions whose predictions cost little more than the best, which costs `least` or less.
+/// Replaces `best` if one is cheaper.
 @overflow(wrap)
-fn Current.try_divisions(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, ways: [Division], skip: Trial) -> Trial {
-    let least = 0xffff_ffffu32
-    for d in ways { least = std.num.min(least, d.cost) }
-    let best = skip
+fn Current.try_divisions(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, ways: [Division], skip: Trial, least: u32, mut best: Trial) {
+    let floor = least
+    for d in ways { floor = std.num.min(floor, d.cost) }
+    w.inter_cost = floor
     for d in ways {
-        if d.cost.to_u64() * 16 > least.to_u64() * (16 + c.effort.margin) { continue }
-        let t = cur.try_division(c, mut w, mut m, d)
+        if d.cost.to_u64() * 16 > floor.to_u64() * (16 + c.effort.margin) { continue }
+        let t = cur.try_division(c, mut w, mut m, d, skip)
         if t.cost < best.cost { best = t }
     }
-    best
+}
+
+/// Whether a skipped macroblock is good enough: `errors`, those of its prediction, are small and none of its
+/// residual is worth coding.
+@overflow(wrap)
+fn Current.settles(cur: Current, c: PictureContext, mut w: Workbench, skip: Trial, errors: [u32; 4]) -> bool {
+    if (errors[0] + errors[1] + errors[2] + errors[3]).to_u64() * 256 >= cur.lambda.sad.to_u64() * c.effort.skip_worth { return false }
+    let t = skip
+    let q = cur.quantizer(c, w.costs, true)
+    if q.estimate8(mut w.scratch, cur.source, t.s, cur.qp.to_u64()).cbp != 0 { return false }
+    if q.estimate4(mut w.scratch, cur.source, t.s, cur.qp.to_u64()).cbp != 0 { return false }
+    t.mb.cbp = 0
+    cur.code_chroma(c, q, mut w.scratch, mut t)
+    t.mb.cbp == 0
 }
 
 /// The best macroblock of a P slice that isn't intra.
 @overflow(wrap)
 fn Current.try_p(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion) -> Trial {
     let skip = cur.try_skip(c, mut w, mut m)
+    if cur.settles(c, mut w, skip, quad_errors(cur, skip.s, true)) { return skip }
     let before = c.frames[c.slice.refs.lists[0][0].slot.to_u64()].motion
     let at = (cur.y * c.sps.mbs_wide + cur.x) * 16
     let then = if at + 16 <= before.mvs[0].len() { [before.mvs[0][at + 5], before.mvs[0][at + 15]] } else { [STILL; 2] }
-    let (s, found) = cur.search_lists(c, m, w, [then, [STILL; 2]])
+    let (s, found) = cur.search_lists(c, m, mut w, [then, [STILL; 2]])
     let whole = cur.division(.P16x16)
     whole.add(WHOLE_PART, found[0])
-    whole.cost = found[0].cost + cur.bins_cost(w) { mut b => put_mb_type_p(mut b, 0) }
-    if !c.effort.parts { return cur.try_divisions(c, mut w, mut m, [whole], skip) }
+    whole.cost = found[0].cost + cur.bins_cost(mut w) { mut b => put_mb_type_p(mut b, 0) }
+    let best = skip
+    cur.try_divisions(c, mut w, mut m, [whole], skip, whole.cost, mut best)
+    if !c.effort.parts || (c.effort.settle && best.mb.cbp == 0) { return best }
 
     // Parts look at the best references of the whole macroblock's search.
     let grids = [transfuse.h264.Grid.around(m, cur.near, 0), transfuse.h264.Grid.around(m, cur.near, 1)]
     let mask = if c.effort.all_refs { 0xffffu32 } else { 1u32 | (1u32 << found[0].ref[0].to_u32()) }
-    let quads = cur.search_quads(c, w, s, grids, mask)
+    let quads = cur.search_quads(c, mut w, s, grids, mask)
+    if quads.cost.to_u64() * 16 > whole.cost.to_u64() * c.effort.halves {
+        cur.try_divisions(c, mut w, mut m, [quads], skip, whole.cost, mut best)
+        return best
+    }
     for q in 0..4u64 { mask |= 1u32 << quads.mb.refs[0][q].to_u32() }
-    let across = cur.search_halves(c, w, s, grids, true, mask)
-    let down = cur.search_halves(c, w, s, grids, false, mask)
-    cur.try_divisions(c, mut w, mut m, [whole, across, down, quads], skip)
+    let across = cur.search_halves(c, mut w, s, grids, true, mask)
+    let down = cur.search_halves(c, mut w, s, grids, false, mask)
+    cur.try_divisions(c, mut w, mut m, [across, down, quads], skip, whole.cost, mut best)
+    best
 }

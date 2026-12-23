@@ -79,6 +79,9 @@ fn RateControl.base_qp(r: RateControl, ahead: RateWindow, complexity: f64) -> f6
     }
 }
 
+/// Roughly the average QP of P macroblocks now, their offsets included.
+fn RateControl.typical_qp(r: RateControl, ahead: RateWindow) -> f64 { r.base_qp(ahead, 0.0) - r.shift }
+
 priv fn RateControl.estimate(r: RateControl, kind: RateKind) -> f64 {
     let i = kind.index()
     let typical = std.f64.max(r.costs[i] * 0.05, 1.0)

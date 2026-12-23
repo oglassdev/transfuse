@@ -1,0 +1,109 @@
+namespace transfuse.h264.encode
+
+/// How hard to look for the best way to code a macroblock. Limits in 16ths of a cost are `ANY` when off.
+@derive(Copy)
+struct Effort {
+    search: SearchEffort
+    part_search: SearchEffort
+    /// Search levels instead of rounding coefficients.
+    trellis: bool
+    /// References searched per list.
+    refs: u64
+    /// Refine a reference's vector only if its full-sample cost is at most this many 16ths of the best before.
+    ref_gap: u64
+    /// Search all of them for every part, not only the nearest and the whole macroblock's best.
+    all_refs: bool
+    both_transforms: bool
+    /// Divide inter macroblocks, and down to less than 8x8.
+    parts: bool
+    small_parts: bool
+    /// Settle for a skipped macroblock when its whole error is worth fewer than this many bits and no
+    /// residual is worth coding.
+    skip_worth: u64
+    /// Settle for a whole macroblock if it needs no residual.
+    settle: bool
+    /// Search halves only if quadrants cost at most this many 16ths of the whole macroblock.
+    halves: u64
+    /// Predict from both lists only if neither costs more than this many 16ths of the other.
+    pair_gap: u64
+    /// Refine both vectors together only if their average costs at most this many 16ths of the best list.
+    pair_lead: u64
+    /// Divisions whose prediction costs up to this many 16ths more than the best are tried in full.
+    margin: u64
+    /// Modes tried in full for each Intra 4x4 and 8x8 block, up to 4, in I pictures and in others. 0 turns
+    /// them off.
+    still_tries: u64
+    intra_tries: u64
+    /// Try intra even where inter needs no residual.
+    doubt_inter: bool
+    /// In P and B pictures, try intra only if Intra 16x16 predicts at most this many 16ths as badly as inter.
+    intra_gap: u64
+    /// Give up Intra 4x4 and 8x8 in P and B pictures when after a quadrant they cost this many 16ths of a
+    /// proportional share of the best.
+    intra_lead: u64
+}
+
+priv const ANY: u64 = 0xffff
+
+/// The settings of a level from 0, the fastest, to 5, the smallest output. The others differ from level 3 as listed.
+fn Effort.of(level: u32) -> Effort {
+    let e = Effort {
+        search: SearchEffort.of(4), part_search: SearchEffort.of(2), trellis: true, refs: 16, ref_gap: 20, all_refs: true, both_transforms: true,
+        parts: true, small_parts: true, skip_worth: 64, settle: true, halves: 18, pair_gap: 24, pair_lead: 16, margin: 4, still_tries: 4, intra_tries: 3,
+        doubt_inter: false, intra_gap: 40, intra_lead: 22,
+    }
+    match level {
+        0 => {
+            e.search = SearchEffort.of(0)
+            e.search.exact = 3
+            e.part_search = SearchEffort.of(0)
+            e.part_search.exact = 3
+            e.refs = 2
+            e.ref_gap = 16
+            e.small_parts = false
+            e.skip_worth = 128
+            e.halves = 14
+            e.pair_lead = 15
+            e.margin = 0
+            e.still_tries = 2
+            e.intra_tries = 1
+            e.intra_gap = 18
+            e.intra_lead = 16
+        }
+        1 => {
+            e.search = SearchEffort.of(3)
+            e.part_search = SearchEffort.of(0)
+            e.refs = 2
+            e.ref_gap = 16
+            e.small_parts = false
+            e.halves = 14
+            e.margin = 0
+            e.intra_tries = 1
+            e.intra_gap = 24
+        }
+        2 => {
+            e.search = SearchEffort.of(3)
+            e.part_search = SearchEffort.of(1)
+            e.ref_gap = 16
+            e.halves = 16
+            e.margin = 1
+            e.intra_gap = 28
+        }
+        3 => {}
+        4 => {
+            e.settle = false
+            e.halves = 17
+        }
+        _ => {
+            e.part_search = SearchEffort.of(3)
+            e.skip_worth = 32
+            e.settle = false
+            e.pair_lead = 18
+            e.margin = 8
+            e.intra_tries = 4
+            e.doubt_inter = true
+            e.intra_lead = 28
+        }
+    }
+    e
+}

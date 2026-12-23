@@ -46,7 +46,9 @@ fn Trial.take(mut t: Trial, r: Residual) {
 /// Codes the residual of both chroma planes, whose prediction is in place.
 fn Current.code_chroma(cur: Current, c: PictureContext, q: Quantizer, mut scratch: QuantScratch, mut t: Trial) {
     let qp = [transfuse.h264.chroma_qp(cur.qp, c.pps.chroma_qp_offset[0], 8), transfuse.h264.chroma_qp(cur.qp, c.pps.chroma_qp_offset[1], 8)]
-    t.take(q.chroma(mut scratch, cur.source, t.s, qp, mut t.levels))
+    let own = q
+    own.rule.lambda *= 256.0 / cur.lambda.chroma.to_f32()
+    t.take(own.chroma(mut scratch, cur.source, t.s, qp, mut t.levels))
 }
 
 /// Squared error of a square plane of the macroblock.
@@ -69,7 +71,8 @@ fn Current.finish(cur: Current, c: PictureContext, mut w: Workbench, mut t: Tria
     t.mb.levels_len = t.levels.len.to_u32()
     transfuse.h264.recon_mb(mut t.s, t.mb, t.levels.view_of(), c.scales, c.pps, c.shape, cur.sides)
     let error = 0u64
-    for p in 0..3u64 { error += cur.error_of(t.s, p, c.shape.width[p]) }
+    for p in 1..3u64 { error += cur.error_of(t.s, p, c.shape.width[p]) }
+    error = cur.error_of(t.s, 0, 16) + ((error * cur.lambda.chroma) >> 8)
     w.frozen.bits = 0
     t.run = cur.run
     let (right, bottom) = put_macroblock(mut w.frozen, c.params, cur.left, cur.top, t.mb, t.levels.view_of(), t.mvds, mut t.run)

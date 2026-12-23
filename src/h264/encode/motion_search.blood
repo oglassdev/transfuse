@@ -52,6 +52,8 @@ pub struct SearchGoal {
     /// What a bit is worth in absolute differences, times 256.
     pub lambda: u32
     pub range: MvRange
+    /// If no full-sample vector costs less than this in absolute differences, the search ends there.
+    pub refine_below: u32 = 4294967295
 }
 
 /// How full-sample positions are searched, after the candidates.
@@ -70,6 +72,8 @@ pub struct SearchEffort {
     pub square: bool
     /// Count chroma error in the refinement.
     pub chroma: bool
+    /// How many candidates compete at their exact sub-sample position too, the predicted vector first.
+    pub exact: u64 = 16
 }
 
 /// `level` from 0, the fastest, to 5, exhaustive.
@@ -85,9 +89,9 @@ pub fn SearchEffort.of(level: u32) -> SearchEffort {
 }
 
 /// A vector with its cost: half the 4x4 Hadamard magnitudes of the error, `error`, plus the vector's bits
-/// times lambda.
+/// times lambda. `rough` is the best full-sample cost in absolute differences.
 @derive(Copy, Eq)
-pub struct Found { pub mv: transfuse.h264.Mv, pub cost: u32, pub error: u32 }
+pub struct Found { pub mv: transfuse.h264.Mv, pub cost: u32, pub error: u32, pub rough: u32 }
 
 /// Bits of one component of `mvd` with CABAC, in 1/256, by size: about `2 log2(d + 1) + 1.7`. The last 64
 /// entries are what `d / 64` adds for sizes over 191.
@@ -397,13 +401,14 @@ priv fn run_search(
     seeds = t.seeds
     let f = Fine { src, part, goal, chroma: effort.chroma && part.w >= 8 && part.h >= 8, x: 0, y: 0, cost: 4294967295, error: 0 }
     f.offer(r, t.x * 4, t.y * 4)
-    for k in 0..n {
+    if t.cost >= goal.refine_below { return Found { mv: vector(f.x, f.y), cost: f.cost, error: f.error, rough: t.cost } }
+    for k in 0..std.num.min(n, effort.exact) {
         let v = starts[k & 15]
         if v != vector(t.x * 4, t.y * 4) { f.offer(r, v.x.to_i32(), v.y.to_i32()) }
     }
     f.refine(r, 2, effort.half_steps, effort.square)
     f.refine(r, 1, effort.quarter_steps, effort.square)
-    Found { mv: vector(f.x, f.y), cost: f.cost, error: f.error }
+    Found { mv: vector(f.x, f.y), cost: f.cost, error: f.error, rough: t.cost }
 }
 
 /// The state of a sub-sample search.

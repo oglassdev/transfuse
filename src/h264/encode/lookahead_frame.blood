@@ -33,7 +33,7 @@ struct LowFrame {
     /// By block: SATD of the best intra prediction.
     intra: Vec<u16>
     intra_sum: u64
-    /// `before[d - 1]` predicts from the picture `d` earlier, `after[d - 1]` from `d` later.
+    /// Predicted from earlier and from later pictures, nearest first.
     before: Vec<Inter>
     after: Vec<Inter>
     /// `before` again with weighted prediction, where that is clearly cheaper.
@@ -61,9 +61,12 @@ fn LowFrame.new(p: transfuse.media.Picture, size: LowSize) -> LowFrame {
 
 /// The better of plain and weighted prediction from `distance` pictures earlier.
 fn LowFrame.best_before(f: LowFrame, distance: u64) -> view Inter {
-    if f.faded.find_index({ w => w.distance == distance }) is .Some(i) { return f.faded[i].inter }
-    f.before[distance - 1]
+    if f.faded.find_index({ w => w.inter.distance == distance }) is .Some(i) { return f.faded[i].inter }
+    f.before[place_of(f.before, distance)]
 }
+fn LowFrame.has_before(f: LowFrame, distance: u64) -> bool { f.before.any { p => p.distance == distance } }
+/// Which of the predictions is from `distance` pictures away.
+fn place_of(from: [Inter], distance: u64) -> u64 { from.find_index { p => p.distance == distance } ?? 0 }
 fn LowFrame.has_pair(f: LowFrame, back: u64, ahead: u64) -> bool { f.pairs.any { p => p.back == back && p.ahead == ahead } }
 fn LowFrame.pair(f: LowFrame, back: u64, ahead: u64) -> view Pair {
     f.pairs[f.pairs.find_index { p => p.back == back && p.ahead == ahead } ?? 0]

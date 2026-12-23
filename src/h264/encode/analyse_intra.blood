@@ -80,9 +80,10 @@ priv fn mode_bits(ctx: [u8; 1024], mode: u32, predicted: u32) -> u32 {
     bin_cost(ctx, 68, 0) + bin_cost(ctx, 69, rem & 1) + bin_cost(ctx, 69, (rem >> 1) & 1) + bin_cost(ctx, 69, rem >> 2)
 }
 
-/// Intra 4x4 or, if `eight`, 8x8. Gives up once it costs more than `limit`.
+/// Intra 4x4 or, if `eight`, 8x8. Gives up once it costs more than `limit`, or after a quadrant more than
+/// `lead` 16ths of its share of it.
 @overflow(wrap)
-fn Current.try_blocks(cur: Current, c: PictureContext, mut w: Workbench, eight: bool, limit: u64) -> Trial {
+fn Current.try_blocks(cur: Current, c: PictureContext, mut w: Workbench, eight: bool, limit: u64, lead: u64, tries: u64) -> Trial {
     let t = cur.trial(if eight { .I8x8 } else { .I4x4 })
     t.mb.transform8 = eight
     let size = if eight { 8u64 } else { 4 }
@@ -110,7 +111,7 @@ fn Current.try_blocks(cur: Current, c: PictureContext, mut w: Workbench, eight: 
         // The most promising modes by prediction error.
         let costs = [0xffff_ffffu32; 4]
         let order = [2u8; 4]
-        let keep = std.num.min(c.effort.intra_tries, 4)
+        let keep = std.num.min(tries, 4)
         for mode in 0..9u8 {
             if !has_edges(near, mode) { continue }
             if eight { transfuse.h264.predict8(mut t.s, at, mode, near, 8) } else { transfuse.h264.predict4(mut t.s, at, mode, near, 8) }
@@ -164,6 +165,7 @@ fn Current.try_blocks(cur: Current, c: PictureContext, mut w: Workbench, eight: 
         for k in (if eight { [0u64, 1, 4, 5] } else { [0u64, 0, 0, 0] }) { t.mb.modes[raster + k] = chosen }
         spent += best
         if spent > budget { return t }
+        if (eight || (n & 3) == 3) && spent * 64.0 > budget * (lead * ((n >> 2) + 1)).to_f32() { return t }
     }
     t.mb.chroma_mode = cur.predict_chroma(mut t.s)
     let q = cur.quantizer(c, w.costs, false)
