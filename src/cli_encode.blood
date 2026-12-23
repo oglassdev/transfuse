@@ -2,6 +2,7 @@ namespace transfuse
 
 /// The options of the `encode` command as given.
 priv struct EncodeRequest {
+    codec: VideoCodec
     size: Option<str>
     rate: Option<str>
     qp: Option<u64>
@@ -15,6 +16,7 @@ priv struct EncodeRequest {
 }
 
 priv fn encode_file(file: str, output: str, r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
+    if r.codec is .Hevc { fail .Unsupported { what: "encoding H.265" } }
     let input = std.sys.Fs.open(file, .Read)?
     defer std.sys.Fs.close_quiet(move input)
     let reader = transfuse.h264.encode.VideoReader.open(input, raw_format(r)?)?

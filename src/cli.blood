@@ -3,6 +3,9 @@ namespace transfuse
 @derive(cli.Value, Copy, Eq)
 pub enum OutputFormat { Yuv, Framemd5, Null }
 
+@derive(cli.Value, Copy, Eq)
+pub enum VideoCodec { H264, Hevc }
+
 @derive(cli.Command)
 @cli.Command(name: "transfuse", about: "Decodes raw H.264 and H.265 video, and encodes H.264", version: "0.1.0")
 pub enum Cli {
@@ -19,12 +22,14 @@ pub enum Cli {
         @cli.Command(help: "Fail at the first H.265 picture that differs from the hash its stream carries")
         verify: bool,
     },
-    @cli.Command(help: "Encode a video to a raw H.264 stream")
+    @cli.Command(help: "Encode a video to a raw H.264 or H.265 stream")
     Encode {
         @cli.Command(positional: true, value_name: "FILE", help: "YUV4MPEG2 file, or raw 8-bit 4:2:0 video with --size and --rate")
         file: str,
         @cli.Command(short: "o", value_name: "OUT", help: "Output file, or - for standard output")
         output: str,
+        @cli.Command(short: "c", default: "h264", help: "What to encode to")
+        codec: VideoCodec,
         @cli.Command(short: "s", value_name: "WxH", help: "Picture size of raw video")
         size: Option<str>,
         @cli.Command(short: "r", value_name: "FPS", help: "Frame rate of raw video, such as 25 or 30000/1001")
@@ -63,9 +68,9 @@ pub fn run(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys
                 if threads is .Some(n) && rerun_with_threads(n)? is .Some(status) { return status }
                 decode_file(file, output, format, verify)?
             },
-            .Encode { file, output, size, rate, crf, bitrate, qp, tune, recon, refs, b_frames, effort, threads } => {
+            .Encode { file, output, codec, size, rate, crf, bitrate, qp, tune, recon, refs, b_frames, effort, threads } => {
                 if threads is .Some(n) && rerun_with_threads(n)? is .Some(status) { return status }
-                encode_file(file, output, EncodeRequest { size: size.clone(), rate: rate.clone(), qp, crf, bitrate, tune, refs, b_frames, effort, recon: recon.clone() })?
+                encode_file(file, output, EncodeRequest { codec, size: size.clone(), rate: rate.clone(), qp, crf, bitrate, tune, refs, b_frames, effort, recon: recon.clone() })?
             },
             .Probe { file } => probe_file(file)?,
         }

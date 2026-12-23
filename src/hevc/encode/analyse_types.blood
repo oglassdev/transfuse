@@ -1,0 +1,79 @@
+namespace transfuse.hevc.encode
+
+/// What a bit is worth at some luma QP.
+@derive(Copy)
+pub struct Lambda {
+    /// In squared error.
+    pub ssd: f32
+    /// In absolute error, times 256.
+    pub sad: u32
+    /// What squared error of chroma counts for against that of luma, which makes up for chroma's own QP.
+    pub chroma: f32
+}
+
+/// For `QpY` at `bits` per sample. `chroma_qp` is `QpC` without a bit depth offset. One more bit per sample
+/// makes the same QP mean twice the step.
+pub fn Lambda.of(qp: i32, chroma_qp: i32, bits: u32) -> Lambda {
+    let deeper = std.f64.exp2(2.0 * (bits - 8).to_f64())
+    let l = 0.85 * std.f64.exp2((qp.to_f64() - 12.0) / 3.0) * deeper
+    Lambda { ssd: l.to_f32(), sad: (std.f64.sqrt(l) * 256.0 + 0.5).to_u32(), chroma: std.f64.exp2((qp - chroma_qp).to_f64() / 3.0).to_f32() }
+}
+
+/// One coding unit in decoding order. Its transform tree follows from its `Tb` records: an intra unit has
+/// one for every transform block, coded or not, and a node of an inter unit is split exactly if it holds a
+/// block smaller than its own.
+@derive(Copy)
+pub struct CodingUnit {
+    /// Luma position and size.
+    pub x: u16
+    pub y: u16
+    pub log2: u8
+    pub skip: bool
+    pub intra: bool
+    pub part: transfuse.hevc.PartMode
+    /// `IntraPredModeY` by quadrant, all the same unless `part` is `PNxN`.
+    pub luma_modes: [u8; 4]
+    /// `intra_chroma_pred_mode`.
+    pub chroma_mode: u8
+    /// `QpY`.
+    pub qp: i8
+    /// `pus[pus_at..pus_at + pus_len]` and `tbs[..]`.
+    pub pus_at: u32
+    pub pus_len: u32
+    pub tbs_at: u32
+    pub tbs_len: u32
+}
+
+/// What coding a unit depends on in the blocks to its left and above it. Depth 0, not skipped and DC where
+/// there is no such block, or no such intra block.
+@derive(Copy)
+pub struct CuNear {
+    /// `CtDepth`.
+    pub left_depth: u8 = 0
+    pub top_depth: u8 = 0
+    pub left_skip: bool = false
+    pub top_skip: bool = false
+    /// `IntraPredModeY` left of the upper and the lower half, and above the left and the right half. Modes
+    /// above come from inside the coding tree block only.
+    pub left_modes: [u8; 2] = [1, 1]
+    pub top_modes: [u8; 2] = [1, 1]
+}
+
+/// Width and height of the largest coding tree block, and that in 4x4 units.
+const MAX_CTB: u64 = 64
+const MAX_UNITS: u64 = 16
+
+/// What the row below needs to know of a coding tree block: everything along its bottom.
+@derive(Copy)
+struct CtbEdge {
+    available: bool
+    /// Samples before the in-loop filters: 64 of luma, 32 of Cb, 32 of Cr.
+    samples: [i16; 128]
+    motion: [transfuse.hevc.MotionUnit; 16]
+    /// By 8 luma samples.
+    depth: [u8; 8]
+    skip: [bool; 8]
+}
+const NO_EDGE: CtbEdge = CtbEdge {
+    available: false, samples: [0; 128], motion: [transfuse.hevc.NO_MOTION; 16], depth: [0; 8], skip: [false; 8],
+}
