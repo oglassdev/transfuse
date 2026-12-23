@@ -84,7 +84,7 @@ pub struct SearchEffort {
     pub quarter_steps: u32
     /// Refine with all 8 neighbours instead of 4.
     pub square: bool
-    /// Count chroma error in the refinement.
+    /// Count the chroma error of the vector found by luma.
     pub chroma: bool
     /// How many candidates compete at their exact sub-sample position too, the predicted vector first.
     pub exact: u64 = 16
@@ -169,21 +169,22 @@ priv fn run_search(
         .MultiHexagon => t.multi_hexagon(effort.reach),
     }
     seeds = t.seeds
-    let f = Fine { src, part, goal, chroma: effort.chroma && part.w >= 8 && part.h >= 8 && !(r.chroma is .Mono), x: 0, y: 0, cost: 4294967295, error: 0 }
+    let f = Fine { src, part, goal, x: 0, y: 0, cost: 4294967295, error: 0 }
     if effort.plain_halves && t.cost < goal.refine_below {
         let rough = t.cost
         let v = t.halves(part, starts.mvs[0..std.num.min(starts.count, effort.exact)], effort.half_steps)
         f.offer(r, v.x.to_i32(), v.y.to_i32())
         f.refine(r, 1, effort.quarter_steps, effort.square)
-        return Found { mv: vector(f.x, f.y), cost: f.cost, error: f.error, rough }
+        return f.found(r, effort.chroma, rough)
     }
     f.offer(r, t.x * 4, t.y * 4)
-    if t.cost >= goal.refine_below { return Found { mv: vector(f.x, f.y), cost: f.cost, error: f.error, rough: t.cost } }
-    for k in 0..std.num.min(starts.count, effort.exact) {
-        let v = starts.mvs[k & 15]
-        if v != vector(t.x * 4, t.y * 4) { f.offer(r, v.x.to_i32(), v.y.to_i32()) }
+    if t.cost < goal.refine_below {
+        for k in 0..std.num.min(starts.count, effort.exact) {
+            let v = starts.mvs[k & 15]
+            if v != vector(t.x * 4, t.y * 4) { f.offer(r, v.x.to_i32(), v.y.to_i32()) }
+        }
+        f.refine(r, 2, effort.half_steps, effort.square)
+        f.refine(r, 1, effort.quarter_steps, effort.square)
     }
-    f.refine(r, 2, effort.half_steps, effort.square)
-    f.refine(r, 1, effort.quarter_steps, effort.square)
-    Found { mv: vector(f.x, f.y), cost: f.cost, error: f.error, rough: t.cost }
+    f.found(r, effort.chroma, t.cost)
 }

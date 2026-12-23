@@ -45,9 +45,9 @@ fn Runs.of(max_b: u64, levels: u64) -> Runs {
     r
 }
 
-/// Whether runs of `n` B pictures are worth trying. Longer runs that a pyramid halves evenly do as well
-/// as the lengths between, and share most of their costs.
-priv fn is_worthwhile(n: u64, max_b: u64, levels: u64) -> bool { n <= 2 || (if levels == 0 { n == max_b } else { (n & (n + 1)) == 0 }) }
+/// Whether runs of `n` B pictures are worth trying. Those that a pyramid halves evenly do as well as the
+/// lengths between, and share most of their costs.
+priv fn is_worthwhile(n: u64, max_b: u64, levels: u64) -> bool { n <= 1 || (if levels == 0 || max_b == 2 { n == max_b } else { (n & (n + 1)) == 0 }) }
 
 priv fn add_distance(mut to: Vec<u64>, d: u64) { if !to.contains(d) { to.push(d) } }
 

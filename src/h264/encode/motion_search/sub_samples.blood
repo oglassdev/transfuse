@@ -33,12 +33,11 @@ fn Hunt.halves(mut t: Hunt, part: SearchPart, starts: [transfuse.h264.Mv], steps
     best
 }
 
-/// The state of a sub-sample search.
+/// The state of a sub-sample search, which goes by luma alone.
 struct Fine {
     src: SearchSource
     part: SearchPart
     goal: SearchGoal
-    chroma: bool
     x: i32
     y: i32
     cost: u32
@@ -76,16 +75,22 @@ fn Fine.offer(mut f: Fine, r: RefPlanes, x: i32, y: i32) -> bool {
     let from = f.src.at[0] + f.part.y * transfuse.h264.PRED_STRIDE + f.part.x
     let error = block_satd(f.src.samples[..], from, r.samples, r.spot(px.to_i32() * 4 + x, py.to_i32() * 4 + y), r.row, f.part.w, f.part.h)
     if error + extra >= f.cost { return false }
-    if f.chroma {
-        error += chroma_satd(f.src, r, f.part, x, y)
-        if error + extra >= f.cost { return false }
-    }
     f.x = x
     f.y = y
     f.cost = error + extra
     f.error = error
     true
 }
+
+/// The result, with the error of `chroma` if the part isn't too small for that.
+@inline @overflow(wrap)
+fn Fine.found(f: Fine, r: RefPlanes, chroma: bool, rough: u32) -> Found {
+    let more = if chroma && counts_chroma(r, f.part) { chroma_satd(f.src, r, f.part, f.x, f.y) } else { 0 }
+    Found { mv: vector(f.x, f.y), cost: f.cost + more, error: f.error + more, rough }
+}
+
+@inline(always)
+fn counts_chroma(r: RefPlanes, part: SearchPart) -> bool { part.w >= 8 && part.h >= 8 && !(r.chroma is .Mono) }
 
 /// Error of both chroma planes. The part is at least 8x8.
 @overflow(wrap)

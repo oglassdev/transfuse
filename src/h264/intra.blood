@@ -61,7 +61,7 @@ priv fn smooth(a: i16, b: i16, c: i16) -> i16 { ((a.to_i32() + 2 * b.to_i32() + 
 
 /// Reference sample filtering for 8x8 blocks (8.3.2.2.1).
 @inline(always) @overflow(wrap)
-priv fn filter_edge(r: [i16; 34], near: Edges) -> [i16; 34] {
+fn filter_edge(r: [i16; 34], near: Edges) -> [i16; 34] {
     let e = [0i16; 34]
     for i in 0..32u64 { e[i + 1] = smooth(r[i], r[i + 1], r[i + 2]) }
     if near.top_left {

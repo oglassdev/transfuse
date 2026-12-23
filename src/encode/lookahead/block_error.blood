@@ -50,7 +50,7 @@ priv fn place(size: LowSize, x: u64, y: u64, s: Shift) -> u64 {
 
 /// Eight rows of eight samples: row `i` in the lower half of vector `i` and row `i + 4` in the upper half.
 @inline(always) @overflow(wrap)
-priv fn rows8(s: [i16], at: u64, stride: u64) -> [simd<i16, 16>; 4] {
+fn rows8(s: [i16], at: u64, stride: u64) -> [simd<i16, 16>; 4] {
     // Tells the compiler that nothing below overflows.
     let w = stride & 0xffff
     let r = s[at..at + 7 * w + 8]

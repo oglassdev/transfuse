@@ -8,11 +8,11 @@ pub struct FoundPair { pub mv: [transfuse.h264.Mv; 2], pub cost: u32, pub error:
 @derive(Copy, Eq)
 pub struct PairWeight { pub second: i32 }
 
-/// A prediction rendered for blending: luma from 0, Cb from `PAIR_CB` and Cr 16 samples later.
+/// Where a prediction rendered for blending has Cb. Luma starts at 0, and Cr 16 samples after Cb.
 priv const PAIR_CB: u64 = 512
 
-/// Improves both vectors of a bi-predicted part together, from the best of each list. The result costs no
-/// more than `start`, moved into range, and is just that if it doesn't cost less than `refine_below`.
+/// Improves both vectors of a bi-predicted part together, from the best of each list. In luma the result costs no
+/// more than `start`, moved into range, and it is just that if that doesn't cost less than `refine_below`.
 /// `goals` and the references are by list.
 @overflow(wrap)
 pub fn search_pair(
@@ -20,14 +20,17 @@ pub fn search_pair(
     effort: SearchEffort, start: [transfuse.h264.Mv; 2], refine_below: u32 = 4294967295,
 ) -> FoundPair {
     let p = PairHunt {
-        src, part, goals, weight: weight.second, chroma: effort.chroma && part.w >= 8 && part.h >= 8 && !(r0.chroma is .Mono),
+        src, part, goals, weight: weight.second,
         mv: [goals[0].range.clamp(start[0]), goals[1].range.clamp(start[1])], cost: 4294967295, error: 0,
         tried: [UNTRIED; 32],
     }
     let held = [0i16; 1024]
     p.render(r1, p.mv[1], mut held)
     p.offer(r0, held, 0, p.mv[0], p.mv[1])
-    if p.cost >= refine_below { return FoundPair { mv: p.mv, cost: p.cost, error: p.error } }
+    let chroma = effort.chroma && counts_chroma(r0, part)
+    let more = if chroma { p.chroma_error(r0, r1, mut held) } else { 0 }
+    if p.cost + more >= refine_below { return FoundPair { mv: p.mv, cost: p.cost + more, error: p.error + more } }
+    let first = p.mv
     // Each list in turn, with the other's prediction held, until neither moves.
     let still = 0u32
     for i in 0..(2 * effort.quarter_steps + 2).to_u64() {
@@ -39,7 +42,8 @@ pub fn search_pair(
         if list == 0 { p.render(r0, p.mv[0], mut held) } else { p.render(r1, p.mv[1], mut held) }
     }
     if effort.square { p.together(r0, r1, mut held) }
-    FoundPair { mv: p.mv, cost: p.cost, error: p.error }
+    if chroma && p.mv != first { more = p.chroma_error(r0, r1, mut held) }
+    FoundPair { mv: p.mv, cost: p.cost + more, error: p.error + more }
 }
 
 priv struct PairHunt {
@@ -47,7 +51,6 @@ priv struct PairHunt {
     part: SearchPart
     goals: [SearchGoal; 2]
     weight: i32
-    chroma: bool
     mv: [transfuse.h264.Mv; 2]
     cost: u32
     error: u32
@@ -63,7 +66,6 @@ priv fn PairHunt.render(p: PairHunt, r: RefPlanes, mv: transfuse.h264.Mv, mut ou
     let x = p.src.x + p.part.x
     let y = p.src.y + p.part.y
     r.luma_to(r.spot((x * 4).to_i32() + mv.x.to_i32(), (y * 4).to_i32() + mv.y.to_i32()), p.part.w, p.part.h, mut out, 0)
-    if p.chroma { r.chroma_to(p.src.x, p.src.y, p.part, mv.x.to_i32(), mv.y.to_i32(), mut out, PAIR_CB, PAIR_CB + 16) }
 }
 
 /// Tries the neighbours of one list's vector at half, then quarter sample distance.
@@ -93,6 +95,26 @@ priv fn PairHunt.together(mut p: PairHunt, r0: RefPlanes, r1: RefPlanes, mut hel
     }
 }
 
+/// The error of both chroma planes with the best vectors. Overwrites the chroma in `held`.
+@overflow(wrap)
+priv fn PairHunt.chroma_error(p: PairHunt, r0: RefPlanes, r1: RefPlanes, mut held: [i16]) -> u32 {
+    let (a, b) = (p.mv[0], p.mv[1])
+    r1.chroma_to(p.src.x, p.src.y, p.part, b.x.to_i32(), b.y.to_i32(), mut held, PAIR_CB, PAIR_CB + 16)
+    let weight = 64 - p.weight
+    let max = if r0.deep { 1023i16 } else { 255 }
+    let c = r0.chroma_offset(p.part)
+    if r0.chroma is .C444 {
+        let at = r0.spot(((p.src.x + p.part.x) * 4).to_i32() + a.x.to_i32(), ((p.src.y + p.part.y) * 4).to_i32() + a.y.to_i32())
+        let error = 0u32
+        for k in 1..3u64 {
+            error += blended_satd(p.src.samples[..], p.src.at[k] + c, r0.samples, at.in_plane(r0, k), r0.row, held, PAIR_CB + 16 * (k - 1), weight, max, p.part.w, p.part.h)
+        }
+        return error
+    }
+    let blended = ChromaBlend { samples: held, at: PAIR_CB, weight, max }
+    r0.blended_chroma_error(p.src.samples[..], p.src.at[1] + c, p.src.at[2] + c, r0.chroma_spot(p.src.x, p.src.y, p.part, a.x.to_i32(), a.y.to_i32()), p.part.w >> 1, blended)
+}
+
 /// Tries vector `v` of `list` with the other list's `other`, whose prediction is `held`.
 @overflow(wrap)
 priv fn PairHunt.offer(mut p: PairHunt, r: RefPlanes, held: [i16], list: u64, v: transfuse.h264.Mv, other: transfuse.h264.Mv) -> bool {
@@ -115,18 +137,6 @@ priv fn PairHunt.offer(mut p: PairHunt, r: RefPlanes, held: [i16], list: u64, v:
     let at = r.spot((x * 4).to_i32() + vx, (y * 4).to_i32() + vy)
     let error = blended_satd(p.src.samples[..], from, r.samples, at, r.row, held, 0, blend, max, p.part.w, p.part.h)
     if error + extra >= p.cost { return false }
-    if p.chroma {
-        let c = r.chroma_offset(p.part)
-        if r.chroma is .C444 {
-            for k in 1..3u64 {
-                error += blended_satd(p.src.samples[..], p.src.at[k] + c, r.samples, at.in_plane(r, k), r.row, held, PAIR_CB + 16 * (k - 1), blend, max, p.part.w, p.part.h)
-            }
-        } else {
-            let blended = ChromaBlend { samples: held, at: PAIR_CB, weight: blend, max }
-            error += r.blended_chroma_error(p.src.samples[..], p.src.at[1] + c, p.src.at[2] + c, r.chroma_spot(p.src.x, p.src.y, p.part, vx, vy), p.part.w >> 1, blended)
-        }
-        if error + extra >= p.cost { return false }
-    }
     p.mv[list] = v
     p.mv[1 - list] = other
     p.cost = error + extra

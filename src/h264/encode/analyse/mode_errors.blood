@@ -1,0 +1,144 @@
+namespace transfuse.h264.encode
+
+/// The error of every Intra 4x4 mode for the block at `at` in `s`, as `block_satd` measures it. Those of modes that lack
+/// their neighbours mean nothing.
+@inline(never) @overflow(wrap)
+priv fn small_mode_errors(source: [i16], s: [i16], at: u64, near: transfuse.h264.Edges, bits: u32) -> [u32; 12] {
+    let step = transfuse.h264.STRIDE
+    let e = transfuse.h264.edge(s, at, 4, near.top_right)
+    // Averages of two and of three neighbours along the edge, as in `transfuse.h264.predict_block`.
+    let after = transfuse.mc.load16(e, 1)
+    let h = transfuse.mc.mean16(after, transfuse.mc.load16(e, 2)).to_array()
+    let two = transfuse.mc.splat16(2)
+    let f = ((transfuse.mc.load16(e, 0) + after + after + transfuse.mc.load16(e, 2) + two) >> two).to_array()
+
+    let block = source[at..at + 3 * step + 4]
+    let (a, b, c, d) = (block[0..4], block[step..step + 4], block[2 * step..2 * step + 4], block[3 * step..3 * step + 4])
+    let own = std.simd.i16x16.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], d[0], d[1], d[2], d[3]])
+    let first = block_errors(
+        own - std.simd.i16x16.from_array([e[6], e[7], e[8], e[9], e[6], e[7], e[8], e[9], e[6], e[7], e[8], e[9], e[6], e[7], e[8], e[9]]),
+        own - std.simd.i16x16.from_array([e[4], e[4], e[4], e[4], e[3], e[3], e[3], e[3], e[2], e[2], e[2], e[2], e[1], e[1], e[1], e[1]]),
+        own - transfuse.mc.splat16(small_mean(e, near, bits)),
+        own - std.simd.i16x16.from_array([f[6], f[7], f[8], f[9], f[7], f[8], f[9], f[10], f[8], f[9], f[10], f[11], f[9], f[10], f[11], f[12]]),
+    )
+    let second = block_errors(
+        own - std.simd.i16x16.from_array([f[4], f[5], f[6], f[7], f[3], f[4], f[5], f[6], f[2], f[3], f[4], f[5], f[1], f[2], f[3], f[4]]),
+        own - std.simd.i16x16.from_array([h[4], h[5], h[6], h[7], f[4], f[5], f[6], f[7], f[3], h[4], h[5], h[6], f[2], f[4], f[5], f[6]]),
+        own - std.simd.i16x16.from_array([h[3], f[4], f[5], f[6], h[2], f[3], h[3], f[4], h[1], f[2], h[2], f[3], h[0], f[1], h[1], f[2]]),
+        own - std.simd.i16x16.from_array([h[5], h[6], h[7], h[8], f[6], f[7], f[8], f[9], h[6], h[7], h[8], h[9], f[7], f[8], f[9], f[10]]),
+    )
+    let last = own - std.simd.i16x16.from_array([h[2], f[2], h[1], f[1], h[1], f[1], h[0], f[0], h[0], f[0], e[1], e[1], e[1], e[1], e[1], e[1]])
+    let third = block_errors(last, last, last, last)
+    [first[0], first[1], first[2], first[3], second[0], second[1], second[2], second[3], third[0], 0, 0, 0]
+}
+
+/// The same for Intra 8x8.
+@inline(never) @overflow(wrap)
+priv fn large_mode_errors(source: [i16], s: [i16], at: u64, near: transfuse.h264.Edges, bits: u32) -> [u32; 12] {
+    let e = transfuse.h264.filter_edge(transfuse.h264.edge(s, at, 8, near.top_right), near)
+    // All rows of the directional modes are windows of a few lines, as in `transfuse.h264.predict_block`.
+    let lines = [0i16; 200]
+    let two = transfuse.mc.splat16(2)
+    for k in 0..2u64 {
+        let after = transfuse.mc.load16(e, 16 * k + 1)
+        let next = transfuse.mc.load16(e, 16 * k + 2)
+        std.simd.i16x16.store_slice(transfuse.mc.mean16(after, next), mut lines, HALF + 16 * k)
+        std.simd.i16x16.store_slice((transfuse.mc.load16(e, 16 * k) + after + after + next + two) >> two, mut lines, SOFT + 16 * k)
+    }
+    let h = transfuse.mc.load16(lines, HALF).to_array()
+    let f = transfuse.mc.load16(lines, SOFT).to_array()
+    let last = e[1]
+    let steep = std.simd.i16x16.from_array([f[3], f[5], f[7], h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15], 0, 0, 0, 0, 0])
+    let steep_odd = std.simd.i16x16.from_array([f[2], f[4], f[6], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15], 0, 0, 0, 0, 0])
+    let flat = std.simd.i16x16.from_array([h[0], f[1], h[1], f[2], h[2], f[3], h[3], f[4], h[4], f[5], h[5], f[6], h[6], f[7], h[7], f[8]])
+    let flat_end = std.simd.i16x16.from_array([f[9], f[10], f[11], f[12], f[13], f[14], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    let up = std.simd.i16x16.from_array([h[6], f[6], h[5], f[5], h[4], f[4], h[3], f[3], h[2], f[2], h[1], f[1], h[0], f[0], last, last])
+    std.simd.i16x16.store_slice(steep, mut lines, STEEP)
+    std.simd.i16x16.store_slice(steep_odd, mut lines, STEEP_ODD)
+    std.simd.i16x16.store_slice(flat, mut lines, FLAT)
+    std.simd.i16x16.store_slice(flat_end, mut lines, FLAT + 16)
+    std.simd.i16x16.store_slice(up, mut lines, UP)
+    std.simd.i16x16.store_slice(transfuse.mc.splat16(last), mut lines, UP + 16)
+
+    let own = transfuse.encode.rows8(source, at, transfuse.h264.STRIDE)
+    let top = transfuse.encode.narrow_rows(e, 10, 0, 8, true)
+    let mean = transfuse.mc.splat16(large_mean(e, near, bits))
+    [
+        differences(own, [top, top, top, top]), differences(own, [sides_of(e[8], e[4]), sides_of(e[7], e[3]), sides_of(e[6], e[2]), sides_of(e[5], e[1])]),
+        differences(own, [mean, mean, mean, mean]),
+        windows(own, lines, SOFT + 10, SOFT + 11, 2, false), windows(own, lines, SOFT + 8, SOFT + 7, 2, true),
+        windows(own, lines, STEEP + 3, STEEP_ODD + 3, 1, true), windows(own, lines, FLAT + 14, FLAT + 12, 4, true),
+        windows(own, lines, HALF + 9, SOFT + 10, 1, false), windows(own, lines, UP, UP + 2, 4, false), 0, 0, 0,
+    ]
+}
+
+// Where each line starts: averages of two and of three neighbours along the edge, then those of modes 5, 6 and 8.
+priv const HALF: u64 = 0
+priv const SOFT: u64 = 32
+priv const STEEP: u64 = 64
+priv const STEEP_ODD: u64 = 80
+priv const FLAT: u64 = 96
+priv const UP: u64 = 128
+
+/// The error of a mode whose even and odd rows start at `even` and `odd` in `lines`, and `step` further with each
+/// pair of rows, or `step` before it if `back`.
+@inline(always) @overflow(wrap)
+priv fn windows(own: [simd<i16, 16>; 4], lines: [i16; 200], even: u64, odd: u64, step: u64, back: bool) -> u32 {
+    let s = if back { 0 - step } else { step }
+    differences(own, [
+        two_windows(lines, even, even + 2 * s), two_windows(lines, odd, odd + 2 * s),
+        two_windows(lines, even + s, even + 3 * s), two_windows(lines, odd + s, odd + 3 * s),
+    ])
+}
+
+@inline(always) @overflow(wrap)
+priv fn two_windows(lines: [i16; 200], a: u64, b: u64) -> simd<i16, 16> { join(std.simd.i16x8.load_slice(lines, a), std.simd.i16x8.load_slice(lines, b)) }
+
+@inline(always)
+priv fn sides_of(a: i16, b: i16) -> simd<i16, 16> { join(std.simd.i16x8.splat(a), std.simd.i16x8.splat(b)) }
+
+/// Half the sum of absolute 4x4 Hadamard coefficients of an 8x8 block, with rows `y` and `y + 4` in vector `y`.
+@inline(always) @overflow(wrap)
+priv fn differences(own: [simd<i16, 16>; 4], p: [simd<i16, 16>; 4]) -> u32 {
+    transfuse.encode.total_of(transfuse.encode.transformed4(own[0] - p[0], own[1] - p[1], own[2] - p[2], own[3] - p[3]))
+}
+
+/// What the DC mode predicts (8.3.2.2.4), given the filtered edge line.
+@inline(always) @overflow(wrap)
+priv fn large_mean(e: [i16; 34], near: transfuse.h264.Edges, bits: u32) -> i16 {
+    let ones = std.simd.i16x8.splat(1)
+    let left = std.simd.i32x4.reduce_add(std.simd.i16x8.madd(std.simd.i16x8.load_slice(e, 1), ones))
+    let top = std.simd.i32x4.reduce_add(std.simd.i16x8.madd(std.simd.i16x8.load_slice(e, 10), ones))
+    let v = if near.left && near.top { (left + top + 8) >> 4 } else if near.left { (left + 4) >> 3 } else if near.top { (top + 4) >> 3 } else { 1 << (bits - 1).to_i32() }
+    v.to_i16()
+}
+
+/// What the DC mode predicts (8.3.1.2.3), given the edge line.
+@inline(always) @overflow(wrap)
+priv fn small_mean(e: [i16; 34], near: transfuse.h264.Edges, bits: u32) -> i16 {
+    let left = e[1].to_i32() + e[2].to_i32() + e[3].to_i32() + e[4].to_i32()
+    let top = e[6].to_i32() + e[7].to_i32() + e[8].to_i32() + e[9].to_i32()
+    let v = if near.left && near.top { (left + top + 4) >> 3 } else if near.left { (left + 2) >> 2 } else if near.top { (top + 2) >> 2 } else { 1 << (bits - 1).to_i32() }
+    v.to_i16()
+}
+
+/// Half the sum of absolute 4x4 Hadamard coefficients of each of four blocks, which come row after row.
+@inline(always) @overflow(wrap)
+priv fn block_errors(a: simd<i16, 16>, b: simd<i16, 16>, c: simd<i16, 16>, d: simd<i16, 16>) -> [u32; 4] {
+    // Rows 0 and 2, and rows 1 and 3, of two blocks each.
+    let (ab02, ab13) = transfuse.encode.split_fours(a, b)
+    let (cd02, cd13) = transfuse.encode.split_fours(c, d)
+    let (r0, r2) = halves_of(ab02, cd02)
+    let (r1, r3) = halves_of(ab13, cd13)
+    let v = std.simd.i32x8.to_array(std.simd.i16x16.madd(transfuse.encode.transformed4(r0, r1, r2, r3), transfuse.mc.splat16(1)))
+    [(v[0] + v[1]).to_u32(), (v[2] + v[3]).to_u32(), (v[4] + v[5]).to_u32(), (v[6] + v[7]).to_u32()]
+}
+
+/// The lower halves of two vectors, and their upper halves.
+@inline(always)
+priv fn halves_of(p: simd<i16, 16>, q: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>) {
+    let a = p.to_array()
+    let b = q.to_array()
+    (std.simd.i16x16.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+        std.simd.i16x16.from_array([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]))
+}

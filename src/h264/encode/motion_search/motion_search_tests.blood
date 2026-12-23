@@ -175,7 +175,7 @@ fn direct_error(src: [i16], pred: [i16], part: SearchPart, f: transfuse.media.Ch
     total
 }
 
-test "a search reports its true cost, stays in range and never loses to its candidates" (seed: u64) {
+test "a search reports its true cost, stays in range and in luma never loses to its candidates" (seed: u64) {
     provide { std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed + 9)
         let format = FORMATS[seed % 4]
@@ -196,20 +196,23 @@ test "a search reports its true cost, stays in range and never loses to its cand
                 let part = SearchPart { x: r.below(16 / size[0]) * size[0], y: r.below(16 / size[1]) * size[1], w: size[0], h: size[1] }
                 let f = search(src, planes, part, goal, effort, candidates)
                 assert range.clamp(f.mv) == f.mv
-                let error = direct_error(source, decoder_prediction(mut c, [.Some(f.mv), .None]), part, format, effort.chroma)
+                let pred = decoder_prediction(mut c, [.Some(f.mv), .None])
+                let bits = goal.vector_cost(f.mv.x.to_i32(), f.mv.y.to_i32())
+                let error = direct_error(source, pred, part, format, effort.chroma)
                 assert f.error == error
-                assert f.cost == error + goal.vector_cost(f.mv.x.to_i32(), f.mv.y.to_i32())
+                assert f.cost == error + bits
+                let luma = direct_error(source, pred, part, format, false) + bits
                 for v in candidates {
                     let start = range.clamp(v)
-                    let other = direct_error(source, decoder_prediction(mut c, [.Some(start), .None]), part, format, effort.chroma)
-                    assert f.cost <= other + goal.vector_cost(start.x.to_i32(), start.y.to_i32())
+                    let other = direct_error(source, decoder_prediction(mut c, [.Some(start), .None]), part, format, false)
+                    assert luma <= other + goal.vector_cost(start.x.to_i32(), start.y.to_i32())
                 }
             }
         }
     }
 }
 
-test "a pair search reports the true cost of both predictions blended and never loses to its start" (seed: u64) {
+test "a pair search reports the true cost of both predictions blended and in luma never loses to its start" (seed: u64) {
     provide { std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed + 31)
         let format = FORMATS[seed % 4]
@@ -234,16 +237,17 @@ test "a pair search reports the true cost of both predictions blended and never 
                 let part = SearchPart { x: r.below(16 / size[0]) * size[0], y: r.below(16 / size[1]) * size[1], w: size[0], h: size[1] }
                 let effort = SearchEffort.of((poc % 5).to_u32())
                 let f = search_pair(src, planes[0], planes[1], part, [goal, goal], PairWeight { second: poc * 8 }, effort, start)
-                let error = direct_error(source, decoder_prediction(mut c, [.Some(f.mv[0]), .Some(f.mv[1])]), part, format, effort.chroma)
+                let pred = decoder_prediction(mut c, [.Some(f.mv[0]), .Some(f.mv[1])])
+                let error = direct_error(source, pred, part, format, effort.chroma)
                 assert f.error == error
                 let bits = 0u32
-                let before = direct_error(source, decoder_prediction(mut c, [.Some(start[0]), .Some(start[1])]), part, format, effort.chroma)
+                let before = direct_error(source, decoder_prediction(mut c, [.Some(start[0]), .Some(start[1])]), part, format, false)
                 for l in 0..2u64 {
                     bits += goal.vector_cost(f.mv[l].x.to_i32(), f.mv[l].y.to_i32())
                     before += goal.vector_cost(start[l].x.to_i32(), start[l].y.to_i32())
                 }
                 assert f.cost == error + bits
-                assert f.cost <= before
+                assert direct_error(source, pred, part, format, false) + bits <= before
             }
         }
     }

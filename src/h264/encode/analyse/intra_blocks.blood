@@ -59,8 +59,10 @@ struct RankedModes { modes: [u8; 4], costs: [u32; 4], count: u64 }
 @inline(always) @overflow(wrap)
 priv fn Current.rank_modes(cur: Current, shape: transfuse.h264.Shape, ctx: [u8; 1024], mut s: [i16], b: IntraBlock, count: u64) -> RankedModes {
     let r = RankedModes { modes: [2; 4], costs: [0xffff_ffff; 4], count: std.num.min(count, 4) }
-    let simple = !b.eight && !cur.lossless && planes_like_luma(shape.chroma) == 1
-    let errors = if simple { small_mode_errors(cur.source, s, block_at(0, b.n), b.near, shape.bits[0]) } else { [0u32; 12] }
+    let simple = !cur.lossless && planes_like_luma(shape.chroma) == 1
+    let errors = if !simple { [0u32; 12] }
+        else if b.eight { large_mode_errors(cur.source, s, block_at(0, b.n), b.near, shape.bits[0]) }
+        else { small_mode_errors(cur.source, s, block_at(0, b.n), b.near, shape.bits[0]) }
     for mode in 0..9u8 {
         if !has_edges(b.near, mode) { continue }
         let cost = cur.bits_cost(mode_bits(ctx, mode.to_u32(), b.predicted)) + errors[mode.to_u64()]
