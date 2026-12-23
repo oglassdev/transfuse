@@ -1,0 +1,69 @@
+// Chroma interpolation up to 10 bits. Kernels keep the rows they need again in registers.
+namespace transfuse.h264
+
+/// Predicts blocks of Cb and Cr `w` samples wide, 2, 4 or a multiple of 8, from eighth-sample positions (8.4.2.2.2). `cb` and
+/// `cr` start at the first sample, and Cr goes `gap` samples after Cb. `dst` ends with the last sample of Cr.
+@inline(always)
+priv fn chroma_pair<R: transfuse.media.Rows>(cb: R, cr: R, fx: u64, fy: u64, w: u64, o: Onto, mut dst: [i16], gap: u64) {
+    if w == 2 { chroma_2<R>(cb, cr, fx, fy, o, mut dst, gap) } else if w == 4 { chroma_4<R>(cb, cr, fx, fy, o, mut dst, gap) } else { chroma_8<R>(cb, cr, fx, fy, o, mut dst, gap) }
+}
+
+@inline(never)
+priv fn chroma_2<R: transfuse.media.Rows>(cb: R, cr: R, fx: u64, fy: u64, o: Onto, mut dst: [i16], gap: u64) { chroma_rows<R>(cb, cr, fx, fy, o, 2, mut dst, gap) }
+@inline(never)
+priv fn chroma_4<R: transfuse.media.Rows>(cb: R, cr: R, fx: u64, fy: u64, o: Onto, mut dst: [i16], gap: u64) { chroma_rows<R>(cb, cr, fx, fy, o, 4, mut dst, gap) }
+@inline(never) @overflow(wrap)
+priv fn chroma_8<R: transfuse.media.Rows>(cb: R, cr: R, fx: u64, fy: u64, o: Onto, mut dst: [i16], gap: u64) {
+    let span = (o.h - 1) * o.row + gap + 8
+    let i = 0u64
+    while i + span <= dst.len() { chroma_rows<R>(cb.right(i >> 3), cr.right(i >> 3), fx, fy, o, 8, mut dst[i..i + span], gap); i += 8 }
+}
+
+/// (8-270) in one pass per direction with a fraction. Weights of a pass add up to 8, so rounding after both is that of the
+/// specification, and after one it leaves out a factor of 8.
+@inline(always) @overflow(wrap)
+priv fn chroma_rows<R: transfuse.media.Rows>(cb: R, cr: R, fx: u64, fy: u64, o: Onto, w: u64, mut dst: [i16], gap: u64) {
+    let span = gap + w
+    if fx == 0 && fy == 0 {
+        for y in 0..o.h { emit_pair(cb.pair(cr, y).left, mut dst[y * o.row..y * o.row + span], gap, w, o.mix) }
+        return
+    }
+    let (x0, x1) = (transfuse.mc.splat16((8 - fx).to_i16()), transfuse.mc.splat16(fx.to_i16()))
+    let half = transfuse.mc.splat16(4)
+    let three = transfuse.mc.splat16(3)
+    if fy == 0 {
+        for y in 0..o.h {
+            let v = cb.pair(cr, y)
+            emit_pair((v.left * x0 + v.right * x1 + half) >> three, mut dst[y * o.row..y * o.row + span], gap, w, o.mix)
+        }
+        return
+    }
+    let (y0, y1) = (transfuse.mc.splat16((8 - fy).to_i16()), transfuse.mc.splat16(fy.to_i16()))
+    if fx == 0 {
+        let above = cb.pair(cr, 0).left
+        for y in 0..o.h {
+            let next = cb.pair(cr, y + 1).left
+            emit_pair((above * y0 + next * y1 + half) >> three, mut dst[y * o.row..y * o.row + span], gap, w, o.mix)
+            above = next
+        }
+        return
+    }
+    let first = cb.pair(cr, 0)
+    let above = first.left * x0 + first.right * x1
+    for y in 0..o.h {
+        let v = cb.pair(cr, y + 1)
+        let next = v.left * x0 + v.right * x1
+        // Sums reach 16 bits unsigned, hence the mask after the signed shift.
+        let sum = ((above * y0 + next * y1 + transfuse.mc.splat16(32)) >> transfuse.mc.splat16(6)) & transfuse.mc.splat16(1023)
+        emit_pair(sum, mut dst[y * o.row..y * o.row + span], gap, w, o.mix)
+        above = next
+    }
+}
+
+/// `chroma_pair` for blocks up to 8 wide within one buffer, for any caller.
+@overflow(wrap)
+fn chroma_fast(src: [i16], at_cb: u64, at_cr: u64, stride: u64, fx: i16, fy: i16, w: u64, h: u64, mut dst: [i16], to_cb: u64, to_cr: u64, mix: bool = false) {
+    let cb = transfuse.media.PadRows { samples: src, at: at_cb, stride }
+    let o = Onto { row: PRED_STRIDE, h, max: 0, deep: false, mix }
+    chroma_pair<transfuse.media.PadRows>(cb, transfuse.media.PadRows { at: at_cr, ..cb }, fx.to_u64(), fy.to_u64(), w, o, mut dst[to_cb..to_cr + (h - 1) * PRED_STRIDE + w], to_cr - to_cb)
+}

@@ -1,26 +1,5 @@
 namespace transfuse.h264
 
-/// `slice_group_map_type` and its parameters. Units are slice group map units: a macroblock of a frame
-/// or field, or two macroblocks, one above the other, in a frame of a sequence that allows fields.
-@derive(Eq)
-pub enum SliceGroupMap {
-    /// There is only one slice group.
-    Single,
-    /// 0: runs of units, by group.
-    Interleaved { runs: Vec<u32> },
-    /// 1
-    Dispersed,
-    /// 2: the first and last unit of each group's rectangle. The last group takes the rest.
-    Foreground { corners: Vec<[u32; 2]> },
-    /// 3 to 5: group 0 grows by `rate` units with each `slice_group_change_cycle`.
-    Changing { growth: GroupGrowth, reversed: bool, rate: u32 },
-    /// 6: the group of each unit.
-    Explicit { groups: Vec<u8> },
-}
-
-@derive(Copy, Eq)
-pub enum GroupGrowth { BoxOut, RasterScan, Wipe }
-
 /// Reads the slice group part of a picture parameter set (7.3.2.2), after the number of groups.
 priv fn parse_group_map(mut r: transfuse.bits.Reader, groups: u32) -> SliceGroupMap fails { transfuse.media.Error } {
     let kind = r.ue_max(6, "slice_group_map_type")?

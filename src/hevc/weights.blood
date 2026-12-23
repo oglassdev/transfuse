@@ -1,0 +1,54 @@
+namespace transfuse.hevc
+
+/// A prediction unit in luma, or in one chroma plane. `x`, `y` are the block's place in the plane.
+@derive(Copy)
+struct PlaneBlock {
+    p: u64
+    x: i32
+    y: i32
+    w: u64
+    h: u64
+    bits: u32
+    /// Chroma samples interpolate with 4 taps in eighths, luma with 8 taps in quarters.
+    chroma: bool
+    /// The first sample in the chunk, and from one row to the next.
+    to: u64
+    row: u64
+}
+
+/// How to join the predictions of both lists (8.5.3.3.4.3). `offset` is `o0`, or `o0 + o1 + 1` for two.
+@derive(Copy)
+struct Weights { w0: i32, w1: i32, log2: i32, offset: i32 }
+
+/// (8-265) to (8-274), or `.None` where the default process gives the same samples.
+@inline @overflow(wrap)
+fn weights_one(t: WeightTable, e: Weight, b: PlaneBlock) -> Option<Weights> {
+    let denom = (if b.chroma { t.chroma_denom } else { t.luma_denom }).to_i32()
+    if e.w[b.p] == (1i32 << denom) && e.o[b.p] == 0 { return .None }
+    .Some(Weights { w0: e.w[b.p], w1: 0, log2: denom + out_shift(b.bits), offset: e.o[b.p] })
+}
+
+@inline @overflow(wrap)
+priv fn weights_two(t: WeightTable, e0: Weight, e1: Weight, b: PlaneBlock) -> Option<Weights> {
+    let denom = (if b.chroma { t.chroma_denom } else { t.luma_denom }).to_i32()
+    let one = 1i32 << denom
+    if e0.w[b.p] == one && e1.w[b.p] == one && e0.o[b.p] == 0 && e1.o[b.p] == 0 { return .None }
+    .Some(Weights { w0: e0.w[b.p], w1: e1.w[b.p], log2: denom + out_shift(b.bits), offset: e0.o[b.p] + e1.o[b.p] + 1 })
+}
+
+/// Weighs predictions that a strip kernel kept.
+@overflow(wrap)
+fn blend_strip(first: [i16], second: [i16], b: PlaneBlock, k: Weights, both: bool, to: u64, mut out: [i16]) {
+    let weights = transfuse.mc.pairs(k.w0.to_i16(), k.w1.to_i16())
+    let half = if both { 0 } else { 1i32 << (k.log2 - 1) }
+    let round = std.simd.i32x8.splat(BIAS * (k.w0 + k.w1) + half + (k.offset << k.log2))
+    let shift = std.simd.i32x8.splat(if both { k.log2 + 1 } else { k.log2 })
+    let max = ((1i32 << b.bits.to_i32()) - 1).to_i16()
+    for y in 0..b.h {
+        let v0 = load(first, y * 16)
+        let v1 = load(second, y * 16)
+        let low = (std.simd.i16x16.madd(transfuse.mc.zip_low(v0, v1), weights) + round) >> shift
+        let high = (std.simd.i16x16.madd(transfuse.mc.zip_high(v0, v1), weights) + round) >> shift
+        std.simd.i16x16.store_slice(transfuse.mc.clip_pack(low, high, max), mut out, to + y * b.row)
+    }
+}

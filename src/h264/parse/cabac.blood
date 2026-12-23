@@ -15,17 +15,6 @@ pub fn SliceCabac.start(data: [u8], at: u64, kind: SliceKind, init_idc: u32, qp:
     SliceCabac { c: transfuse.bits.Cabac.start(data, at), ctx: initial_contexts(kind, init_idc, qp) }
 }
 
-/// Every context at the start of a slice, by ctxIdx (9.3.1.1). `init_idc` is ignored in I slices.
-pub fn initial_contexts(kind: SliceKind, init_idc: u32, qp: i32) -> [u8; 1024] {
-    let init = if kind == .I { INIT_I } else if init_idc == 0 { INIT_0 } else if init_idc == 1 { INIT_1 } else { INIT_2 }
-    let clipped = std.num.clamp(qp, 0, 51)
-    let ctx = [0u8; 1024]
-    for i in 0..1024u64 {
-        ctx[i] = transfuse.bits.initial_state(init[i * 2].to_i32(), init[i * 2 + 1].to_i32(), clipped)
-    }
-    ctx
-}
-
 /// Restarts the arithmetic decoder at byte `at`, after PCM samples. Contexts stay.
 pub fn SliceCabac.resume(mut s: SliceCabac, at: u64) {
     s.c.restart(at)

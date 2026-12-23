@@ -1,82 +1,7 @@
 namespace transfuse.hevc
 
-/// What `residual_coding()` needs to know about a transform block, after `transform_skip_flag` and
-/// `explicit_rdpcm_flag` are parsed.
-@derive(Copy)
-pub struct Block {
-    pub log2: u32
-    pub chroma: bool
-    /// `scanIdx`: 0 diagonal, 1 horizontal, 2 vertical.
-    pub scan: u64
-    /// Whether signs may be hidden (`signHidden` can be 1).
-    pub sign_hiding: bool
-    /// `transform_skip_context_enabled_flag` applies: one context for every `sig_coeff_flag`.
-    pub flat_context: bool
-    /// `sbType`, or `None` without `persistent_rice_adaptation_enabled_flag`.
-    pub rice_stat: Option<u64>
-    /// `cabac_bypass_alignment_enabled_flag`.
-    pub align: bool
-}
-
-/// `y << 2 | x` of each position in a 4x4 sub-block, at `scanIdx * 16 + n` (6.5.3 to 6.5.5).
-const SCAN4: [u8; 48] = [
-    0, 4, 1, 8, 5, 2, 12, 9, 6, 3, 13, 10, 7, 14, 11, 15,
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-    0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
-]
-
-/// Sub-block orders: `y << 3 | x` at `(log2 - 2) * 192 + scanIdx * 64 + i`.
-const SCAN_BLOCKS: [u8; 1024] = scan_blocks()
-/// The inverse: `i` at `(log2 - 2) * 192 + scanIdx * 64 + (y << 3 | x)`.
-const BLOCK_ORDER: [u8; 1024] = invert_blocks()
-/// `n` at `scanIdx * 16 + (y << 2 | x)`.
-const ORDER4: [u8; 64] = invert4()
 /// `y << log2 | x` at `(log2 - 2) * 48 + scanIdx * 16 + n`.
 priv const RASTER: [u8; 256] = raster()
-
-priv fn scan_blocks() -> [u8; 1024] {
-    let t = [0u8; 1024]
-    for k in 0..4u64 {
-        let size = 1i64 << k.to_i64()
-        let at = k * 192
-        let i = 0u64
-        let x = 0i64
-        let y = 0i64
-        while i < (size * size).to_u64() {
-            while y >= 0 {
-                if x < size && y < size { t[at + i] = (y * 8 + x).to_u8(); i += 1 }
-                y -= 1
-                x += 1
-            }
-            y = x
-            x = 0
-        }
-        for j in 0..(size * size).to_u64() {
-            let major = j >> k
-            let minor = j & (size.to_u64() - 1)
-            t[at + 64 + j] = (major * 8 + minor).to_u8()
-            t[at + 128 + j] = (minor * 8 + major).to_u8()
-        }
-    }
-    t
-}
-
-priv fn invert_blocks() -> [u8; 1024] {
-    let t = [0u8; 1024]
-    for k in 0..4u64 {
-        for s in 0..3u64 {
-            let at = k * 192 + s * 64
-            for i in 0..1u64 << (2 * k) { t[at + SCAN_BLOCKS[at + i].to_u64()] = i.to_u8() }
-        }
-    }
-    t
-}
-
-priv fn invert4() -> [u8; 64] {
-    let t = [0u8; 64]
-    for i in 0..48u64 { t[i / 16 * 16 + SCAN4[i].to_u64()] = (i % 16).to_u8() }
-    t
-}
 
 priv fn raster() -> [u8; 256] {
     let t = [0u8; 256]
@@ -84,29 +9,6 @@ priv fn raster() -> [u8; 256] {
         for i in 0..48u64 {
             let p = SCAN4[i].to_u64()
             t[k * 48 + i] = (((p >> 2) << (k + 2)) | (p & 3)).to_u8()
-        }
-    }
-    t
-}
-
-/// The position-dependent part of `sigCtx` (9.3.4.2.5) by scan position. Rows `prevCsbf * 3 + scanIdx`
-/// serve blocks of 8x8 and up, rows `12 + scanIdx` are `ctxIdxMap` for 4x4, and row 15 is for a flat context.
-const SIG_ROWS: [u8; 256] = sig_rows()
-
-priv fn sig_rows() -> [u8; 256] {
-    let map: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8]
-    let t = [0u8; 256]
-    for s in 0..3u64 {
-        for n in 0..16u64 {
-            let p = SCAN4[s * 16 + n].to_u64()
-            let x = p & 3
-            let y = p >> 2
-            let sum = x + y
-            t[s * 16 + n] = if sum == 0 { 2 } else if sum < 3 { 1 } else { 0 }
-            t[(3 + s) * 16 + n] = if y == 0 { 2 } else if y == 1 { 1 } else { 0 }
-            t[(6 + s) * 16 + n] = if x == 0 { 2 } else if x == 1 { 1 } else { 0 }
-            t[(9 + s) * 16 + n] = 2
-            t[(12 + s) * 16 + n] = map[p]
         }
     }
     t
@@ -133,8 +35,6 @@ priv fn last_prefix(mut c: transfuse.bits.Core, data: [u8], mut states: [u8; 256
 }
 
 priv const TOO_LONG: u32 = 0xffff_ffff
-/// The highest `cRiceParam` that 16-bit levels lead to.
-const MAX_RICE: u32 = 14
 
 /// `coeff_abs_level_remaining` (9.3.3.11), or `TOO_LONG` for a prefix no valid stream has.
 @inline(always) @overflow(wrap)

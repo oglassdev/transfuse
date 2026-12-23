@@ -138,7 +138,7 @@ priv fn mc_matches(mut c: McScene, pu: Pu, u: MotionUnit) -> bool {
     let ctb = pu.y.to_u64() / 64
     let from = (transfuse.media.LEAD_ROWS + ctb * 64) * c.layout.row
     let chunk: Vec<i16> = Vec.filled(64 * c.layout.row, -7i16)
-    predict_pu(c.canvases, c.slice, c.sps, c.pps, c.motion, c.layout, pu, mut chunk, from, mut c.pads)
+    predict_pu(c.canvases, c.slice, c.pps, c.motion, c.layout, pu, mut chunk, from, mut c.pads)
     let f = c.layout.format
     for p in 0..(if f.chroma is .Mono { 1u64 } else { 3 }) {
         let (sx, sy) = f.chroma.shifts(p)

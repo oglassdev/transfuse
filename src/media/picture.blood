@@ -43,7 +43,7 @@ pub fn Plane.field(p: Plane, bottom: bool) -> Plane {
     Plane { at: if bottom { p.at + p.stride } else { p.at }, stride: 2 * p.stride, width: p.width, height: p.height / 2 }
 }
 
-/// Buffer rows above the first picture row. Deblocking hands row chunks to threads four rows early.
+/// Buffer rows above the first picture row, so that the first block row has rows above it like every other.
 pub const LEAD_ROWS: u64 = 4
 
 /// Samples after the last row, so a vector load that starts inside the picture stays in the buffer.

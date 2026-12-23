@@ -79,6 +79,13 @@ struct Finished {
     progress: [std.sync.Atomic<u64>]
 }
 
+/// Keeps the counters of neighbouring rows out of each other's cache lines.
+const PROGRESS_STEP: u64 = 16
+
+/// Waits until `need` macroblocks of a row are done.
+@inline
+fn wait_for(progress: [std.sync.Atomic<u64>], row: u64, need: u64) { transfuse.pipeline.wait_for(progress, row * PROGRESS_STEP, need) }
+
 /// What `deblock_picture` keeps for the next picture.
 pub struct DeblockLines { canvas: Option<transfuse.media.Canvas>, progress: Vec<std.sync.Atomic<u64>> }
 
@@ -120,6 +127,30 @@ fn Finished.over(f: Finished, g: FilterGrid, x: u64, y: u64, high: u64) -> Over 
         canvas: f.canvas, stride: [p[0].stride, p[1].stride, p[2].stride],
         at: [p[0].at + y * high * p[0].stride + 16 * x, p[1].at + y * h * p[1].stride + w * x, p[2].at + y * h * p[2].stride + w * x],
     }
+}
+
+/// Where the samples of one macroblock row lie in its chunk of the picture buffer.
+@derive(Copy)
+pub struct RowGeometry {
+    /// Buffer rows per chunk.
+    pub rows: u64
+    /// Each plane's first sample in the chunk, and its samples per row.
+    pub at: [u64; 3]
+    pub stride: [u64; 3]
+}
+
+/// A field is the same buffer with twice the stride, so its chunks cover twice the rows and hold the
+/// other field's lines too. In an MBAFF frame a row is one of macroblock pairs.
+pub fn RowGeometry.of(l: transfuse.media.Layout, structure: Structure, mbaff: bool) -> RowGeometry {
+    let base = transfuse.media.LEAD_ROWS * l.row
+    let g = RowGeometry { rows: 16, at: [0; 3], stride: [0; 3] }
+    for p in 0..3u64 {
+        let step = l.planes[p].stride
+        g.at[p] = l.planes[p].at - base + (if structure is .Bottom { step } else { 0 })
+        g.stride[p] = if structure is .Frame { step } else { 2 * step }
+    }
+    if mbaff || !(structure is .Frame) { g.rows = 32 }
+    g
 }
 
 /// Applies the deblocking filter (8.7) to a reconstructed picture. For a field picture `samples` is

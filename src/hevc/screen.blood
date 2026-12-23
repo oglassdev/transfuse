@@ -112,7 +112,7 @@ priv fn predict_screen_pu(ctx: ReconContext, st: RowState, mut x: ScreenScratch,
     let own = [false; 2]
     for i in 0..2u64 { if s[i] is .Some(a) { own[i] = slice.refs.lists[i][a.idx].current } }
     if !own[0] && !own[1] {
-        return predict_pu(ctx.frames, slice, ctx.sps, ctx.pps, ctx.motion, ctx.layout, pu, mut chunk, st.chunk_at, mut pads)
+        return predict_pu(ctx.frames, slice, ctx.pps, ctx.motion, ctx.layout, pu, mut chunk, st.chunk_at, mut pads)
     }
     let weighted = if slice.header.kind is .P { ctx.pps.weighted_pred } else { ctx.pps.weighted_bipred }
     let j = UnitJob { frames: ctx.frames, header: slice.header, weighted, layout: ctx.layout, pu, to: ChunkSpot.of(ctx.layout, pu, st.chunk_at) }

@@ -1,8 +1,16 @@
-// Interpolation and weighting in 16-sample wide strips, for up to 12 bits. Predictions are kept less
+// Interpolation in 16-sample wide strips, for up to 12 bits. Predictions are kept less
 // `BIAS`, so that every value the filters can produce fits 16 bits: they range from -16879 to 33247.
 namespace transfuse.hevc
 
 priv const BIAS: i32 = 8192
+
+/// `shift1` of 8.5.3.3.4.2 and `shift3` of 8.5.3.3.3.2: how much finer predictions are than samples.
+@inline(always) @overflow(wrap)
+priv fn out_shift(bits: u32) -> i32 { if bits > 12 { 2 } else { 14 - bits.to_i32() } }
+
+/// `shift1` of 8.5.3.3.3.2.
+@inline(always) @overflow(wrap)
+priv fn first_shift(bits: u32) -> i32 { if bits > 12 { 4 } else { bits.to_i32() - 8 } }
 
 /// 8.5.3.3.3.2. The rows for 1/4 and 3/4 mirror each other.
 pub const LUMA_TAPS: [[i16; 8]; 4] = [
@@ -276,83 +284,5 @@ priv fn across_rows(src: [i16], s: Strip, at: u64, rows: u64, four: bool, mut mi
         let bias = std.simd.i32x8.splat(-(BIAS << first))
         let shift = std.simd.i32x8.splat(first)
         for y in 0..rows { std.simd.i16x16.store_slice(t.across_sum(y * s.stride, k, bias, shift, four), mut mid, y * 16) }
-    }
-}
-
-/// Runs the strip that starts `x` columns into `b`.
-@inline(always) @overflow(wrap)
-priv fn strip(r: Reference, b: PlaneBlock, x: u64, row: u64, sink: Sink, kept: [i16], mut mid: [i16], mut out: [i16]) {
-    strip_run(r.samples, Strip { at: r.at + x, stride: r.stride, fx: r.fx, fy: r.fy, narrow: b.w - x <= 8, h: b.h, bits: b.bits, chroma: b.chroma, row }, sink, kept, mut mid, mut out)
-}
-
-/// Samples from the start of a strip in the picture to its end.
-@inline(always) @overflow(wrap)
-priv fn strip_span(b: PlaneBlock) -> u64 { (b.h - 1) * b.row + 16 }
-
-/// Predicts a block from one reference (8-262). `mid` has room for the first pass if there are two.
-@inline(always) @overflow(wrap)
-priv fn single_block(r: Reference, b: PlaneBlock, mut mid: [i16], mut out: [i16]) {
-    let x = 0u64
-    while x < b.w {
-        strip(r, b, x, b.row, .Single, [], mut mid, mut out[b.to + x..b.to + x + strip_span(b)])
-        x += 16
-    }
-}
-
-/// Averages the predictions of two references (8-264). `kept` has room for a strip.
-@inline(always) @overflow(wrap)
-priv fn double_block(r0: Reference, r1: Reference, b: PlaneBlock, mut mid: [i16], mut kept: [i16], mut out: [i16]) {
-    let x = 0u64
-    if (r0.fx | r0.fy | r1.fx | r1.fy) == 0 {
-        while x < b.w { mean_strip(r0, r1, b, x, mut out[b.to + x..b.to + x + strip_span(b)]); x += 16 }
-        return
-    }
-    while x < b.w {
-        strip(r0, b, x, 16, .Keep, [], mut mid, mut kept)
-        strip(r1, b, x, b.row, .Double, kept, mut mid, mut out[b.to + x..b.to + x + strip_span(b)])
-        x += 16
-    }
-}
-
-/// Between whole samples the average needs no extra precision.
-@inline @overflow(wrap)
-priv fn mean_strip(r0: Reference, r1: Reference, b: PlaneBlock, x: u64, mut out: [i16]) {
-    let from0 = r0.samples[r0.at + x..r0.at + x + (b.h - 1) * r0.stride + 16]
-    let from1 = r1.samples[r1.at + x..r1.at + x + (b.h - 1) * r1.stride + 16]
-    for y in 0..b.h {
-        let v = transfuse.mc.mean16(load(from0, y * r0.stride), load(from1, y * r1.stride))
-        std.simd.i16x16.store_slice(v, mut out, y * b.row)
-    }
-}
-
-/// Explicit weighting of one prediction, or two if `both` (8-275 to 8-277).
-@overflow(wrap)
-priv fn blend_block(r0: Reference, r1: Reference, b: PlaneBlock, k: Weights, both: bool, mut out: [i16]) {
-    let mid = [0i16; 1136]
-    let first = [0i16; 1024]
-    let second = [0i16; 1024]
-    let x = 0u64
-    while x < b.w {
-        strip(r0, b, x, 16, .Keep, [], mut mid, mut first)
-        if both { strip(r1, b, x, 16, .Keep, [], mut mid, mut second) }
-        blend_strip(first, second, b, k, both, b.to + x, mut out)
-        x += 16
-    }
-}
-
-/// Weighs predictions that a strip kernel kept.
-@overflow(wrap)
-fn blend_strip(first: [i16], second: [i16], b: PlaneBlock, k: Weights, both: bool, to: u64, mut out: [i16]) {
-    let weights = transfuse.mc.pairs(k.w0.to_i16(), k.w1.to_i16())
-    let half = if both { 0 } else { 1i32 << (k.log2 - 1) }
-    let round = std.simd.i32x8.splat(BIAS * (k.w0 + k.w1) + half + (k.offset << k.log2))
-    let shift = std.simd.i32x8.splat(if both { k.log2 + 1 } else { k.log2 })
-    let max = ((1i32 << b.bits.to_i32()) - 1).to_i16()
-    for y in 0..b.h {
-        let v0 = load(first, y * 16)
-        let v1 = load(second, y * 16)
-        let low = (std.simd.i16x16.madd(transfuse.mc.zip_low(v0, v1), weights) + round) >> shift
-        let high = (std.simd.i16x16.madd(transfuse.mc.zip_high(v0, v1), weights) + round) >> shift
-        std.simd.i16x16.store_slice(transfuse.mc.clip_pack(low, high, max), mut out, to + y * b.row)
     }
 }

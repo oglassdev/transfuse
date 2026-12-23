@@ -70,6 +70,12 @@ pub fn Sps.shown_format(s: Sps) -> transfuse.media.Format {
     transfuse.media.Format { width: 16 * s.mbs_wide, height: 16 * s.mbs_high, chroma, luma_bits: s.luma_bits, chroma_bits: if s.separate_planes { s.luma_bits } else { s.chroma_bits } }
 }
 
+/// The profiles whose sequence parameter sets carry the chroma format, bit depths and scaling lists.
+fn has_chroma_format(profile: u32) -> bool {
+    let high = profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44
+    high || profile == 83 || profile == 86 || profile == 118 || profile == 128 || profile == 134 || profile == 135 || profile == 138 || profile == 139
+}
+
 @derive(Eq)
 pub struct Pps {
     pub id: u32
@@ -97,6 +103,27 @@ pub struct Pps {
     /// Empty when `pic_scaling_matrix_present_flag` is 0.
     pub scaling: Vec<ListSyntax>
 }
+
+/// `slice_group_map_type` and its parameters. Units are slice group map units: a macroblock of a frame
+/// or field, or two macroblocks, one above the other, in a frame of a sequence that allows fields.
+@derive(Eq)
+pub enum SliceGroupMap {
+    /// There is only one slice group.
+    Single,
+    /// 0: runs of units, by group.
+    Interleaved { runs: Vec<u32> },
+    /// 1
+    Dispersed,
+    /// 2: the first and last unit of each group's rectangle. The last group takes the rest.
+    Foreground { corners: Vec<[u32; 2]> },
+    /// 3 to 5: group 0 grows by `rate` units with each `slice_group_change_cycle`.
+    Changing { growth: GroupGrowth, reversed: bool, rate: u32 },
+    /// 6: the group of each unit.
+    Explicit { groups: Vec<u8> },
+}
+
+@derive(Copy, Eq)
+pub enum GroupGrowth { BoxOut, RasterScan, Wipe }
 
 @derive(Copy, Eq)
 pub enum SliceKind { P, B, I }

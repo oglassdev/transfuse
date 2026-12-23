@@ -2,8 +2,6 @@ namespace transfuse.h264
 
 /// The largest picture any level allows (table A-1), and the longest side that goes with it (A.3.1).
 priv const MAX_FRAME_MBS: u32 = 139264
-/// `MaxDpbMbs` of level 6.2.
-pub const MAX_DPB_MBS: u32 = 696320
 priv const MAX_SIDE_MBS: u32 = 1055
 
 /// Parses `seq_parameter_set_data` (7.3.2.1.1).
@@ -71,12 +69,6 @@ pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
         gaps_allowed, mbs_wide: wide.to_u64(), mbs_high: high.to_u64(), frame_mbs_only, mbaff, direct_8x8_inference, crop,
         reorder_frames: vui.reorder_frames, max_dec_buffering: vui.max_dec_buffering, frame_rate: vui.frame_rate, signal: vui.signal, hrd: vui.hrd,
     }
-}
-
-/// The profiles whose sequence parameter sets carry the chroma format, bit depths and scaling lists.
-fn has_chroma_format(profile: u32) -> bool {
-    let high = profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44
-    high || profile == 83 || profile == 86 || profile == 118 || profile == 128 || profile == 134 || profile == 135 || profile == 138 || profile == 139
 }
 
 /// What the decoder and its users need of `vui_parameters` (E.1.1).
@@ -171,4 +163,29 @@ pub fn parse_pps(payload: [u8], sps: [Option<Sps>]) -> Pps fails { transfuse.med
         id, sps_id, cabac, bottom_poc, slice_groups, group_map, num_ref: [l0, l1], weighted_pred, weighted_bipred, qp, qs,
         chroma_qp_offset: [cb, cr], deblocking_control, constrained_intra, redundant_pic_cnt, transform_8x8, scaling,
     }
+}
+
+/// 7.3.2.1.1.1
+@overflow(wrap)
+priv fn scaling_list(mut r: transfuse.bits.Reader, size: u64) -> ListSyntax fails { transfuse.media.Error } {
+    let values: [u8; 64] = [0; 64]
+    let last = 8i32
+    let next = 8i32
+    for j in 0..size {
+        if next != 0 {
+            next = (last + r.se_in(-128, 127, "delta_scale")? + 256) & 255
+            if j == 0 && next == 0 { return .Default }
+        }
+        if next != 0 { last = next }
+        values[j] = last.to_u8()
+    }
+    .Coded { values }
+}
+
+priv fn scaling_lists(mut r: transfuse.bits.Reader, count: u64) -> Vec<ListSyntax> fails { transfuse.media.Error } {
+    let lists: Vec<ListSyntax> = []
+    for i in 0..count {
+        lists.push(if r.flag()? { scaling_list(mut r, if i < 6 { 16 } else { 64 })? } else { .Absent })
+    }
+    lists
 }

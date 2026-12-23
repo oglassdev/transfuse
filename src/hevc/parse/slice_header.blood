@@ -1,11 +1,5 @@
 namespace transfuse.hevc
 
-/// Whether `nal_type` is an intra random access point: BLA, IDR, CRA or reserved.
-pub fn is_irap(nal_type: u32) -> bool { nal_type >= 16 && nal_type <= 23 }
-pub fn is_idr(nal_type: u32) -> bool { nal_type == 19 || nal_type == 20 }
-/// Whether `nal_type` is a leading picture that may refer to pictures before its random access point.
-fn is_rasl(nal_type: u32) -> bool { nal_type == 8 || nal_type == 9 }
-
 /// `pred_weight_table()` (7.3.6.3) of a slice whose reference picture lists are known. Predictions from the
 /// current picture have no weights.
 priv fn weight_table(mut r: transfuse.bits.Reader, sps: Sps, h: SliceHeader) -> WeightTable fails { transfuse.media.Error } {
@@ -46,29 +40,6 @@ priv fn weight_table(mut r: transfuse.bits.Reader, sps: Sps, h: SliceHeader) -> 
         }
     }
     WeightTable { luma_denom, chroma_denom, lists }
-}
-
-/// `NumPicTotalCurr` (7-57): the references the current picture may use.
-pub fn SliceHeader.num_current_refs(h: SliceHeader) -> u32 {
-    let n = 0u32
-    for e in h.short_term.before { if e.used { n += 1 } }
-    for e in h.short_term.after { if e.used { n += 1 } }
-    for e in h.long_term { if e.used { n += 1 } }
-    if h.current_ref { n += 1 }
-    n
-}
-
-/// Which of the `num_current_refs` references entry `i` of a list is (8-8 to 8-11). They are in the order that
-/// the list starts from, where the current picture is the last one.
-pub fn SliceHeader.list_index(h: SliceHeader, list: u64, i: u64) -> u32 {
-    if !h.list_entries[list].is_empty() { return h.list_entries[list][i] }
-    let total = h.num_current_refs()
-    if h.current_ref && list == 0 && total > h.num_ref[0] && i + 1 == h.num_ref[0].to_u64() { return total - 1 }
-    i.to_u32() % total
-}
-
-pub fn SliceHeader.is_current_ref(h: SliceHeader, list: u64, i: u64) -> bool {
-    h.current_ref && h.list_index(list, i) + 1 == h.num_current_refs()
 }
 
 /// Converts entry point offsets, which count the emulation prevention bytes in `removed`, into

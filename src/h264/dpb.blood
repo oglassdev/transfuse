@@ -1,5 +1,8 @@
 namespace transfuse.h264
 
+/// `MaxDpbMbs` of level 6.2.
+pub const MAX_DPB_MBS: u32 = 696320
+
 /// The picture a set of slices decodes into.
 @derive(Copy)
 pub struct Target {

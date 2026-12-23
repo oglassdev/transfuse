@@ -67,49 +67,6 @@ struct MotionScope {
     first: i32
 }
 
-/// Vector prediction for a whole picture (8.5.3.2), after `Motion.reset`.
-/// `poc` is the current picture's; `slices` are those `Ctb.slice` refers to; `stored` has the motion of
-/// `ColPic`s, of which plane `plane` counts.
-pub fn derive_motion(p: PictureSyntax, slices: [Slice], sps: Sps, pps: Pps, g: Geometry, poc: i32, stored: transfuse.pipeline.MotionStore<Vec<Motion>>, plane: u64, mut m: Motion) {
-    let none: [Motion] = []
-    let i = 0u64
-    while i < g.ts_to_rs.len() {
-        // Blocks of one slice at a time.
-        let slice = p.ctbs[g.ts_to_rs[i].to_u64()].slice
-        let from = i
-        while i < g.ts_to_rs.len() && p.ctbs[g.ts_to_rs[i].to_u64()].slice == slice { i += 1 }
-        if slice.to_u64() >= slices.len() { continue }
-        let sm = slice_motion(slices[slice.to_u64()], pps, poc, mut m.pocs)
-        let at = stored.buffers.find_index { b => b == sm.col_slot }
-        if at is .Some(k) { std.sync.Shared.with(stored.motions[k]) { x => derive_blocks(p, sps, g.ts_to_rs[from..i], sm, if plane < x.len() { x[plane..] } else { none }, mut m) } }
-        else { derive_blocks(p, sps, g.ts_to_rs[from..i], sm, none, mut m) }
-    }
-}
-
-priv fn derive_blocks(p: PictureSyntax, sps: Sps, blocks: [u32], slice: SliceMotion, stored: [Motion], mut m: Motion) {
-    let wide = m.units_wide
-    // A grey substitute or a picture of another size has no usable motion.
-    let same = !stored.is_empty() && stored[0].units_wide == m.units_wide && stored[0].units.len() == m.units.len()
-    let col = if same { stored[0].stored() } else { StoredMotion { units: [], pocs: [] } }
-    let sm = SliceMotion { col_slot: if same { slice.col_slot } else { NO_COL }, ..slice }
-    for rs32 in blocks {
-        let rs = rs32.to_u64()
-        let ctb = p.ctbs[rs]
-        if ctb.pus_len == 0 { continue }
-        let scope = ctb_scope(p.ctbs.view_of(), rs, sps, m)
-        let first = ctb.pus_at.to_u64()
-        for pu in p.pus.view_of()[first..first + ctb.pus_len.to_u64()] {
-            let b = PredBlock { x: (pu.x >> 2).to_i32(), y: (pu.y >> 2).to_i32(), w: (pu.w >> 2).to_i32(), h: (pu.h >> 2).to_i32() }
-            let unit = pu_motion(m.units.view_of(), scope, sm, col, pu, b)
-            for y in b.y.to_u64()..(b.y + b.h).to_u64() {
-                let at = y * wide + b.x.to_u64()
-                let row = m.units.slice_mut(at, at + b.w.to_u64())
-                for cell in mut row { cell = unit }
-            }
-        }
-    }
-}
-
 priv fn no_slice_motion() -> SliceMotion {
     let none = RefPic { slot: 0, poc: 0, long_term: false }
     SliceMotion {
@@ -156,25 +113,6 @@ fn slice_motion(s: Slice, pps: Pps, poc: i32, mut pocs: Vec<i32>) -> SliceMotion
     }
     out
 }
-
-priv fn ctb_scope(ctbs: [Ctb], rs: u64, sps: Sps, m: Motion) -> MotionScope {
-    let wide = sps.ctbs_wide
-    let x = rs % wide
-    let y = rs / wide
-    let here = ctbs[rs]
-    let open = 1u32 << 4
-    if x > 0 && same_region(here, ctbs[rs - 1]) { open |= 1 << 3 }
-    if y > 0 {
-        if x > 0 && same_region(here, ctbs[rs - wide - 1]) { open |= 1 }
-        if same_region(here, ctbs[rs - wide]) { open |= 1 << 1 }
-        if x + 1 < wide && same_region(here, ctbs[rs - wide + 1]) { open |= 1 << 2 }
-    }
-    MotionScope {
-        wide: m.units_wide.to_i32(), high: (sps.height / 4).to_i32(),
-        ctb_x: x.to_i32(), ctb_y: y.to_i32(), shift: (sps.log2_ctb - 2).to_i32(), open, first: 0,
-    }
-}
-priv fn same_region(a: Ctb, b: Ctb) -> bool { a.slice == b.slice && a.tile == b.tile }
 
 @inline(always) @overflow(wrap)
 fn is_inter(u: MotionUnit) -> bool { (u.refs[0] & u.refs[1]) >= 0 }

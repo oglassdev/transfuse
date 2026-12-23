@@ -199,3 +199,34 @@ pub const CTX_INIT: [[u8; 173]; 3] = [
         107, 167, 91, 107, 107, 167,
     ],
 ]
+
+/// The adaptive state of entropy decoding: what wavefronts and dependent slice segments save and
+/// restore (9.3.2.4).
+pub struct Contexts {
+    /// One state per context, at the `CTX_*` offsets.
+    pub states: [u8; 256]
+    /// `StatCoeff`.
+    pub rice_stats: [u8; 4]
+}
+
+/// Initial states for `initType` and `SliceQpY` (9.3.2.2).
+@overflow(wrap)
+pub fn Contexts.new(init_type: u64, qp: i32) -> Contexts {
+    let c = Contexts { states: [0; 256], rice_stats: [0; 4] }
+    let q = std.num.clamp(qp, 0, 51)
+    let init = CTX_INIT[init_type]
+    for i in 0..CTX_COUNT {
+        let v = if i < init.len() { init[i].to_i32() } else { 154 }
+        c.states[i] = transfuse.bits.initial_state((v >> 4) * 5 - 45, ((v & 15) << 3) - 16, q)
+    }
+    c
+}
+
+/// `initType` (9-7).
+pub fn init_type(kind: SliceKind, cabac_init: bool) -> u64 {
+    match kind {
+        .I => 0,
+        .P => if cabac_init { 2 } else { 1 },
+        .B => if cabac_init { 1 } else { 2 },
+    }
+}

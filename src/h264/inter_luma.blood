@@ -37,7 +37,7 @@ priv fn luma_padded(src: transfuse.media.Canvas, p: transfuse.media.Plane, a: tr
 @overflow(wrap)
 priv fn luma_wide(src: [i16], at: u64, fx: u64, fy: u64, w: u64, o: Onto, mut dst: [i16], to: u64) {
     let out = [0i16; 512]
-    luma_samples(src, at, PAD_ROW, fx, fy, w, o.h, o.max.to_i32(), mut out, 0)
+    luma_samples(src, at, fx, fy, w, o.h, o.max.to_i32(), mut out)
     for y in 0..o.h { emit_row(out[y * PRED_STRIDE..y * PRED_STRIDE + w], o.mix, mut dst[to + y * o.row..to + y * o.row + w]) }
 }
 
@@ -46,47 +46,48 @@ priv fn emit_row(s: [i16], mix: bool, mut d: [i16]) {
     for i in 0..d.len() { d[i] = merge(d[i], s[i].to_i32(), mix) }
 }
 
+/// The samples of `luma_wide`, in rows `PRED_STRIDE` apart.
 @overflow(wrap)
-priv fn luma_samples(src: [i16], at: u64, stride: u64, fx: u64, fy: u64, w: u64, h: u64, max: i32, mut dst: [i16], to: u64) {
+priv fn luma_samples(src: [i16], at: u64, fx: u64, fy: u64, w: u64, h: u64, max: i32, mut dst: [i16]) {
     // Positions with a fraction of 3 lean towards the next row or column.
-    let below = if fy == 3 { at + stride } else { at }
+    let below = if fy == 3 { at + PAD_ROW } else { at }
     let right = if fx == 3 { 1u64 } else { 0 }
     let second = false
     if (fx == 0 && fy != 2) || (fy == 0 && fx != 2) {
         for y in 0..h {
-            let row = below + right + y * stride
-            let d = to + y * PRED_STRIDE
+            let row = below + right + y * PAD_ROW
+            let d = y * PRED_STRIDE
             copy_row(src[row..row + w], mut dst[d..d + w])
         }
         second = true
     }
     if fx != 0 && fy != 2 {
         for y in 0..h {
-            let row = below + y * stride
-            let d = to + y * PRED_STRIDE
+            let row = below + y * PAD_ROW
+            let d = y * PRED_STRIDE
             across_row(src[row - 2..row + w + 3], max, second, mut dst[d..d + w])
         }
         second = true
     }
     if fy != 0 && fx != 2 {
         for y in 0..h {
-            let row = at + right + (y - 2) * stride
-            let d = to + y * PRED_STRIDE
-            down_row(src[row..row + 5 * stride + w], stride, max, second, mut dst[d..d + w])
+            let row = at + right + (y - 2) * PAD_ROW
+            let d = y * PRED_STRIDE
+            down_row(src[row..row + 5 * PAD_ROW + w], max, second, mut dst[d..d + w])
         }
         second = true
     }
     if (fx == 2 && fy != 0) || (fy == 2 && fx != 0) {
         let mid = [0i32; 336]
         for y in 0..h + 5 {
-            let row = at + (y - 2) * stride
+            let row = at + (y - 2) * PAD_ROW
             let s = src[row - 2..row + w + 3]
             for i in 0..w {
                 mid[y * 16 + i] = tap6(s[i].to_i32(), s[i + 1].to_i32(), s[i + 2].to_i32(), s[i + 3].to_i32(), s[i + 4].to_i32(), s[i + 5].to_i32())
             }
         }
         for y in 0..h {
-            let d = to + y * PRED_STRIDE
+            let d = y * PRED_STRIDE
             centre_row(mid[y * 16..y * 16 + 80 + w], max, second, mut dst[d..d + w])
         }
     }
@@ -108,14 +109,14 @@ priv fn across_row(s: [i16], max: i32, second: bool, mut d: [i16]) {
 
 /// `h` samples (8-244). `s` starts two rows above.
 @inline @overflow(wrap)
-priv fn down_row(s: [i16], stride: u64, max: i32, second: bool, mut d: [i16]) {
+priv fn down_row(s: [i16], max: i32, second: bool, mut d: [i16]) {
     let n = d.len()
     let r0 = s[0..n]
-    let r1 = s[stride..stride + n]
-    let r2 = s[2 * stride..2 * stride + n]
-    let r3 = s[3 * stride..3 * stride + n]
-    let r4 = s[4 * stride..4 * stride + n]
-    let r5 = s[5 * stride..5 * stride + n]
+    let r1 = s[PAD_ROW..PAD_ROW + n]
+    let r2 = s[2 * PAD_ROW..2 * PAD_ROW + n]
+    let r3 = s[3 * PAD_ROW..3 * PAD_ROW + n]
+    let r4 = s[4 * PAD_ROW..4 * PAD_ROW + n]
+    let r5 = s[5 * PAD_ROW..5 * PAD_ROW + n]
     for i in 0..n {
         let v = tap6(r0[i].to_i32(), r1[i].to_i32(), r2[i].to_i32(), r3[i].to_i32(), r4[i].to_i32(), r5[i].to_i32())
         d[i] = merge(d[i], std.num.clamp((v + 16) >> 5, 0, max), second)
@@ -139,4 +140,116 @@ priv fn tap6(e: i32, f: i32, g: i32, h: i32, i: i32, j: i32) -> i32 { e + j - 5 
 @inline(always) @overflow(wrap)
 priv fn merge(old: i16, new: i32, second: bool) -> i16 {
     (if second { (old.to_i32() + new + 1) >> 1 } else { new }).to_i16()
+}
+
+// Up to 10 bits. Kernels keep the rows they need again in registers.
+
+/// Predicts luma blocks `w` samples wide: 4, 8 or a multiple of 16 (8.4.2.2.1). `s` starts two samples before the block in each
+/// direction with a fraction, and `dst` ends with the last sample.
+@inline(always)
+priv fn luma_kernel<R: transfuse.media.Rows>(s: R, fx: u64, fy: u64, w: u64, o: Onto, mut dst: [i16]) {
+    if w == 4 { luma_4<R>(s, fx, fy, o, mut dst) } else if w == 8 { luma_8<R>(s, fx, fy, o, mut dst) } else { luma_16<R>(s, fx, fy, o, mut dst) }
+}
+
+@inline(never)
+priv fn luma_4<R: transfuse.media.Rows>(s: R, fx: u64, fy: u64, o: Onto, mut dst: [i16]) {
+    if s.is_short() || !o.deep { luma_rows<R>(s, fx, fy, o, 4, false, mut dst) } else { luma_rows<R>(s, fx, fy, o, 4, true, mut dst) }
+}
+
+@inline(never)
+priv fn luma_8<R: transfuse.media.Rows>(s: R, fx: u64, fy: u64, o: Onto, mut dst: [i16]) {
+    if s.is_short() || !o.deep { luma_rows<R>(s, fx, fy, o, 8, false, mut dst) } else { luma_rows<R>(s, fx, fy, o, 8, true, mut dst) }
+}
+
+@inline(never) @overflow(wrap)
+priv fn luma_16<R: transfuse.media.Rows>(s: R, fx: u64, fy: u64, o: Onto, mut dst: [i16]) {
+    let span = (o.h - 1) * o.row + 16
+    let i = 0u64
+    while i + span <= dst.len() {
+        let part = s.right(i >> 3)
+        if s.is_short() || !o.deep { luma_rows<R>(part, fx, fy, o, 16, false, mut dst[i..i + span]) } else { luma_rows<R>(part, fx, fy, o, 16, true, mut dst[i..i + span]) }
+        i += 16
+    }
+}
+
+/// Every position of table 8-12 is one of the full, `b`, `h` and `j` samples, or the average of two.
+@inline(always)
+priv fn luma_rows<R: transfuse.media.Rows>(s: R, fx: u64, fy: u64, o: Onto, w: u64, deep: bool, mut dst: [i16]) {
+    if fx == 0 { if fy == 0 { whole_rows<R>(s, o, w, mut dst) } else { down_rows<R>(s, fy, o, w, deep, mut dst) } }
+    else if fy == 0 { across_rows<R>(s, fx, o, w, deep, mut dst) }
+    else if fx == 2 { centre_across_rows<R>(s, fy, o, w, deep, mut dst) }
+    else if fy == 2 { side_rows<R>(s, fx, fy, true, o, w, deep, mut dst) }
+    else { side_rows<R>(s, fx, fy, false, o, w, deep, mut dst) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn whole_rows<R: transfuse.media.Rows>(s: R, o: Onto, w: u64, mut dst: [i16]) {
+    for y in 0..o.h { emit(s.row(y, w == 16), mut dst[y * o.row..y * o.row + w], w, o.mix) }
+}
+
+/// `d`, `h` and `n`.
+@inline(always) @overflow(wrap)
+priv fn down_rows<R: transfuse.media.Rows>(s: R, frac: u64, o: Onto, w: u64, deep: bool, mut dst: [i16]) {
+    let wide = w == 16
+    let (a, b, c, d, e) = (s.row(0, wide), s.row(1, wide), s.row(2, wide), s.row(3, wide), s.row(4, wide))
+    for y in 0..o.h {
+        let f = s.row(y + 5, wide)
+        let v = round5(six(a, b, c, d, e, f, deep), deep, o.max)
+        if frac != 2 { v = transfuse.mc.mean16(v, if frac == 3 { d } else { c }) }
+        emit(v, mut dst[y * o.row..y * o.row + w], w, o.mix)
+        a = b; b = c; c = d; d = e; e = f
+    }
+}
+
+/// A row's sums (8-241) across, and its whole samples at the block's columns or one to the right.
+@derive(Copy)
+priv struct AcrossRow { sum: simd<i16, 16>, near: simd<i16, 16> }
+
+@inline(always)
+priv fn half_across<R: transfuse.media.Rows>(s: R, y: u64, right: bool, wide: bool, deep: bool) -> AcrossRow {
+    let t = s.taps(y, 6, wide)
+    AcrossRow { sum: six(t[0], t[1], t[2], t[3], t[4], t[5], deep), near: if right { t[3] } else { t[2] } }
+}
+
+/// `a`, `b` and `c`.
+@inline(always) @overflow(wrap)
+priv fn across_rows<R: transfuse.media.Rows>(s: R, frac: u64, o: Onto, w: u64, deep: bool, mut dst: [i16]) {
+    for y in 0..o.h {
+        let r = half_across<R>(s, y, frac == 3, w == 16, deep)
+        let v = round5(r.sum, deep, o.max)
+        if frac != 2 { v = transfuse.mc.mean16(v, r.near) }
+        emit(v, mut dst[y * o.row..y * o.row + w], w, o.mix)
+    }
+}
+
+/// `f`, `j` and `q`.
+@inline(always) @overflow(wrap)
+priv fn centre_across_rows<R: transfuse.media.Rows>(s: R, frac: u64, o: Onto, w: u64, deep: bool, mut dst: [i16]) {
+    let wide = w == 16
+    let (a, b) = (half_across<R>(s, 0, false, wide, deep).sum, half_across<R>(s, 1, false, wide, deep).sum)
+    let (c, d) = (half_across<R>(s, 2, false, wide, deep).sum, half_across<R>(s, 3, false, wide, deep).sum)
+    let e = half_across<R>(s, 4, false, wide, deep).sum
+    for y in 0..o.h {
+        let f = half_across<R>(s, y + 5, false, wide, deep).sum
+        let v = half_between(a, b, c, d, e, f, deep, o.max)
+        if frac != 2 { v = transfuse.mc.mean16(v, round5(if frac == 3 { d } else { c }, deep, o.max)) }
+        emit(v, mut dst[y * o.row..y * o.row + w], w, o.mix)
+        a = b; b = c; c = d; d = e; e = f
+    }
+}
+
+/// `i` and `k` if `middle`, else `e`, `g`, `p` and `r`: all average with a half sample between rows in a whole column.
+@inline(always) @overflow(wrap)
+priv fn side_rows<R: transfuse.media.Rows>(s: R, fx: u64, fy: u64, middle: bool, o: Onto, w: u64, deep: bool, mut dst: [i16]) {
+    let (wide, right) = (w == 16, fx == 3)
+    let (a, b) = (half_across<R>(s, 0, right, wide, deep), half_across<R>(s, 1, right, wide, deep))
+    let (c, d) = (half_across<R>(s, 2, right, wide, deep), half_across<R>(s, 3, right, wide, deep))
+    let e = half_across<R>(s, 4, right, wide, deep)
+    for y in 0..o.h {
+        let f = half_across<R>(s, y + 5, right, wide, deep)
+        let half = if middle { half_between(a.sum, b.sum, c.sum, d.sum, e.sum, f.sum, deep, o.max) } else { round5(if fy == 3 { d.sum } else { c.sum }, deep, o.max) }
+        let v = transfuse.mc.mean16(half, round5(six(a.near, b.near, c.near, d.near, e.near, f.near, deep), deep, o.max))
+        emit(v, mut dst[y * o.row..y * o.row + w], w, o.mix)
+        a = b; b = c; c = d; d = e; e = f
+    }
 }

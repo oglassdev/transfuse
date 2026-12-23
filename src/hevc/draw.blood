@@ -1,11 +1,5 @@
 namespace transfuse.hevc
 
-/// Buffer rows at the bottom of a CTB row that the row below still changes: deblocking its top edge changes three
-/// luma lines and one of chroma, and offsets need the line below them. In 4:2:0 two chroma lines take four rows.
-const HELD_ROWS: u64 = 4
-/// Buffer rows of the row above to have for the held rows: the offsets of chroma read one more line.
-const HEAD_ROWS: u64 = 6
-
 /// What the rows of one picture share while they are drawn.
 struct Flight {
     deblocks: bool

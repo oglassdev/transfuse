@@ -1,8 +1,5 @@
 namespace transfuse.h264
 
-/// Samples from one row to the next where a macroblock's prediction has a buffer to itself.
-pub const PRED_STRIDE: u64 = STRIDE
-
 /// Samples that a block is predicted from are copied to a pad of 1760 samples, in rows this far apart.
 const PAD_ROW: u64 = 40
 
@@ -29,10 +26,6 @@ priv struct MbJob {
     weighting: Weighting
     dst: view PredTarget
 }
-
-/// Where the predictions of each plane go: the macroblock's first sample, and from one row to the next.
-@derive(Copy)
-struct PredTarget { at: [u64; 3], row: [u64; 3] }
 
 @derive(Copy, Eq)
 priv enum Weighting { Default, Explicit, Implicit }
@@ -335,33 +328,6 @@ priv fn Weighting.of(h: SliceHeader, pps: Pps) -> Weighting {
     }
 }
 
-/// Weight, `logWD` and scaled offset of one reference and plane.
-@derive(Copy)
-priv struct Explicit { w: i32, log2: i32, o: i32 }
-
-/// Whether weighting changes nothing.
-@inline(always) @overflow(wrap)
-priv fn Explicit.is_plain(e: Explicit) -> bool { e.w == (1i32 << e.log2) && e.o == 0 }
-
-/// For a prediction from one reference.
-@inline(always) @overflow(wrap)
-priv fn Explicit.alone(e: Explicit, max: i16) -> Blend {
-    Blend { w0: e.w.to_i16(), w1: 0, round: if e.log2 >= 1 { 1i32 << (e.log2 - 1) } else { 0 }, shift: e.log2, offset: e.o, max }
-}
-
-/// Applies the explicit weights of reference `i` of list 0 to a prediction from it alone, whose planes start at `at`, rows
-/// `PRED_STRIDE` apart. `w` and `h` count luma samples.
-@overflow(wrap)
-fn weight_alone(mut out: [i16], header: SliceHeader, i: u64, f: transfuse.media.Format, at: [u64; 3], w: u64, h: u64) {
-    for p in 0..(if f.chroma is .Mono { 1u64 } else { 3 }) {
-        let bits = f.bits(p)
-        let e = explicit(header, 0, i, p, bits)
-        if e.is_plain() { continue }
-        let (sx, sy) = f.chroma.shifts(p)
-        weight_block(mut out, at[p], PRED_STRIDE, [0i16; 512], w >> sx, h >> sy, e.alone(((1i32 << bits.to_i32()) - 1).to_i16()))
-    }
-}
-
 /// Whether explicit weighting leaves predictions from one reference alone as they are.
 @inline @overflow(wrap)
 priv fn MbJob.is_unweighted(j: MbJob, list: u64, i: u64) -> bool {
@@ -372,20 +338,6 @@ priv fn MbJob.is_unweighted(j: MbJob, list: u64, i: u64) -> bool {
         return e.w[0] == luma && e.w[1] == chroma && e.w[2] == chroma && (e.o[0] | e.o[1] | e.o[2]) == 0
     }
     true
-}
-
-/// (8-284) to (8-297).
-@inline @overflow(wrap)
-priv fn explicit(h: SliceHeader, list: u64, i: u64, p: u64, bits: u32) -> Explicit {
-    if h.weights is .Some(t) {
-        let log2 = (if p == 0 { t.luma_denom } else { t.chroma_denom }).to_i32()
-        if i < t.lists[list].len() {
-            let e = t.lists[list][i]
-            return Explicit { w: e.w[p], log2, o: e.o[p] << (bits.to_i32() - 8) }
-        }
-        return Explicit { w: 1 << log2, log2, o: 0 }
-    }
-    Explicit { w: 1, log2: 0, o: 0 }
 }
 
 /// `w1C` of implicit weighting; `w0C` is the rest of 64 (8-280 to 8-283).

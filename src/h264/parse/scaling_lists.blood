@@ -16,31 +16,6 @@ priv const DEFAULT_8X8_INTER: [u8; 64] = [
     27, 28, 28, 28, 28, 28, 30, 30, 30, 30, 32, 32, 32, 33, 33, 35,
 ]
 
-/// 7.3.2.1.1.1
-@overflow(wrap)
-priv fn scaling_list(mut r: transfuse.bits.Reader, size: u64) -> ListSyntax fails { transfuse.media.Error } {
-    let values: [u8; 64] = [0; 64]
-    let last = 8i32
-    let next = 8i32
-    for j in 0..size {
-        if next != 0 {
-            next = (last + r.se_in(-128, 127, "delta_scale")? + 256) & 255
-            if j == 0 && next == 0 { return .Default }
-        }
-        if next != 0 { last = next }
-        values[j] = last.to_u8()
-    }
-    .Coded { values }
-}
-
-priv fn scaling_lists(mut r: transfuse.bits.Reader, count: u64) -> Vec<ListSyntax> fails { transfuse.media.Error } {
-    let lists: Vec<ListSyntax> = []
-    for i in 0..count {
-        lists.push(if r.flag()? { scaling_list(mut r, if i < 6 { 16 } else { 64 })? } else { .Absent })
-    }
-    lists
-}
-
 /// Applies the scaling list fall-back rules of table 7-2.
 pub fn resolve_scaling(sps: Sps, pps: Pps) -> ScalingLists {
     let flat = ScalingLists { l4: [[16; 16]; 6], l8: [[16; 64]; 6] }

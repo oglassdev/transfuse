@@ -1,5 +1,12 @@
 namespace transfuse.h264
 
+/// Samples from one row to the next where a macroblock's prediction has a buffer to itself.
+pub const PRED_STRIDE: u64 = STRIDE
+
+/// Where a prediction goes. Rows are `row` apart, and `mix` averages it with what is there. `deep` means more than 8 bits.
+@derive(Copy)
+priv struct Onto { row: u64, h: u64, max: i16, deep: bool, mix: bool }
+
 /// Six (or fewer) equally long views of a block's source, one filter tap apart, so a row needs one
 /// bounds check for all taps.
 struct Taps { a: [i16], b: [i16], c: [i16], d: [i16], e: [i16], f: [i16] }
@@ -103,33 +110,4 @@ priv fn set_part(mut d: [i16], v: simd<i16, 8>) {
     let x = v.to_array()
     d[0] = x[0]; d[1] = x[1]
     if d.len() == 4 { d[2] = x[2]; d[3] = x[3] }
-}
-
-/// Weights for `weight_block`: `((d * w0 + o * w1 + round) >> shift) + offset`, clipped to `max`.
-@derive(Copy)
-priv struct Blend { w0: i16, w1: i16, round: i32, shift: i32, offset: i32, max: i16 }
-
-/// (8-274) to (8-276). `dst` has rows `row` apart and `other` `PRED_STRIDE`, which is unused if
-/// `w1` is 0.
-@overflow(wrap)
-priv fn weight_block(mut dst: [i16], to: u64, row: u64, other: [i16], w: u64, h: u64, k: Blend) {
-    if w == 16 { weight_kernel(mut dst, to, row, other, 16, h, k) }
-    else if w == 8 { weight_kernel(mut dst, to, row, other, 8, h, k) }
-    else if w == 4 { weight_kernel(mut dst, to, row, other, 4, h, k) }
-    else { weight_kernel(mut dst, to, row, other, 2, h, k) }
-}
-
-@inline(always) @overflow(wrap)
-priv fn weight_kernel(mut dst: [i16], to: u64, row: u64, other: [i16], w: u64, h: u64, k: Blend) {
-    let weights = transfuse.mc.pairs(k.w0, k.w1)
-    let round = std.simd.i32x8.splat(k.round + (k.offset << k.shift))
-    let shift = std.simd.i32x8.splat(k.shift)
-    for y in 0..h {
-        let at = to + y * row
-        let a = fetch(dst[at..at + w], w)
-        let b = transfuse.mc.load16(other, y * PRED_STRIDE)
-        let low = (std.simd.i16x16.madd(transfuse.mc.zip_low(a, b), weights) + round) >> shift
-        let high = (std.simd.i16x16.madd(transfuse.mc.zip_high(a, b), weights) + round) >> shift
-        emit(transfuse.mc.clip_pack(low, high, k.max), mut dst[at..at + w], w, false)
-    }
 }

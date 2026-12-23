@@ -113,7 +113,7 @@ pub fn recon_row(ctx: ReconContext, row: u64, mut chunk: [i16], mut pads: [Vec<i
             if ctb.slice != NO_SLICE { recon_in_order(ctx, mut st, mut scratch, ctb, mut chunk, mut pads) }
         } else if ctb.slice != NO_SLICE {
             for i in ctb.pus_at.to_u64()..(ctb.pus_at + ctb.pus_len).to_u64() {
-                predict_pu(ctx.frames, ctx.slices[ctb.slice.to_u64()], ctx.sps, ctx.pps, ctx.motion, ctx.layout, ctx.syntax.pus[i], mut chunk, st.chunk_at, mut pads)
+                predict_pu(ctx.frames, ctx.slices[ctb.slice.to_u64()], ctx.pps, ctx.motion, ctx.layout, ctx.syntax.pus[i], mut chunk, st.chunk_at, mut pads)
             }
             for i in ctb.tbs_at.to_u64()..(ctb.tbs_at + ctb.tbs_len).to_u64() {
                 recon_tb(ctx, mut st, ctx.syntax.tbs[i], mut chunk)
@@ -259,59 +259,6 @@ priv fn add_cross(luma: [i16; 1024], scale: i32, luma_bits: i32, chroma_bits: i3
     }
 }
 
-/// Picture construction (8.6.7).
-@overflow(wrap)
-fn add_residual(residual: [i16; 1024], n: u64, high: i32, mut chunk: [i16], at: u64, stride: u64) { add_block(residual, false, n, high.to_i16(), mut chunk, at, stride) }
-
-/// The same with one residual value for the whole block.
-@overflow(wrap)
-fn add_flat(residual: i16, n: u64, high: i32, mut chunk: [i16], at: u64, stride: u64) { add_block([residual], true, n, high.to_i16(), mut chunk, at, stride) }
-
-/// Adds `n` by `n` residuals, or with `flat` the first one everywhere.
-@inline(always) @overflow(wrap)
-priv fn add_block(residual: [i16], flat: bool, n: u64, high: i16, mut chunk: [i16], at: u64, stride: u64) {
-    let same = std.simd.i16x16.splat(residual[0])
-    if n == 4 {
-        let block = chunk[at..at + 3 * stride + 4]
-        let sum = transfuse.mc.clamp16(std.simd.i16x16.sat_add(load4x4(block, stride), if flat { same } else { std.simd.i16x16.load_slice(residual, 0) }), 0, high)
-        store4x4(sum, mut chunk[at..at + 3 * stride + 4], stride)
-    } else if n == 8 {
-        let zero = std.simd.i16x8.splat(0)
-        let top = std.simd.i16x8.splat(high)
-        for y in 0..8u64 {
-            let to = at + y * stride
-            let v = std.simd.i16x8.sat_add(std.simd.i16x8.load_slice(chunk, to), if flat { transfuse.mc.low8(same) } else { std.simd.i16x8.load_slice(residual, y * 8) })
-            std.simd.i16x8.min(std.simd.i16x8.max(v, zero), top).store_slice(mut chunk, to)
-        }
-    } else {
-        for y in 0..n {
-            for k in 0..n / 16 {
-                let to = at + y * stride + 16 * k
-                let v = std.simd.i16x16.sat_add(std.simd.i16x16.load_slice(chunk, to), if flat { same } else { std.simd.i16x16.load_slice(residual, y * n + 16 * k) })
-                transfuse.mc.clamp16(v, 0, high).store_slice(mut chunk, to)
-            }
-        }
-    }
-}
-
-/// The four rows of a 4x4 block in one vector.
-@inline(always) @overflow(wrap)
-priv fn load4x4(b: [i16], stride: u64) -> simd<i16, 16> {
-    let p = b[0..4]; let q = b[stride..stride + 4]; let r = b[2 * stride..2 * stride + 4]; let s = b[3 * stride..3 * stride + 4]
-    std.simd.i16x16.from_array([
-        p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3], r[0], r[1], r[2], r[3], s[0], s[1], s[2], s[3],
-    ])
-}
-
-@inline(always) @overflow(wrap)
-priv fn store4x4(v: simd<i16, 16>, mut b: [i16], stride: u64) {
-    let a = v.to_array()
-    for y in 0..4u64 {
-        let to = y * stride
-        for x in 0..4u64 { b[to + x] = a[4 * y + x] }
-    }
-}
-
 /// The scaling factors in use, for `matrixId` of table 7-4.
 @inline @overflow(wrap)
 priv fn scaling(ctx: ReconContext, tb: Tb, plane: u64, bits: u32, flat: bool, intra: bool) -> Scaling from { ctx } {
@@ -391,62 +338,6 @@ priv fn predict_tb(ctx: ReconContext, mut st: RowState, tb: Tb, plane: u64, bits
 @inline(always) @overflow(wrap)
 priv fn z_order(cx: u64, cy: u64) -> u32 {
     SPREAD[(cx >> 2) & 15].to_u32() | (SPREAD[(cy >> 2) & 15].to_u32() << 1)
-}
-
-/// Copies `count` samples (a multiple of 4) down the column at `src[0]` into the left part of `line`.
-@inline(always) @overflow(wrap)
-fn gather_left(src: [i16], stride: u64, count: u64, mut line: [i16; 160]) {
-    if count == 4 {
-        std.simd.i16x8.from_array([0, 0, 0, 0, src[3 * stride], src[2 * stride], src[stride], src[0]]).store_slice(mut line, CORNER - 8)
-        return
-    }
-    for k in 0..count / 8 {
-        let s = src[8 * k * stride..(8 * k + 7) * stride + 1]
-        std.simd.i16x8.from_array([
-            s[7 * stride], s[6 * stride], s[5 * stride], s[4 * stride], s[3 * stride], s[2 * stride], s[stride], s[0],
-        ]).store_slice(mut line, CORNER - 8 * (k + 1))
-    }
-    if count % 8 != 0 {
-        for k in count & 0xfff8..count { line[CORNER - 1 - k] = src[k * stride] }
-    }
-}
-
-/// Copies the row at `src` into the top part of `line`: `count` samples, rounded up to whole vectors.
-@inline(always) @overflow(wrap)
-fn copy_top(src: [i16], count: u64, mut line: [i16; 160]) {
-    if count <= 8 { std.simd.i16x8.load_slice(src, 0).store_slice(mut line, CORNER + 1) }
-    else { for k in 0..(count + 15) / 16 { std.simd.i16x16.load_slice(src, 16 * k).store_slice(mut line, CORNER + 1 + 16 * k) } }
-}
-
-/// Which neighbours of an intra block are available. `below` and `right` count samples of the outer halves.
-@derive(Copy)
-struct Near { left: bool, corner: bool, up: bool, below: u64, right: u64 }
-
-@inline(always)
-fn Near.complete(a: Near, n: u64) -> bool { a.left && a.corner && a.up && a.below == n && a.right == n }
-
-/// Fills in unavailable neighbours (8.4.4.2.2).
-@overflow(wrap)
-fn substitute(n: u64, near: Near, bits: u32, mut line: [i16; 160]) {
-    let Near { left, corner, up, below, right } = near
-    let from = CORNER - 2 * n
-    let end = CORNER + 2 * n + 1
-    let first = if left { CORNER - n - below } else if corner { CORNER } else if up { CORNER + 1 }
-        else if right > 0 { CORNER + 1 + n } else { end }
-    if first == end {
-        std.slice.fill(mut line[from..end], transfuse.media.mid_sample(bits))
-        return
-    }
-    let v = line[first]
-    std.slice.fill(mut line[from..first], v)
-    if !corner && first < CORNER { line[CORNER] = line[CORNER - 1] }
-    if !up && first <= CORNER {
-        let v = line[CORNER]
-        std.slice.fill(mut line[CORNER + 1..CORNER + 1 + n], v)
-    }
-    let known = CORNER + n + right
-    let v = line[known]
-    std.slice.fill(mut line[known + 1..end], v)
 }
 
 /// The same with `constrained_intra_pred_flag`, where neighbours that aren't intra coded are

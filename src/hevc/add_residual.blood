@@ -1,0 +1,54 @@
+namespace transfuse.hevc
+
+/// Picture construction (8.6.7).
+@overflow(wrap)
+fn add_residual(residual: [i16; 1024], n: u64, high: i32, mut chunk: [i16], at: u64, stride: u64) { add_block(residual, false, n, high.to_i16(), mut chunk, at, stride) }
+
+/// The same with one residual value for the whole block.
+@overflow(wrap)
+fn add_flat(residual: i16, n: u64, high: i32, mut chunk: [i16], at: u64, stride: u64) { add_block([residual], true, n, high.to_i16(), mut chunk, at, stride) }
+
+/// Adds `n` by `n` residuals, or with `flat` the first one everywhere.
+@inline(always) @overflow(wrap)
+priv fn add_block(residual: [i16], flat: bool, n: u64, high: i16, mut chunk: [i16], at: u64, stride: u64) {
+    let same = std.simd.i16x16.splat(residual[0])
+    if n == 4 {
+        let block = chunk[at..at + 3 * stride + 4]
+        let sum = transfuse.mc.clamp16(std.simd.i16x16.sat_add(load4x4(block, stride), if flat { same } else { std.simd.i16x16.load_slice(residual, 0) }), 0, high)
+        store4x4(sum, mut chunk[at..at + 3 * stride + 4], stride)
+    } else if n == 8 {
+        let zero = std.simd.i16x8.splat(0)
+        let top = std.simd.i16x8.splat(high)
+        for y in 0..8u64 {
+            let to = at + y * stride
+            let v = std.simd.i16x8.sat_add(std.simd.i16x8.load_slice(chunk, to), if flat { transfuse.mc.low8(same) } else { std.simd.i16x8.load_slice(residual, y * 8) })
+            std.simd.i16x8.min(std.simd.i16x8.max(v, zero), top).store_slice(mut chunk, to)
+        }
+    } else {
+        for y in 0..n {
+            for k in 0..n / 16 {
+                let to = at + y * stride + 16 * k
+                let v = std.simd.i16x16.sat_add(std.simd.i16x16.load_slice(chunk, to), if flat { same } else { std.simd.i16x16.load_slice(residual, y * n + 16 * k) })
+                transfuse.mc.clamp16(v, 0, high).store_slice(mut chunk, to)
+            }
+        }
+    }
+}
+
+/// The four rows of a 4x4 block in one vector.
+@inline(always) @overflow(wrap)
+priv fn load4x4(b: [i16], stride: u64) -> simd<i16, 16> {
+    let p = b[0..4]; let q = b[stride..stride + 4]; let r = b[2 * stride..2 * stride + 4]; let s = b[3 * stride..3 * stride + 4]
+    std.simd.i16x16.from_array([
+        p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3], r[0], r[1], r[2], r[3], s[0], s[1], s[2], s[3],
+    ])
+}
+
+@inline(always) @overflow(wrap)
+priv fn store4x4(v: simd<i16, 16>, mut b: [i16], stride: u64) {
+    let a = v.to_array()
+    for y in 0..4u64 {
+        let to = y * stride
+        for x in 0..4u64 { b[to + x] = a[4 * y + x] }
+    }
+}
