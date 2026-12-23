@@ -1,6 +1,6 @@
 // Kernel: `deblock_picture` runs the loop filter of 8.7, sixteen samples along an edge at a time.
-// Reference: src/h264/deblock_tests.blood#deblock_spec
-// Test: src/h264/deblock_tests.blood#deblocking matches the equations of 8.7 for every format
+// Reference: src/h264/filter/deblock_tests.blood#deblock_spec
+// Test: src/h264/filter/deblock_tests.blood#deblocking matches the equations of 8.7 for every format
 namespace transfuse.h264
 
 /// Everything the deblocking of one picture reads.

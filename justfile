@@ -1,10 +1,5 @@
 export PATH := env("HOME") / ".blood/bin:" + env("PATH")
 
-# Dev builds fail to link with GNU ld on Blood 0.0.19 unless the CPU is generic. This turns off
-# newer CPU instructions, so `build` leaves it unset.
-# Remove once https://github.com/anomalyco/blood/issues/59 is fixed.
-dev_cpu := "BLOOD_CPU=generic"
-
 # Worktrees share the main checkout's streams and FFmpeg hashes.
 shared := `dirname "$(git rev-parse --path-format=absolute --git-common-dir)"`
 
@@ -20,7 +15,7 @@ lint:
 # Run the tests, or only some, e.g. `just test -k cabac`. The encoder tests can take longer than
 # Blood's limit of 30 seconds on a busy machine.
 test *args:
-    {{dev_cpu}} BLOOD_TEST_TIMEOUT_MS=180000 blood test {{args}}
+    BLOOD_TEST_TIMEOUT_MS=180000 blood test {{args}}
 
 # Build the optimized program to out/transfuse, and the tools beside it, whose own speed doesn't
 # matter. One at a time: Blood cancels a build of changed source when another one starts, so don't

@@ -14,7 +14,7 @@ Decoded pictures match FFmpeg's bit for bit on the conformance streams that FFmp
 
 ## Develop
 
-You need Blood 0.0.19 in `~/.blood`, `just` and Clang 16+, preferably with the `opt` and `llvm-link` of the same LLVM: without them, the built programs are slower. FFmpeg and `rsync` are needed to compare results.
+You need Blood 0.0.21 in `~/.blood`, `just` and Clang 16+, preferably with the `opt` and `llvm-link` of the same LLVM: without them, the built programs are slower. FFmpeg and `rsync` are needed to compare results.
 
 ```sh
 just corpus  # download the conformance streams

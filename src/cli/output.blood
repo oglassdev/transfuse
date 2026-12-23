@@ -33,7 +33,7 @@ priv fn Sink.put(mut s: Sink, f: transfuse.media.Format, crop: transfuse.media.C
     s.frames += 1
 }
 
-/// Ends the program when the output can't be written: Blood 0.0.19 rejects a callback that fails
+/// Ends the program when the output can't be written: Blood 0.0.21 rejects a callback that fails
 /// inside a function that needs `Tasks`.
 priv fn Sink.write_or_exit(mut s: Sink, f: transfuse.media.Format, crop: transfuse.media.Crop, fd: std.os.Fd, write: |mut std.bytes.Bytes| -> () from {}) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     try { s.put(f, crop, fd, write)? } catch {
