@@ -189,17 +189,31 @@ priv fn forward4(residual: [i16; 1024], dst: bool, shift: i32, mut out: [f32; 10
 /// `a - b`, with `1 << log2` samples to a row.
 @inline(always) @overflow(wrap)
 fn subtract(a: Samples, b: Samples, log2: u32, mut out: [i16; 1024]) {
-    let n = 1u64 << log2
-    for y in 0..n {
-        let p = a.data[a.at + y * a.stride..a.at + y * a.stride + n]
-        let q = b.data[b.at + y * b.stride..b.at + y * b.stride + n]
-        if n == 4 {
-            for x in 0..4u64 { out[y * 4 + x] = p[x] - q[x] }
-        } else {
-            for g in 0..n / 8 {
-                std.simd.i16x8.wrapping_sub(std.simd.i16x8.load_slice(p, 8 * g), std.simd.i16x8.load_slice(q, 8 * g)).store_slice(mut out, y * n + 8 * g)
+    match log2 {
+        2 => {
+            for y in 0..4u64 {
+                let p = a.data[a.at + y * a.stride..a.at + y * a.stride + 4]
+                let q = b.data[b.at + y * b.stride..b.at + y * b.stride + 4]
+                for x in 0..4u64 { out[y * 4 + x] = p[x] - q[x] }
             }
-        }
+        },
+        3 => {
+            for y in 0..8u64 {
+                let p = std.simd.i16x8.load_slice(a.data, a.at + y * a.stride)
+                let q = std.simd.i16x8.load_slice(b.data, b.at + y * b.stride)
+                std.simd.i16x8.wrapping_sub(p, q).store_slice(mut out, y * 8)
+            }
+        },
+        _ => {
+            let n = 1u64 << log2
+            for y in 0..n {
+                for x in 0..n / 16 {
+                    let p = std.simd.i16x16.load_slice(a.data, a.at + y * a.stride + 16 * x)
+                    let q = std.simd.i16x16.load_slice(b.data, b.at + y * b.stride + 16 * x)
+                    std.simd.i16x16.wrapping_sub(p, q).store_slice(mut out, y * n + 16 * x)
+                }
+            }
+        },
     }
 }
 

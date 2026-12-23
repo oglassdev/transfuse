@@ -53,7 +53,7 @@ struct Coded {
 }
 
 /// About the least that a level and the position of the last one cost, in 1/256 bit.
-priv const LEVEL_BITS: f32 = 330.0
+priv const LEVEL_BITS: f32 = 450.0
 priv const LAST_BITS: f32 = 256.0
 
 /// Quantises the residuals of transform blocks.
@@ -80,7 +80,8 @@ fn Quantizer.code(q: Quantizer, mut t: QuantScratch, b: TbSpec, source: Samples,
         best = Coded { residual: .Transform, levels_len: 0, cost: p.cost + cbf[1] + flag[0] }
         t.put(kind, mut out)
     }
-    if may_skip {
+    // Luma that isn't worth a level after the transform hardly ever is without.
+    if may_skip && (b.plane > 0 || !(best.residual is .None)) {
         let p = q.pick(mut t, b, kind, true, cbf[1] + flag[1] - cbf[0], best.cost - cbf[0])
         if p.cost + cbf[1] + flag[1] < best.cost {
             best = Coded { residual: .Skip, levels_len: 0, cost: p.cost + cbf[1] + flag[1] }
@@ -120,7 +121,7 @@ priv fn Quantizer.pick(q: Quantizer, mut t: QuantScratch, b: TbSpec, kind: Block
         step = b.scale() * (1u32 << (12 + b.log2)).to_f32() / (1u32 << (27 - b.bits)).to_f32()
     }
     let weight = step * step * 256.0 / std.num.max(q.lambda, 0.001)
-    let r = t.quantise(kind, norm, per, if b.sign_hiding { 0.6 } else { 0.5 }, LEVEL_BITS / weight)
+    let r = t.quantise(kind, norm, per, LEVEL_BITS / weight)
     let energy = (r.energy + dropped) * weight
     if !r.any || (r.least + dropped) * weight + flags + LAST_BITS >= std.num.min(energy, limit) { return Picked { energy, cost: std.f32.INFINITY } }
     Picked { energy, cost: q.costs.search(mut t, kind, weight) + (r.error + dropped) * weight }

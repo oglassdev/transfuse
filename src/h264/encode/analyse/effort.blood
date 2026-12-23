@@ -25,6 +25,7 @@ struct Effort {
     /// together cost at most this many 16ths of the best place for the whole.
     promise_p: u64
     promise_b: u64
+    levels: LevelChoice
     /// Search halves only if quadrants, where searched, cost at most this many 16ths of the whole macroblock.
     halves: u64
     /// Predict from both lists only if neither costs more than this many 16ths of the other.
@@ -50,7 +51,7 @@ priv const ANY: u64 = 0xffff
 fn Effort.of(level: u32) -> Effort {
     let e = Effort {
         search: SearchEffort.of(4), part_search: SearchEffort.of(2), ref_frames: 8, pair_refs: 1, enough: 64, ref_gap: 20, all_refs: true, small_parts: true,
-        skip_worth: 64, settle: true, promise_p: 16, promise_b: 15, halves: 18, pair_gap: 24, pair_lead: 16, margin: 4, still_tries: 4, intra_tries: 3, doubt_inter: false,
+        skip_worth: 64, settle: true, promise_p: 16, promise_b: 15, levels: if level < 3 { .Follow } else { .Search }, halves: 18, pair_gap: 24, pair_lead: 16, margin: 4, still_tries: 4, intra_tries: 3, doubt_inter: false,
         intra_lead: 22,
     }
     e.part_search.plain_halves = true

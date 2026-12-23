@@ -71,7 +71,7 @@ fn close(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) <= by }
 
 /// Quantises and reconstructs random macroblocks of every kind, and compares errors and bits with
 /// those of the decoder's reconstruction and of the slice writer.
-priv fn check_macroblocks(seed: u64, trellis: bool, flat: bool, format: transfuse.media.Chroma) {
+priv fn check_macroblocks(seed: u64, choice: LevelChoice, flat: bool, format: transfuse.media.Chroma) {
     let r = std.rand.seeded(seed)
     let scales = transfuse.h264.Scales.build(some_lists(mut r, flat))
     let quants = Quants.build(scales)
@@ -90,7 +90,7 @@ priv fn check_macroblocks(seed: u64, trellis: bool, flat: bool, format: transfus
             let lambda = 0.85 * std.f32.exp2((qp - 12).to_f32() / 3.0)
             let own = transfuse.h264.chroma_qp(qp, -2, 8)
             let c = Quantizer {
-                quants, costs, rule: QuantRule { lambda, trellis, keep: 0.3 }, chroma_lambda: lambda, chroma: format,
+                quants, costs, rule: QuantRule { lambda, choice, keep: 0.3 }, chroma_lambda: lambda, chroma: format,
                 qp: [qp.to_u64(), own, own], plain: false, inter: way != 2, left, top,
             }
             let levels: Vec<i32> = []
@@ -138,11 +138,14 @@ priv fn check_macroblocks(seed: u64, trellis: bool, flat: bool, format: transfus
 }
 
 test "dead-zone levels reconstruct and cost what the quantiser says" {
-    for i in 0..4u64 { check_macroblocks(1 + i, false, i % 2 == 0, FORMATS[i]) }
+    for i in 0..4u64 { check_macroblocks(1 + i, .Round, i % 2 == 0, FORMATS[i]) }
 }
 
-test "trellis levels reconstruct and cost what the quantiser says" {
-    for i in 0..4u64 { check_macroblocks(5 + i, true, i % 2 != 0, FORMATS[i]) }
+test "searched levels reconstruct and cost what the quantiser says" {
+    for i in 0..4u64 {
+        check_macroblocks(5 + i, .Search, i % 2 != 0, FORMATS[i])
+        check_macroblocks(9 + i, .Follow, i % 2 != 0, FORMATS[i])
+    }
 }
 
 test "a fine quantiser keeps every sample, and a plain one keeps it exactly" {
@@ -155,7 +158,7 @@ test "a fine quantiser keeps every sample, and a plain one keeps it exactly" {
         let costs = ResidualCosts.build(transfuse.h264.initial_contexts(.P, 0, 0), .P, format)
         let t = QuantScratch.new()
         let plain = i >= 60
-        let rule = if plain { KEEP_ALL } else { QuantRule { lambda: 0.0, trellis: false, keep: 0.5 } }
+        let rule = if plain { KEEP_ALL } else { QuantRule { lambda: 0.0, choice: .Round, keep: 0.5 } }
         let c = Quantizer { quants, costs, rule, chroma_lambda: rule.lambda, chroma: format, qp: [0; 3], plain, inter: true, left: MbBorder {}, top: MbBorder {} }
         let most = if plain { 0.0 } else { 40.0 }
         let source = a_source(mut r, 127)
@@ -222,7 +225,7 @@ test "the trellis finds the cheapest levels and never loses to a dead zone" {
             let size = if round % 8 == 0 { 2400 } else if round % 4 == 1 { 149 } else { 260 }
             x[r.below(16)] = around(mut r, size).to_f32() / 101.0
         }
-        let rule = QuantRule { lambda: 0.85 * std.f32.exp2((qp.to_f32() - 12.0) / 3.0), trellis: true, keep: 0.0 }
+        let rule = QuantRule { lambda: 0.85 * std.f32.exp2((qp.to_f32() - 12.0) / 3.0), choice: .Search, keep: 0.0 }
         for i in 0..16u64 { t.x[i] = x[i] / (q.per[i] * q.down) }
         let raw = t.x
         let p = t.pick(rule, costs, q, 0, 16, CELL_INDEX_4, CELLS_4, 0, std.f32.INFINITY)
@@ -238,7 +241,7 @@ test "the trellis finds the cheapest levels and never loses to a dead zone" {
         assert (p.map == 0 && least == std.f32.INFINITY) || close(p.bits + p.error, least, 0.01 + 0.0001 * least)
         for keep in [0.16f32, 0.33, 0.5] {
             t.x = raw
-            let d = t.pick(QuantRule { trellis: false, keep, ..rule }, costs, q, 0, 16, CELL_INDEX_4, CELLS_4, 0, std.f32.INFINITY)
+            let d = t.pick(QuantRule { choice: .Round, keep, ..rule }, costs, q, 0, 16, CELL_INDEX_4, CELLS_4, 0, std.f32.INFINITY)
             if d.map != 0 { assert p.bits + p.error <= (d.bits + d.error) * 1.0001 + 0.01 }
         }
     }

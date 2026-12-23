@@ -50,10 +50,9 @@ struct Rounded {
 /// Divides the first `n * n` cells of `x` by the quantiser step, rounds, and marks the nonzero levels in `sig`.
 /// Errors are in squared steps, and so is `level`, what a level costs at least.
 @inline(always) @overflow(wrap)
-fn QuantScratch.quantise(mut t: QuantScratch, b: BlockKind, norm: u64, per: f32, keep: f32, level: f32) -> Rounded {
-    // Adding and subtracting this rounds to nearest, which with half a step less rounds down.
+fn QuantScratch.quantise(mut t: QuantScratch, b: BlockKind, norm: u64, per: f32, level: f32) -> Rounded {
+    // Adding and subtracting this rounds to nearest.
     let whole = std.simd.f32x8.splat(12582912.0)
-    let offset = std.simd.f32x8.splat(keep - 0.5)
     let factor = std.simd.f32x8.splat(per)
     let none = std.simd.f32x8.splat(0.0)
     let error = none
@@ -68,7 +67,7 @@ fn QuantScratch.quantise(mut t: QuantScratch, b: BlockKind, norm: u64, per: f32,
         let x = std.simd.f32x8.load_slice(t.x, 8 * i) * factor
         if norm < 5 { x = x * std.simd.f32x8.load_slice(t.norms[norm], 8 * i) }
         let u = std.simd.f32x8.abs(x)
-        let l = std.simd.f32x8.abs((u + offset + whole) - whole)
+        let l = (u + whole) - whole
         std.simd.f32x8.store_slice(x, mut t.x, 8 * i)
         std.simd.f32x8.store_slice(l, mut t.l, 8 * i)
         let d = u - l
@@ -92,19 +91,30 @@ fn QuantScratch.quantise(mut t: QuantScratch, b: BlockKind, norm: u64, per: f32,
     Rounded { any: all != 0, error: std.simd.f32x8.reduce_add(error), energy: std.simd.f32x8.reduce_add(energy), least: std.simd.f32x8.reduce_add(least) }
 }
 
+/// By scan and byte of a mask with a bit per `x << 2 | y`: the bits of those places by scan position.
+priv const SCAN_BITS: [u16; 1536] = scan_bits()
+
+@overflow(wrap)
+priv fn scan_bits() -> [u16; 1536] {
+    let t = [0u16; 1536]
+    for i in 0..1536u64 {
+        for k in 0..8u64 {
+            if ((i >> k) & 1) == 0 { continue }
+            let c = (i >> 8) % 2 * 8 + k
+            t[i] |= 1u16 << transfuse.hevc.ORDER4[(i / 512) * 16 + ((c & 3) << 2) + (c >> 2)].to_u16()
+        }
+    }
+    t
+}
+
 /// Fills `sig` from the masks of nonzero levels that `quantise` makes.
 @inline(always) @overflow(wrap)
 priv fn QuantScratch.mark(mut t: QuantScratch, b: BlockKind, masks: [u16; 64]) {
     let order = (b.log2 - 2).to_u64() * 192 + b.scan * 64
     for i in 0..1u64 << (2 * (b.log2 - 2)) {
-        let left = masks[transfuse.hevc.SCAN_BLOCKS[(order + i) & 1023].to_u64() & 63].to_u32()
-        let sig = 0u32
-        while left != 0 {
-            let c = left.trailing_zeros().to_u64()
-            left &= left - 1
-            sig |= 1u32 << transfuse.hevc.ORDER4[(b.scan * 16 + ((c & 3) << 2) + (c >> 2)) & 63].to_u32()
-        }
-        t.sig[i & 63] = sig.to_u16()
+        let mask = masks[transfuse.hevc.SCAN_BLOCKS[(order + i) & 1023].to_u64() & 63].to_u64()
+        let sig = SCAN_BITS[(b.scan * 512 + (mask & 255)) % 1536] | SCAN_BITS[(b.scan * 512 + 256 + (mask >> 8)) % 1536]
+        t.sig[i & 63] = sig
     }
 }
 

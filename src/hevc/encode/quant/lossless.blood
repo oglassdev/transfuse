@@ -45,7 +45,7 @@ priv fn QuantScratch.take_exact(mut t: QuantScratch, b: BlockKind, way: transfus
             t.x[(x * n + y) & 1023] = (t.residual[at & 1023] - (if start { 0 } else { t.residual[(at - step) & 1023] })).to_f32()
         }
     }
-    if !t.quantise(b, 5, 1.0, 0.5, 0.0).any { return false }
+    if !t.quantise(b, 5, 1.0, 0.0).any { return false }
     for i in 0..1u64 << (2 * (b.log2 - 2)) { t.paths[i & 63] = keep_all(t.sig[i & 63].to_u32()) }
     true
 }

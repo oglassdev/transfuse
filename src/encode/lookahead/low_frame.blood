@@ -152,12 +152,13 @@ priv fn masking(src: [i16], p: transfuse.media.Plane, size: LowSize, shift: u32)
     for my in 0..size.high {
         for mx in 0..size.wide {
             let at = p.at + (my * p.stride + mx) * 16
-            let total = 0.0
+            // The sum of logarithms is that of the product.
+            let product = 1.0
             for i in 0..4u64 {
                 let variance = variance8(src, at + (i & 1) * 8 + (i >> 1) * 8 * p.stride, p.stride).to_f64() / 4096.0 / unit
-                total += std.f64.log2(2.0 * variance + SSIM_C2)
+                product *= 2.0 * variance + SSIM_C2
             }
-            out.push((total / 4.0).to_f32())
+            out.push((std.f64.log2(product) / 4.0).to_f32())
         }
     }
     out

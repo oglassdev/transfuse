@@ -213,3 +213,61 @@ priv fn LevelCosts.larger(c: LevelCosts, m: i32, w: f32, u: f32) -> simd<f32, 8>
     let own = w * d * d + (if m >= 15 { escape(m) } else { 0.0 })
     std.simd.f32x8.load_slice(c.level, std.num.min(m, 15).to_u64() * 8) + std.simd.f32x8.splat(own)
 }
+
+@inline(always) @overflow(wrap)
+priv fn LevelCosts.level_bits(c: LevelCosts, m: i32, state: u64) -> f32 {
+    if m < 15 { c.level[(8 * m.to_u64() + state) & 127] } else { c.level[(120 + state) & 127] + escape(m) }
+}
+
+/// Chooses levels like `search`, but keeps only one way to have come this far, along with the chance that all levels
+/// so far are better left out.
+@inline(never) @overflow(wrap)
+fn LevelCosts.follow(c: LevelCosts, mut t: QuantScratch, at: u64, cells: [u8], first: u64, square: [f32], scale: f32, map: u64) -> Picked {
+    let energy = 0.0f32
+    // Of the levels kept so far, with errors in `cost`.
+    let cost = std.f32.INFINITY
+    let error = 0.0f32
+    let state = 0u64
+    let kept = 0u64
+    let left = map
+    while left != 0 {
+        let k = 63 - left.leading_zeros()
+        left ^= 1u64 << k
+        let cell = ((at + cells[k + first].to_u64()) & 1023)
+        let w = square[(cell - at) & 63] * scale
+        let u = std.f32.abs(t.x[cell])
+        let n = t.l[cell].to_i32()
+        let lost = w * u * u
+        // First among levels, or after others.
+        let anew = energy + c.enter[k & 63]
+        let on = cost + c.also[k & 63]
+        let starts = anew < on
+        let s = if starts { 0 } else { state }
+        let m = n
+        let gap = w * (u - n.to_f32()) * (u - n.to_f32())
+        let price = gap + c.level_bits(n, s)
+        if n > 1 {
+            let d = u - (n - 1).to_f32()
+            let lower = w * d * d + c.level_bits(n - 1, s)
+            if lower <= price {
+                m = n - 1
+                gap = w * d * d
+                price = lower
+            }
+        }
+        let coded = (if starts { anew } else { on }) + price
+        if n <= 2 && cost + lost <= coded {
+            error += lost
+            cost += lost
+        } else {
+            t.l[cell] = m.to_f32()
+            error = (if starts { energy } else { error }) + gap
+            kept = (if starts { 0 } else { kept }) | (1u64 << k)
+            state = (if m == 1 { AFTER_ONE[s & 7] } else { AFTER_MORE[s & 7] }).to_u64()
+            cost = coded
+        }
+        energy += lost
+    }
+    if kept == 0 { return Picked { map: 0, bits: 0.0, error: energy, energy } }
+    Picked { map: kept, bits: cost - error, error, energy }
+}

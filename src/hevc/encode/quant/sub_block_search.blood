@@ -5,29 +5,34 @@ namespace transfuse.hevc.encode
 // needs, are settled after that. A path has two bits for each scan position: 0 for a level of 0, 1 for the rounded magnitude,
 // 2 for one less, 3 for one more. Costs are in 1/256 bit, relative to rounding every coefficient to nearest without a cost.
 
-/// The sub-block being searched.
-@derive(Copy)
+/// The sub-block being searched, by scan position where there may be a level.
 struct SubBlock {
-    /// Cell of each scan position.
-    cells: [u16; 16]
-    /// Scan positions that may have a level.
+    /// Those positions, a bit each, and those with negative coefficients.
     sig: u32
-    /// First contexts of its greater1 flags and its greater2 flag.
-    greater1: u64
-    greater2: u64
+    negative: u32
+    /// Cells in the block, `column << log2 | row`.
+    cells: [u16; 16]
+    /// Magnitude and rounded magnitude.
+    size: [f32; 16]
+    top: [u32; 16]
+    /// What a level of 0 costs, and the sum of all.
+    zero: [f32; 16]
+    lost: f32
     /// Squared error of one step in 1/256 bit.
     weight: f32
     /// Some sub-block with levels came before, and the DC's doesn't come next: a single level at position 0 needs no flag.
     implied: bool
 }
 
+/// The first contexts of the greater1 flags and the greater2 flag of a sub-block.
+@derive(Copy)
+struct LevelContexts { greater1: u64, greater2: u64 }
+
 /// The levels chosen for a sub-block by scan position.
 struct Choice {
     path: u32
     /// Positions with levels, a bit each.
     kept: u32
-    /// Those with negative coefficients.
-    negative: u32
     /// Those with an odd magnitude.
     odds: u32
     /// Those with a magnitude above 1, and those that would have one with `other`.
@@ -35,25 +40,18 @@ struct Choice {
     other_large: u32
     /// Of the chosen level.
     cost: [f32; 16]
-    /// Of a level of 0.
-    zero: [f32; 16]
     /// More for the next best level of the other parity, and its two bits.
     swap: [f32; 16]
     other: [u8; 16]
 }
 
 @inline
-fn Choice.new() -> Choice { Choice { path: 0, kept: 0, negative: 0, odds: 0, large: 0, other_large: 0, cost: [0.0; 16], zero: [0.0; 16], swap: [0.0; 16], other: [0; 16] } }
+fn Choice.new() -> Choice { Choice { path: 0, kept: 0, odds: 0, large: 0, other_large: 0, cost: [0.0; 16], swap: [0.0; 16], other: [0; 16] } }
 
 /// Chooses the levels of a sub-block that is coded, with flags priced by `row`.
 @inline(never) @overflow(wrap)
-fn ResidualCosts.choose(c: ResidualCosts, t: QuantScratch, s: SubBlock, row: FlagRow, mut k: Choice) {
-    k.path = 0
-    k.kept = 0
-    k.negative = 0
-    k.odds = 0
-    k.large = 0
-    k.other_large = 0
+fn ResidualCosts.choose(c: ResidualCosts, s: SubBlock, set: LevelContexts, row: FlagRow, mut k: Choice) {
+    let (path, kept, odds, large, other_large) = (0u32, 0u32, 0u32, 0u32, 0u32)
     let state = 0u64
     let count = 0u32
     let left = s.sig
@@ -61,22 +59,39 @@ fn ResidualCosts.choose(c: ResidualCosts, t: QuantScratch, s: SubBlock, row: Fla
         let at = 31 - left.leading_zeros()
         left ^= 1u32 << at
         let n = at.to_u64() & 15
-        let cell = s.cells[n].to_u64() & 1023
-        let x = t.x[cell]
-        let u = std.f32.abs(x)
-        let top = t.l[cell].to_u32()
-        let near = u - top.to_f32()
-        let base = near * near
-        let zero = s.weight * (u * u - base)
-        k.zero[n] = zero
-        if x < 0.0 { k.negative |= 1u32 << at }
+        let top = s.top[n]
+        let u = s.size[n]
+        let zero = s.zero[n]
         let own = row.more[n] + 256.0
-        let (bits, after) = c.level_bits(s, state, count, top)
+        let near = u - top.to_f32()
+        if top == 1 && count < 8 {
+            // Nearly always a level of 1 or 0.
+            let flag = c.bins[(set.greater1 + ((0x321u64 >> (4 * state)) & 3)) & 255]
+            let one = own + flag[0]
+            let keep = (if one <= zero { 1u32 } else { 0 })
+            let swap = std.f32.abs(zero - one)
+            let other = keep ^ 1
+            if near > 0.1 && keep != 0 {
+                let (bits, _) = c.level_bits(set, state, count, 2)
+                let more = own + bits - s.weight * (near + near - 1.0) - one
+                if more < swap { swap = more; other = 3; other_large |= 1u32 << at }
+            }
+            k.cost[n] = std.num.min(one, zero)
+            k.swap[n] = swap
+            k.other[n] = other.to_u8()
+            path |= keep << (2 * at)
+            kept |= keep << at
+            count += keep
+            if state < 2 { state += keep.to_u64() }
+            continue
+        }
+        let base = near * near
+        let (bits, after) = c.level_bits(set, state, count, top)
         let whole = own + bits
         let less = zero
         let less_after = state
         if top > 1 {
-            let (bits, after) = c.level_bits(s, state, count, top - 1)
+            let (bits, after) = c.level_bits(set, state, count, top - 1)
             let d = near + 1.0
             less = own + bits + s.weight * (d * d - base)
             less_after = after
@@ -95,7 +110,7 @@ fn ResidualCosts.choose(c: ResidualCosts, t: QuantScratch, s: SubBlock, row: Fla
         }
         // Rounding up instead is only of use for the parity.
         if code == 1 && near > 0.0 {
-            let (bits, _) = c.level_bits(s, state, count, top + 1)
+            let (bits, _) = c.level_bits(set, state, count, top + 1)
             let d = near - 1.0
             let more = own + bits + s.weight * (d * d - base) - whole
             if more < swap { swap = more; other = 3 }
@@ -103,59 +118,53 @@ fn ResidualCosts.choose(c: ResidualCosts, t: QuantScratch, s: SubBlock, row: Fla
         k.cost[n] = cost
         k.swap[n] = swap
         k.other[n] = other.to_u8()
-        if other != 0 && magnitude(top, other) > 1 { k.other_large |= 1u32 << at }
+        if other != 0 && magnitude(top, other) > 1 { other_large |= 1u32 << at }
         if code == 0 { continue }
         let m = magnitude(top, code)
-        k.path |= code << (2 * at)
-        k.kept |= 1u32 << at
-        k.odds |= (m & 1) << at
-        if m > 1 { k.large |= 1u32 << at }
+        path |= code << (2 * at)
+        kept |= 1u32 << at
+        odds |= ((m & 1) ^ 1) << at
+        if m > 1 { large |= 1u32 << at }
         state = to
         count += 1
     }
+    k.path = path
+    k.kept = kept
+    k.odds = kept & ~odds
+    k.large = large
+    k.other_large = other_large
 }
 
 /// The cost of the choice where flags are coded for all positions, once its parity suits.
 @inline(always) @overflow(wrap)
 fn Choice.whole(mut k: Choice, s: SubBlock, row: FlagRow, hiding: bool) -> f32 {
     let sum = row.below[16]
-    let none = sum
     let left = s.sig
     while left != 0 {
         let n = left.trailing_zeros().to_u64() & 15
         left &= left - 1
         sum += k.cost[n]
-        none += k.zero[n]
     }
-    if hiding { sum += k.hide(s.sig) }
+    if hiding { sum += k.hide(s, s.sig) }
     if k.kept == 1 && s.implied { sum -= row.below[1] + row.more[0] }
-    if !s.implied && none < sum {
-        k.path = 0
-        k.kept = 0
-        return none
-    }
     sum
 }
 
 /// Drops the levels before the best one to start with, and returns the cost where that is the block's last coefficient.
 @inline(always) @overflow(wrap)
 fn Choice.start(mut k: Choice, c: ResidualCosts, b: BlockKind, s: SubBlock, row: FlagRow, hiding: bool) -> f32 {
+    if k.kept == 0 { return std.f32.INFINITY }
     let below = 0.0f32
-    let above = 0.0f32
-    let left = s.sig
-    while left != 0 {
-        above += k.zero[left.trailing_zeros().to_u64() & 15]
-        left &= left - 1
-    }
+    let above = s.lost
     let best = std.f32.INFINITY
     let first = 0u32
     let lowest = k.kept.trailing_zeros()
-    left = s.sig
+    let left = s.sig
     while left != 0 {
         let at = left.trailing_zeros()
         let n = at.to_u64() & 15
         left &= left - 1
-        above -= k.zero[n]
+        above -= s.zero[n]
         if ((k.kept >> at) & 1) != 0 {
             let cell = s.cells[n].to_u64()
             let enter = c.last_bits(b, cell >> b.log2, cell & ((1u64 << b.log2) - 1)) + row.below[n]
@@ -165,21 +174,20 @@ fn Choice.start(mut k: Choice, c: ResidualCosts, b: BlockKind, s: SubBlock, row:
         }
         below += k.cost[n]
     }
-    if k.kept == 0 { return best }
     let keep = (2u32 << first) - 1
     if hiding && first - lowest > 3 { best += 128.0 }
     k.kept &= keep
     k.path &= (((1u64 << (2 * first + 2)) - 1) & 0xffff_ffff).to_u32()
-    if hiding { best += k.hide(s.sig & keep) }
+    if hiding { best += k.hide(s, s.sig & keep) }
     best
 }
 
 /// Makes the parity match the sign it hides, the cheapest way, and returns what that costs less the bit it saves.
 @inline(always) @overflow(wrap)
-priv fn Choice.hide(mut k: Choice, sig: u32) -> f32 {
+priv fn Choice.hide(mut k: Choice, s: SubBlock, sig: u32) -> f32 {
     if k.kept == 0 || !hides_sign(k.kept) { return 0.0 }
     let odd = (k.odds & k.kept).popcount() & 1
-    if odd == (k.negative >> k.kept.trailing_zeros()) & 1 { return -256.0 }
+    if odd == (s.negative >> k.kept.trailing_zeros()) & 1 { return -256.0 }
     let best = std.f32.INFINITY
     let chosen = 0u32
     let left = sig
@@ -192,7 +200,7 @@ priv fn Choice.hide(mut k: Choice, sig: u32) -> f32 {
         if cost >= best { continue }
         let kept = if k.other[n] == 0 { k.kept & ~bit } else { k.kept | bit }
         if hides_sign(kept) {
-            if (odd ^ 1) != (k.negative >> kept.trailing_zeros()) & 1 { continue }
+            if (odd ^ 1) != (s.negative >> kept.trailing_zeros()) & 1 { continue }
         } else {
             cost += 256.0
             if cost >= best { continue }
@@ -216,14 +224,14 @@ priv fn magnitude(top: u32, code: u32) -> u32 { if code == 3 { top + 1 } else { 
 
 /// Bits of magnitude `m` without its sign, `count` levels into the sub-block, and the state after it.
 @inline(always) @overflow(wrap)
-priv fn ResidualCosts.level_bits(c: ResidualCosts, s: SubBlock, state: u64, count: u32, m: u32) -> (f32, u64) {
+priv fn ResidualCosts.level_bits(c: ResidualCosts, set: LevelContexts, state: u64, count: u32, m: u32) -> (f32, u64) {
     let rice = if state < 3 { 0u32 } else { (state - 3).to_u32() }
     let more = 3 + rice.to_u64() + bit_of(m > (3u32 << rice) && rice < 4)
     if count > 7 { return (remaining_bits(m - 1, rice), if m == 1 { state } else { more }) }
-    let flag = c.bins[(s.greater1 + (if state < 3 { state + 1 } else { 0 })) & 255]
+    let flag = c.bins[(set.greater1 + (if state < 3 { state + 1 } else { 0 })) & 255]
     if m == 1 { return (flag[0], if state < 2 { state + 1 } else { state }) }
     if state > 2 { return (flag[1] + remaining_bits(m - 2, rice), more) }
-    let second = c.bins[s.greater2 & 255]
+    let second = c.bins[set.greater2 & 255]
     (flag[1] + (if m == 2 { second[0] } else { second[1] + remaining_bits(m - 3, 0) }), more)
 }
 

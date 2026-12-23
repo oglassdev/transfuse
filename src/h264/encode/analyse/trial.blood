@@ -86,11 +86,11 @@ priv fn Current.surround(cur: Current, shape: transfuse.h264.Shape, mut s: [i16;
 priv const KEEP_INTRA: f32 = 0.33
 priv const KEEP_INTER: f32 = 0.17
 /// For lossless coding: any error costs more than its bits.
-priv const KEEP_ALL: QuantRule = QuantRule { lambda: 0.001, trellis: false, keep: 0.5 }
+priv const KEEP_ALL: QuantRule = QuantRule { lambda: 0.001, choice: .Round, keep: 0.5 }
 
 fn Current.quantizer(cur: Current, c: PictureContext, costs: ResidualCosts, inter: bool) -> Quantizer from { cur, c, costs } {
     let lambda = cur.lambda.ssd.to_f32() / 256.0
-    let rule = if c.sps.lossless { KEEP_ALL } else { QuantRule { lambda, trellis: true, keep: if inter { KEEP_INTER } else { KEEP_INTRA } } }
+    let rule = if c.sps.lossless { KEEP_ALL } else { QuantRule { lambda, choice: c.effort.levels, keep: if inter { KEEP_INTER } else { KEEP_INTRA } } }
     Quantizer {
         quants: c.quants, costs, rule, chroma_lambda: if c.sps.lossless { KEEP_ALL.lambda } else { cur.chroma_lambda }, chroma: c.sps.chroma,
         qp: cur.plane_qp, plain: c.sps.lossless, inter, left: cur.left, top: cur.top,

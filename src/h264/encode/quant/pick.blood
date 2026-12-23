@@ -1,13 +1,16 @@
 namespace transfuse.h264.encode
 
-/// How to choose levels.
+/// Ways to choose levels: rounding, or a search for the least `squared error + lambda * bits` that follows the most
+/// promising path or all of them.
+@derive(Copy, Eq)
+pub enum LevelChoice { Round, Follow, Search }
+
 @derive(Copy)
 pub struct QuantRule {
     /// Squared error worth one bit.
     pub lambda: f32
-    /// Search for the levels with the least `squared error + lambda * bits`. Otherwise round with `keep`.
-    pub trellis: bool
-    /// How much of a step is added before rounding down: 0.5 rounds to nearest, less widens the dead zone.
+    pub choice: LevelChoice
+    /// To round, this much of a step is added before rounding down: 0.5 rounds to nearest, less widens the dead zone.
     pub keep: f32
 }
 
@@ -57,7 +60,7 @@ fn QuantScratch.pick(mut t: QuantScratch, rule: QuantRule, costs: LevelCosts, q:
     let down = std.simd.f32x8.splat(q.down)
     // Adding and subtracting this rounds to nearest, which with half a step less rounds down.
     let whole = std.simd.f32x8.splat(12582912.0)
-    let keep = std.simd.f32x8.splat(if rule.trellis { 0.0 } else { rule.keep - 0.5 })
+    let keep = std.simd.f32x8.splat(if rule.choice is .Round { rule.keep - 0.5 } else { 0.0 })
     let none = std.simd.f32x8.splat(0.0)
     let rest = none
     let most = none
@@ -81,10 +84,14 @@ fn QuantScratch.pick(mut t: QuantScratch, rule: QuantRule, costs: LevelCosts, q:
     }
     let left = std.simd.f32x8.reduce_add(rest) * scale
     if map == 0 { return Picked { map, bits: 0.0, error: left, energy: left } }
-    let ones = (map & (map - 1)) != 0 && !std.simd.boolx8.any(most > std.simd.f32x8.splat(1.0))
-    let p = if rule.trellis && ones { costs.search_ones(mut t, at, cells, first, q.square, scale, map >> first, limit) }
-        else if rule.trellis { costs.search(mut t, at, cells, first, q.square, scale, map >> first) }
-        else { costs.measure(t, at, cells, first, q.square, scale, map >> first) }
+    let p = match rule.choice {
+        .Round => costs.measure(t, at, cells, first, q.square, scale, map >> first),
+        .Follow => costs.follow(mut t, at, cells, first, q.square, scale, map >> first),
+        .Search => {
+            let ones = (map & (map - 1)) != 0 && !std.simd.boolx8.any(most > std.simd.f32x8.splat(1.0))
+            if ones { costs.search_ones(mut t, at, cells, first, q.square, scale, map >> first, limit) } else { costs.search(mut t, at, cells, first, q.square, scale, map >> first) }
+        },
+    }
     Picked { map: p.map, bits: p.bits, error: p.error + left, energy: p.energy + left }
 }
 
