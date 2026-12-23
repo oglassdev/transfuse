@@ -90,7 +90,7 @@ priv fn browser(f: u64, x: u64, y: u64) -> u32 {
 priv fn write_screen(c: Clip, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Truncate)?
     defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, "YUV4MPEG2 W${c.width} H${c.height} F${c.fps}:1 Ip A1:1 C420jpeg\n")?
+    std.sys.Fs.write_all(fd, "YUV4MPEG2 W${c.width} H${c.height} F30:1 Ip A1:1 C420jpeg\n")?
     let luma = c.width * c.height
     let frame: Vec<u8> = [0 for _ in 0..luma * 3 / 2]
     for f in 0..c.frames {

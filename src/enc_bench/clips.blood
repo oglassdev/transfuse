@@ -1,60 +1,51 @@
 namespace transfuse.enc_bench
 
-/// A test clip. `source` is a conformance stream, or empty for the generated clip.
+/// A test clip.
 pub struct Clip {
     pub name: str
+    /// A y4m file under the corpus folder, or empty for the generated clip.
     pub source: str
-    /// FFmpeg filters that crop and scale the source.
-    pub filter: str
     pub width: u64
     pub height: u64
     pub frames: u64
-    pub fps: u64
     /// Part of the `--quick` set.
     pub quick: bool
     pub about: str
 }
 
+/// Originals that were never compressed. Decoded streams won't do: the quality of their pictures still
+/// follows the old picture types, which favours encoders that happen to fall into the same pattern.
 pub fn all_clips() -> Vec<Clip> {
-    let halve = "scale=960:540:flags=lanczos+accurate_rnd+bitexact"
     [
-        Clip { name: "foreman", source: "h264-conformance/FRext/HPCA_BRCM_C.264", filter: "null", width: 352, height: 288, frames: 100, fps: 30, quick: true, about: "hand-held close-up of a face, small global motion, diagonal edges" },
-        Clip { name: "garden", source: "h264-conformance/FRext/FRExt_MMCO4_Sony_B.264", filter: "null", width: 352, height: 288, frames: 60, fps: 30, quick: true, about: "steady pan with parallax over dense flowers, flat sky, occlusion by a tree" },
-        Clip { name: "mall", source: "hevc-conformance/OPFLAG_B_Qualcomm_1.bit", filter: "null", width: 832, height: 480, frames: 60, fps: 60, quick: true, about: "static camera, people crossing at several depths, reflections, uncovered background" },
-        Clip { name: "studio", source: "h264-conformance/FRext/test8b43.264", filter: "null", width: 960, height: 544, frames: 43, fps: 24, quick: true, about: "very clean, mostly still studio shot, large flat areas, glass, long skips" },
-        Clip { name: "kimono", source: "hevc-conformance/AMP_D_Hisilicon.bit", filter: halve.clone(), width: 960, height: 540, frames: 60, fps: 24, quick: false, about: "tracking shot against fine dark foliage, skin, smooth cloth" },
-        Clip { name: "basketball", source: "hevc-conformance/AMP_E_Hisilicon.bit", filter: halve, width: 960, height: 540, frames: 60, fps: 50, quick: false, about: "fast players with motion blur, camera pan, brick texture" },
-        Clip { name: "crossing", source: "hevc-conformance/AMP_A_Samsung_4.bit", filter: "crop=2560:1440,scale=1280:720:flags=lanczos+accurate_rnd+bitexact", width: 1280, height: 720, frames: 60, fps: 30, quick: false, about: "hundreds of small people moving independently, strong high-contrast stripes" },
-        Clip { name: "screen", source: "", filter: "3", width: 1280, height: 720, frames: 60, fps: 30, quick: false, about: "generated: text, scrolling by lines and smoothly, a dragged window, typing, one scene cut" },
-        Clip { name: "terrace", source: "hevc-conformance/ENTP_C_LG_3.bit", filter: "null", width: 1920, height: 1080, frames: 24, fps: 60, quick: false, about: "1080p, slow camera move, water ripples, railings, small distant people" },
+        Clip { name: "foreman", source: "xiph/foreman_cif.y4m", width: 352, height: 288, frames: 60, quick: true, about: "hand-held close-up of a face, small global motion, diagonal edges" },
+        Clip { name: "bus", source: "xiph/bus_cif.y4m", width: 352, height: 288, frames: 60, quick: true, about: "fast pan after a bus past fences and trees" },
+        Clip { name: "news", source: "xiph/news_cif.y4m", width: 352, height: 288, frames: 60, quick: true, about: "still studio with two presenters and a busy screen behind them" },
+        Clip { name: "crew", source: "xiph/crew_4cif.y4m", width: 704, height: 576, frames: 60, quick: true, about: "people walking towards the camera, brightness jumps from camera flashes" },
+        Clip { name: "harbour", source: "xiph/harbour_4cif.y4m", width: 704, height: 576, frames: 60, quick: false, about: "still camera, moored boats with thin masts, rippling water" },
+        Clip { name: "park_joy", source: "xiph/park_joy_420_720p50.y4m", width: 1280, height: 720, frames: 40, quick: false, about: "runners behind trees in a tracking shot, dense foliage, grain" },
+        Clip { name: "vidyo1", source: "xiph/vidyo1_720p_60fps.y4m", width: 1280, height: 720, frames: 40, quick: false, about: "video call: three people at a table, still background" },
+        Clip { name: "screen", source: "", width: 1280, height: 720, frames: 60, quick: false, about: "generated: text, scrolling by lines and smoothly, a dragged window, typing, one scene cut" },
     ].to_vec()
 }
 
-/// The clip's file under `dir`. The name changes with the recipe, so an old file is never reused.
+/// Names the clip's files in caches. Changes with its contents.
 pub fn Clip.key(c: Clip) -> str {
-    let recipe = "${c.source} ${c.filter} ${c.width}x${c.height} ${c.frames} ${c.fps}"
-    "${c.name}-${std.enc.hex_str(std.crypto.md5(recipe)[0..4])}"
+    let source = if c.source.is_empty() { "screen.3" } else { c.source.replace("xiph/", "").replace(".y4m", "") }
+    "$source-${c.width}x${c.height}-${c.frames}"
 }
 
-/// Writes the clip as y4m unless an earlier run left it, and returns its path.
+/// The path of the clip as y4m. The generated clip is written to `dir` unless an earlier run left it.
 pub fn Clip.prepare(c: Clip, corpus: str, dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    let path = "$dir/${c.key()}.y4m"
-    if std.sys.Fs.exists(path)? { return path }
-    let part = "$path.${std.sys.Process.pid()}"
-    if c.source.is_empty() {
+    let path = if c.source.is_empty() { "$dir/${c.key()}.y4m" } else { "$corpus/${c.source}" }
+    if !std.sys.Fs.exists(path)? {
+        if !c.source.is_empty() { fail std.sys.io(.NotFound, "$path: run `just clips` first") }
+        let part = "$path.${std.sys.Process.pid()}"
         write_screen(c, part)?
-    } else {
-        let cmd = std.sys.command("ffmpeg")
-        let demuxer = if c.source.starts_with("hevc") { "hevc" } else { "h264" }
-        for a in ["-loglevel", "error", "-nostdin", "-y", "-threads", "4", "-framerate", "${c.fps}", "-f", demuxer, "-i", "$corpus/${c.source}",
-            "-vf", c.filter.clone(), "-fps_mode", "passthrough", "-frames:v", "${c.frames}", "-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", part.clone()] { cmd.args.push(a.clone()) }
-        let run = std.sys.Process.run_status(cmd)?
-        if !(run.status is .Code { code: 0 }) { fail std.sys.io(.Invalid, "ffmpeg for ${c.name}: ${run.stderr.trim()}") }
+        std.sys.Fs.rename(part, path)?
     }
     let header = "YUV4MPEG2 W${c.width} H${c.height} ".len()
     let want = c.frames * (6 + c.width * c.height * 3 / 2)
-    let size = std.sys.Fs.stat(part)?.len
-    if size < want + header || size > want + 200 { fail std.sys.io(.Invalid, "$part: not ${c.frames} frames of ${c.width}x${c.height}") }
-    std.sys.Fs.rename(part, path)?
+    let size = std.sys.Fs.stat(path)?.len
+    if size < want + header || size > want + 200 { fail std.sys.io(.Invalid, "$path: not ${c.frames} frames of ${c.width}x${c.height}") }
     path
 }

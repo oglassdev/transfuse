@@ -93,6 +93,20 @@ test "a flash is not a cut" {
     }
 }
 
+test "motion in repeated pictures is not a cut, but a new still is" {
+    provide { std.tasks.PoolTasks } {
+        for repeats in [1i32, 2, 3, 6] {
+            // So much new texture in every step that it could pass for a new scene.
+            let moving = [flat_picture(8) { x, y =>
+                (texture(x + 30 * (t / repeats), y, 1) + texture(x, y, 7 + (t / repeats).to_u32())) / 2
+            } for t in 0..24i32]
+            assert count(plan_all(standard(), moving), .I) == 1
+        }
+        let stills = [flat_picture(8) { x, y => texture(x, y, (t / 12).to_u32()) } for t in 0..36i32]
+        assert count(plan_all(standard(), stills), .I) == 3
+    }
+}
+
 test "motion estimates follow a pan" {
     provide { std.tasks.PoolTasks } {
         // Also far beyond what a local search can reach.

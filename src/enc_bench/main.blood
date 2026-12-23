@@ -21,7 +21,7 @@ pub struct Cli {
     pub speed: bool
     @cli.Command(help: "Describe the clips and exit")
     pub list: bool
-    @cli.Command(default: "corpus", value_name: "DIR", help: "Folder with the conformance streams")
+    @cli.Command(default: "corpus", value_name: "DIR", help: "Folder that holds the clips in xiph/")
     pub corpus: str
     @cli.Command(default: "out", value_name: "DIR", help: "Where enc_clips/ and enc_x264/ are kept")
     pub cache: str

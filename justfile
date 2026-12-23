@@ -60,5 +60,26 @@ corpus:
     rsync -rt --info=stats1 rsync://fate-suite.ffmpeg.org/fate-suite/h264-conformance corpus/
     rsync -rt --info=stats1 rsync://fate-suite.ffmpeg.org/fate-suite/hevc-conformance corpus/
 
+# Download the start of the uncompressed clips that bench-encode uses into corpus/xiph/
+clips:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p "{{shared}}/corpus/xiph" && cd "{{shared}}/corpus/xiph"
+    while read -r name width height frames; do
+        size=$((frames * (6 + width * height * 3 / 2)))
+        # The first line's length varies.
+        curl -fsS -r 0-$((size + 199)) -o part "https://media.xiph.org/video/derf/y4m/$name.y4m"
+        head -c $(($(head -n 1 part | wc -c) + size)) part > "$name.y4m"
+        rm part
+    done <<'END'
+    foreman_cif 352 288 60
+    bus_cif 352 288 60
+    news_cif 352 288 60
+    crew_4cif 704 576 60
+    harbour_4cif 704 576 60
+    park_joy_420_720p50 1280 720 40
+    vidyo1_720p_60fps 1280 720 40
+    END
+
 # Run before publishing
 ready: check lint test

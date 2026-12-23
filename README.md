@@ -10,6 +10,7 @@ You need Blood 0.0.19 in `~/.blood`, `just` and Clang 16+. FFmpeg and `rsync` ar
 
 ```sh
 just corpus  # download the conformance streams
+just clips   # download clips for bench-encode
 just ready   # check, lint and test
 just build   # build out/transfuse
 ```

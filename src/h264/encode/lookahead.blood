@@ -263,7 +263,8 @@ priv fn Lookahead.is_cut(la: Lookahead, i: u64, end: u64, since_key: u64) -> boo
     let threshold = if since_key < la.o.min_key { 0.94 } else { 0.94 - 0.25 * served * served }
     // Chance matches make a new scene look less new. A jump from calm to calm gives it away.
     let jump = la.step_change(i)
-    let calm = i + 1 < end && la.step_change(i + 1) * 5 < jump * 2 && (since_key < 2 || la.step_change(i - 1) * 5 < jump * 2)
+    let before = std.num.min(since_key.saturating_sub(1), i - la.base - 1)
+    let calm = i + 1 < end && la.is_calm(jump, end - i - 1, { k => i + 1 + k }) && la.is_calm(jump, before, { k => i - 1 - k })
     if calm { threshold = std.f64.min(threshold, 0.65) }
     for m in i..std.num.min(i + 2, end) {
         let f = la.frames[m - la.base]
@@ -274,6 +275,18 @@ priv fn Lookahead.is_cut(la: Lookahead, i: u64, end: u64, since_key: u64) -> boo
     }
     true
 }
+
+/// Whether up to `n` pictures on one side of a change of `jump` change much less. Looks past repeated
+/// pictures, because all motion comes in jumps when every picture is shown more than once.
+priv fn Lookahead.is_calm(la: Lookahead, jump: u64, n: u64, picture: |u64| -> u64 from {}) -> bool {
+    for k in 0..std.num.min(n, MAX_REPEATS) {
+        let change = la.step_change(picture(k))
+        if change * 8 >= jump { return change * 5 < jump * 2 }
+    }
+    true
+}
+/// Enough for 10 pictures a second shown at 60.
+priv const MAX_REPEATS: u64 = 6
 
 /// Decides the types of the next run of pictures and their QP offsets.
 priv fn Lookahead.plan_run(mut la: Lookahead) -> bool needs { std.tasks.Tasks } {
@@ -553,7 +566,7 @@ priv fn Lookahead.weights(la: Lookahead, s: Step, refs: [u64]) -> Option<transfu
 
 /// Frees pictures that no later decision looks at.
 priv fn Lookahead.forget(mut la: Lookahead) {
-    let keep = la.start - std.num.min(la.start, la.o.max_b + 1)
+    let keep = la.start - std.num.min(la.start, std.num.max(la.o.max_b, MAX_REPEATS) + 1)
     if keep > la.base {
         la.frames.drop_front(keep - la.base)
         la.analysed -= keep - la.base
