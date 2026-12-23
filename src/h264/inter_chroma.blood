@@ -1,50 +1,53 @@
 namespace transfuse.h264
 
-/// What the chroma kernels need to know about a block, the same for Cb and Cr. The position is in
-/// eighths of a sample, and rows of the prediction `row` apart.
-@derive(Copy)
-priv struct ChromaJob { stride: u64, fx: i16, fy: i16, h: u64, row: u64, mix: bool }
-
 /// Where the window of Cr starts in the pad.
 priv const CR_AT: u64 = 880
 
 /// Writes the predictions of a `w` by `h` Cb and Cr block at eighth-sample position `(x, y)` to
 /// `dst[to_cb..]` and `dst[to_cr..]`, or averages them with what is there if `mix` (8.4.2.2.2).
 /// `w` is 2, 4 or a multiple of 8.
-@inline @overflow(wrap)
-priv fn chroma_blocks(pic: transfuse.media.Canvas, s: Structure, x: i32, y: i32, w: u64, h: u64, mut dst: [i16], mut pad: [i16], to_cb: u64, to_cr: u64, row: u64, mix: bool) {
-    let (p, q) = (field_plane(pic.planes[1], s), field_plane(pic.planes[2], s))
-    let j = ChromaJob { stride: PAD_ROW, fx: (x & 7).to_i16(), fy: (y & 7).to_i16(), h, row, mix }
+@inline(always) @overflow(wrap)
+priv fn chroma_blocks(src: transfuse.media.Canvas, s: Structure, x: i32, y: i32, w: u64, h: u64, mut dst: [i16], mut pad: [i16], to_cb: u64, to_cr: u64, row: u64, mix: bool) {
+    let (p, q) = (field_plane(src.planes[1], s), field_plane(src.planes[2], s))
+    let (fx, fy) = ((x & 7).to_u64(), (y & 7).to_u64())
+    let bits = src.layout.format.chroma_bits
+    let a = transfuse.media.Area { x: x >> 3, y: y >> 3, w: w + (if fx == 0 { 0u64 } else { 1 }), h: h + (if fy == 0 { 0u64 } else { 1 }) }
+    let o = Onto { row, h, max: 0, deep: bits > 8, mix }
+    if bits > 10 || !p.holds(a) { return chroma_padded(src, p, q, a, fx, fy, w, o, bits, mut dst, mut pad, to_cb, to_cr) }
+    let end = to_cr + (h - 1) * row + w
+    if src.is_deep() { chroma_pair<transfuse.media.DeepRows>(src.deep_rows(p, a.x, a.y), src.deep_rows(q, a.x, a.y), fx, fy, w, o, mut dst[to_cb..end], to_cr - to_cb) }
+    else { chroma_pair<transfuse.media.ByteRows>(src.byte_rows(p, a.x, a.y), src.byte_rows(q, a.x, a.y), fx, fy, w, o, mut dst[to_cb..end], to_cr - to_cb) }
+}
+
+/// `chroma_blocks` where the filter reaches outside the planes, or beyond 10 bits. It reads `a` of both.
+@inline(never) @overflow(wrap)
+priv fn chroma_padded(src: transfuse.media.Canvas, p: transfuse.media.Plane, q: transfuse.media.Plane, a: transfuse.media.Area, fx: u64, fy: u64, w: u64, o: Onto, bits: u32, mut dst: [i16], mut pad: [i16], to_cb: u64, to_cr: u64) {
     let i = 0u64
     while i < w {
         let part = std.num.min(w - i, 8)
-        let ww = part + (if j.fx == 0 { 0 } else { 1 })
-        let hh = h + (if j.fy == 0 { 0 } else { 1 })
-        let at_cb = pic.window(p, (x >> 3) + i.to_i32(), y >> 3, ww, hh, mut pad, PAD_ROW)
-        let at_cr = CR_AT + pic.window(q, (x >> 3) + i.to_i32(), y >> 3, ww, hh, mut pad[CR_AT..], PAD_ROW)
-        chroma_columns(pad, pad, at_cb, at_cr, j, part, pic.layout.format.chroma_bits, mut dst, to_cb + i, to_cr + i)
+        let at_cb = src.window(p, a.x + i.to_i32(), a.y, part + a.w - w, a.h, mut pad, PAD_ROW)
+        let at_cr = CR_AT + src.window(q, a.x + i.to_i32(), a.y, part + a.w - w, a.h, mut pad[CR_AT..], PAD_ROW)
+        if bits > 10 {
+            chroma_wide(pad, at_cb, fx, fy, part, o, mut dst, to_cb + i)
+            chroma_wide(pad, at_cr, fx, fy, part, o, mut dst, to_cr + i)
+        } else {
+            let cb = transfuse.media.PadRows { samples: pad, at: at_cb, stride: PAD_ROW }
+            chroma_pair<transfuse.media.PadRows>(cb, transfuse.media.PadRows { at: at_cr, ..cb }, fx, fy, part, o, mut dst[to_cb + i..to_cr + i + (o.h - 1) * o.row + part], to_cr - to_cb)
+        }
         i += 8
     }
 }
 
-/// The kernels take up to 8 columns.
-@inline(always)
-priv fn chroma_columns(cb: [i16], cr: [i16], at_cb: u64, at_cr: u64, j: ChromaJob, w: u64, bits: u32, mut dst: [i16], to_cb: u64, to_cr: u64) {
-    if bits <= 10 { return chroma_pair(cb, cr, at_cb, at_cr, j, w, mut dst, to_cb, to_cr) }
-    chroma_wide(cb, at_cb, j, w, mut dst, to_cb)
-    chroma_wide(cr, at_cr, j, w, mut dst, to_cr)
-}
-
 /// Up to 14 bits (8-270).
 @overflow(wrap)
-priv fn chroma_wide(src: [i16], at: u64, j: ChromaJob, w: u64, mut dst: [i16], to: u64) {
+priv fn chroma_wide(src: [i16], at: u64, fx: u64, fy: u64, w: u64, o: Onto, mut dst: [i16], to: u64) {
     // Without a fraction the next row or column may not exist, and its weight is 0.
-    let right = if j.fx == 0 { 0u64 } else { 1 }
-    let below = if j.fy == 0 { 0 } else { j.stride }
-    for y in 0..j.h {
-        let row = at + y * j.stride
-        let d = to + y * j.row
-        chroma_row(src[row..row + w + right], src[row + below..row + below + w + right], right, j.fx.to_i32(), j.fy.to_i32(), j.mix, mut dst[d..d + w])
+    let right = if fx == 0 { 0u64 } else { 1 }
+    let below = if fy == 0 { 0 } else { PAD_ROW }
+    for y in 0..o.h {
+        let row = at + y * PAD_ROW
+        let d = to + y * o.row
+        chroma_row(src[row..row + w + right], src[row + below..row + below + w + right], right, fx.to_i32(), fy.to_i32(), o.mix, mut dst[d..d + w])
     }
 }
 

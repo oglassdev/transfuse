@@ -97,7 +97,8 @@ fn slice_motion(slice: Slice, set: MbSet, sps: Sps, target: RefPic, col: Motion,
         for i in 0..std.num.min(list.len(), 32) { s.scale[i] = dist_scale(target.poc, list[i].poc, first.poc, list[i].long_term) }
     }
     s.col.here = first.slot == target.slot
-    s.col.shape = col_shape(if s.col.here { m } else { col }, set, sps, target)
+    // Choosing between the two first would copy one.
+    s.col.shape = if s.col.here { col_shape(m, set, sps, target) } else { col_shape(col, set, sps, target) }
     s.col.near_bottom = distance(first.field_poc[0], target.poc) >= distance(first.field_poc[1], target.poc)
     let bottom = match s.col.shape {
         .Field | .FrameMbInField => s.col.near_bottom,

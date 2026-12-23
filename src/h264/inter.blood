@@ -294,10 +294,24 @@ priv fn interpolate(j: MbJob, s: Source, r: Region, mut out: [i16], mut pad: [i1
 @inline(never) @overflow(wrap)
 priv fn predict_weighted(j: MbJob, a: Source, b: Option<Source>, list: u64, r: Region, mut out: [i16], mut pad: [i16]) {
     interpolate(j, a, r, mut out, mut pad, j.dst, false)
-    let other = [0i16; 1536]
-    let from = PredTarget { at: [0, 512, 1024], row: [PRED_STRIDE; 3] }
-    if b is .Some(second) { interpolate(j, second, r, mut other, mut pad, from, false) }
     let f = j.frames[a.slot].layout.format
+    if !(b is .Some(_)) { return weight_planes(j, a, b, list, r, f, [0i16; 528], [0; 3], mut out) }
+    if f.chroma is .C444 {
+        let other = [0i16; 1536]
+        let at = [0u64, 512, 1024]
+        if b is .Some(second) { interpolate(j, second, r, mut other, mut pad, PredTarget { at, row: [PRED_STRIDE; 3] }, false) }
+        return weight_planes(j, a, b, list, r, f, other, at, mut out)
+    }
+    // Chroma is half as wide and fits beside luma. Weighting loads 16 samples at a time.
+    let other = [0i16; 528]
+    let at = [0u64, 16, 24]
+    if b is .Some(second) { interpolate(j, second, r, mut other, mut pad, PredTarget { at, row: [PRED_STRIDE; 3] }, false) }
+    weight_planes(j, a, b, list, r, f, other, at, mut out)
+}
+
+/// Weights the prediction from `a` alone, or with that from `b`, whose planes start at `at` in `other`.
+@inline(always) @overflow(wrap)
+priv fn weight_planes(j: MbJob, a: Source, b: Option<Source>, list: u64, r: Region, f: transfuse.media.Format, other: [i16], from: [u64; 3], mut out: [i16]) {
     for p in 0..(if f.chroma is .Mono || j.header.colour_plane is .Some(_) { 1u64 } else { 3 }) {
         let sx = if p == 0 { 0 } else { f.chroma.shift_x() }
         let sy = if p == 0 { 0 } else { f.chroma.shift_y() }
@@ -315,7 +329,7 @@ priv fn predict_weighted(j: MbJob, a: Source, b: Option<Source>, list: u64, r: R
         } else if e.is_plain() { continue }
         let (x, y) = (r.x >> sx, r.y >> sy)
         let row = j.dst.row[p]
-        weight_block(mut out, j.dst.at[p] + y * row + x, row, other[from.at[p] + y * PRED_STRIDE + x..], r.w >> sx, r.h >> sy, k)
+        weight_block(mut out, j.dst.at[p] + y * row + x, row, other[from[p] + y * PRED_STRIDE + x..], r.w >> sx, r.h >> sy, k)
     }
 }
 

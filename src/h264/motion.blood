@@ -446,22 +446,33 @@ priv fn partitions(mut g: Grid, mb: Mb, mvds: [Mv], first: u64, l: u64, direct: 
                 }
                 let ref = mb.refs[l][q].to_i32()
                 if ref < 0 { g.fill(x, y, 2, 2, ZERO, UNUSED); continue }
-                let w = if mb.sub[q] is .S8x8 | .S8x4 { 2u64 } else { 1 }
-                let h = if mb.sub[q] is .S8x8 | .S4x8 { 2u64 } else { 1 }
-                let by = y
-                while by < y + 2 {
-                    let bx = x
-                    while bx < x + 2 {
-                        g.fill(bx, by, w, h, add(g.median(bx, by, w, ref), mvd(mvds, next)), ref)
-                        next += 1
-                        bx += w
-                    }
-                    by += h
+                next += match mb.sub[q] {
+                    .S8x8 => g.quadrant(x, y, 2, 2, ref, mvds, next),
+                    .S8x4 => g.quadrant(x, y, 2, 1, ref, mvds, next),
+                    .S4x8 => g.quadrant(x, y, 1, 2, ref, mvds, next),
+                    .S4x4 => g.quadrant(x, y, 1, 1, ref, mvds, next),
                 }
             }
         },
     }
     next
+}
+
+/// Predicts the parts of the quadrant at block `(x, y)`, each `w` by `h` blocks, and returns how many there are.
+@inline(always) @overflow(wrap)
+priv fn Grid.quadrant(mut g: Grid, x: u64, y: u64, w: u64, h: u64, ref: i32, mvds: [Mv], first: u64) -> u64 {
+    let next = first
+    let j = 0u64
+    while j < 2 {
+        let i = 0u64
+        while i < 2 {
+            g.fill(x + i, y + j, w, h, add(g.median(x + i, y + j, w, ref), mvd(mvds, next)), ref)
+            next += 1
+            i += w
+        }
+        j += h
+    }
+    next - first
 }
 
 @inline(always)

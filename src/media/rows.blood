@@ -1,0 +1,228 @@
+// Where interpolation reads samples from: a canvas's words if the block and all its filters reach lie inside the plane, else a pad.
+// Every method is inlined with constant `wide` and `n`, so a kernel is compiled for its own case.
+namespace transfuse.media
+
+/// The rows of samples that a filter reads, from its first row and column on. Vectors have 16 samples, of which only the first 8
+/// count unless `wide`.
+pub trait Rows {
+    fn row(r: Self, y: u64, wide: bool) -> simd<i16, 16>
+    /// `row` from each of the first `n` columns on, 4, 6 or 8 of them.
+    fn taps(r: Self, y: u64, n: u64, wide: bool) -> [simd<i16, 16>; 8]
+    /// Eight samples of row `y` of `r` and eight of `other`, and the same from the next column on. Both start as far into a word.
+    fn pair(r: Self, other: Self, y: u64) -> RowPair
+    /// The rows from `eights` times eight columns further on.
+    fn right(r: Self, eights: u64) -> Self from { r }
+    /// Whether samples are known to have 8 bits.
+    fn is_short(r: Self) -> bool
+}
+
+@derive(Copy)
+pub struct RowPair { pub left: simd<i16, 16>, pub right: simd<i16, 16> }
+
+/// A block copied by `Canvas.window`, or part of a plane.
+@derive(Copy)
+pub struct PadRows { pub samples: [i16], pub at: u64, pub stride: u64 }
+
+/// Words of eight 8-bit samples. The first is `skew` samples into word `at`, and rows are `step` words apart.
+@derive(Copy)
+pub struct ByteRows { words: [std.sync.Atomic<u64>], at: u64, skew: u64, step: u64 }
+
+/// Words of four 16-bit samples.
+@derive(Copy)
+pub struct DeepRows { words: [std.sync.Atomic<u64>], at: u64, skew: u64, step: u64 }
+
+/// What a filter reads: `w` by `h` samples from `(x, y)` of a plane.
+@derive(Copy)
+pub struct Area { pub x: i32, pub y: i32, pub w: u64, pub h: u64 }
+
+@inline(always) @overflow(wrap)
+pub fn Plane.holds(p: Plane, a: Area) -> bool { a.x >= 0 && a.y >= 0 && a.x + a.w.to_i32() <= p.width.to_i32() && a.y + a.h.to_i32() <= p.height.to_i32() }
+
+/// Whether samples have 16 bits, for `deep_rows` instead of `byte_rows`.
+@inline(always)
+pub fn Canvas.is_deep(c: Canvas) -> bool { c.deep }
+
+/// The rows from sample `(x, y)` of plane `p` of `c`, or the lines of one of its fields.
+@inline(always) @overflow(wrap)
+pub fn Canvas.byte_rows(c: Canvas, p: Plane, x: i32, y: i32) -> ByteRows from { c } {
+    let first = p.at + y.to_u64() * p.stride + x.to_u64()
+    ByteRows { words: c.words, at: first >> 3, skew: first & 7, step: p.stride >> 3 }
+}
+
+@inline(always) @overflow(wrap)
+pub fn Canvas.deep_rows(c: Canvas, p: Plane, x: i32, y: i32) -> DeepRows from { c } {
+    let first = p.at + y.to_u64() * p.stride + x.to_u64()
+    DeepRows { words: c.words, at: first >> 2, skew: first & 3, step: p.stride >> 2 }
+}
+
+impl Rows for PadRows {
+    @inline(always) @overflow(wrap)
+    fn row(r: PadRows, y: u64, wide: bool) -> simd<i16, 16> { std.simd.i16x16.load_slice(r.samples, r.at + y * r.stride) }
+
+    @inline(always) @overflow(wrap)
+    fn taps(r: PadRows, y: u64, n: u64, wide: bool) -> [simd<i16, 16>; 8] {
+        // One bounds check for all.
+        let from = r.at + y * r.stride
+        let s = r.samples[from..from + n + 15]
+        let (a, b, c, d) = (std.simd.i16x16.load_slice(s, 0), std.simd.i16x16.load_slice(s, 1), std.simd.i16x16.load_slice(s, 2), std.simd.i16x16.load_slice(s, 3))
+        if n == 4 { return [a, b, c, d, d, d, d, d] }
+        let (e, f) = (std.simd.i16x16.load_slice(s, 4), std.simd.i16x16.load_slice(s, 5))
+        if n == 6 { return [a, b, c, d, e, f, f, f] }
+        [a, b, c, d, e, f, std.simd.i16x16.load_slice(s, 6), std.simd.i16x16.load_slice(s, 7)]
+    }
+
+    @inline(always) @overflow(wrap)
+    fn pair(r: PadRows, other: PadRows, y: u64) -> RowPair {
+        let a = r.samples[r.at + y * r.stride..r.at + y * r.stride + 9]
+        let b = other.samples[other.at + y * other.stride..other.at + y * other.stride + 9]
+        RowPair {
+            left: beside(std.simd.i16x8.load_slice(a, 0), std.simd.i16x8.load_slice(b, 0)),
+            right: beside(std.simd.i16x8.load_slice(a, 1), std.simd.i16x8.load_slice(b, 1)),
+        }
+    }
+
+    @inline(always) @overflow(wrap)
+    fn right(r: PadRows, eights: u64) -> PadRows { PadRows { at: r.at + 8 * eights, ..r } }
+
+    @inline(always)
+    fn is_short(r: PadRows) -> bool { false }
+}
+
+impl Rows for ByteRows {
+    @inline(always) @overflow(wrap)
+    fn row(r: ByteRows, y: u64, wide: bool) -> simd<i16, 16> {
+        let at = r.at + y * r.step
+        if wide {
+            let w = r.words[at..at + 3]
+            let b = w[1].load(.Relaxed)
+            return widened(join(w[0].load(.Relaxed), b, b, w[2].load(.Relaxed)), r.skew)
+        }
+        let w = r.words[at..at + 2]
+        widened(join(w[0].load(.Relaxed), w[1].load(.Relaxed), 0, 0), r.skew)
+    }
+
+    @inline(always) @overflow(wrap)
+    fn taps(r: ByteRows, y: u64, n: u64, wide: bool) -> [simd<i16, 16>; 8] {
+        let at = r.at + y * r.step
+        // Columns 0 to 15, and from 8 on in the upper half.
+        let v = std.simd.u8x32.splat(0)
+        if wide {
+            let w = r.words[at..at + 4]
+            let (b, c) = (w[1].load(.Relaxed), w[2].load(.Relaxed))
+            v = moved(join(w[0].load(.Relaxed), b, b, c), join(c, 0, w[3].load(.Relaxed), 0), r.skew)
+        } else {
+            let w = r.words[at..at + 3]
+            v = moved(join(w[0].load(.Relaxed), w[1].load(.Relaxed), 0, 0), join(w[2].load(.Relaxed), 0, 0, 0), r.skew)
+        }
+        let (a, b, c, d) = (widened(v, 0), widened(v, 1), widened(v, 2), widened(v, 3))
+        if n == 4 { return [a, b, c, d, d, d, d, d] }
+        let (e, f) = (widened(v, 4), widened(v, 5))
+        if n == 6 { return [a, b, c, d, e, f, f, f] }
+        [a, b, c, d, e, f, widened(v, 6), widened(v, 7)]
+    }
+
+    @inline(always) @overflow(wrap)
+    fn pair(r: ByteRows, other: ByteRows, y: u64) -> RowPair {
+        let a = r.words[r.at + y * r.step..r.at + y * r.step + 2]
+        let b = other.words[other.at + y * r.step..other.at + y * r.step + 2]
+        let v = join(a[0].load(.Relaxed), a[1].load(.Relaxed), b[0].load(.Relaxed), b[1].load(.Relaxed))
+        RowPair { left: widened(v, r.skew), right: widened(v, r.skew + 1) }
+    }
+
+    @inline(always) @overflow(wrap)
+    fn right(r: ByteRows, eights: u64) -> ByteRows { ByteRows { at: r.at + eights, ..r } }
+
+    @inline(always)
+    fn is_short(r: ByteRows) -> bool { true }
+}
+
+impl Rows for DeepRows {
+    @inline(always) @overflow(wrap)
+    fn row(r: DeepRows, y: u64, wide: bool) -> simd<i16, 16> {
+        let at = r.at + y * r.step
+        if wide {
+            let w = r.words[at..at + 5]
+            let (c, d) = (w[2].load(.Relaxed), w[3].load(.Relaxed))
+            return as_samples(moved(join(w[0].load(.Relaxed), w[1].load(.Relaxed), c, d), join(c, d, w[4].load(.Relaxed), 0), 2 * r.skew))
+        }
+        let w = r.words[at..at + 3]
+        as_samples(moved(join(w[0].load(.Relaxed), w[1].load(.Relaxed), 0, 0), join(w[2].load(.Relaxed), 0, 0, 0), 2 * r.skew))
+    }
+
+    @inline(always) @overflow(wrap)
+    fn taps(r: DeepRows, y: u64, n: u64, wide: bool) -> [simd<i16, 16>; 8] {
+        let at = r.at + y * r.step
+        // Columns 0 to 15, and 8 to 23.
+        let near = std.simd.u8x32.splat(0)
+        let far = std.simd.u8x32.splat(0)
+        if wide {
+            let w = r.words[at..at + 7]
+            let (c, d, e, f) = (w[2].load(.Relaxed), w[3].load(.Relaxed), w[4].load(.Relaxed), w[5].load(.Relaxed))
+            let mid = join(c, d, e, f)
+            near = moved(join(w[0].load(.Relaxed), w[1].load(.Relaxed), c, d), mid, 2 * r.skew)
+            far = moved(mid, join(e, f, w[6].load(.Relaxed), 0), 2 * r.skew)
+        } else {
+            let w = r.words[at..at + 5]
+            let mid = join(w[2].load(.Relaxed), w[3].load(.Relaxed), 0, 0)
+            near = moved(join(w[0].load(.Relaxed), w[1].load(.Relaxed), 0, 0), mid, 2 * r.skew)
+            far = moved(mid, join(w[4].load(.Relaxed), 0, 0, 0), 2 * r.skew)
+        }
+        let (a, b, c, d) = (as_samples(near), as_samples(moved(near, far, 2)), as_samples(moved(near, far, 4)), as_samples(moved(near, far, 6)))
+        if n == 4 { return [a, b, c, d, d, d, d, d] }
+        let (e, f) = (as_samples(moved(near, far, 8)), as_samples(moved(near, far, 10)))
+        if n == 6 { return [a, b, c, d, e, f, f, f] }
+        [a, b, c, d, e, f, as_samples(moved(near, far, 12)), as_samples(moved(near, far, 14))]
+    }
+
+    @inline(always) @overflow(wrap)
+    fn pair(r: DeepRows, other: DeepRows, y: u64) -> RowPair {
+        let a = r.words[r.at + y * r.step..r.at + y * r.step + 3]
+        let b = other.words[other.at + y * r.step..other.at + y * r.step + 3]
+        let near = join(a[0].load(.Relaxed), a[1].load(.Relaxed), b[0].load(.Relaxed), b[1].load(.Relaxed))
+        let far = join(a[2].load(.Relaxed), 0, b[2].load(.Relaxed), 0)
+        RowPair { left: as_samples(moved(near, far, 2 * r.skew)), right: as_samples(moved(near, far, 2 * r.skew + 2)) }
+    }
+
+    @inline(always) @overflow(wrap)
+    fn right(r: DeepRows, eights: u64) -> DeepRows { DeepRows { at: r.at + 2 * eights, ..r } }
+
+    @inline(always)
+    fn is_short(r: DeepRows) -> bool { false }
+}
+
+@inline(always)
+priv fn beside(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]])
+}
+
+@inline(always)
+priv fn join(a: u64, b: u64, c: u64, d: u64) -> simd<u8, 32> {
+    let t = [0u8; 32]
+    std.bytes.store_u64_le_slice(mut t, 0, a)
+    std.bytes.store_u64_le_slice(mut t, 8, b)
+    std.bytes.store_u64_le_slice(mut t, 16, c)
+    std.bytes.store_u64_le_slice(mut t, 24, d)
+    std.simd.u8x32.load(t, 0)
+}
+
+@inline(always)
+priv fn as_samples(v: simd<u8, 32>) -> simd<i16, 16> { std.simd.i16x16.load(v.to_array(), 0) }
+
+/// Bytes `n..n + 8` of each half, widened.
+@inline(always) @overflow(wrap)
+priv fn widened(v: simd<u8, 32>, n: u64) -> simd<i16, 16> {
+    let z = 128u8
+    let from = std.simd.u8x32.from_array([0, z, 1, z, 2, z, 3, z, 4, z, 5, z, 6, z, 7, z, 0, z, 1, z, 2, z, 3, z, 4, z, 5, z, 6, z, 7, z])
+    as_samples(v.swizzle(std.simd.u8x32.wrapping_add(from, std.simd.u8x32.splat(n.to_u8()))))
+}
+
+/// Bytes `n..n + 16` of each half of `near` with that of `far` after it.
+@inline(always) @overflow(wrap)
+priv fn moved(near: simd<u8, 32>, far: simd<u8, 32>, n: u64) -> simd<u8, 32> {
+    // Indices past 15 give zero, and those into `far` wrap round to that where `near` has the byte.
+    let from = std.simd.u8x32.from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    let at = std.simd.u8x32.wrapping_add(from, std.simd.u8x32.splat(n.to_u8()))
+    near.swizzle(at) | far.swizzle(std.simd.u8x32.wrapping_add(at, std.simd.u8x32.splat(240)))
+}

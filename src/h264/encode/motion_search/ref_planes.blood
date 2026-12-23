@@ -154,7 +154,7 @@ priv fn round_line(raw: [i16], deep: bool, max: i16, mut out: [i16]) {
 @inline(always) @overflow(wrap)
 priv fn centre_across_line(t: transfuse.h264.Taps, deep: bool, max: i16, mut out: [i16]) {
     for i in 0..out.len() / 16 {
-        let v = if deep { transfuse.h264.centre_deep(t, i * 16, max) } else { transfuse.h264.centre8(t, i * 16) }
+        let v = t.centre(i * 16, deep, max)
         std.simd.i16x16.store_slice(v, mut out, i * 16)
     }
 }

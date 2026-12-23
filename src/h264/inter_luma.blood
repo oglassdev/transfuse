@@ -3,37 +3,42 @@ namespace transfuse.h264
 /// Writes the prediction of a `w` by `h` block at quarter-sample position `(x, y)` of a plane to
 /// `dst[to..]`, with rows `row` apart, or averages it with what is there if `mix` (8.4.2.2.1). `w` is
 /// 4, 8 or a multiple of 16.
-@inline @overflow(wrap)
+@inline(always) @overflow(wrap)
 priv fn luma_block(src: transfuse.media.Canvas, p: transfuse.media.Plane, x: i32, y: i32, w: u64, h: u64, bits: u32, mut dst: [i16], mut pad: [i16], to: u64, row: u64, mix: bool) {
-    let fx = (x & 3).to_u64()
-    let fy = (y & 3).to_u64()
-    if fx + fy == 0 && !mix && w >= 8 && src.copy_block(p, x >> 2, y >> 2, w, h, mut dst, to, row) { return }
-    // Samples the filters reach to the left or above, 2 of the 5 extra.
-    let mx = if fx == 0 { 0i32 } else { 2 }
-    let my = if fy == 0 { 0i32 } else { 2 }
-    let max = ((1i32 << bits.to_i32()) - 1).to_i16()
+    let (fx, fy) = ((x & 3).to_u64(), (y & 3).to_u64())
+    // The filters reach two samples to the left or up, and three the other way.
+    let (left, across) = if fx == 0 { (0i32, 0u64) } else { (2i32, 5u64) }
+    let (up, down) = if fy == 0 { (0i32, 0u64) } else { (2i32, 5u64) }
+    let a = transfuse.media.Area { x: (x >> 2) - left, y: (y >> 2) - up, w: w + across, h: h + down }
+    let o = Onto { row, h, max: ((1i32 << bits.to_i32()) - 1).to_i16(), deep: bits > 8, mix }
+    if bits > 10 || !p.holds(a) { return luma_padded(src, p, a, fx, fy, w, o, bits, mut dst, mut pad, to) }
+    let end = to + (h - 1) * row + w
+    if src.is_deep() { luma_kernel<transfuse.media.DeepRows>(src.deep_rows(p, a.x, a.y), fx, fy, w, o, mut dst[to..end]) }
+    else { luma_kernel<transfuse.media.ByteRows>(src.byte_rows(p, a.x, a.y), fx, fy, w, o, mut dst[to..end]) }
+}
+
+/// `luma_block` where the filters reach outside the plane, or beyond 10 bits. They read `a`.
+@inline(never) @overflow(wrap)
+priv fn luma_padded(src: transfuse.media.Canvas, p: transfuse.media.Plane, a: transfuse.media.Area, fx: u64, fy: u64, w: u64, o: Onto, bits: u32, mut dst: [i16], mut pad: [i16], to: u64) {
+    let left = if fx == 0 { 0u64 } else { 2 }
+    let up = if fy == 0 { 0u64 } else { 2 }
     let i = 0u64
     while i < w {
         let part = std.num.min(w - i, 16)
-        let off = src.window(p, (x >> 2) + i.to_i32() - mx, (y >> 2) - my, part + (if mx == 0 { 0 } else { 5 }), h + (if my == 0 { 0 } else { 5 }), mut pad, PAD_ROW)
-        let j = LumaJob { at: my.to_u64() * PAD_ROW + mx.to_u64() + off, stride: PAD_ROW, fx, fy, h, max, to: to + i, row, mix }
-        luma_columns(pad, j, part, bits, mut dst)
+        let at = src.window(p, a.x + i.to_i32(), a.y, part + a.w - w, a.h, mut pad, PAD_ROW)
+        if bits > 10 { luma_wide(pad, at + up * PAD_ROW + left, fx, fy, part, o, mut dst, to + i) }
+        else { luma_kernel<transfuse.media.PadRows>(transfuse.media.PadRows { samples: pad, at, stride: PAD_ROW }, fx, fy, part, o, mut dst[to + i..to + i + (o.h - 1) * o.row + part]) }
         i += 16
     }
 }
 
-@inline(always)
-priv fn luma_columns(src: [i16], j: LumaJob, w: u64, bits: u32, mut dst: [i16]) {
-    if bits <= 10 { luma_fast(src, j, w, bits > 8, mut dst) } else { luma_wide(src, j, w, mut dst) }
-}
-
 /// Up to 14 bits. Every position of table 8-12 is one of the full, `b`, `h` and `j` samples, or the
-/// average of two.
+/// average of two. The block starts at `src[at]`, in rows `PAD_ROW` apart.
 @overflow(wrap)
-priv fn luma_wide(src: [i16], j: LumaJob, w: u64, mut dst: [i16]) {
+priv fn luma_wide(src: [i16], at: u64, fx: u64, fy: u64, w: u64, o: Onto, mut dst: [i16], to: u64) {
     let out = [0i16; 512]
-    luma_samples(src, j.at, j.stride, j.fx, j.fy, w, j.h, j.max.to_i32(), mut out, 0)
-    for y in 0..j.h { emit_row(out[y * PRED_STRIDE..y * PRED_STRIDE + w], j.mix, mut dst[j.to + y * j.row..j.to + y * j.row + w]) }
+    luma_samples(src, at, PAD_ROW, fx, fy, w, o.h, o.max.to_i32(), mut out, 0)
+    for y in 0..o.h { emit_row(out[y * PRED_STRIDE..y * PRED_STRIDE + w], o.mix, mut dst[to + y * o.row..to + y * o.row + w]) }
 }
 
 @inline @overflow(wrap)
