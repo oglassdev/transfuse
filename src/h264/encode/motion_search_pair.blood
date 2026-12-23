@@ -29,9 +29,11 @@ pub fn search_pair(
     let still = 0u32
     for i in 0..(2 * effort.quarter_steps + 2).to_u64() {
         let list = i & 1
-        if p.around(if list == 0 { r0 } else { r1 }, held, list, effort.square) { still = 0 } else { still += 1 }
+        // Two calls, since choosing one of the pictures by an expression would copy it.
+        let moved = if list == 0 { p.around(r0, held, 0, effort.square) } else { p.around(r1, held, 1, effort.square) }
+        if moved { still = 0 } else { still += 1 }
         if still == 2 { break }
-        p.render(if list == 0 { r0 } else { r1 }, p.mv[list], mut held)
+        if list == 0 { p.render(r0, p.mv[0], mut held) } else { p.render(r1, p.mv[1], mut held) }
     }
     if effort.square { p.together(r0, r1, mut held) }
     FoundPair { mv: p.mv, cost: p.cost, error: p.error }

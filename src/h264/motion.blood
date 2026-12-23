@@ -138,11 +138,7 @@ priv fn derive_mb(p: PictureSyntax, addr: u64, n: Around, s: SliceMotion, sps: S
     let direct = Direct { refs: [[UNUSED; 4]; 2], mvs: [[ZERO; 16]; 2] }
     let quads = p.mbs[addr].direct
     if quads != 0 {
-        if s.spatial {
-            spatial_direct(m, [trio(m, n, 0), trio(m, n, 1)], s, sps, frames, addr, quads, mut direct)
-        } else {
-            temporal_direct(m, s, sps, frames, addr, quads, mut direct)
-        }
+        direct_motion(m, n, s, sps, frames, addr, quads, mut direct)
         if quads == 15 { store_direct(mut m, at, direct, s); return }
     }
     let next = p.mbs[addr].mvds_at.to_u64()
@@ -160,6 +156,13 @@ priv fn derive_mb(p: PictureSyntax, addr: u64, n: Around, s: SliceMotion, sps: S
             g.store(mut m, l, at, s.ids[l])
         }
     }
+}
+
+/// Direct prediction (8.4.1.2) of the quadrants in `quads` of macroblock `addr`, outside MBAFF frames.
+@inline
+fn direct_motion(m: Motion, n: Around, s: SliceMotion, sps: Sps, frames: [Frame], addr: u64, quads: u8, mut out: Direct) {
+    if s.spatial { spatial_direct(m, [trio(m, n, 0), trio(m, n, 1)], s, sps, frames, addr, quads, mut out) }
+    else { temporal_direct(m, s, sps, frames, addr, quads, mut out) }
 }
 
 /// Every macroblock of an MBAFF frame.

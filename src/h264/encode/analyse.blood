@@ -240,7 +240,8 @@ priv fn edge_of(best: Trial, m: transfuse.h264.Motion, at: u64) -> MbEdge {
 /// The best way to code the macroblock. Leaves its motion in place `cur.x` of `m`.
 priv fn choose(c: PictureContext, cur: Current, mut m: transfuse.h264.Motion, mut w: Workbench) -> Trial {
     let best = cur.trial(.I16x16)
-    if c.slice.header.kind is .P { best = cur.try_inter(c, mut w, mut m) }
+    if c.params.kind is .P { best = cur.try_p(c, mut w, mut m) }
+    if c.params.kind is .B { best = cur.try_b(c, mut w, mut m) }
     let whole = cur.trial(.I16x16)
     cur.predict_whole(mut whole)
     cur.finish_whole(c, mut w, mut whole)
