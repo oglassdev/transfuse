@@ -188,6 +188,5 @@ fn RefPlanes.chroma_to(r: RefPlanes, x: u64, y: u64, w: u64, h: u64, mx: i32, my
     let from = ((cy >> 3) + pad).to_u64() * 2 * r.row + 4 * r.plane + ((cx >> 3) + pad).to_u64()
     let fx = (cx & 7).to_i16()
     let fy = (cy & 7).to_i16()
-    transfuse.h264.chroma_fast(r.samples, from, 2 * r.row, fx, fy, w, h, mut out, cb, false)
-    transfuse.h264.chroma_fast(r.samples, from + r.row, 2 * r.row, fx, fy, w, h, mut out, cr, false)
+    transfuse.h264.chroma_fast(r.samples, from, from + r.row, 2 * r.row, fx, fy, w, h, mut out, cb, cr)
 }

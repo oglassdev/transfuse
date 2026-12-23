@@ -7,6 +7,7 @@ priv struct ChromaJob { stride: u64, fx: i16, fy: i16, h: u64, row: u64, mix: bo
 
 /// Writes the predictions of a `w` by `h` Cb and Cr block at eighth-sample position `(x, y)` to
 /// `dst[to_cb..]` and `dst[to_cr..]`, or averages them with what is there if `mix` (8.4.2.2.2).
+/// `w` is 2, 4 or a multiple of 8.
 @inline(always) @overflow(wrap)
 priv fn chroma_blocks(pic: transfuse.media.Picture, s: Structure, x: i32, y: i32, w: u64, h: u64, mut dst: [i16], to_cb: u64, to_cr: u64, row: u64, mix: bool) {
     let p = field_plane(pic.layout.planes[1], s)
@@ -16,9 +17,10 @@ priv fn chroma_blocks(pic: transfuse.media.Picture, s: Structure, x: i32, y: i32
         let at = p.at + (y >> 3).to_u64() * p.stride + (x >> 3).to_u64()
         // Both planes have the same shape.
         let cr = at + pic.layout.planes[2].at - pic.layout.planes[1].at
-        if bits <= 10 { return chroma_pair(pic.samples, pic.samples, at, cr, j, w, mut dst, to_cb, to_cr) }
-        chroma_wide(pic.samples, at, j, w, mut dst, to_cb)
-        return chroma_wide(pic.samples, cr, j, w, mut dst, to_cr)
+        if w <= 8 { return chroma_columns(pic.samples, pic.samples, at, cr, j, w, bits, mut dst, to_cb, to_cr) }
+        let i = 0u64
+        while i < w { chroma_columns(pic.samples, pic.samples, at + i, cr + i, j, 8, bits, mut dst, to_cb + i, to_cr + i); i += 8 }
+        return
     }
     chroma_padded(pic, s, x >> 3, y >> 3, j, w, mut dst, to_cb, to_cr)
 }
@@ -29,12 +31,23 @@ priv fn chroma_padded(pic: transfuse.media.Picture, s: Structure, x: i32, y: i32
     if p.width == 0 || p.height == 0 { return }
     let cb = [0i16; 880]
     let cr = [0i16; 880]
-    transfuse.mc.pad_block(pic.samples, p, x, y, w + 1, j.h + 1, mut cb)
-    transfuse.mc.pad_block(pic.samples, field_plane(pic.layout.planes[2], s), x, y, w + 1, j.h + 1, mut cr)
     let k = ChromaJob { stride: transfuse.mc.PAD_STRIDE, ..j }
-    if pic.layout.format.chroma_bits <= 10 { return chroma_pair(cb, cr, 0, 0, k, w, mut dst, to_cb, to_cr) }
-    chroma_wide(cb, 0, k, w, mut dst, to_cb)
-    chroma_wide(cr, 0, k, w, mut dst, to_cr)
+    let i = 0u64
+    while i < w {
+        let part = std.num.min(w - i, 8)
+        transfuse.mc.pad_block(pic.samples, p, x + i.to_i32(), y, part + 1, j.h + 1, mut cb)
+        transfuse.mc.pad_block(pic.samples, field_plane(pic.layout.planes[2], s), x + i.to_i32(), y, part + 1, j.h + 1, mut cr)
+        chroma_columns(cb, cr, 0, 0, k, part, pic.layout.format.chroma_bits, mut dst, to_cb + i, to_cr + i)
+        i += 8
+    }
+}
+
+/// The kernels take up to 8 columns.
+@inline(always)
+priv fn chroma_columns(cb: [i16], cr: [i16], at_cb: u64, at_cr: u64, j: ChromaJob, w: u64, bits: u32, mut dst: [i16], to_cb: u64, to_cr: u64) {
+    if bits <= 10 { return chroma_pair(cb, cr, at_cb, at_cr, j, w, mut dst, to_cb, to_cr) }
+    chroma_wide(cb, at_cb, j, w, mut dst, to_cb)
+    chroma_wide(cr, at_cr, j, w, mut dst, to_cr)
 }
 
 /// Up to 14 bits (8-270).

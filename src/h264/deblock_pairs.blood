@@ -75,8 +75,8 @@ priv fn filter_pair_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x:
     }
     if below.len() > 0 && (tops[0].bs | tops[1].bs) != 0 { wait_for(progress, y - 1, std.num.min(x + 2, g.wide)) }
 
-    let sides = Strengths { v: bs.v, h: [0; 4] }
-    let rows = Strengths { v: [0; 4], h: bs.h }
+    let sides = Strengths { v: bs.v, h: [0; 4], some: true }
+    let rows = Strengths { v: [0; 4], h: bs.h, some: true }
     let beside = if mixed_left { mixed_side(mbs, g, addr) } else { MixedSide { bs: [0; 16], of: [0; 16] } }
     let before = addr - bottom - 2
     let above = (pair - g.wide) * 2 * words

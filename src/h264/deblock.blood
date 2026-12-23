@@ -291,7 +291,7 @@ priv fn filter_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64,
     let left = if x > 0 && edge_usable(mbs, addr - 1, slice, rule.mode, rules.len()) { addr - 1 } else { addr }
     let up = if y > 0 && edge_usable(mbs, addr - g.wide, slice, rule.mode, rules.len()) { addr - g.wide } else { addr }
     let bs = strengths(c, g, addr, left, up)
-    if (bs.v[0] | bs.v[1] | bs.v[2] | bs.v[3] | bs.h[0] | bs.h[1] | bs.h[2] | bs.h[3]) == 0 { return }
+    if !bs.some { return }
     if below.len() > 0 && bs.h[0] != 0 { wait_for(progress, y - 1, std.num.min(x + 2, g.wide)) }
     let above = (addr - g.wide) * words
 
@@ -336,8 +336,9 @@ priv fn edge_chroma_qp(qp: i32, offset: i32, bits: u32) -> i32 {
 
 /// bS of a macroblock's edges (8.7.2.1), one byte per four luma samples, first sample lowest.
 /// `v[e]` is the vertical edge at luma column `4 * e` and `h[e]` the horizontal one at row `4 * e`.
+/// `some` is false only if all are 0.
 @derive(Copy)
-priv struct Strengths { v: [u32; 4], h: [u32; 4] }
+priv struct Strengths { v: [u32; 4], h: [u32; 4], some: bool }
 
 priv const ALL3: u32 = 0x0303_0303
 priv const ALL4: u32 = 0x0404_0404
@@ -350,28 +351,30 @@ priv fn strengths(c: DeblockContext, g: FilterGrid, addr: u64, left: u64, up: u6
     if mbs[addr].filters_as_intra() {
         return Strengths {
             v: [if left == addr { 0 } else { ALL4 }, ALL3, ALL3, ALL3],
-            h: [if up == addr { 0 } else { top_intra }, ALL3, ALL3, ALL3],
+            h: [if up == addr { 0 } else { top_intra }, ALL3, ALL3, ALL3], some: true,
         }
     }
     // Raster bitmaps: does the block, or the one before it across the edge, have coefficients?
     let own = mbs[addr].coded.to_u32()
     let coded_v = own | ((own << 1) & 0xeeee) | ((mbs[left].coded.to_u32() >> 3) & 0x1111)
     let coded_h = own | ((own << 4) & 0xfff0) | (mbs[up].coded.to_u32() >> 12)
-    let moved = if has_one_vector(mbs[addr]) && has_one_vector(mbs[left]) && has_one_vector(mbs[up]) {
+    let moved = if moves_as_one(c.motion, g, addr, left, up) {
+        MovedBlocks { v: 0, h: 0 }
+    } else if has_one_vector(mbs[addr]) && has_one_vector(mbs[left]) && has_one_vector(mbs[up]) {
         moved_outside(c.motion, g, addr, left, up)
     } else {
         moved_blocks(c.motion, g, addr, left, up)
     }
-    let out = Strengths { v: [0; 4], h: [0; 4] }
-    if (coded_v | coded_h | moved.v | moved.h) != 0 {
+    let out = Strengths { v: [0; 4], h: [0; 4], some: (coded_v | coded_h | moved.v | moved.h) != 0 }
+    if out.some {
         for e in 0..4u32 {
             let i = e.to_u64()
             out.v[i] = pack_strengths(column_bits(coded_v, e), column_bits(moved.v, e))
             out.h[i] = pack_strengths((coded_h >> (4 * e)) & 15, (moved.h >> (4 * e)) & 15)
         }
     }
-    if left == addr { out.v[0] = 0 } else if mbs[left].filters_as_intra() { out.v[0] = ALL4 }
-    if up == addr { out.h[0] = 0 } else if mbs[up].filters_as_intra() { out.h[0] = top_intra }
+    if left == addr { out.v[0] = 0 } else if mbs[left].filters_as_intra() { out.v[0] = ALL4; out.some = true }
+    if up == addr { out.h[0] = 0 } else if mbs[up].filters_as_intra() { out.h[0] = top_intra; out.some = true }
     out
 }
 
@@ -429,6 +432,31 @@ priv fn moved_outside(m: Motion, g: FilterGrid, addr: u64, left: u64, up: u64) -
     }
 }
 
+/// Whether a macroblock and the blocks around its left and top edges have the very same motion. The
+/// common case, and much cheaper to see than which blocks differ.
+@inline(always) @overflow(wrap)
+priv fn moves_as_one(m: Motion, g: FilterGrid, addr: u64, left: u64, up: u64) -> bool {
+    moves_as_one_in(m, 0, g.first_mb + addr, g.first_mb + left, g.first_mb + up) && moves_as_one_in(m, 1, g.first_mb + addr, g.first_mb + left, g.first_mb + up)
+}
+
+@inline(always) @overflow(wrap)
+priv fn moves_as_one_in(m: Motion, l: u64, own: u64, left: u64, up: u64) -> bool {
+    let pics: [i32] = m.pics[l]
+    let o = pics[own * 4..own * 4 + 4]
+    let b = pics[left * 4..left * 4 + 4]
+    let a = pics[up * 4..up * 4 + 4]
+    if ((o[1] ^ o[0]) | (o[2] ^ o[0]) | (o[3] ^ o[0]) | (b[1] ^ o[0]) | (b[3] ^ o[0]) | (a[2] ^ o[0]) | (a[3] ^ o[0])) != 0 { return false }
+    if o[0] == -1 { return true }
+    let mine = load_mvs(m.mvs[l], own)
+    let beside = load_mvs(m.mvs[l], left)
+    let over = load_mvs(m.mvs[l], up)
+    let first = first_mv(mine)
+    let right = of_pairs(std.simd.i32x8.from_array([0, 0, 0, -1, 0, 0, 0, -1]))
+    let bottom = of_pairs(std.simd.i32x8.from_array([0, 0, 0, 0, -1, -1, -1, -1]))
+    let differ = (mine.a ^ first) | (mine.b ^ first) | (((beside.a ^ first) | (beside.b ^ first)) & right) | ((over.b ^ first) & bottom)
+    (differ == all16(0)).bitmask() == 0xffff
+}
+
 /// The vectors of one macroblock in one list, two rows of blocks to a vector.
 @derive(Copy)
 priv struct MvRows { a: simd<i16, 16>, b: simd<i16, 16> }
@@ -442,18 +470,19 @@ priv fn load_mvs(mvs: [Mv], mb: u64) -> MvRows {
     }
 }
 
-/// Each block's left neighbour, for two rows of `own` with `left` beside them.
+/// Each block's left neighbour, for two rows of `own` with `left` beside them. Whole vectors as lanes
+/// keep LLVM from taking the loads of `load_mvs` apart.
 @inline(always)
 priv fn mvs_left(own: simd<i16, 16>, left: simd<i16, 16>) -> simd<i16, 16> {
-    let o = own.to_array(); let l = left.to_array()
-    std.simd.i16x16.from_array([l[6], l[7], o[0], o[1], o[2], o[3], o[4], o[5], l[14], l[15], o[8], o[9], o[10], o[11], o[12], o[13]])
+    let o = pairs_of(own).to_array(); let l = pairs_of(left).to_array()
+    of_pairs(std.simd.i32x8.from_array([l[3], o[0], o[1], o[2], l[7], o[4], o[5], o[6]]))
 }
 
 /// The last row of `above`, then the first of `own`.
 @inline(always)
 priv fn mvs_above(own: simd<i16, 16>, above: simd<i16, 16>) -> simd<i16, 16> {
-    let o = own.to_array(); let u = above.to_array()
-    std.simd.i16x16.from_array([u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15], o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]])
+    let o = pairs_of(own).to_array(); let u = pairs_of(above).to_array()
+    of_pairs(std.simd.i32x8.from_array([u[4], u[5], u[6], u[7], o[0], o[1], o[2], o[3]]))
 }
 
 /// The same for whole macroblocks.

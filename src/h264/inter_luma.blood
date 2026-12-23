@@ -1,8 +1,9 @@
 namespace transfuse.h264
 
 /// Writes the prediction of a `w` by `h` block at quarter-sample position `(x, y)` of a plane to
-/// `dst[to..]`, with rows `row` apart, or averages it with what is there if `mix` (8.4.2.2.1).
-@overflow(wrap)
+/// `dst[to..]`, with rows `row` apart, or averages it with what is there if `mix` (8.4.2.2.1). `w` is
+/// 4, 8 or a multiple of 16.
+@inline(always) @overflow(wrap)
 priv fn luma_block(src: [i16], p: transfuse.media.Plane, x: i32, y: i32, w: u64, h: u64, bits: u32, mut dst: [i16], to: u64, row: u64, mix: bool) {
     let ix = x >> 2
     let iy = y >> 2
@@ -21,12 +22,25 @@ priv fn luma_block(src: [i16], p: transfuse.media.Plane, x: i32, y: i32, w: u64,
 priv fn luma_padded(src: [i16], p: transfuse.media.Plane, ix: i32, iy: i32, j: LumaJob, w: u64, bits: u32, mut dst: [i16]) {
     if p.width == 0 || p.height == 0 { return }
     let pad = [0i16; 880]
-    transfuse.mc.pad_block(src, p, ix - 2, iy - 2, w + 5, j.h + 5, mut pad)
-    luma_run(pad, LumaJob { at: 2 * transfuse.mc.PAD_STRIDE + 2, stride: transfuse.mc.PAD_STRIDE, ..j }, w, bits, mut dst)
+    let x = 0u64
+    while x < w {
+        let part = std.num.min(w - x, 16)
+        transfuse.mc.pad_block(src, p, ix + x.to_i32() - 2, iy - 2, part + 5, j.h + 5, mut pad)
+        luma_run(pad, LumaJob { at: 2 * transfuse.mc.PAD_STRIDE + 2, stride: transfuse.mc.PAD_STRIDE, to: j.to + x, ..j }, part, bits, mut dst)
+        x += 16
+    }
+}
+
+/// The kernels take up to 16 columns.
+@inline(always) @overflow(wrap)
+priv fn luma_run(src: [i16], j: LumaJob, w: u64, bits: u32, mut dst: [i16]) {
+    if w <= 16 { return luma_columns(src, j, w, bits, mut dst) }
+    let x = 0u64
+    while x < w { luma_columns(src, LumaJob { at: j.at + x, to: j.to + x, ..j }, 16, bits, mut dst); x += 16 }
 }
 
 @inline(always)
-priv fn luma_run(src: [i16], j: LumaJob, w: u64, bits: u32, mut dst: [i16]) {
+priv fn luma_columns(src: [i16], j: LumaJob, w: u64, bits: u32, mut dst: [i16]) {
     if bits <= 10 { luma_fast(src, j, w, bits > 8, mut dst) } else { luma_wide(src, j, w, mut dst) }
 }
 

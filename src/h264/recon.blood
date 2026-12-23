@@ -140,12 +140,14 @@ priv fn recon_macroblocks(ctx: ReconContext, row: u64, mut chunk: [i16]) {
     let progress: [std.sync.Atomic<u64>] = ctx.lines.progress
     let words = ctx.lines.words
     let s = [0i16; 1632]
+    // Macroblocks up to here already hold their predictions.
+    let predicted = 0u64
     for x in 0..wide {
         let mb: view Mb = mbs[x]
         let to = PredTarget { at: [g.at[0] + x * 16, g.at[1] + x * shape.width[1], g.at[2] + x * shape.width[2]], row: g.stride }
         let tools = ctx.tools(mb)
-        if tools is .Some(t) && mb.kind is .Inter && !(mb.switching is .Coded) {
-            predict_into(ctx.frames, t.slice, t.pps, ctx.motion, ctx.target, mb, motion_from + x, x, row, mut chunk, to)
+        if tools is .Some(t) && mb.predicts_from_frames() {
+            if x >= predicted { predicted = x + predict_run(ctx.frames, t.slice, t.pps, ctx.motion, ctx.target, mbs, motion_from + x, x, row, mut chunk, to) }
             if mb.levels_len != 0 { add_inter(mut chunk, to, mb, mb_levels(mb, ctx.syntax.levels), t.scales, t.pps, shape) }
         } else {
             if tools is .Some(t) {
@@ -236,7 +238,7 @@ priv fn recon_pairs(ctx: ReconContext, row: u64, mut chunk: [i16]) {
             let mb: view Mb = mbs[addr]
             let to = pair_target(g, shape, x, bottom, field)
             let tools = ctx.tools(mb)
-            if tools is .Some(t) && mb.kind is .Inter && !(mb.switching is .Coded) {
+            if tools is .Some(t) && mb.predicts_from_frames() {
                 predict_into(ctx.frames, t.slice, t.pps, ctx.motion, ctx.target, mb, addr, x, row * 2 + bottom, mut chunk, to)
                 if mb.levels_len != 0 { add_inter(mut chunk, to, mb, mb_levels(mb, ctx.syntax.levels), t.scales, t.pps, shape) }
                 continue

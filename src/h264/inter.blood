@@ -24,7 +24,7 @@ priv struct MbJob {
     /// `PicOrderCnt( currPicOrField )`.
     poc: i32
     weighting: Weighting
-    dst: PredTarget
+    dst: view PredTarget
 }
 
 /// Where the predictions of each plane go: the macroblock's first sample, and from one row to the next.
@@ -34,7 +34,7 @@ struct PredTarget { at: [u64; 3], row: [u64; 3] }
 @derive(Copy, Eq)
 priv enum Weighting { Default, Explicit, Implicit }
 
-/// Bounds of a block whose samples share one motion, in luma samples inside the macroblock.
+/// Bounds of a block whose samples share one motion, in luma samples from the macroblock's first.
 @derive(Copy)
 priv struct Region { x: u64, y: u64, w: u64, h: u64 }
 
@@ -54,16 +54,87 @@ pub fn predict_inter(
 }
 
 /// `predict_inter` for any place, such as the picture itself.
-@overflow(wrap)
 fn predict_into(
     frames: [Frame], slice: Slice, pps: Pps, motion: Motion, target: RefPic, mb: Mb,
     mb_addr: u64, mb_x: u64, mb_y: u64, mut out: [i16], dst: PredTarget,
 ) {
+    let j = MbJob.of(frames, slice, pps, motion, target, mb, mb_addr, mb_x, mb_y, dst)
+    predict_parts(j, mb, moves_together(mb, motion, mb_addr), mut out)
+}
+
+/// Predicts macroblock `mb_x` of the row `mbs` into the picture and returns 1, or, as one wide block,
+/// also those to its right in its slice with the same motion, and returns how many. Not for MBAFF.
+@overflow(wrap)
+fn predict_run(
+    frames: [Frame], slice: Slice, pps: Pps, motion: Motion, target: RefPic, mbs: [Mb],
+    mb_addr: u64, mb_x: u64, mb_y: u64, mut out: [i16], dst: PredTarget,
+) -> u64 {
+    let mb: view Mb = mbs[mb_x]
+    let j = MbJob.of(frames, slice, pps, motion, target, mb, mb_addr, mb_x, mb_y, dst)
+    let together = moves_together(mb, motion, mb_addr)
+    let s0 = j.source(j.l0, j.r0[0], j.m0[0])
+    let s1 = j.source(j.l1, j.r1[0], j.m1[0])
+    if !together || !j.is_plain(s0, s1) { predict_parts(j, mb, together, mut out); return 1 }
+    let first = RunMotion.of(motion, mb_addr)
+    let n = 1u64
+    while mb_x + n < mbs.len() && mbs[mb_x + n].may_continue(mb) && first.has(motion, mb_addr + n) { n += 1 }
+    predict_plain(j, s0, s1, Region { x: 0, y: 0, w: 16 * n, h: 16 }, mut out)
+    n
+}
+
+/// Inter prediction and residual make the whole macroblock; those of switching pictures need more.
+@inline(always)
+fn Mb.predicts_from_frames(mb: Mb) -> bool { mb.kind is .Inter && !(mb.switching is .Coded) }
+
+/// The motion of a macroblock's first block, spread over eight.
+@derive(Copy)
+priv struct RunMotion { m0: simd<i16, 16>, m1: simd<i16, 16>, r0: i8, r1: i8 }
+
+@inline(always) @overflow(wrap)
+priv fn RunMotion.of(m: Motion, mb: u64) -> RunMotion {
+    RunMotion {
+        m0: first_mv(load_mvs(m.mvs[0], mb)), m1: first_mv(load_mvs(m.mvs[1], mb)),
+        r0: m.refs[0][mb * 4], r1: m.refs[1][mb * 4],
+    }
+}
+
+@inline(always)
+priv fn first_mv(m: MvRows) -> simd<i16, 16> { of_pairs(std.simd.i32x8.splat(pairs_of(m.a).to_array()[0])) }
+
+/// Whether all of macroblock `mb` has this motion.
+@inline(always) @overflow(wrap)
+priv fn RunMotion.has(r: RunMotion, m: Motion, mb: u64) -> bool {
+    let q0 = m.refs[0][mb * 4..mb * 4 + 4]
+    let q1 = m.refs[1][mb * 4..mb * 4 + 4]
+    if q0[0] != r.r0 || q0[1] != r.r0 || q0[2] != r.r0 || q0[3] != r.r0 || q1[0] != r.r1 || q1[1] != r.r1 || q1[2] != r.r1 || q1[3] != r.r1 { return false }
+    let a = load_mvs(m.mvs[0], mb)
+    let b = load_mvs(m.mvs[1], mb)
+    (((a.a ^ r.m0) | (a.b ^ r.m0) | (b.a ^ r.m1) | (b.b ^ r.m1)) == transfuse.mc.splat16(0)).bitmask() == 0xffff
+}
+
+/// Whether a macroblock has one motion. Not worth looking for where it was coded with two.
+@inline(always)
+priv fn moves_together(mb: Mb, m: Motion, at: u64) -> bool {
+    match mb.part {
+        .P16x16 => true,
+        .P8x8 => RunMotion.of(m, at).has(m, at),
+        _ => false,
+    }
+}
+
+@inline(always)
+priv fn Mb.may_continue(mb: Mb, run: Mb) -> bool { mb.slice == run.slice && mb.part is .P16x16 | .P8x8 && mb.predicts_from_frames() }
+
+@inline(always) @overflow(wrap)
+priv fn MbJob.of(
+    frames: [Frame], slice: Slice, pps: Pps, motion: Motion, target: RefPic, mb: Mb,
+    mb_addr: u64, mb_x: u64, mb_y: u64, dst: PredTarget,
+) -> MbJob {
     let mbaff_field = mb.field && target.structure is .Frame
     let bottom = if mbaff_field { (mb_y & 1) == 1 } else { target.structure is .Bottom }
     let blocks = mb_addr * 16
     let quads = mb_addr * 4
-    let j = MbJob {
+    MbJob {
         frames, header: slice.header, l0: slice.refs.lists[0], l1: slice.refs.lists[1],
         m0: motion.mvs[0][blocks..blocks + 16], m1: motion.mvs[1][blocks..blocks + 16],
         r0: motion.refs[0][quads..quads + 4], r1: motion.refs[1][quads..quads + 4],
@@ -73,6 +144,11 @@ fn predict_into(
         poc: if mbaff_field { target.field_poc[if bottom { 1u64 } else { 0 }] } else { target.poc },
         weighting: Weighting.of(slice.header, pps), dst,
     }
+}
+
+@inline(never)
+priv fn predict_parts(j: MbJob, mb: Mb, together: bool, mut out: [i16]) {
+    if together { return predict_region(j, 0, 0, 16, 16, mut out) }
     match mb.part {
         .P16x16 => predict_region(j, 0, 0, 16, 16, mut out),
         .P16x8 => { predict_region(j, 0, 0, 16, 8, mut out); predict_region(j, 0, 8, 16, 8, mut out) },
@@ -92,14 +168,11 @@ priv fn predict_quadrants(j: MbJob, mb: Mb, mut out: [i16]) {
         }
     }
     if whole[0] && whole[1] && whole[2] && whole[3] {
-        let across = j.same_refs(0, 1) && j.same_refs(2, 3) && j.same_mv(0, 2) && j.same_mv(8, 10)
-        let down = j.same_refs(0, 2) && j.same_refs(1, 3) && j.same_mv(0, 8) && j.same_mv(2, 10)
-        if across && down { return predict_region(j, 0, 0, 16, 16, mut out) }
-        if across {
+        if j.same_refs(0, 1) && j.same_refs(2, 3) && j.same_mv(0, 2) && j.same_mv(8, 10) {
             predict_region(j, 0, 0, 16, 8, mut out)
             return predict_region(j, 0, 8, 16, 8, mut out)
         }
-        if down {
+        if j.same_refs(0, 2) && j.same_refs(1, 3) && j.same_mv(0, 8) && j.same_mv(2, 10) {
             predict_region(j, 0, 0, 8, 16, mut out)
             return predict_region(j, 8, 0, 8, 16, mut out)
         }
@@ -137,20 +210,31 @@ priv fn predict_region(j: MbJob, x: u64, y: u64, w: u64, h: u64, mut out: [i16])
     let block = (y + (x >> 2)) & 15
     let s0 = j.source(j.l0, j.r0[quad], j.m0[block])
     let s1 = j.source(j.l1, j.r1[quad], j.m1[block])
-    if s0 is .Some(a) {
-        if s1 is .Some(b) {
-            if j.weighting is .Default || (j.weighting is .Implicit && implicit_weight(j.poc, a, b) == 32) {
-                interpolate(j, a, r, mut out, j.dst, false)
-                return interpolate(j, b, r, mut out, j.dst, true)
-            }
-            return predict_weighted(j, a, .Some(b), 0, r, mut out)
-        }
-        if !(j.weighting is .Explicit) { return interpolate(j, a, r, mut out, j.dst, false) }
-        return predict_weighted(j, a, .None, 0, r, mut out)
-    }
-    if s1 is .Some(b) {
-        if !(j.weighting is .Explicit) { return interpolate(j, b, r, mut out, j.dst, false) }
-        predict_weighted(j, b, .None, 1, r, mut out)
+    if j.is_plain(s0, s1) { return predict_plain(j, s0, s1, r, mut out) }
+    if s0 is .Some(a) { predict_weighted(j, a, s1, 0, r, mut out) } else if s1 is .Some(b) { predict_weighted(j, b, .None, 1, r, mut out) }
+}
+
+/// Predicts without weights. `r` may be several macroblocks wide.
+@inline(always)
+priv fn predict_plain(j: MbJob, s0: Option<Source>, s1: Option<Source>, r: Region, mut out: [i16]) {
+    if s0 is .Some(a) { interpolate(j, a, r, mut out, j.dst, false) }
+    if s1 is .Some(b) { interpolate(j, b, r, mut out, j.dst, s0 is .Some(_)) }
+}
+
+/// Whether the prediction is the sample from one list or the average from both (8-273).
+@inline(always)
+priv fn MbJob.is_plain(j: MbJob, s0: Option<Source>, s1: Option<Source>) -> bool {
+    match j.weighting {
+        .Default => true,
+        .Implicit => {
+            if s0 is .Some(a) { if s1 is .Some(b) { return implicit_weight(j.poc, a, b) == 32 } }
+            true
+        },
+        .Explicit => {
+            if s0 is .Some(a) { return !(s1 is .Some(_)) && j.is_unweighted(0, a.idx) }
+            if s1 is .Some(b) { return j.is_unweighted(1, b.idx) }
+            true
+        },
     }
 }
 
@@ -255,6 +339,18 @@ priv struct Explicit { w: i32, log2: i32, o: i32 }
 /// Whether weighting changes nothing.
 @inline(always)
 priv fn Explicit.is_plain(e: Explicit) -> bool { e.w == (1i32 << e.log2) && e.o == 0 }
+
+/// Whether explicit weighting leaves predictions from one reference alone as they are.
+@inline @overflow(wrap)
+priv fn MbJob.is_unweighted(j: MbJob, list: u64, i: u64) -> bool {
+    if j.header.weights is .Some(t) {
+        if i >= t.lists[list].len() { return true }
+        let e: view Weight = t.lists[list][i]
+        let (luma, chroma) = (1i32 << t.luma_denom.to_i32(), 1i32 << t.chroma_denom.to_i32())
+        return e.w[0] == luma && e.w[1] == chroma && e.w[2] == chroma && (e.o[0] | e.o[1] | e.o[2]) == 0
+    }
+    true
+}
 
 /// (8-284) to (8-297).
 @inline @overflow(wrap)

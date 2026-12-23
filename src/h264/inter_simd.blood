@@ -36,11 +36,24 @@ fn round5(sum: simd<i16, 16>, deep: bool, max: i16) -> simd<i16, 16> {
     if deep { transfuse.mc.clamp16(v, -512, max - 512) + transfuse.mc.splat16(512) } else { transfuse.mc.clamp16(v, 0, max) }
 }
 
-/// Writes the first `w` lanes, 2, 4, 8 or 16; with `mix`, their average with what is there.
+/// Writes the first `w` lanes, 2, 4, 8 or 16, to `d`, which is as long; with `mix`, their average with
+/// what is there.
 @inline(always)
-priv fn emit(v: simd<i16, 16>, mut dst: [i16], at: u64, w: u64, mix: bool) {
-    let out = if mix { transfuse.mc.mean16(v, transfuse.mc.fetch_part(dst[at..at + w], w)) } else { v }
-    if w == 16 { std.simd.i16x16.store_slice(out, mut dst, at) } else { transfuse.mc.store_part(out, mut dst[at..at + w], w) }
+priv fn emit(v: simd<i16, 16>, mut d: [i16], w: u64, mix: bool) {
+    let out = if mix { transfuse.mc.mean16(v, fetch(d, w)) } else { v }
+    if w == 16 { std.simd.i16x16.store_slice(out, mut d, 0) } else {
+        let x = out.to_array()
+        if w == 8 { std.simd.i16x8.store_slice(std.simd.i16x8.from_array([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]]), mut d, 0) }
+        else { set_part(mut d, x[0], x[1], x[2], x[3]) }
+    }
+}
+
+/// The samples of `d`, 2, 4, 8 or 16, then anything.
+@inline(always)
+priv fn fetch(d: [i16], w: u64) -> simd<i16, 16> {
+    if w == 16 { return transfuse.mc.load16(d, 0) }
+    let x = if w == 8 { std.simd.i16x8.load_slice(d, 0) } else { part8(d) }
+    join8(x, x)
 }
 
 /// What a luma kernel is asked for. Rows of `dst` are `row` apart, and `mix` averages the result into `dst` for bi-prediction.
@@ -76,7 +89,7 @@ priv fn luma_kernel(src: [i16], j: LumaJob, w: u64, deep: bool, mut dst: [i16]) 
 @inline(always) @overflow(wrap)
 priv fn copy_block(src: [i16], at: u64, stride: u64, w: u64, h: u64, mut dst: [i16], row: u64, mix: bool) {
     let s = src[at..at + (h - 1) * stride + 16]
-    for y in 0..h { emit(transfuse.mc.load16(s, y * stride), mut dst, y * row, w, mix) }
+    for y in 0..h { emit(transfuse.mc.load16(s, y * stride), mut dst[y * row..y * row + w], w, mix) }
 }
 
 /// `a`, `b`, `c` for a `step` of 1; `d`, `h`, `n` for a step of one row.
@@ -88,7 +101,7 @@ priv fn line_block(src: [i16], j: LumaJob, step: u64, frac: u64, w: u64, deep: b
         let i = y * j.stride
         let v = round5(t.sum(i, deep), deep, j.max)
         if frac != 2 { v = transfuse.mc.mean16(v, transfuse.mc.load16(near, i)) }
-        emit(v, mut dst, y * j.row, w, j.mix)
+        emit(v, mut dst[y * j.row..y * j.row + w], w, j.mix)
     }
 }
 
@@ -100,7 +113,7 @@ priv fn diagonal_block(src: [i16], j: LumaJob, w: u64, deep: bool, mut dst: [i16
     for y in 0..j.h {
         let i = y * j.stride
         let v = transfuse.mc.mean16(round5(across.sum(i, deep), deep, j.max), round5(down.sum(i, deep), deep, j.max))
-        emit(v, mut dst, y * j.row, w, j.mix)
+        emit(v, mut dst[y * j.row..y * j.row + w], w, j.mix)
     }
 }
 
@@ -139,7 +152,7 @@ priv fn centre_rows(m: Taps, row: u64, j: LumaJob, frac: u64, w: u64, deep: bool
         let i = y * row
         let v = if deep { centre_deep(m, i, j.max) } else { centre8(m, i) }
         if frac != 2 { v = transfuse.mc.mean16(v, round5(transfuse.mc.load16(near, i), deep, j.max)) }
-        emit(v, mut dst, y * j.row, w, j.mix)
+        emit(v, mut dst[y * j.row..y * j.row + w], w, j.mix)
     }
 }
 
@@ -174,70 +187,114 @@ fn centre_deep(m: Taps, i: u64, max: i16) -> simd<i16, 16> {
     transfuse.mc.clamp16(transfuse.mc.pack((low + round) >> shift, (high + round) >> shift), 0, max)
 }
 
-/// (8-270) for up to 10 bits, for a block of Cb in `cb` and the matching one of Cr in `cr`.
+/// (8-270) for up to 10 bits, for a block of Cb in `cb` and the matching one of Cr in `cr`. Cr also
+/// goes after Cb in `dst`.
 @overflow(wrap)
 priv fn chroma_pair(cb: [i16], cr: [i16], at_cb: u64, at_cr: u64, j: ChromaJob, w: u64, mut dst: [i16], to_cb: u64, to_cr: u64) {
-    if w == 8 { bilinear_kernel(cb, at_cb, j, 8, mut dst, to_cb); bilinear_kernel(cr, at_cr, j, 8, mut dst, to_cr) }
-    else if w == 4 { bilinear_kernel(cb, at_cb, j, 4, mut dst, to_cb); bilinear_kernel(cr, at_cr, j, 4, mut dst, to_cr) }
-    else { bilinear_kernel(cb, at_cb, j, 2, mut dst, to_cb); bilinear_kernel(cr, at_cr, j, 2, mut dst, to_cr) }
+    let len = (j.h - (if j.fy == 0 { 1 } else { 0 })) * j.stride + PAIR_REACH
+    let s = PlanePair { cb: cb[at_cb..at_cb + len], cr: cr[at_cr..at_cr + len] }
+    let gap = to_cr - to_cb
+    let end = to_cr + (j.h - 1) * j.row + w
+    if w == 8 { bilinear_kernel(s, j, 8, mut dst[to_cb..end], gap) }
+    else if w == 4 { bilinear_kernel(s, j, 4, mut dst[to_cb..end], gap) }
+    else { bilinear_kernel(s, j, 2, mut dst[to_cb..end], gap) }
 }
 
-/// `chroma_pair` for a single plane.
+/// `chroma_pair` within one buffer, for any caller.
 @overflow(wrap)
-fn chroma_fast(src: [i16], at: u64, stride: u64, fx: i16, fy: i16, w: u64, h: u64, mut dst: [i16], to: u64, mix: bool) {
-    let j = ChromaJob { stride, fx, fy, h, row: PRED_STRIDE, mix }
-    if w == 8 { bilinear_kernel(src, at, j, 8, mut dst, to) }
-    else if w == 4 { bilinear_kernel(src, at, j, 4, mut dst, to) }
-    else { bilinear_kernel(src, at, j, 2, mut dst, to) }
+fn chroma_fast(src: [i16], at_cb: u64, at_cr: u64, stride: u64, fx: i16, fy: i16, w: u64, h: u64, mut dst: [i16], to_cb: u64, to_cr: u64) {
+    chroma_pair(src, src, at_cb, at_cr, ChromaJob { stride, fx, fy, h, row: PRED_STRIDE, mix: false }, w, mut dst, to_cb, to_cr)
 }
 
-@inline(always) @overflow(wrap)
-priv fn bilinear_kernel(src: [i16], at: u64, j: ChromaJob, w: u64, mut dst: [i16], to: u64) {
-    let end = to + (j.h - 1) * j.row + w
-    if j.fx == 0 && j.fy == 0 { return copy_block(src, at, j.stride, w, j.h, mut dst[to..end], j.row, j.mix) }
-    if j.fx == 0 || j.fy == 0 {
-        let frac = j.fx + j.fy
-        return chroma_line(src, at, j, if j.fx == 0 { j.stride } else { 1 }, transfuse.mc.splat16(8 * (8 - frac)), transfuse.mc.splat16(8 * frac), w, mut dst[to..end])
-    }
-    let k = Corners {
-        a: transfuse.mc.splat16((8 - j.fx) * (8 - j.fy)), b: transfuse.mc.splat16(j.fx * (8 - j.fy)),
-        c: transfuse.mc.splat16((8 - j.fx) * j.fy), d: transfuse.mc.splat16(j.fx * j.fy),
-    }
-    chroma_square(src, at, j, k, w, mut dst[to..end])
-}
+/// Samples that a row of a chroma block may read: eight, and the one after them.
+priv const PAIR_REACH: u64 = 9
 
-/// The weights of `A` to `D`.
+/// The sources of a Cb and a Cr block.
 @derive(Copy)
-priv struct Corners { a: simd<i16, 16>, b: simd<i16, 16>, c: simd<i16, 16>, d: simd<i16, 16> }
+priv struct PlanePair { cb: [i16], cr: [i16] }
 
-/// Sums reach 16 bits unsigned, hence the mask after the signed shift.
-@inline(always) @overflow(wrap)
-priv fn round6(sum: simd<i16, 16>) -> simd<i16, 16> {
-    ((sum + transfuse.mc.splat16(32)) >> transfuse.mc.splat16(6)) & transfuse.mc.splat16(1023)
+/// Eight samples of Cb, then eight of Cr.
+@inline(always)
+priv fn join8(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]])
 }
 
 @inline(always) @overflow(wrap)
-priv fn chroma_line(src: [i16], at: u64, j: ChromaJob, step: u64, wa: simd<i16, 16>, wb: simd<i16, 16>, w: u64, mut dst: [i16]) {
-    let len = (j.h - 1) * j.stride + 16
-    let a = src[at..at + len]
-    let b = src[at + step..at + step + len]
-    for y in 0..j.h {
-        let i = y * j.stride
-        emit(round6(transfuse.mc.load16(a, i) * wa + transfuse.mc.load16(b, i) * wb), mut dst, y * j.row, w, j.mix)
+priv fn PlanePair.row(s: PlanePair, at: u64) -> simd<i16, 16> {
+    join8(std.simd.i16x8.load_slice(s.cb[at..at + PAIR_REACH], 0), std.simd.i16x8.load_slice(s.cr[at..at + PAIR_REACH], 0))
+}
+
+/// The row at `at` weighted with the samples to its right.
+@inline(always) @overflow(wrap)
+priv fn PlanePair.across(s: PlanePair, at: u64, w0: simd<i16, 16>, w1: simd<i16, 16>) -> simd<i16, 16> {
+    let a = s.cb[at..at + PAIR_REACH]
+    let b = s.cr[at..at + PAIR_REACH]
+    join8(std.simd.i16x8.load_slice(a, 0), std.simd.i16x8.load_slice(b, 0)) * w0 + join8(std.simd.i16x8.load_slice(a, 1), std.simd.i16x8.load_slice(b, 1)) * w1
+}
+
+/// Writes the first `w` lanes of each half, 2, 4 or 8, to the start of `d` and `gap` later; with
+/// `mix`, their average with what is there.
+@inline(always) @overflow(wrap)
+priv fn emit_pair(new: simd<i16, 16>, mut d: [i16], gap: u64, w: u64, mix: bool) {
+    if w == 8 {
+        let v = if mix { transfuse.mc.mean16(new, join8(std.simd.i16x8.load_slice(d, 0), std.simd.i16x8.load_slice(d, gap))) } else { new }
+        let x = v.to_array()
+        std.simd.i16x8.store_slice(std.simd.i16x8.from_array([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]]), mut d, 0)
+        std.simd.i16x8.store_slice(std.simd.i16x8.from_array([x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15]]), mut d, gap)
+        return
     }
+    let v = if mix { transfuse.mc.mean16(new, join8(part8(d[0..w]), part8(d[gap..gap + w]))) } else { new }
+    let x = v.to_array()
+    set_part(mut d[0..w], x[0], x[1], x[2], x[3])
+    set_part(mut d[gap..gap + w], x[8], x[9], x[10], x[11])
 }
 
+/// The two or four samples of `d`, then zeros.
+@inline(always)
+priv fn part8(d: [i16]) -> simd<i16, 8> {
+    let z = 0i16
+    if d.len() == 4 { std.simd.i16x8.from_array([d[0], d[1], d[2], d[3], z, z, z, z]) } else { std.simd.i16x8.from_array([d[0], d[1], z, z, z, z, z, z]) }
+}
+
+@inline(always)
+priv fn set_part(mut d: [i16], a: i16, b: i16, c: i16, e: i16) {
+    d[0] = a; d[1] = b
+    if d.len() == 4 { d[2] = c; d[3] = e }
+}
+
+/// One pass per direction with a fraction. Weights of a pass add up to 8, so rounding after both is
+/// that of (8-270), and after one it leaves out a factor of 8.
 @inline(always) @overflow(wrap)
-priv fn chroma_square(src: [i16], at: u64, j: ChromaJob, k: Corners, w: u64, mut dst: [i16]) {
-    let len = (j.h - 1) * j.stride + 16
-    let a = src[at..at + len]
-    let b = src[at + 1..at + 1 + len]
-    let c = src[at + j.stride..at + j.stride + len]
-    let d = src[at + j.stride + 1..at + j.stride + 1 + len]
-    for y in 0..j.h {
-        let i = y * j.stride
-        let v = transfuse.mc.load16(a, i) * k.a + transfuse.mc.load16(b, i) * k.b + transfuse.mc.load16(c, i) * k.c + transfuse.mc.load16(d, i) * k.d
-        emit(round6(v), mut dst, y * j.row, w, j.mix)
+priv fn bilinear_kernel(s: PlanePair, j: ChromaJob, w: u64, mut dst: [i16], gap: u64) {
+    let x0 = transfuse.mc.splat16(8 - j.fx)
+    let x1 = transfuse.mc.splat16(j.fx)
+    let y0 = transfuse.mc.splat16(8 - j.fy)
+    let y1 = transfuse.mc.splat16(j.fy)
+    let half = transfuse.mc.splat16(4)
+    let three = transfuse.mc.splat16(3)
+    let span = gap + w
+    if j.fx == 0 && j.fy == 0 {
+        for y in 0..j.h { emit_pair(s.row(y * j.stride), mut dst[y * j.row..y * j.row + span], gap, w, j.mix) }
+    } else if j.fy == 0 {
+        for y in 0..j.h { emit_pair((s.across(y * j.stride, x0, x1) + half) >> three, mut dst[y * j.row..y * j.row + span], gap, w, j.mix) }
+    } else if j.fx == 0 {
+        let above = s.row(0)
+        for y in 0..j.h {
+            let next = s.row((y + 1) * j.stride)
+            emit_pair((above * y0 + next * y1 + half) >> three, mut dst[y * j.row..y * j.row + span], gap, w, j.mix)
+            above = next
+        }
+    } else {
+        let above = s.across(0, x0, x1)
+        for y in 0..j.h {
+            let next = s.across((y + 1) * j.stride, x0, x1)
+            // Sums reach 16 bits unsigned, hence the mask after the signed shift.
+            let v = ((above * y0 + next * y1 + transfuse.mc.splat16(32)) >> transfuse.mc.splat16(6)) & transfuse.mc.splat16(1023)
+            emit_pair(v, mut dst[y * j.row..y * j.row + span], gap, w, j.mix)
+            above = next
+        }
     }
 }
 
@@ -262,10 +319,10 @@ priv fn weight_kernel(mut dst: [i16], to: u64, row: u64, other: [i16], w: u64, h
     let shift = std.simd.i32x8.splat(k.shift)
     for y in 0..h {
         let at = to + y * row
-        let a = transfuse.mc.fetch_part(dst[at..at + w], w)
+        let a = fetch(dst[at..at + w], w)
         let b = transfuse.mc.load16(other, y * PRED_STRIDE)
         let low = (std.simd.i16x16.madd(transfuse.mc.zip_low(a, b), weights) + round) >> shift
         let high = (std.simd.i16x16.madd(transfuse.mc.zip_high(a, b), weights) + round) >> shift
-        emit(transfuse.mc.clip_pack(low, high, k.max), mut dst, at, w, false)
+        emit(transfuse.mc.clip_pack(low, high, k.max), mut dst[at..at + w], w, false)
     }
 }
