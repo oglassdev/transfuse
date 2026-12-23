@@ -74,7 +74,6 @@ priv fn rules_of(c: DeblockContext) -> Vec<FilterRule> {
 
 /// Where filtered samples go. The bottom lines of a row aren't final before the row below, whose samples are in another
 /// buffer, has filtered its top edges, so it finds and changes them here.
-@derive(Copy)
 struct Finished {
     canvas: view transfuse.media.Canvas
     /// Those of the canvas that take the picture's, with the lines of its field.
@@ -282,13 +281,7 @@ priv fn strengths(c: DeblockContext, g: FilterGrid, addr: u64, left: u64, up: u6
     let own = mbs[addr].coded.to_u32()
     let coded_v = own | ((own << 1) & 0xeeee) | ((mbs[left].coded.to_u32() >> 3) & 0x1111)
     let coded_h = own | ((own << 4) & 0xfff0) | (mbs[up].coded.to_u32() >> 12)
-    let moved = if moves_as_one(c.motion, g, addr, left, up) {
-        MovedBlocks { v: 0, h: 0 }
-    } else if has_one_vector(mbs[addr]) && has_one_vector(mbs[left]) && has_one_vector(mbs[up]) {
-        moved_outside(c.motion, g, addr, left, up)
-    } else {
-        moved_blocks(c.motion, g, addr, left, up)
-    }
+    let moved = moved_blocks(c.motion, g, addr, left, up)
     let out = Strengths { v: [0; 4], h: [0; 4], some: (coded_v | coded_h | moved.v | moved.h) != 0 }
     if out.some {
         for e in 0..4u32 {
@@ -316,70 +309,6 @@ priv fn pack_strengths(coded: u32, moved: u32) -> u32 { (spread_nibble(coded) <<
 /// Raster bitmaps: bS is at least 1 between a 4x4 block and the one to its left (`v`) or above (`h`).
 @derive(Copy)
 priv struct MovedBlocks { v: u32, h: u32 }
-
-@inline(always)
-priv fn has_one_vector(m: Mb) -> bool { m.part is .P16x16 && m.direct == 0 }
-
-/// 8.7.2.1 between blocks `a` and `b`, numbered `mb * 16 + raster`. Unused lists have reference -1
-/// and zero vectors, so one comparison covers one and two vectors.
-@inline @overflow(wrap)
-priv fn motion_differs(m: Motion, g: FilterGrid, a: u64, b: u64) -> bool {
-    let qa = a / 16 * 4 + ((a >> 3) & 1) * 2 + ((a >> 1) & 1)
-    let qb = b / 16 * 4 + ((b >> 3) & 1) * 2 + ((b >> 1) & 1)
-    let a0 = m.pics[0][qa]
-    let a1 = m.pics[1][qa]
-    let b0 = m.pics[0][qb]
-    let b1 = m.pics[1][qb]
-    if a0 == b0 && a1 == b1 && near_vectors(g, m.mvs[0][a], m.mvs[0][b]) && near_vectors(g, m.mvs[1][a], m.mvs[1][b]) { return false }
-    !(a0 == b1 && a1 == b0 && near_vectors(g, m.mvs[0][a], m.mvs[1][b]) && near_vectors(g, m.mvs[1][a], m.mvs[0][b]))
-}
-
-/// Closer than four quarter samples of the frame both ways. A field's rows are two frame rows apart.
-@inline(always) @overflow(wrap)
-priv fn near_vectors(g: FilterGrid, a: Mv, b: Mv) -> bool {
-    let dx = a.x.to_i32() - b.x.to_i32()
-    let dy = a.y.to_i32() - b.y.to_i32()
-    let limit = vertical_limit(g).to_i32()
-    dx > -4 && dx < 4 && dy > -limit && dy < limit
-}
-
-@inline(always)
-priv fn vertical_limit(g: FilterGrid) -> i16 { if g.field { 2 } else { 4 } }
-
-/// For three macroblocks with one motion each.
-@inline @overflow(wrap)
-priv fn moved_outside(m: Motion, g: FilterGrid, addr: u64, left: u64, up: u64) -> MovedBlocks {
-    let at = (g.first_mb + addr) * 16
-    MovedBlocks {
-        v: if left != addr && motion_differs(m, g, at, (g.first_mb + left) * 16) { 0x1111 } else { 0 },
-        h: if up != addr && motion_differs(m, g, at, (g.first_mb + up) * 16) { 0x000f } else { 0 },
-    }
-}
-
-/// Whether a macroblock and the blocks around its left and top edges have the very same motion. The
-/// common case, and much cheaper to see than which blocks differ.
-@inline(always) @overflow(wrap)
-priv fn moves_as_one(m: Motion, g: FilterGrid, addr: u64, left: u64, up: u64) -> bool {
-    moves_as_one_in(m, 0, g.first_mb + addr, g.first_mb + left, g.first_mb + up) && moves_as_one_in(m, 1, g.first_mb + addr, g.first_mb + left, g.first_mb + up)
-}
-
-@inline(always) @overflow(wrap)
-priv fn moves_as_one_in(m: Motion, l: u64, own: u64, left: u64, up: u64) -> bool {
-    let pics: [i32] = m.pics[l]
-    let o = pics[own * 4..own * 4 + 4]
-    let b = pics[left * 4..left * 4 + 4]
-    let a = pics[up * 4..up * 4 + 4]
-    if ((o[1] ^ o[0]) | (o[2] ^ o[0]) | (o[3] ^ o[0]) | (b[1] ^ o[0]) | (b[3] ^ o[0]) | (a[2] ^ o[0]) | (a[3] ^ o[0])) != 0 { return false }
-    if o[0] == -1 { return true }
-    let mine = load_mvs(m.mvs[l], own)
-    let beside = load_mvs(m.mvs[l], left)
-    let over = load_mvs(m.mvs[l], up)
-    let first = first_mv(mine)
-    let right = of_pairs(std.simd.i32x8.from_array([0, 0, 0, -1, 0, 0, 0, -1]))
-    let bottom = of_pairs(std.simd.i32x8.from_array([0, 0, 0, 0, -1, -1, -1, -1]))
-    let differ = (mine.a ^ first) | (mine.b ^ first) | (((beside.a ^ first) | (beside.b ^ first)) & right) | ((over.b ^ first) & bottom)
-    (differ == all16(0)).bitmask() == 0xffff
-}
 
 /// The vectors of one macroblock in one list, two rows of blocks to a vector.
 @derive(Copy)
@@ -447,7 +376,8 @@ priv fn moved_blocks(m: Motion, g: FilterGrid, addr: u64, left: u64, up: u64) ->
     let q = [[o0[0], o1[0]], [o0[1], o1[1]], [o0[2], o1[2]], [o0[3], o1[3]]]
     let l = [[p0[beside * 4 + 1], p1[beside * 4 + 1]], [p0[beside * 4 + 3], p1[beside * 4 + 3]]]
     let u = [[p0[over * 4 + 2], p1[over * 4 + 2]], [p0[over * 4 + 3], p1[over * 4 + 3]]]
-    let most_y = vertical_limit(g) - 1
+    // A field's rows are two frame rows apart.
+    let most_y: i16 = if g.field { 1 } else { 3 }
     let most = std.simd.i16x16.from_array([3, most_y, 3, most_y, 3, most_y, 3, most_y, 3, most_y, 3, most_y, 3, most_y, 3, most_y])
 
     let mine0 = load_mvs(m.mvs[0], own)
