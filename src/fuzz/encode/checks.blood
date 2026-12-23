@@ -1,0 +1,105 @@
+namespace transfuse.fuzz
+
+fn Encoded.wrong(mut e: Encoded, kind: str, details: str) { e.faults.push(fault(kind, details)) }
+
+/// The encoder must have been given what is in the file.
+fn Encoded.check_input(mut e: Encoded, r: Recipe, parts: [Vec<u8>], file: [u8]) needs { std.tasks.Tasks } {
+    let read = e.sources.len()
+    match r.expected {
+        .Any => (),
+        .Error => if e.error.is_none() { e.wrong("a bad file was accepted", "$read pictures") },
+        .Pictures { count } => {
+            if e.error is .Some(what) { e.wrong("a good file was refused", what) } else if read != count { e.wrong("wrong number of pictures read", "$read, not $count") }
+            for i in 0..std.num.min(read, parts.len() - 1) {
+                // Behind the frame's header line.
+                let len = std.num.min(e.sources[i].len(), parts[i + 1].len())
+                if e.sources[i].view_of() != parts[i + 1][parts[i + 1].len() - len..] { e.wrong("a picture was read wrongly", "picture $i"); break }
+            }
+        },
+    }
+    if r.stream is .Some(codec) {
+        let decoded: Vec<u64> = []
+        let _ = decode_all(codec, file) { raw => decoded.push(hash_bytes(0, raw)) }
+        // An error may have kept back the rest.
+        if decoded.len() < read || decoded[..read] != hashes(e.sources)[..] { e.wrong("a picture was read wrongly", "$read of ${decoded.len()}") }
+    }
+}
+
+/// Our decoder must show what the encoder kept, which has to look like the source.
+fn Encoded.check_pictures(mut e: Encoded, r: Recipe) needs { std.tasks.Tasks } {
+    if e.shown.len() != e.sources.len() { e.wrong("the encoder kept a wrong number of pictures", "${e.shown.len()}, not ${e.sources.len()}") }
+    match r.options.rate {
+        .Lossless => if hashes(e.sources) != hashes(e.shown) { e.wrong("a lossless picture differs from its source", "${e.sources.len()} pictures") },
+        .Constant { qp } => e.check_quality(qp),
+        .Crf { .. } | .Bitrate { .. } => {},
+    }
+    if e.stream.is_empty() { return }
+    let count = 0u64
+    let first: Option<str> = .None
+    let error = decode_all(e.codec, e.stream) { raw =>
+        if count < e.shown.len() && first.is_none() { first = difference(e.shown[count], raw, count) }
+        count += 1
+    }
+    if error is .Some(what) { e.wrong("our decoder refuses the stream", what) }
+    if first is .Some(what) { e.wrong("our decoder shows something else", what) }
+    if count != e.shown.len() { e.wrong("our decoder shows a wrong number of pictures", "$count, not ${e.shown.len()}") }
+}
+
+/// Pictures must be about as close to their source as the quantiser allows, so that both decoders don't
+/// just agree on something wrong.
+priv fn Encoded.check_quality(mut e: Encoded, qp: i32) {
+    let step = 0.625 * std.f64.exp2(qp.to_f64() / 6.0)
+    // Deblocking starts at a QP of 16, which B pictures reach first. The strong filter copies a quarter of
+    // an edge three samples from a macroblock's border, which is a far larger error.
+    let bound = step * step + (if qp < 10 { 1.0 } else { 1000.0 })
+    for i in 0..std.num.min(e.shown.len(), e.sources.len()) {
+        let error = squared_error(e.shown[i], e.sources[i], e.format.bits)
+        // A few samples can all be unlucky.
+        if error > bound * (if e.shown[i].len() < 256 { 4.0 } else { 1.0 }) { e.wrong("a picture is far from its source", "picture $i: mean squared error $error at QP $qp") }
+    }
+}
+
+/// The mean on an 8-bit scale.
+priv fn squared_error(a: [u8], b: [u8], bits: u32) -> f64 {
+    let bytes = if bits > 8 { 2u64 } else { 1 }
+    let sum = 0u64
+    let n = std.num.min(a.len(), b.len()) / bytes
+    for k in 0..n {
+        let d = if bits > 8 { a[2 * k].to_i64() + 256 * a[2 * k + 1].to_i64() - b[2 * k].to_i64() - 256 * b[2 * k + 1].to_i64() } else { a[k].to_i64() - b[k].to_i64() }
+        sum += (d * d).to_u64()
+    }
+    sum.to_f64() / n.to_f64() / (1u64 << (2 * (bits - 8)).to_u64()).to_f64()
+}
+
+/// The stream must describe its samples and frame rate as asked.
+fn Encoded.check_format(mut e: Encoded) {
+    let rate = e.format.rate
+    for n in transfuse.bits.split_annexb(e.stream) {
+        let kind = if e.codec is .H264 { e.stream[n.from] & 31 } else { e.stream[n.from] >> 1 }
+        if kind != (if e.codec is .H264 { 7 } else { 33 }) { continue }
+        let have: Option<(transfuse.media.Signal, Option<[u32; 2]>, transfuse.media.Chroma)> = try {
+            match e.codec {
+                .H264 => {
+                    let s = transfuse.h264.parse_sps(transfuse.bits.unescape(e.stream[n.from + 1..n.to]).bytes)?
+                    (s.signal, s.frame_rate, s.chroma)
+                },
+                .Hevc => {
+                    let s = transfuse.hevc.parse_sps(transfuse.bits.unescape(e.stream[n.from + 2..n.to]).bytes)?
+                    (s.signal, s.frame_rate, s.chroma)
+                },
+            }
+        }
+        let (signal, speed, chroma) = have ?? (transfuse.media.Signal {}, .None, .C420)
+        // RGB is only allowed at 4:4:4.
+        let wanted = e.format.signal
+        let written = wanted
+        if wanted.matrix == 0 && !(chroma is .C444) { written.matrix = transfuse.media.UNSPECIFIED }
+        let speed = speed ?? [0, 1]
+        // Our H.264 parser leaves out rates below 1 in 2^31.
+        let tiny = rate[1] > 0x7fff_ffff
+        if !tiny && speed[0].to_u64() * rate[1].to_u64() != rate[0].to_u64() * speed[1].to_u64() { e.wrong("the frame rate is wrong", "${speed[0]}/${speed[1]}, not ${rate[0]}/${rate[1]}") }
+        if signal == written { return }
+        e.wrong("the signal is described wrongly", "${wanted.aspect[0]}:${wanted.aspect[1]}, colour ${wanted.primaries} ${wanted.transfer} ${wanted.matrix}")
+        return
+    }
+}

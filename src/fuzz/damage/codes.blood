@@ -1,7 +1,7 @@
 namespace transfuse.fuzz
 
 /// Puts emulation prevention bytes back into a payload (7.3.1.1 in both specifications).
-pub fn escape(bytes: [u8]) -> Vec<u8> {
+fn escape(bytes: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
     out.reserve(bytes.len() + 16)
     let zeros = 0u32
@@ -15,7 +15,7 @@ pub fn escape(bytes: [u8]) -> Vec<u8> {
 
 /// Replaces the `ue(v)` codes at bit `at` of a payload with `values` and moves up what follows.
 /// `None` when there are no such codes.
-pub fn replace_codes(payload: [u8], at: u64, values: [u32]) -> Option<Vec<u8>> {
+fn replace_codes(payload: [u8], at: u64, values: [u32]) -> Option<Vec<u8>> {
     let r = transfuse.bits.Reader.new(payload)
     let w = transfuse.bits.BitWriter.new()
     if at >= payload.len() * 8 { return .None }
@@ -31,7 +31,7 @@ pub fn replace_codes(payload: [u8], at: u64, values: [u32]) -> Option<Vec<u8>> {
 }
 
 /// Where the picture width, followed by the height, is coded in a sequence parameter set payload.
-pub fn size_position(codec: transfuse.Codec, payload: [u8]) -> Option<u64> {
+fn size_position(codec: transfuse.Codec, payload: [u8]) -> Option<u64> {
     try { .Some(match codec { .H264 => h264_size(payload)?, .Hevc => hevc_size(payload)? }) } catch {
         transfuse.media.Error.Malformed { .. } | transfuse.media.Error.Truncated { .. } | transfuse.media.Error.Unsupported { .. } => .None,
     }

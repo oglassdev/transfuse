@@ -1,0 +1,28 @@
+namespace transfuse.fuzz
+
+/// What a program made of a stream.
+priv struct Decoded { status: str, frames: u64, hash: u64 }
+
+/// How two programs disagree on the frames or on whether they succeed, if they do. What they say may differ.
+fn compare(programs: [str], path: str, data: Vec<u8>, conceal: bool) -> Option<Fault> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, data)?
+    defer std.sys.Fs.remove(path) ?? ()
+    let old = decoded_by(programs[0], path, conceal)?
+    let new = decoded_by(programs[1], path, conceal)?
+    // Kinds of their own keep a smaller file from failing for another reason.
+    let kind = if old.frames == 0 && new.frames > 0 { "only the new program shows anything" }
+        else if old.frames > 0 && new.frames == 0 { "only the old program shows anything" }
+        else if old.status != new.status { "two programs end differently" }
+        else if old.hash != new.hash { "two programs show different frames" }
+        else { return .None }
+    .Some(fault(kind, "old: ${old.status}, ${old.frames} frames, hash ${old.hash}, new: ${new.status}, ${new.frames} frames, hash ${new.hash}"))
+}
+
+priv fn decoded_by(program: str, path: str, conceal: bool) -> Decoded needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in ["decode", path.clone(), "-f", "framemd5", "-o", "-"] { cmd.args.push(a.clone()) }
+    if !conceal { cmd.args.push("--strict") }
+    let run = std.sys.run_bytes(cmd, 0)?
+    let frames = std.text.from_utf8_lossy(run.stdout).lines().count({ l => !l.starts_with("#") })
+    Decoded { status: std.text.show(run.status), frames, hash: hash_bytes(0, run.stdout) }
+}

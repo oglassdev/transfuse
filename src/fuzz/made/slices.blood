@@ -1,0 +1,81 @@
+namespace transfuse.fuzz
+
+/// What the slices of a picture have in common.
+fn picture_header(sps: transfuse.hevc.Sps, pps: transfuse.hevc.Pps, poc: i32, kept: [Kept], first: bool, mut rng: std.rand.Rng) -> transfuse.hevc.SliceHeader {
+    let used = [k for k in kept if k.used].len().to_u32()
+    let kind: transfuse.hevc.SliceKind = if used == 0 { .I } else if rng.below(3) == 0 { .P } else { .B }
+    let mask = (1i32 << sps.poc_lsb_bits.to_i32()) - 1
+    let h = transfuse.hevc.SliceHeader {
+        nal_type: if first { 19 } else { 1 }, temporal_id: 0, first_in_picture: true, no_output_of_prior_pics: false, pps_id: pps.id, dependent: false,
+        segment_addr: 0, slice_addr: 0, kind, pic_output: !pps.output_flag_present || rng.below(4) > 0, poc_lsb: (poc & mask).to_u32(),
+        short_term: short_term_of(poc, kept), long_term: long_term_of(poc, sps.poc_lsb_bits.to_i32(), kept), temporal_mvp: sps.temporal_mvp && !first && rng.below(4) > 0,
+        sao_luma: false, sao_chroma: false, num_ref: [0, 0], list_entries: [[], []], mvd_l1_zero: false, cabac_init: false, collocated_from_l0: true,
+        collocated_ref: 0, weights: .None, max_merge: 5, qp: 26, cb_qp_offset: 0, cr_qp_offset: 0, cu_chroma_qp_offset: false,
+        deblocking_disabled: pps.deblocking_disabled, beta_offset: 0, tc_offset: 0, loop_filter_across: pps.loop_filter_across_slices, entry_points: [], data_at: 0,
+    }
+    if kind is .I { return h }
+    for l in 0..(if kind is .B { 2u64 } else { 1 }) {
+        h.num_ref[l] = 1 + rng.below(4).to_u32()
+        if pps.lists_modification && used > 1 && rng.below(2) == 0 { h.list_entries[l] = [rng.below(used.to_u64()).to_u32() for _ in 0..h.num_ref[l]] }
+    }
+    h.cabac_init = pps.cabac_init_present && rng.below(2) == 0
+    h.collocated_from_l0 = !h.temporal_mvp || !(kind is .B) || rng.below(2) == 0
+    if h.temporal_mvp { h.collocated_ref = rng.below(h.num_ref[if h.collocated_from_l0 { 0u64 } else { 1 }].to_u64()).to_u32() }
+    h.max_merge = 1 + rng.below(5).to_u32()
+    if pps.weighted_pred { h.weights = .Some(random_weights(sps, h.num_ref, mut rng)) }
+    h
+}
+
+priv fn random_weights(sps: transfuse.hevc.Sps, num_ref: [u32; 2], mut rng: std.rand.Rng) -> transfuse.hevc.WeightTable {
+    let denom = rng.below(8).to_i32()
+    let table = transfuse.hevc.WeightTable { luma_denom: denom.to_u32(), chroma_denom: denom.to_u32(), lists: [[], []] }
+    let chroma = !(sps.chroma is .Mono)
+    let up = (sps.luma_bits - 8).to_i32()
+    for l in 0..2u64 {
+        for _ in 0..num_ref[l] {
+            let one = 1i32 << denom
+            let weight = transfuse.hevc.Weight { w: [one; 3], o: [0; 3] }
+            for c in 0..(if chroma { 3u64 } else { 1 }) {
+                if rng.below(2) == 0 { continue }
+                weight.w[c] += rng.below(41).to_i32() - 20
+                weight.o[c] = (rng.below(41).to_i32() - 20) << up
+            }
+            table.lists[l].push(weight)
+        }
+    }
+    table
+}
+
+/// Addresses where slices start. With wavefronts a slice that starts inside a row has to end there.
+fn slice_starts(sps: transfuse.hevc.Sps, wavefront: bool, mut rng: std.rand.Rng) -> Vec<u64> {
+    let all = sps.ctbs_wide * sps.ctbs_high
+    let marks = [false for _ in 0..all]
+    marks[0] = true
+    for _ in 0..rng.below(4) {
+        let at = rng.below(all)
+        marks[if wavefront { at / sps.ctbs_wide * sps.ctbs_wide } else { at }] = true
+    }
+    [i for i in 0..all if marks[i]]
+}
+
+fn slice_header(shared: transfuse.hevc.SliceHeader, sps: transfuse.hevc.Sps, at: u64, mut rng: std.rand.Rng) -> transfuse.hevc.SliceHeader {
+    let h = shared.clone()
+    h.segment_addr = at.to_u32()
+    h.slice_addr = at.to_u32()
+    h.qp = 12 + rng.below(40).to_i32()
+    h.sao_luma = sps.sao && rng.below(2) == 0
+    h.sao_chroma = sps.sao && !(sps.chroma is .Mono) && rng.below(2) == 0
+    if rng.below(8) == 0 {
+        h.kind = .I
+        h.num_ref = [0, 0]
+        h.list_entries = [[], []]
+        h.weights = .None
+        h.collocated_from_l0 = true
+        h.collocated_ref = 0
+        h.cabac_init = false
+        h.max_merge = 5
+    }
+    if !(h.sao_luma || h.sao_chroma || !h.deblocking_disabled) { return h }
+    if shared.loop_filter_across && rng.below(8) == 0 { h.loop_filter_across = false }
+    h
+}

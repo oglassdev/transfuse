@@ -1,0 +1,43 @@
+namespace transfuse.fuzz
+
+/// The video, sequence and picture parameter sets.
+fn add_sets(mut to: Vec<Vec<u8>>, sps: transfuse.hevc.Sps, pps: transfuse.hevc.Pps) {
+    to.push(transfuse.hevc.encode.write_vps(sps)[4..].to_vec())
+    to.push(made_sps(sps))
+    to.push(transfuse.hevc.encode.write_pps(pps)[4..].to_vec())
+}
+
+fn random_sps(separate: bool, mut rng: std.rand.Rng) -> transfuse.hevc.Sps {
+    let chroma: transfuse.media.Chroma = if separate { .Mono } else { pick([transfuse.media.Chroma.C420, .C420, .C422, .C444, .Mono], mut rng) }
+    let bits = pick([8u32, 8, 10, 12], mut rng)
+    let log2_ctb = 4 + rng.below(3).to_u32()
+    // Rows of blocks wait for lines of other pictures, so there should be many.
+    let (width, height) = if rng.below(4) == 0 { (8 * (1 + rng.below(40)), 8 * (1 + rng.below(12))) } else { (8 * (1 + rng.below(16)), 8 * (8 + rng.below(120))) }
+    let size = 1u64 << log2_ctb.to_u64()
+    transfuse.hevc.Sps {
+        id: rng.below(16).to_u32(), profile: if chroma is .C420 && bits == 8 { 1 } else if chroma is .C420 && bits == 10 { 2 } else { 4 }, level: 153, chroma,
+        separate_planes: separate, width, height, crop: transfuse.media.Crop { left: 0, top: 0, width, height }, luma_bits: bits, chroma_bits: bits,
+        // Counts of two pictures in a row can lie almost two groups apart, which has to be less than half a cycle.
+        poc_lsb_bits: 7 + rng.below(10).to_u32(), max_dec_buffering: (MOST_REFS + MOST_REORDERED).to_u32() + 1, max_reorder: MOST_REORDERED.to_u32() - 1, max_latency_plus1: 0,
+        log2_min_cb: 3, log2_ctb, log2_min_tb: 2, log2_max_tb: std.num.min(log2_ctb, 5), max_transform_depth_inter: 0, max_transform_depth_intra: 0,
+        scaling_enabled: false, scaling: transfuse.hevc.ScalingFactors { sizes: [[], [], [], []] }, amp: rng.below(2) == 0, sao: rng.below(2) == 0, pcm: .None,
+        short_term_sets: [], long_term_refs: rng.below(3) == 0, long_term_table: [], temporal_mvp: rng.below(4) > 0, strong_intra_smoothing: rng.below(2) == 0,
+        transform_skip_rotation: false, transform_skip_context: false, implicit_rdpcm: false, explicit_rdpcm: false, extended_precision: false,
+        intra_smoothing_disabled: false, high_precision_offsets: false, persistent_rice: false, bypass_alignment: false,
+        ctbs_wide: (width + size - 1) / size, ctbs_high: (height + size - 1) / size,
+    }
+}
+
+fn random_pps(sps: transfuse.hevc.Sps, mut rng: std.rand.Rng) -> transfuse.hevc.Pps {
+    let weighted = rng.below(4) == 0
+    transfuse.hevc.Pps {
+        id: rng.below(64).to_u32(), sps_id: sps.id, dependent_slices: false, output_flag_present: rng.below(2) == 0, extra_slice_header_bits: 0, sign_hiding: false,
+        cabac_init_present: rng.below(2) == 0, num_ref: [1 + rng.below(4).to_u32(), 1], qp: 26, constrained_intra: false, transform_skip: false,
+        cu_qp_delta: false, qg_depth: 0, cb_qp_offset: 0, cr_qp_offset: 0, slice_chroma_qp_offsets: false, weighted_pred: weighted, weighted_bipred: weighted,
+        transquant_bypass: false, tiles: false, wavefront: rng.below(2) == 0, tile_columns: 1, tile_rows: 1, column_bounds: [0, sps.ctbs_wide.to_u32()],
+        row_bounds: [0, sps.ctbs_high.to_u32()], loop_filter_across_tiles: true, loop_filter_across_slices: rng.below(2) == 0, deblocking_override: false,
+        deblocking_disabled: rng.below(4) == 0, beta_offset: 0, tc_offset: 0, scaling: .None, lists_modification: rng.below(2) == 0,
+        log2_parallel_merge: 2 + rng.below((sps.log2_ctb - 1).to_u64()).to_u32(), slice_header_extension: false, extension: .Readable, log2_max_transform_skip: 2,
+        cross_component: false, chroma_qp_offsets: [], chroma_qp_offset_depth: 0, log2_sao_scale_luma: 0, log2_sao_scale_chroma: 0,
+    }
+}

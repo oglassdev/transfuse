@@ -1,0 +1,15 @@
+namespace transfuse.fuzz
+
+/// Reads a file, which must be the only open one, in small pieces of all lengths, as from a slow pipe.
+layer SlowFile(seed: u64): std.sys.Fs needs { std.sys.Fs } {
+    let read: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let at = std.sync.Shared.with_mutex<u64, u64>(read, |mut n: u64| -> u64 { n })
+        let dice = std.rand.splitmix_mix(seed ^ at)
+        let most = [1u64, 9, 700, 70_000][dice % 4]
+        let got = std.sys.Fs.read_at(fd, at, 1 + (dice >> 8) % most, mut into)?
+        std.sync.Shared.with_mutex<u64, ()>(read, |mut n: u64| { n += got })
+        got
+    }
+    ..
+}

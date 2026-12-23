@@ -1,0 +1,72 @@
+namespace transfuse.fuzz
+
+/// What must come of an input file.
+@derive(Copy, Eq)
+enum Expected {
+    /// All its pictures, without an error.
+    Pictures { count: u64 },
+    Error,
+    /// The file is damaged in a way that may or may not matter.
+    Any,
+}
+
+/// How to encode a clip, with the options `transfuse encode` has.
+struct Recipe {
+    /// What to encode to.
+    codec: transfuse.Codec
+    /// Size and rate to give for raw video. YUV4MPEG2 files have their own.
+    raw: Option<transfuse.encode.VideoFormat>
+    /// The format is filled in once the file is open.
+    options: transfuse.encode.EncodeOptions
+    /// Encode twice, the second time with as many more or fewer entries of what the first pass learned.
+    first_pass: Option<i64>
+    /// Used instead of what the file says.
+    signal: Option<transfuse.media.Signal>
+    rate: Option<[u32; 2]>
+    expected: Expected
+    /// The file is a stream of this codec instead of a video file.
+    stream: Option<transfuse.Codec>
+    /// Read the file in small pieces, which depend on this number. Not if it is encoded twice.
+    slow: Option<u64>
+}
+
+/// How to encode what is in a stream.
+fn transcoding(from: transfuse.Codec, to: transfuse.Codec, mut rng: std.rand.Rng) -> Recipe {
+    let options = random_options(mut rng)
+    Recipe {
+        codec: to, raw: .None, first_pass: random_pass(options, mut rng), options, signal: random_signal(mut rng), rate: if rng.below(4) > 0 { .None } else { .Some(random_rate(mut rng)) },
+        expected: .Any, stream: .Some(from), slow: random_pace(mut rng),
+    }
+}
+
+priv fn signal_arguments(s: transfuse.media.Signal) -> str {
+    let range = if s.full_range is .Some(full) { if full { " --range pc" } else { " --range tv" } } else { "" }
+    let location = if s.chroma_location is .Some(at) { " --chromaloc $at" } else { "" }
+    " --sar ${s.aspect[0]}:${s.aspect[1]}$range --colorprim ${s.primaries} --transfer ${s.transfer} --colormatrix ${s.matrix}$location"
+}
+
+priv fn samples_of(f: transfuse.encode.VideoFormat) -> str {
+    let chroma = match f.chroma { .Mono => "mono", .C420 => "420", .C422 => "422", .C444 => "444" }
+    if f.bits == 8 { chroma } else if f.chroma is .Mono { "$chroma${f.bits}" } else { "${chroma}p${f.bits}" }
+}
+
+/// The arguments of `transfuse encode` for a recipe.
+fn Recipe.arguments(r: Recipe) -> str {
+    let o = r.options
+    let rate = match o.rate {
+        // The program takes 0 for lossless.
+        .Constant { qp } => if qp == 0 { "--qp 1 (but 0, lossy)" } else { "--qp $qp" },
+        .Lossless => "--qp 0",
+        .Crf { crf } => "--crf $crf",
+        .Bitrate { bits_per_second } => "--bitrate ${(bits_per_second / 1000.0).to_u64()}",
+    }
+    let size = if r.raw is .Some(f) { "--size ${f.width}x${f.height} --rate ${f.rate[0]}/${f.rate[1]} --samples ${samples_of(f)} " } else { "" }
+    let rate_given = if r.rate is .Some(f) { "--rate ${f[0]}/${f[1]} " } else { "" }
+    let limit = if o.limit is .Some(l) { " --maxrate ${(l.bits_per_second / 1000.0).to_u64()} --bufsize ${std.f64.max(l.bits / 1000.0, 1.0).to_u64()}${if o.hrd { " --hrd" } else { "" }}" } else { "" }
+    let passes = if r.first_pass is .Some(_) { " --passes 2" } else { "" }
+    let run = if o.max_b is .Some(n) { " --b-frames $n" } else { "" }
+    let refs = if o.refs is .Some(n) { " --refs $n" } else { "" }
+    let keys = " --keyint ${o.max_key}${if o.min_key is .Some(n) { " --min-keyint $n" } else { "" }}${if o.scene_cuts { "" } else { " --no-scenecut" }}"
+    let signal = if r.signal is .Some(s) { signal_arguments(s) } else { "" }
+    "--codec ${match r.codec { .H264 => "h264", .Hevc => "hevc" }} $size$rate_given$rate$limit$passes --tune ${if o.tune is .Psnr { "psnr" } else { "ssim" }}$refs$run$keys$signal --effort ${o.effort}"
+}

@@ -1,0 +1,57 @@
+namespace transfuse.fuzz
+
+const NO_FORMAT: transfuse.encode.VideoFormat = transfuse.encode.VideoFormat { width: 0, height: 0, rate: [25, 1] }
+
+fn random_rate(mut rng: std.rand.Rng) -> [u32; 2] {
+    [[25u32, 1], [25, 1], [30000, 1001], [60, 1], [1, 1], [1, 1000], [1000, 1], [0x7fff_ffff, 1], [1, 0xffff_ffff]][rng.below(9)]
+}
+
+fn random_options(mut rng: std.rand.Rng) -> transfuse.encode.EncodeOptions {
+    let rate: transfuse.encode.RateMode = match rng.below(8) {
+        0 | 1 => .Constant { qp: rng.below(52).to_i32() },
+        2 => .Constant { qp: [0i32, 1, 50, 51][rng.below(4)] },
+        3 | 4 => .Crf { crf: rng.below(511).to_f64() / 10.0 },
+        5 => .Crf { crf: [0.0f64, 51.0][rng.below(2)] },
+        6 => .Bitrate { bits_per_second: 1000.0 * (1u64 << rng.below(20)).to_f64() },
+        _ => .Bitrate { bits_per_second: [1.0e3f64, 1.0e8, 1.8e22][rng.below(3)] },
+    }
+    if rng.below(5) == 0 { rate = .Lossless }
+    // For tiny pictures, from far too little to more than they need, with buffers of a few pictures to seconds.
+    let most = 1000.0 * (4u64 << rng.below(10)).to_f64()
+    let limited = !(rate is .Constant { .. } | .Lossless) && rng.below(3) == 0
+    let limit: Option<transfuse.encode.BufferLimit> = if limited { .Some(transfuse.encode.BufferLimit { bits_per_second: most, bits: most * std.f64.exp2(rng.below(9).to_f64() - 6.0) }) } else { .None }
+    transfuse.encode.EncodeOptions {
+        format: NO_FORMAT, rate, limit, hrd: limited && rng.below(2) == 0, tune: if rng.below(2) == 0 { .Psnr } else { .Ssim },
+        refs: if rng.below(3) == 0 { .None } else { .Some(1 + rng.below(16).to_u32()) },
+        max_b: if rng.below(3) == 0 { .None } else { .Some(rng.below(17)) }, effort: rng.below(6).to_u32(),
+        max_key: if rng.below(4) == 0 { 1 + rng.below(30) } else { 250 }, min_key: if rng.below(4) == 0 { .Some(rng.below(40)) } else { .None },
+        scene_cuts: rng.below(4) > 0,
+    }
+}
+
+/// Asks for more than a limit allows that pictures of this size can just keep to, with several key pictures.
+/// Streams can't describe a buffer that fills within a tick of 1/90000 s.
+fn strain(mut o: transfuse.encode.EncodeOptions, area: u64, rate: [u32; 2], mut rng: std.rand.Rng) {
+    let picture = area.to_f64() * std.f64.exp2(rng.below(6).to_f64() - 3.0)
+    let speed = std.f64.clamp(picture * rate[0].to_f64() / rate[1].to_f64(), 1000.0, 8.0e8)
+    o.limit = .Some(transfuse.encode.BufferLimit { bits_per_second: speed, bits: std.f64.clamp(picture * std.f64.exp2(rng.below(6).to_f64()), std.f64.max(speed / 45000.0, 1000.0), 8.0e8) })
+    if rng.below(2) == 0 { o.rate = .Crf { crf: rng.below(25).to_f64() } }
+    o.max_key = 1 + rng.below(30)
+}
+
+/// The change for the second of two passes, if there are to be two.
+fn random_pass(o: transfuse.encode.EncodeOptions, mut rng: std.rand.Rng) -> Option<i64> {
+    if !(o.rate is .Bitrate { .. }) || rng.below(3) > 0 { return .None }
+    .Some(if rng.below(4) > 0 { 0 } else { rng.range_i64(-6, 7) })
+}
+
+fn random_pace(mut rng: std.rand.Rng) -> Option<u64> { if rng.below(4) == 0 { .Some(rng.next()) } else { .None } }
+
+fn random_signal(mut rng: std.rand.Rng) -> Option<transfuse.media.Signal> {
+    if rng.below(3) > 0 { return .None }
+    .Some(transfuse.media.Signal {
+        aspect: if rng.below(2) == 0 { transfuse.media.aspect_of(rng.below(5), rng.below(5)) } else { transfuse.media.aspect_of(100 + rng.below(100), 100 + rng.below(100)) },
+        full_range: .Some(rng.below(2) == 0), primaries: rng.below(256).to_u32(), transfer: rng.below(20).to_u32(), matrix: rng.below(16).to_u32(),
+        chroma_location: .Some(rng.below(6).to_u32()),
+    })
+}

@@ -1,0 +1,128 @@
+namespace transfuse.fuzz
+
+/// Random coding units for the blocks that `s` has marked as part of the slice.
+fn fill_slice(mut s: transfuse.hevc.PictureSyntax, sps: transfuse.hevc.Sps, h: transfuse.hevc.SliceHeader, mut rng: std.rand.Rng) -> Vec<transfuse.hevc.encode.CodingUnit> {
+    let cus: Vec<transfuse.hevc.encode.CodingUnit> = []
+    let from = h.segment_addr.to_u64()
+    // The longest vectors in this slice, in quarter samples.
+    let reach = pick([4u64, 64, 1024, 4 * sps.height, 32767], mut rng)
+    // From few large blocks to many small ones.
+    let splits = 1 + rng.below(6)
+    for at in from..s.ctbs.len() {
+        if s.ctbs[at].slice != s.ctbs[from].slice { break }
+        s.ctbs[at].sao = random_sao(sps, h, mut rng)
+        let (x, y) = (at % sps.ctbs_wide << sps.log2_ctb.to_u64(), at / sps.ctbs_wide << sps.log2_ctb.to_u64())
+        fill_node(mut s, mut cus, sps, h, x, y, sps.log2_ctb, reach, splits, mut rng)
+    }
+    cus
+}
+
+priv fn random_sao(sps: transfuse.hevc.Sps, h: transfuse.hevc.SliceHeader, mut rng: std.rand.Rng) -> [transfuse.hevc.Sao; 3] {
+    let out: [transfuse.hevc.Sao; 3] = [.Off; 3]
+    let most = (1u64 << (std.num.min(sps.luma_bits, 10) - 5).to_u64())
+    if h.sao_luma { out[0] = random_offsets(rng.below(3), rng.below(4), most, mut rng) }
+    if h.sao_chroma {
+        let (kind, class) = (rng.below(3), rng.below(4))
+        for c in 1..3u64 { out[c] = random_offsets(kind, class, most, mut rng) }
+    }
+    out
+}
+
+/// `most`: one above the largest offset.
+priv fn random_offsets(kind: u64, class: u64, most: u64, mut rng: std.rand.Rng) -> transfuse.hevc.Sao {
+    let o = [0i16; 4]
+    for v in mut o { v = rng.below(most).to_i16() }
+    if kind == 0 { return .Off }
+    if kind == 1 {
+        for v in mut o { if rng.below(2) == 0 { v = -v } }
+        return .Band { first: rng.below(32).to_u8(), offsets: o }
+    }
+    .Edge { class: class.to_u8(), offsets: [o[0], o[1], -o[2], -o[3]] }
+}
+
+priv fn fill_node(mut s: transfuse.hevc.PictureSyntax, mut cus: Vec<transfuse.hevc.encode.CodingUnit>, sps: transfuse.hevc.Sps, h: transfuse.hevc.SliceHeader, x: u64, y: u64, log2: u32, reach: u64, splits: u64, mut rng: std.rand.Rng) {
+    let size = 1u64 << log2.to_u64()
+    let must = x + size > sps.width || y + size > sps.height || (h.kind is .I && log2 > 5)
+    if must || (log2 > 3 && rng.below(8) < splits) {
+        let half = size / 2
+        for i in 0..4u64 {
+            let (cx, cy) = (x + (i & 1) * half, y + (i >> 1) * half)
+            if cx < sps.width && cy < sps.height { fill_node(mut s, mut cus, sps, h, cx, cy, log2 - 1, reach, splits, mut rng) }
+        }
+        return
+    }
+    let cu = transfuse.hevc.encode.CodingUnit {
+        x: x.to_u16(), y: y.to_u16(), log2: log2.to_u8(), skip: false, intra: h.kind is .I || (log2 <= 5 && rng.below(8) == 0), part: .P2Nx2N,
+        luma_modes: [rng.below(35).to_u8(); 4], chroma_modes: [4; 4], qp: h.qp.to_i8(), pus_at: s.pus.len().to_u32(), pus_len: 0, tbs_at: s.tbs.len().to_u32(), tbs_len: 0,
+    }
+    if !cu.intra { fill_inter(mut s, mut cu, sps, h, reach, mut rng) }
+    // Only a unit in one piece has coefficients, and one that is larger than any transform block has none.
+    if cu.intra || (!cu.skip && cu.part is .P2Nx2N && log2 <= sps.log2_max_tb && (s.pus[cu.pus_at.to_u64()].merge || rng.below(2) == 0)) { fill_residual(mut s, cu, sps, mut rng) }
+    cu.pus_len = s.pus.len().to_u32() - cu.pus_at
+    cu.tbs_len = s.tbs.len().to_u32() - cu.tbs_at
+    cus.push(cu)
+}
+
+priv fn fill_inter(mut s: transfuse.hevc.PictureSyntax, mut cu: transfuse.hevc.encode.CodingUnit, sps: transfuse.hevc.Sps, h: transfuse.hevc.SliceHeader, reach: u64, mut rng: std.rand.Rng) {
+    let log2 = cu.log2.to_u32()
+    let size = 1u64 << log2.to_u64()
+    cu.skip = rng.below(4) == 0
+    if !cu.skip && rng.below(2) == 0 {
+        cu.part = if sps.amp && log2 > sps.log2_min_cb { pick([transfuse.hevc.PartMode.P2NxN, .PNx2N, .P2NxnU, .P2NxnD, .PnLx2N, .PnRx2N], mut rng) } else { pick([transfuse.hevc.PartMode.P2NxN, .PNx2N], mut rng) }
+    }
+    let cut = match cu.part { .P2Nx2N | .PNxN => 0, .P2NxN | .PNx2N => size / 2, .P2NxnU | .PnLx2N => size / 4, .P2NxnD | .PnRx2N => size * 3 / 4 }
+    let upright = cu.part is .PNx2N | .PnLx2N | .PnRx2N
+    for part in 0..(if cut == 0 { 1u64 } else { 2 }) {
+        let from = if part == 0 { 0 } else { cut }
+        let long = if cut == 0 { size } else if part == 0 { cut } else { size - cut }
+        let (dx, dy, w, high) = if upright { (from, 0u64, long, size) } else { (0u64, from, size, long) }
+        // One in one piece without coefficients would be a skipped one.
+        let merge = cu.skip || (rng.below(4) == 0 && (cut > 0 || log2 <= sps.log2_max_tb))
+        let pu = transfuse.hevc.Pu {
+            x: cu.x + dx.to_u16(), y: cu.y + dy.to_u16(), w: w.to_u8(), h: high.to_u8(), cu_x: cu.x, cu_y: cu.y, cu_log2: cu.log2, mode: cu.part, part: part.to_u8(),
+            merge, merge_idx: if merge { rng.below(h.max_merge.to_u64()).to_u8() } else { 0 }, refs: [-1; 2], mvds: [transfuse.hevc.Mv { x: 0, y: 0 }; 2], mvp: [0; 2],
+        }
+        if !merge {
+            // 8x4 and 4x8 units have one reference.
+            let lists = if !(h.kind is .B) { 1u64 } else { 1 + rng.below(if w + high == 12 { 2 } else { 3 }) }
+            for l in 0..2u64 {
+                if (lists >> l) & 1 == 0 { continue }
+                pu.refs[l] = rng.below(h.num_ref[l].to_u64()).to_i8()
+                pu.mvp[l] = rng.below(2).to_u8()
+                pu.mvds[l] = transfuse.hevc.Mv { x: random_length(std.num.min(reach, 256), mut rng), y: random_length(reach, mut rng) }
+            }
+        }
+        s.pus.push(pu)
+    }
+}
+
+priv fn random_length(reach: u64, mut rng: std.rand.Rng) -> i16 {
+    let v = rng.below(reach + 1).to_i32()
+    // Whole samples need no lines beyond the block.
+    let v = if rng.below(4) == 0 { v & -4 } else { v }
+    (if rng.below(2) == 0 { -v } else { v }).to_i16()
+}
+
+/// One transform block per plane, each with one coefficient or none.
+priv fn fill_residual(mut s: transfuse.hevc.PictureSyntax, cu: transfuse.hevc.encode.CodingUnit, sps: transfuse.hevc.Sps, mut rng: std.rand.Rng) {
+    let intra = if cu.intra { cu.luma_modes[0] } else { transfuse.hevc.INTER }
+    let luma = transfuse.hevc.Tb { x: cu.x, y: cu.y, plane: 0, log2: cu.log2, intra, residual: .None, qp: cu.qp }
+    put_block(mut s, luma, !cu.intra || rng.below(2) == 0, mut rng)
+    if sps.chroma is .Mono { return }
+    let (sx, sy) = (sps.chroma.shift_x(), sps.chroma.shift_y())
+    let log2 = cu.log2 - sx.to_u8()
+    for plane in 1..3u8 {
+        for lower in 0..(if sps.chroma is .C422 { 2u16 } else { 1 }) {
+            let y = (cu.y >> sy.to_u16()) + lower * (1u16 << log2.to_u16())
+            // 4:2:2 has another scan for some modes.
+            put_block(mut s, transfuse.hevc.Tb { x: cu.x >> sx.to_u16(), y, plane, log2, ..luma }, !(cu.intra && sps.chroma is .C422) && rng.below(4) == 0, mut rng)
+        }
+    }
+}
+
+priv fn put_block(mut s: transfuse.hevc.PictureSyntax, t: transfuse.hevc.Tb, coded: bool, mut rng: std.rand.Rng) {
+    if !coded { s.tbs.push(t); return }
+    let level = 1 + rng.below(1u64 << rng.below(7)).to_i32()
+    s.tbs.push(transfuse.hevc.Tb { residual: .Transform, levels_at: s.levels.len().to_u32(), levels_len: 1, ..t })
+    s.levels.push(transfuse.hevc.pack_level(if rng.below(2) == 0 { -level } else { level }, rng.below(1u64 << (2 * t.log2).to_u64()).to_u32()))
+}

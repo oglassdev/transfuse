@@ -1,0 +1,41 @@
+namespace transfuse.fuzz
+
+/// Something a case got wrong without a trap.
+struct Fault { kind: str, details: str }
+
+/// A stream and exactly what a decoder must show of it.
+struct Reference {
+    codec: transfuse.Codec
+    stream: Vec<u8>
+    /// Raw video.
+    shown: Vec<std.bytes.Bytes>
+}
+
+/// What came of a case.
+struct Outcome {
+    /// The number of pictures, a hash and the error, if any, as text two runs can compare.
+    text: str
+    faults: Vec<Fault>
+    /// For FFmpeg to check, if it can.
+    reference: Option<Reference>
+}
+
+fn fault(kind: str, details: str) -> Fault { Fault { kind: kind.clone(), details: details.clone() } }
+
+/// Leaves out up to 7 bytes at the end, but not their number.
+@overflow(wrap)
+fn hash_bytes(seed: u64, bytes: [u8]) -> u64 {
+    let h = seed ^ bytes.len()
+    for i in 0..bytes.len() / 8 { h = (h ^ std.bytes.load_u64_be(bytes, 8 * i)) * 0x9e37_79b9_7f4a_7c15; h ^= h >> 29 }
+    h
+}
+
+/// One for each picture.
+fn hashes(pictures: [std.bytes.Bytes]) -> Vec<u64> { [hash_bytes(0, p) for p in pictures] }
+
+/// Where two pictures differ first, if they do.
+fn difference(want: [u8], have: [u8], number: u64) -> Option<str> {
+    if want.len() != have.len() { return .Some("picture $number has ${have.len()} bytes, not ${want.len()}") }
+    for i in 0..want.len() { if want[i] != have[i] { return .Some("picture $number: byte $i is ${have[i]}, not ${want[i]}") } }
+    .None
+}

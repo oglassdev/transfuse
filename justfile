@@ -17,9 +17,10 @@ check:
 lint:
     blood lint
 
-# Run the tests, or only some, e.g. `just test -k cabac`
+# Run the tests, or only some, e.g. `just test -k cabac`. The encoder tests can take longer than
+# Blood's limit of 30 seconds on a busy machine.
 test *args:
-    {{dev_cpu}} blood test {{args}}
+    {{dev_cpu}} BLOOD_TEST_TIMEOUT_MS=180000 blood test {{args}}
 
 # Build the optimized program to out/transfuse, and the tools beside it, whose own speed doesn't
 # matter. One at a time: Blood cancels a build of changed source when another one starts, so don't

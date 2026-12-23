@@ -1,0 +1,55 @@
+namespace transfuse.fuzz
+
+const DEPENDS: str = "result depends on the number of threads"
+
+/// Failures with the same cause.
+struct Found { kind: str, text: str, number: u64, threads: u64, count: u64 }
+
+/// Groups the failures of all logs by cause, and adds the cases whose result depends on the thread count.
+fn collect(logs: [Log], threads: [u64]) -> Vec<Found> {
+    let found: Vec<Found> = []
+    for i in 0..logs.len() { for f in logs[i].failures { note(mut found, f, threads[i % threads.len()]) } }
+    for i in 0..logs.len() {
+        let first = i / threads.len() * threads.len()
+        if i == first { continue }
+        let (a, b) = (0u64, 0u64)
+        // Both are in ascending order, with gaps where a case failed.
+        while a < logs[first].outcomes.len() && b < logs[i].outcomes.len() {
+            let x = logs[first].outcomes[a]
+            let y = logs[i].outcomes[b]
+            if x.0 == y.0 && x.1 != y.1 {
+                let text = "${threads[0]} thread(s): ${x.1}\n${threads[i - first]} thread(s): ${y.1}"
+                note(mut found, Failure { kind: DEPENDS, text, number: x.0 }, threads[i - first])
+            }
+            if x.0 <= y.0 { a += 1 }
+            if y.0 <= x.0 { b += 1 }
+        }
+    }
+    found
+}
+
+priv fn note(mut found: Vec<Found>, f: Failure, threads: u64) {
+    for i in 0..found.len() {
+        if found[i].kind == f.kind {
+            found[i].count += 1
+            return
+        }
+    }
+    found.push(Found { kind: f.kind.clone(), text: f.text.clone(), number: f.number, threads, count: 1 })
+}
+
+fn summary(logs: [Log], seconds: u64) -> str {
+    let (cases, pictures, fine, errors, failures) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    let slowest = (0u64, 0u64)
+    let largest = (0u64, 0u64)
+    for l in logs {
+        cases += l.cases
+        pictures += l.pictures
+        fine += l.fine
+        errors += l.errors
+        failures += l.failures.len()
+        if l.slowest.0 > slowest.0 { slowest = l.slowest }
+        if l.largest.0 > largest.0 { largest = l.largest }
+    }
+    "$cases cases in $seconds s: $fine went through, $errors ended in an error, $failures failed; $pictures pictures came out\nslowest ${slowest.0} ms (case ${slowest.1}), most memory ${largest.0 / 1024} MB (case ${largest.1})\n"
+}

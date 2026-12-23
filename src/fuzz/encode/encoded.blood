@@ -1,0 +1,83 @@
+namespace transfuse.fuzz
+
+/// What came of encoding a file.
+struct Encoded {
+    codec: transfuse.Codec
+    /// What the encoder was told.
+    format: transfuse.encode.VideoFormat
+    /// The pictures in the file, as raw video.
+    sources: Vec<std.bytes.Bytes>
+    /// The error in the file, if any.
+    error: Option<str>
+    stream: Vec<u8>
+    /// The pictures a decoder must show.
+    shown: Vec<std.bytes.Bytes>
+    /// Pictures the encoder couldn't make small enough for the limit on the buffer.
+    missed: u64
+    faults: Vec<Fault>
+}
+
+/// Encodes a file like `transfuse encode` does, and checks the stream with our decoder. After an error in
+/// the file, the pictures before it must still make a good stream.
+fn encode_clip(r: Recipe, parts: [Vec<u8>]) -> Outcome needs { std.tasks.Tasks } {
+    let file = joined(parts)
+    let e = Encoded { codec: r.codec, format: r.options.format, sources: [], error: .None, stream: [], shown: [], missed: 0, faults: [] }
+    provide { std.sys.MemFs } {
+        e.error = try { e.encode(r, file)? } catch {
+            std.sys.IoError { kind, .. } => .Some("file: ${kind.message()}"),
+            x => .Some(x.message()),
+        }
+    }
+    e.check_input(r, parts, file)
+    e.check_pictures(r)
+    e.check_format()
+    if r.options.kept_limit() is .Some(limit) { e.check_buffer(limit) }
+    if r.options.hrd && r.options.limit is .Some(limit) { e.check_times(limit) }
+    let text = "${e.sources.len()} ${hash_bytes(0, e.stream)} ${e.error ?? "encoded"}"
+    Outcome { text, faults: move e.faults, reference: .Some(Reference { codec: e.codec, stream: move e.stream, shown: move e.shown }) }
+}
+
+/// Returns the error behind the last good picture of the file, if any.
+priv fn Encoded.encode(mut e: Encoded, r: Recipe, file: Vec<u8>) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
+    std.sys.Fs.write("clip", file)?
+    // Something else than a file can't be read twice.
+    if r.slow is .Some(seed) && r.first_pass.is_none() { provide { SlowFile(seed) } { e.encode_file(r)? } } else { e.encode_file(r)? }
+}
+
+priv fn Encoded.encode_file(mut e: Encoded, r: Recipe) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
+    let fd = std.sys.Fs.open("clip", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let input = transfuse.Input.open(fd, r.raw, r.rate)?
+    let format = input.format
+    if r.signal is .Some(s) { format.signal = s }
+    // FFmpeg refuses ratios that make the picture less than a sample wide or high.
+    if std.num.min(format.width, format.height) < 4 { format.signal.aspect = [0, 0] }
+    e.format = format
+    let options = transfuse.encode.EncodeOptions { format, ..r.options }
+    let plan: Option<Vec<transfuse.encode.RateStep>> = if r.first_pass is .Some(change) { .Some(learn(r, options, change)?) } else { .None }
+    let (sources, shown): (Vec<std.bytes.Bytes>, Vec<std.bytes.Bytes>) = ([], [])
+    let pass = run_pass(r.codec, options, move plan, mut input, fd, mut e.stream, |p: transfuse.media.Picture| { sources.push(raw_bytes(p)) }, |p: transfuse.media.Picture| { shown.push(raw_bytes(p)) })
+    e.sources = move sources
+    e.shown = move shown
+    e.missed = pass.missed
+    pass.error
+}
+
+/// What a first pass over the file learns, with some entries missing or added if `change` isn't 0.
+priv fn learn(r: Recipe, options: transfuse.encode.EncodeOptions, change: i64) -> Vec<transfuse.encode.RateStep> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
+    let fd = std.sys.Fs.open("clip", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let input = transfuse.Input.open(fd, r.raw, r.rate)?
+    let draft = transfuse.encode.EncodeOptions { draft: true, ..options }
+    let unused: Vec<u8> = []
+    let learned = run_pass(r.codec, draft, .None, mut input, fd, mut unused, |_: transfuse.media.Picture| {}, |_: transfuse.media.Picture| {}).learned
+    if change < 0 { learned.truncate(learned.len().saturating_sub((-change).to_u64())) }
+    if !learned.is_empty() { for i in 0..change { learned.push(learned[i.to_u64() % learned.len()]) } }
+    learned
+}
+
+priv fn raw_bytes(p: transfuse.media.Picture) -> std.bytes.Bytes {
+    let raw = std.bytes.Bytes.new()
+    p.write_raw(mut raw)
+    raw
+}

@@ -1,0 +1,34 @@
+namespace transfuse.fuzz
+
+/// A valid stream must decode without an error or damage. Several sequences in a row, and separate colour planes, must
+/// give the same as each of them by itself.
+fn check_made(made: Made, data: [u8]) -> Outcome needs { std.tasks.Tasks } {
+    let outcome = decode_concealing(.Hevc, data)
+    if !outcome.text.ends_with(" decoded") { outcome.faults.push(fault("a good stream was refused", outcome.text)) }
+    let shown = pictures_of(data)
+    if made.planes.is_empty() {
+        let alone: Vec<std.bytes.Bytes> = []
+        for s in made.sequences { for p in pictures_of(joined(with_start_codes(s))) { alone.push(p.clone()) } }
+        if hashes(shown) != hashes(alone) { outcome.faults.push(fault("sequences depend on each other", "${shown.len()} pictures")) }
+    } else {
+        let alone = [pictures_of(joined(with_start_codes(p))) for p in made.planes]
+        let whole: Vec<std.bytes.Bytes> = []
+        for i in 0..alone[0].len() {
+            let picture = std.bytes.Bytes.new()
+            for plane in alone { if i < plane.len() { picture.push_bytes(plane[i].view_of()) } }
+            whole.push(move picture)
+        }
+        if hashes(shown) != hashes(whole) { outcome.faults.push(fault("separate planes differ from the same planes alone", "${shown.len()} pictures")) }
+    }
+    // FFmpeg turns later formats into the first one, and doesn't know separate planes.
+    if made.planes.is_empty() && made.sequences.len() == 1 && !made.beyond_ffmpeg {
+        outcome.reference = .Some(Reference { codec: .Hevc, stream: data.to_vec(), shown: move shown })
+    }
+    outcome
+}
+
+priv fn pictures_of(data: [u8]) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } {
+    let out: Vec<std.bytes.Bytes> = []
+    let _ = decode_all(.Hevc, data) { raw => out.push(std.bytes.Bytes.from_vec(raw.to_vec())) }
+    out
+}

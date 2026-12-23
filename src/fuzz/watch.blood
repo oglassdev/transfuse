@@ -1,53 +1,53 @@
 namespace transfuse.fuzz
 
 /// How to run children.
-pub struct Setup {
+struct Setup {
     /// This program.
-    pub program: str
+    program: str
     /// Arguments that select the cases.
-    pub selection: Vec<str>
-    pub timeout_ns: u64
+    selection: Vec<str>
+    timeout_ns: u64
     /// Peak resident memory above this is a failure. 0 for no limit.
-    pub limit_mb: u64
+    limit_mb: u64
 }
 
 /// Something a case did that it must not do.
-pub struct Failure {
+struct Failure {
     /// The same for failures with the same cause: a trap and where it happened, `hang`, `memory` or a fault.
-    pub kind: str
+    kind: str
     /// The whole message.
-    pub text: str
-    pub number: u64
+    text: str
+    number: u64
 }
 
 /// What one child process reported.
-pub struct Log {
-    pub cases: u64
-    pub pictures: u64
+struct Log {
+    cases: u64
+    pictures: u64
     /// Cases that ended without an error.
-    pub fine: u64
-    pub errors: u64
-    pub slowest: (u64, u64)
-    pub largest: (u64, u64)
-    pub outcomes: Vec<(u64, str)>
-    pub failures: Vec<Failure>
+    fine: u64
+    errors: u64
+    slowest: (u64, u64)
+    largest: (u64, u64)
+    outcomes: Vec<(u64, str)>
+    failures: Vec<Failure>
 }
 
-pub fn Log.new() -> Log { Log { cases: 0, pictures: 0, fine: 0, errors: 0, slowest: (0, 0), largest: (0, 0), outcomes: [], failures: [] } }
+fn Log.new() -> Log { Log { cases: 0, pictures: 0, fine: 0, errors: 0, slowest: (0, 0), largest: (0, 0), outcomes: [], failures: [] } }
 
 /// The cases one chain of child processes runs: `first`, `first + step` and so on.
 @derive(Copy)
-pub struct Lane {
-    pub first: u64
-    pub step: u64
-    pub count: u64
-    pub threads: u64
+struct Lane {
+    first: u64
+    step: u64
+    count: u64
+    threads: u64
     /// Of how many encoder cases FFmpeg checks one, or 0 for none.
-    pub ffmpeg: u64
+    ffmpeg: u64
 }
 
 /// Runs a lane until `stop_ns`. When a child ends, the next one goes on from there.
-pub fn watch(lane: Lane, setup: Setup, stop_ns: u64) -> Log needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn watch(lane: Lane, setup: Setup, stop_ns: u64) -> Log needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let log = Log.new()
     let next = lane.first
     let left = lane.count
@@ -72,20 +72,26 @@ pub fn watch(lane: Lane, setup: Setup, stop_ns: u64) -> Log needs { std.sys.Fs, 
 /// How many times the time limit a case may take while it is busy.
 priv const PATIENCE: u64 = 10
 
-/// In how many percent of samples over a second some thread of a process runs, wants to run, or waits for a disk or memory.
+/// In how many percent of samples over a second something in a process or in a program it waits for is busy.
 priv fn busy_share(pid: u32) -> u64 needs { std.sys.Fs, std.sys.Clock } {
     let busy = 0u64
     for _ in 0..50u32 {
-        let any = false
-        for t in std.sys.Fs.list("/proc/$pid/task") ?? [] {
-            // The state comes after the name, which is in parentheses.
-            let words = (std.sys.Fs.read_text("/proc/$pid/task/${t.name}/stat") ?? "").split(") ")
-            if words.len() > 1 && (words[1].starts_with("R") || words[1].starts_with("D")) { any = true }
-        }
-        if any { busy += 1 }
+        if is_busy("$pid") { busy += 1 }
         std.time.sleep(std.time.millis(20))
     }
     2 * busy
+}
+
+/// Whether some thread runs, wants to run, or waits for a disk or memory.
+priv fn is_busy(pid: str) -> bool needs { std.sys.Fs } {
+    for t in std.sys.Fs.list("/proc/$pid/task") ?? [] {
+        let task = "/proc/$pid/task/${t.name}"
+        // The state comes after the name, which is in parentheses.
+        let words = (std.sys.Fs.read_text("$task/stat") ?? "").split(") ")
+        if words.len() > 1 && (words[1].starts_with("R") || words[1].starts_with("D")) { return true }
+        for child in (std.sys.Fs.read_text("$task/children") ?? "").trim().split(" ") { if !child.is_empty() && is_busy(child) { return true } }
+    }
+    false
 }
 
 /// Runs one child until it ends, fails or reaches `stop_ns`, and returns whether it was the last.

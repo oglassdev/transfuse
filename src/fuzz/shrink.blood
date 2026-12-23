@@ -4,7 +4,7 @@ namespace transfuse.fuzz
 /// failure of `kind`.
 priv fn fails_alike(data: [u8], number: u64, kind: str, threads: [u64], path: str, setup: Setup) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     std.sys.Fs.write_atomic(path, data) ?? return false
-    let args = ["--file", path.clone(), "--case-number", "$number", "--ffmpeg", if kind.starts_with("FFmpeg") || kind.starts_with("two programs") { "1" } else { "0" }].to_vec()
+    let args = ["--file", path.clone(), "--case-number", "$number", "--ffmpeg", if kind.starts_with("FFmpeg") || kind.contains(" program") { "1" } else { "0" }].to_vec()
     for a in setup.selection { args.push(a.clone()) }
     let logs: Vec<Log> = []
     for t in threads {
@@ -17,7 +17,7 @@ priv fn fails_alike(data: [u8], number: u64, kind: str, threads: [u64], path: st
 
 /// Drops parts, then the ends of NAL units, as long as the case still fails in the same way. Leaves the
 /// result in `path` and says whether the failure happened again at all. Gives up after `budget_ns`.
-pub fn shrink(move c: Case, number: u64, kind: str, threads: [u64], path: str, setup: Setup, budget_ns: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn shrink(move c: Case, number: u64, kind: str, threads: [u64], path: str, setup: Setup, budget_ns: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let stop = std.sys.Clock.now() + budget_ns
     if !fails_alike(c.data(), number, kind, threads, path, setup) {
         std.sys.Fs.write_atomic(path, c.data()) ?? ()

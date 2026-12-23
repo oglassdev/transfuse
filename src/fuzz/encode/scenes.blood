@@ -1,7 +1,6 @@
 namespace transfuse.fuzz
 
 /// What a run of pictures shows.
-@derive(Copy)
 priv struct Scene {
     look: Look
     seed: u64
@@ -82,7 +81,7 @@ priv fn Scene.picture(s: Scene, f: transfuse.encode.VideoFormat, t: u64) -> Vec<
 }
 
 /// Planar pictures with cuts, repeated pictures and single pictures from another scene.
-pub fn film(f: transfuse.encode.VideoFormat, count: u64, mut rng: std.rand.Rng) -> Vec<Vec<u8>> {
+fn film(f: transfuse.encode.VideoFormat, count: u64, mut rng: std.rand.Rng) -> Vec<Vec<u8>> {
     let cuts = [0u64, 0, 4, 20][rng.below(4)]
     let repeats = [0u64, 0, 30, 80][rng.below(4)]
     let flashes = [0u64, 0, 0, 15][rng.below(4)]
@@ -97,8 +96,7 @@ pub fn film(f: transfuse.encode.VideoFormat, count: u64, mut rng: std.rand.Rng) 
             continue
         }
         if rng.below(100) < cuts {
-            other = scene
-            scene = Scene.random(mut rng)
+            other = std.mem.replace(mut scene, Scene.random(mut rng))
             t = 0
         }
         out.push(if rng.below(100) < flashes { other.picture(f, t) } else { scene.picture(f, t) })

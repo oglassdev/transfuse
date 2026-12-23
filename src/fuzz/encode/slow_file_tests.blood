@@ -1,0 +1,17 @@
+namespace transfuse.fuzz
+
+test "a slow file gives all its bytes, a few at a time" {
+    let data = std.rand.stream_bytes(1, 300_000)
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("clip", data)?
+        provide { SlowFile(7) } {
+            let fd = std.sys.Fs.open("clip", .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let got = std.bytes.Bytes.new()
+            let reads = 0u64
+            while std.sys.Fs.read_some(fd, mut got)? > 0 { reads += 1 }
+            assert got.view_of() == data
+            assert reads > 5
+        }
+    }
+}

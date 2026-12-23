@@ -1,0 +1,11 @@
+namespace transfuse.fuzz
+
+test "a made stream decodes as it should, and one with a unit too few doesn't" {
+    provide { std.tasks.PoolTasks } {
+        let made = make_hevc(mut std.rand.seeded(3))
+        let units = made.units()
+        assert check_made(made, joined(units.parts())).faults.is_empty()
+        let _ = units.list.remove(units.list.len() / 2) ?? []
+        assert !check_made(made, joined(units.parts())).faults.is_empty()
+    }
+}

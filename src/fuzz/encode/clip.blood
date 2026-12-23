@@ -1,0 +1,74 @@
+namespace transfuse.fuzz
+
+/// The names that YUV4MPEG2 headers and `--samples` have for sample formats.
+priv const SAMPLES: [str; 14] = ["420", "420", "420jpeg", "420mpeg2", "420paldv", "420p10", "420p10", "422", "422p10", "444", "444", "444p10", "mono", "mono10"]
+
+/// A video file of a few pictures as a header and one part per picture, and how to encode it.
+fn make_clip(codec: transfuse.Codec, large: bool, mut rng: std.rand.Rng) -> (Recipe, Vec<Vec<u8>>) {
+    let (width, height) = if large { large_size(mut rng) } else if rng.below(3) == 0 { edge_size(mut rng) } else { clip_size(mut rng) }
+    let area = std.num.max(width * height, 64)
+    let budget = match codec { .H264 => [20_000u64, 100_000, 400_000], .Hevc => [15_000u64, 40_000, 100_000] }[rng.below(3)]
+    let count = if large { 1 + rng.below(24_000_000 / area) } else { std.num.min(1 + rng.below(40), 1 + budget / area) }
+    // Enough pictures for the numbers in slice headers to wrap.
+    if area <= 1024 && rng.below(8) == 0 { count = 130 + rng.below(170) }
+    let samples = SAMPLES[rng.below(SAMPLES.len())]
+    let (chroma, bits) = transfuse.encode.sample_format(samples) ?? (transfuse.media.Chroma.C420, 8u32)
+    let format = transfuse.encode.VideoFormat { width, height, chroma, bits, rate: if rng.below(50) == 0 { [0xffff_ffff, 1] } else { random_rate(mut rng) } }
+    let options = random_options(mut rng)
+    let refused_size = width == 0 || height == 0 || (!(chroma is .Mono) && (width % (1 << chroma.shift_x()) != 0 || height % (1 << chroma.shift_y()) != 0))
+    let expected: Expected = if refused_size || format.rate[0] > 0x7fff_ffff { .Error } else { .Pictures { count } }
+
+    let raw = rng.below(3) == 0
+    // Raw video always has it given.
+    let rate: Option<[u32; 2]> = if raw || rng.below(4) > 0 { .None } else { .Some(random_rate(mut rng)) }
+    if rate is .Some(_) && format.rate[0] > 0x7fff_ffff { format.rate = [25, 1]; expected = if refused_size { .Error } else { .Pictures { count } } }
+    if options.limit is .Some(_) && rng.below(4) > 0 { strain(mut options, area, rate ?? format.rate, mut rng) }
+    let parts: Vec<Vec<u8>> = [if raw { std.bytes.of_str("") } else { y4m_header(format, samples, mut rng) }]
+    let mark = if raw { "" } else { ["FRAME\n", "FRAME\n", "FRAME Ip\n"][rng.below(3)] }
+    for p in film(format, count, mut rng) {
+        let part = std.bytes.of_str(mark)
+        part.push_bytes(p)
+        parts.push(move part)
+    }
+    if rng.below(5) == 0 { expected = harm(mut parts, raw, mut rng) }
+    let first_pass = random_pass(options, mut rng)
+    let recipe = Recipe {
+        codec, first_pass, raw: if raw { .Some(format) } else { .None }, options, signal: random_signal(mut rng), rate, expected, stream: .None, slow: random_pace(mut rng),
+    }
+    (move recipe, move parts)
+}
+
+/// Common ones, and some that aren't whole blocks or don't fit the usual levels.
+priv fn large_size(mut rng: std.rand.Rng) -> (u64, u64) {
+    [(1920u64, 1080u64), (1920, 1080), (1920, 1088), (1080, 1920), (2562, 1442), (3840, 2160), (3840, 2160), (4096, 2304)][rng.below(8)]
+}
+
+priv fn even(most: u64, mut rng: std.rand.Rng) -> u64 { 2 + 2 * rng.below(most / 2) }
+
+/// Sizes just below, at and above those of blocks and trees.
+priv fn edge_size(mut rng: std.rand.Rng) -> (u64, u64) { (edge_side(mut rng), edge_side(mut rng)) }
+
+priv fn edge_side(mut rng: std.rand.Rng) -> u64 { [8u64, 16, 32, 48, 64, 64, 64, 80, 128, 128, 192][rng.below(11)] + 2 * rng.below(8) - 6 }
+
+priv fn clip_size(mut rng: std.rand.Rng) -> (u64, u64) {
+    match rng.below(40) {
+        0 => (1, 1),
+        1 => (1 + rng.below(40), 1 + rng.below(40)),
+        2 => (rng.below(2) * 16, 0),
+        3 => if rng.below(8) == 0 { (16384, 2) } else { (2048, 2) },
+        4 => if rng.below(8) == 0 { (2, 16384) } else { (2, 2048) },
+        5 | 6 | 7 => (even(1000, mut rng), even(20, mut rng)),
+        8 | 9 | 10 => (even(20, mut rng), even(1000, mut rng)),
+        11 | 12 | 13 | 14 => (16, 16),
+        15 | 16 | 17 | 18 => (even(16, mut rng), even(16, mut rng)),
+        19 | 20 | 21 | 22 | 23 | 24 => (even(48, mut rng), even(48, mut rng)),
+        25 | 26 | 27 | 28 => (16 * (1 + rng.below(10)), 16 * (1 + rng.below(10))),
+        _ => (even(180, mut rng), even(130, mut rng)),
+    }
+}
+
+priv fn y4m_header(f: transfuse.encode.VideoFormat, samples: str, mut rng: std.rand.Rng) -> Vec<u8> {
+    let format = if samples == "420" && rng.below(2) == 0 { "" } else { " C$samples" }
+    let extra = ["$format", " Ip$format", " Ip A1:1$format", " A0:0$format XYSCSS=420MPEG2", " I?$format", "$format XCOLORRANGE=LIMITED"][rng.below(6)]
+    std.bytes.of_str("YUV4MPEG2 W${f.width} H${f.height} F${f.rate[0]}:${f.rate[1]}$extra\n")
+}

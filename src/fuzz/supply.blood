@@ -1,0 +1,102 @@
+namespace transfuse.fuzz
+
+/// What to do with a case.
+enum Job {
+    /// Decode the parts: NAL units with start codes.
+    Decode { codec: transfuse.Codec, conceal: bool },
+    /// The same for a valid stream.
+    Check { made: Made },
+    /// Encode the parts: a file's header and pictures.
+    Encode { recipe: Recipe },
+}
+
+/// Something to feed to a decoder or the encoder, in parts that can be left out to make it smaller.
+struct Case { job: Job, source: str, parts: Vec<Vec<u8>> }
+
+/// What failures are listed under.
+fn Case.kind(c: Case) -> str {
+    match c.job {
+        .Decode { codec, .. } => transfuse.conform.codec_name(codec),
+        .Check { .. } => "made-hevc",
+        .Encode { recipe } => "encode-${transfuse.conform.codec_name(recipe.codec)}",
+    }
+}
+
+fn Case.data(c: Case) -> Vec<u8> { joined(c.parts) }
+
+fn joined(parts: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+/// What cases are made from.
+struct Supply {
+    /// What to encode to.
+    encoders: Vec<transfuse.Codec>
+    /// Make up H.265 streams.
+    makes: bool
+    /// Streams to damage.
+    streams: Vec<transfuse.conform.Stream>
+    /// Streams to take NAL units from.
+    everything: Vec<transfuse.conform.Stream>
+    seed: u64
+    /// Encode pictures of 1080p to 4K instead of small ones.
+    large: bool
+}
+
+const MADE: str = "hevc/made"
+
+/// Case `number` of a seed: the same for every run with the same streams. Every third one is for the
+/// encoder, if both are wanted.
+fn Supply.case(s: Supply, number: u64) -> Case needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rng = std.rand.seeded(std.rand.splitmix_word(s.seed, number))
+    if !s.encoders.is_empty() && (s.streams.is_empty() || number % 3 == 2) {
+        let codec = s.encoders[rng.below(s.encoders.len())]
+        if !s.large && !s.everything.is_empty() && rng.below(6) == 0 { return s.transcoding_case(codec, mut rng)? }
+        let (recipe, parts) = make_clip(codec, s.large, mut rng)
+        return Case { job: .Encode { recipe }, source: "generated pictures", parts: move parts }
+    }
+    if s.makes && (s.streams.is_empty() || rng.below(4) == 0) {
+        let made = make_hevc(mut rng)
+        let units = made.units()
+        if rng.below(2) == 0 { return Case { job: .Check { made: move made }, source: MADE, parts: units.parts() } }
+        units.damage(make_hevc(mut rng).units(), mut rng)
+        return Case { job: .Decode { codec: .Hevc, conceal: rng.below(2) == 0 }, source: MADE, parts: units.parts() }
+    }
+    let stream = s.streams[rng.below(s.streams.len())]
+    let units = Units.split(stream.codec, std.sys.Fs.read(stream.path)?)
+    units.shorten(mut rng)
+    let others = [i for i in 0..s.everything.len() if s.everything[i].codec == stream.codec]
+    let donor = Units.split(stream.codec, std.sys.Fs.read(s.everything[others[rng.below(others.len())]].path)?)
+    units.damage(donor, mut rng)
+    let conceal = rng.below(2) == 0
+    // Every picture comes out then, and hundreds of the largest ones take minutes.
+    if conceal { while units.list.len() > 4 && samples_in(units, stream.codec) > 600_000_000 { units.list.truncate(units.list.len() / 2) } }
+    Case { job: .Decode { codec: stream.codec, conceal }, source: stream.name.clone(), parts: units.parts() }
+}
+
+/// The start of a stream of small pictures to encode again, half the time damaged.
+priv fn Supply.transcoding_case(s: Supply, to: transfuse.Codec, mut rng: std.rand.Rng) -> Case needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop {
+        let stream = s.everything[rng.below(s.everything.len())]
+        let data = std.sys.Fs.read(stream.path)?
+        if data.len() >= 300_000 && rng.below(20) > 0 { continue }
+        let units = Units.split(stream.codec, data)
+        units.shorten(mut rng)
+        units.list.truncate(40)
+        if rng.below(2) == 0 {
+            let donor = Units.split(stream.codec, data)
+            units.damage(donor, mut rng)
+        }
+        if samples_in(units, stream.codec) > (match to { .H264 => 10_000_000, .Hevc => 400_000 }) { continue }
+        return Case { job: .Encode { recipe: transcoding(stream.codec, to, mut rng) }, source: stream.name.clone(), parts: units.parts() }
+    }
+}
+
+/// Luma samples in as many pictures as there are NAL units.
+priv fn samples_in(units: Units, codec: transfuse.Codec) -> u64 {
+    let data = joined(units.parts())
+    let format = try transfuse.stream_format(data, transfuse.bits.split_annexb(data), codec)
+    if format is .Ok(f) { f.width * f.height * units.list.len() } else { 0 }
+}

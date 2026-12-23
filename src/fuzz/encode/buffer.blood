@@ -1,5 +1,29 @@
 namespace transfuse.fuzz
 
+/// A decoder's buffer that fills at the limit's rate must hold each picture by the time it is decoded (C.1),
+/// unless the encoder says that it doesn't.
+fn Encoded.check_buffer(mut e: Encoded, limit: transfuse.encode.BufferLimit) {
+    let level = 0.9 * limit.bits
+    let from = 0u64
+    let number = 0u64
+    let late: Option<str> = .None
+    for n in transfuse.bits.split_annexb(e.stream) {
+        // Every picture is one slice, with parameter sets before it at most.
+        if !(if e.codec is .H264 { (e.stream[n.from] & 31) is 1 | 5 } else { e.stream[n.from] < 64 }) { continue }
+        let size = 8.0 * (n.to - from).to_f64()
+        if size > level * 1.000001 && late.is_none() { late = .Some("picture $number has $size bits, but only $level are there") }
+        level = std.f64.min(level - size + limit.bits_per_second * e.format.rate[1].to_f64() / e.format.rate[0].to_f64(), limit.bits)
+        from = n.to
+        number += 1
+    }
+    if late is .Some(what) { if e.missed == 0 { e.wrong("a decoder's buffer runs empty", what) } } else if e.missed > 0 { e.wrong("pictures said to be too large fit", "${e.missed}") }
+}
+
+/// The same with the times in a stream that was made with `hrd`.
+fn Encoded.check_times(mut e: Encoded, limit: transfuse.encode.BufferLimit) {
+    if timing_fault(e.codec, limit, e.format.rate, e.missed > 0, e.stream) is .Some(what) { e.wrong("the times in the stream are wrong", what) }
+}
+
 /// An access unit in a stream that describes the decoder's buffer.
 @derive(Copy)
 priv struct TimedUnit {
@@ -14,7 +38,7 @@ priv struct TimedUnit {
 
 /// Runs the hypothetical reference decoder of annex C (the same in both codecs) over a stream that was made
 /// with `hrd`, and returns what it finds wrong. Pictures that are `late` by the encoder's own account may be.
-pub fn timing_fault(codec: transfuse.Codec, limit: transfuse.encode.BufferLimit, rate: [u32; 2], late: bool, stream: [u8]) -> Option<str> {
+priv fn timing_fault(codec: transfuse.Codec, limit: transfuse.encode.BufferLimit, rate: [u32; 2], late: bool, stream: [u8]) -> Option<str> {
     if stream.is_empty() { return .None }
     let parsed: Option<(transfuse.media.Hrd, Vec<TimedUnit>)> = try { timed_units(codec, stream)? }
     let (h, units) = parsed ?? return .Some("the messages can't be read")

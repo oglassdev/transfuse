@@ -1,0 +1,44 @@
+namespace transfuse.fuzz
+
+/// What an encoder has to say after a whole video.
+struct Pass {
+    /// What is wrong with the file. The pictures before that are coded.
+    error: Option<str>
+    learned: Vec<transfuse.encode.RateStep>
+    /// Pictures it couldn't make small enough for the limit on the buffer.
+    missed: u64
+}
+
+/// Appends what is in the file to `out`. `take` gets every picture on its way in, `show` those a decoder must show.
+fn run_pass(
+    codec: transfuse.Codec, options: transfuse.encode.EncodeOptions, move plan: Option<Vec<transfuse.encode.RateStep>>, mut input: transfuse.Input, fd: std.os.Fd,
+    mut out: Vec<u8>, take: |transfuse.media.Picture| -> () from {}, show: |transfuse.media.Picture| -> () from {}
+) -> Pass needs { std.sys.Fs, std.tasks.Tasks } {
+    match codec {
+        .H264 => {
+            let encoder = transfuse.h264.encode.Encoder.new(options)
+            if move plan is .Some(steps) { encoder.follow(move steps) }
+            let error = every_picture(mut input, fd) { move p => take(p); encoder.push<std.tasks.NoError>(move p, mut out, show) }
+            encoder.finish<std.tasks.NoError>(mut out, show)
+            Pass { error, learned: encoder.learned(), missed: encoder.missed() }
+        },
+        .Hevc => {
+            let encoder = transfuse.hevc.encode.Encoder.new(options)
+            if move plan is .Some(steps) { encoder.follow(move steps) }
+            let error = every_picture(mut input, fd) { move p => take(p); encoder.push<std.tasks.NoError>(move p, mut out, show) }
+            encoder.finish<std.tasks.NoError>(mut out, show)
+            Pass { error, learned: encoder.learned(), missed: encoder.missed() }
+        },
+    }
+}
+
+/// Returns the error in the file, if there is one, after the pictures before it.
+priv fn every_picture(mut input: transfuse.Input, fd: std.os.Fd, each: |move transfuse.media.Picture| -> () from {}) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        input.pictures(fd, each)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("file: ${kind.message()}"),
+        x => .Some(x.message()),
+    }
+}

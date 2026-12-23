@@ -1,0 +1,49 @@
+namespace transfuse.fuzz
+
+/// Hands over every picture as raw video. Returns why decoding failed, if it did.
+fn decode_all(codec: transfuse.Codec, data: [u8], show: |[u8]| -> () from {}) -> Option<str> needs { std.tasks.Tasks } {
+    let raw = std.bytes.Bytes.new()
+    try {
+        match codec {
+            .H264 => transfuse.h264.decode<std.tasks.NoError>(data) { p => raw.clear(); p.write_raw(mut raw); show(raw) }?,
+            .Hevc => transfuse.hevc.decode<std.tasks.NoError>(data) { p => raw.clear(); p.write_raw(mut raw); show(raw) }?,
+        }
+        .None
+    } catch { e => .Some(e.message()) }
+}
+
+@derive(Copy)
+priv struct Sum { pictures: u64, hash: u64 }
+
+priv fn Sum.add(mut s: Sum, raw: [u8]) {
+    s.pictures += 1
+    s.hash = hash_bytes(s.hash, raw)
+}
+
+fn decode_strictly(codec: transfuse.Codec, data: [u8]) -> Outcome needs { std.tasks.Tasks } {
+    let sum = Sum { pictures: 0, hash: 0 }
+    let error = decode_all(codec, data) { raw => sum.add(raw) } ?? "decoded"
+    Outcome { text: "${sum.pictures} ${sum.hash} $error", faults: [], reference: .None }
+}
+
+/// The decoder must say so if there is any damage.
+fn decode_concealing(codec: transfuse.Codec, data: [u8]) -> Outcome needs { std.tasks.Tasks } {
+    let sum = Sum { pictures: 0, hash: 0 }
+    let raw = std.bytes.Bytes.new()
+    let damage: Option<str> = try {
+        let found = match codec {
+            .H264 => transfuse.h264.decode_with<std.tasks.NoError>(data, true) { p => raw.clear(); p.write_raw(mut raw); sum.add(raw) }?.message(),
+            .Hevc => transfuse.hevc.decode_with<std.tasks.NoError>(data, true) { p => raw.clear(); p.write_raw(mut raw); sum.add(raw) }?.message(),
+        }
+        if found is .Some(m) { .Some("decoded around $m") } else { .None }
+    } catch { e => .Some(e.message()) }
+    let text = "${sum.pictures} ${sum.hash} ${damage ?? "decoded"}"
+    let strict = decode_strictly(codec, data).text
+    let faults: Vec<Fault> = []
+    if damage.is_none() {
+        if strict != text { faults.push(fault("damage was concealed without a word", "$text, strictly $strict")) }
+    } else if strict.ends_with(" decoded") {
+        faults.push(fault("damage was reported that strict decoding doesn't find", "$text, strictly $strict"))
+    }
+    Outcome { text, faults: move faults, reference: .None }
+}

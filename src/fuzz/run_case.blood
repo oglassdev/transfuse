@@ -1,0 +1,37 @@
+namespace transfuse.fuzz
+
+/// Runs a case and reports on standard output: `start N` before, `wrong N KIND: DETAILS` for every fault,
+/// then `done N MILLISECONDS PEAK_KB OUTCOME`. A trap ends the process in between. With a path to
+/// put a stream at for a moment, FFmpeg checks what it can, and the two programs in `against` decode any input.
+/// Returns the peak.
+fn run_case(number: u64, c: Case, path: Option<str>, against: [str]) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("start $number\n")?
+    let data = c.data()
+    std.sys.write_text("/proc/self/clear_refs", "5") ?? ()
+    let from = std.sys.Clock.now()
+    let result = match c.job {
+        .Decode { codec, conceal } => if conceal { decode_concealing(codec, data) } else { decode_strictly(codec, data) },
+        .Check { made } => check_made(made, data),
+        .Encode { recipe } => encode_clip(recipe, c.parts),
+    }
+    let ms = (std.sys.Clock.now() - from) / 1_000_000
+    let kb = peak_kb()
+    let faults = move result.faults
+    if path is .Some(p) {
+        if result.reference is .Some(r) { for f in check_with_ffmpeg(r, p)? { faults.push(f.clone()) } }
+        if !against.is_empty() && !(c.job is .Encode { .. }) {
+            if compare(against, p, data, if c.job is .Decode { conceal, .. } { conceal } else { true })? is .Some(f) { faults.push(f.clone()) }
+        }
+    }
+    for f in faults { std.sys.Stdio.write_out("wrong $number ${f.kind}: ${f.details.replace("\n", "; ")}\n")? }
+    std.sys.Stdio.write_out("done $number $ms $kb ${result.text}\n")?
+    kb
+}
+
+/// Peak resident memory since `clear_refs` was last written.
+priv fn peak_kb() -> u64 needs { std.sys.Fs } {
+    for line in (std.sys.Fs.read_text("/proc/self/status") ?? "").lines() {
+        if line.starts_with("VmHWM:") { return line.replace("VmHWM:", "").replace("kB", "").trim().parse_u64() ?? 0 }
+    }
+    0
+}

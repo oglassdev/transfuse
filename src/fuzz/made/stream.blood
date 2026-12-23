@@ -2,22 +2,29 @@ namespace transfuse.fuzz
 
 /// A valid H.265 stream of random blocks: vectors of any length, chains and pyramids of references, pictures that
 /// aren't shown, and other sizes and formats half way.
-pub struct Made {
+struct Made {
     /// NAL units without start codes, by sequence. Each of those is a stream of its own.
-    pub sequences: Vec<Vec<Vec<u8>>>
+    sequences: Vec<Vec<Vec<u8>>>
     /// With separate colour planes, a monochrome stream of each. Otherwise empty.
-    pub planes: Vec<Vec<Vec<u8>>>
-    /// It has something that FFmpeg decodes to other samples than the equations of the specification give:
-    /// coefficients that overflow (12 bits with a QP from 48), or SAO that reaches into chroma blocks of 8 samples after
-    /// deblocking, or into slices that don't agree on filtering across their borders.
-    pub beyond_ffmpeg: bool
+    planes: Vec<Vec<Vec<u8>>>
+    /// It may have something that FFmpeg decodes to other samples than the equations of the specification give: a QP
+    /// from 50 with 12 bits, or edge offsets in deblocked chroma of trees of 16 samples, or between slices that don't
+    /// agree on filtering across their borders.
+    beyond_ffmpeg: bool
 }
 
 /// Most pictures between one in decoding order and those that are shown before it, plus 1.
-priv const MOST_REORDERED: u64 = 6
-priv const MOST_REFS: u64 = 6
+const MOST_REORDERED: u64 = 6
 
-pub fn make_hevc(mut rng: std.rand.Rng) -> Made {
+const MOST_REFS: u64 = 6
+
+fn Made.units(m: Made) -> Units {
+    let u = Units { codec: .Hevc, list: [] }
+    for s in m.sequences { for n in s { u.list.push(n.clone()) } }
+    u
+}
+
+fn make_hevc(mut rng: std.rand.Rng) -> Made {
     let made = Made { sequences: [], planes: [], beyond_ffmpeg: false }
     let separate = rng.below(8) == 0
     if separate { made.planes = [[], [], []] }
@@ -29,17 +36,6 @@ pub fn make_hevc(mut rng: std.rand.Rng) -> Made {
         made.sequences.push(move units)
     }
     made
-}
-
-/// A decoded picture that later ones may refer to.
-@derive(Copy)
-priv struct Kept { poc: i32, long: bool, used: bool }
-
-/// The video, sequence and picture parameter sets.
-priv fn add_sets(mut to: Vec<Vec<u8>>, sps: transfuse.hevc.Sps, pps: transfuse.hevc.Pps) {
-    to.push(transfuse.hevc.encode.write_vps(sps)[4..].to_vec())
-    to.push(made_sps(sps))
-    to.push(transfuse.hevc.encode.write_pps(pps)[4..].to_vec())
 }
 
 /// Returns whether it is beyond FFmpeg.
@@ -80,7 +76,7 @@ priv fn make_sequence(separate: bool, budget: u64, mut units: Vec<Vec<u8>>, mut 
                 let h = slice_header(shared, sps, at, mut rng)
                 h.first_in_picture = at == 0 && plane == 0
                 h.colour_plane = plane.to_u32()
-                if (sps.luma_bits == 12 && h.qp >= 48) || (sps.sao && h.loop_filter_across != shared.loop_filter_across) { beyond = true }
+                if (sps.luma_bits == 12 && h.qp >= 50) || (sps.sao && h.loop_filter_across != shared.loop_filter_across) { beyond = true }
                 let cus = fill_slice(mut syntax, sps, h, mut rng)
                 units.push(made_slice(syntax, cus, sps, pps, h))
                 if separate {
@@ -94,285 +90,4 @@ priv fn make_sequence(separate: bool, budget: u64, mut units: Vec<Vec<u8>>, mut 
     beyond
 }
 
-/// Order counts of `count` pictures in decoding order, those of each group shuffled.
-priv fn random_order(count: u64, group: u64, mut rng: std.rand.Rng) -> Vec<i32> {
-    let out: Vec<i32> = [0]
-    while out.len() < count {
-        let from = out.len()
-        let to = std.num.min(from + group, count)
-        for i in from..to { out.push(i.to_i32()) }
-        for i in from..to { out.swap(i, from + rng.below(to - from)) }
-    }
-    out
-}
-
-/// Drops pictures beyond `most` and some others, and chooses which of the rest the next picture predicts from. Those with a
-/// count below `long` can become long-term references, whose counts must not lie ahead of a picture's.
-priv fn choose_refs(mut kept: Vec<Kept>, most: u64, long: i32, mut rng: std.rand.Rng) {
-    while kept.len() > most { let _ = kept.remove(if most == 1 { 0 } else { rng.below(kept.len()) }) ?? kept[0] }
-    if kept.len() > 1 && rng.below(4) == 0 { let _ = kept.remove(rng.below(kept.len())) ?? kept[0] }
-    for k in mut kept {
-        k.used = most == 1 || rng.below(4) > 0
-        if k.poc < long && rng.below(6) == 0 { k.long = true }
-    }
-}
-
-priv fn pick<T: Copy>(from: [T], mut rng: std.rand.Rng) -> T { from[rng.below(from.len())] }
-
-priv fn random_sps(separate: bool, mut rng: std.rand.Rng) -> transfuse.hevc.Sps {
-    let chroma: transfuse.media.Chroma = if separate { .Mono } else { pick([transfuse.media.Chroma.C420, .C420, .C422, .C444, .Mono], mut rng) }
-    let bits = pick([8u32, 8, 10, 12], mut rng)
-    let log2_ctb = 4 + rng.below(3).to_u32()
-    // Rows of blocks wait for lines of other pictures, so there should be many.
-    let (width, height) = if rng.below(4) == 0 { (8 * (1 + rng.below(40)), 8 * (1 + rng.below(12))) } else { (8 * (1 + rng.below(16)), 8 * (8 + rng.below(120))) }
-    let size = 1u64 << log2_ctb.to_u64()
-    transfuse.hevc.Sps {
-        id: rng.below(16).to_u32(), profile: if chroma is .C420 && bits == 8 { 1 } else if chroma is .C420 && bits == 10 { 2 } else { 4 }, level: 153, chroma,
-        separate_planes: separate, width, height, crop: transfuse.media.Crop { left: 0, top: 0, width, height }, luma_bits: bits, chroma_bits: bits,
-        // Counts of two pictures in a row can lie almost two groups apart, which has to be less than half a cycle.
-        poc_lsb_bits: 7 + rng.below(10).to_u32(), max_dec_buffering: (MOST_REFS + MOST_REORDERED).to_u32() + 1, max_reorder: MOST_REORDERED.to_u32() - 1, max_latency_plus1: 0,
-        log2_min_cb: 3, log2_ctb, log2_min_tb: 2, log2_max_tb: std.num.min(log2_ctb, 5), max_transform_depth_inter: 0, max_transform_depth_intra: 0,
-        scaling_enabled: false, scaling: transfuse.hevc.ScalingFactors { sizes: [[], [], [], []] }, amp: rng.below(2) == 0, sao: rng.below(2) == 0, pcm: .None,
-        short_term_sets: [], long_term_refs: rng.below(3) == 0, long_term_table: [], temporal_mvp: rng.below(4) > 0, strong_intra_smoothing: rng.below(2) == 0,
-        transform_skip_rotation: false, transform_skip_context: false, implicit_rdpcm: false, explicit_rdpcm: false, extended_precision: false,
-        intra_smoothing_disabled: false, high_precision_offsets: false, persistent_rice: false, bypass_alignment: false,
-        ctbs_wide: (width + size - 1) / size, ctbs_high: (height + size - 1) / size,
-    }
-}
-
-priv fn random_pps(sps: transfuse.hevc.Sps, mut rng: std.rand.Rng) -> transfuse.hevc.Pps {
-    let weighted = rng.below(4) == 0
-    transfuse.hevc.Pps {
-        id: rng.below(64).to_u32(), sps_id: sps.id, dependent_slices: false, output_flag_present: rng.below(2) == 0, extra_slice_header_bits: 0, sign_hiding: false,
-        cabac_init_present: rng.below(2) == 0, num_ref: [1 + rng.below(4).to_u32(), 1], qp: 26, constrained_intra: false, transform_skip: false,
-        cu_qp_delta: false, qg_depth: 0, cb_qp_offset: 0, cr_qp_offset: 0, slice_chroma_qp_offsets: false, weighted_pred: weighted, weighted_bipred: weighted,
-        transquant_bypass: false, tiles: false, wavefront: rng.below(2) == 0, tile_columns: 1, tile_rows: 1, column_bounds: [0, sps.ctbs_wide.to_u32()],
-        row_bounds: [0, sps.ctbs_high.to_u32()], loop_filter_across_tiles: true, loop_filter_across_slices: rng.below(2) == 0, deblocking_override: false,
-        deblocking_disabled: rng.below(4) == 0, beta_offset: 0, tc_offset: 0, scaling: .None, lists_modification: rng.below(2) == 0,
-        log2_parallel_merge: 2 + rng.below((sps.log2_ctb - 1).to_u64()).to_u32(), slice_header_extension: false, extension: .Readable, log2_max_transform_skip: 2,
-        cross_component: false, chroma_qp_offsets: [], chroma_qp_offset_depth: 0, log2_sao_scale_luma: 0, log2_sao_scale_chroma: 0,
-    }
-}
-
-/// What the slices of a picture have in common.
-priv fn picture_header(sps: transfuse.hevc.Sps, pps: transfuse.hevc.Pps, poc: i32, kept: [Kept], first: bool, mut rng: std.rand.Rng) -> transfuse.hevc.SliceHeader {
-    let used = [k for k in kept if k.used].len().to_u32()
-    let kind: transfuse.hevc.SliceKind = if used == 0 { .I } else if rng.below(3) == 0 { .P } else { .B }
-    let mask = (1i32 << sps.poc_lsb_bits.to_i32()) - 1
-    let h = transfuse.hevc.SliceHeader {
-        nal_type: if first { 19 } else { 1 }, temporal_id: 0, first_in_picture: true, no_output_of_prior_pics: false, pps_id: pps.id, dependent: false,
-        segment_addr: 0, slice_addr: 0, kind, pic_output: !pps.output_flag_present || rng.below(4) > 0, poc_lsb: (poc & mask).to_u32(),
-        short_term: short_term_of(poc, kept), long_term: long_term_of(poc, sps.poc_lsb_bits.to_i32(), kept), temporal_mvp: sps.temporal_mvp && !first && rng.below(4) > 0,
-        sao_luma: false, sao_chroma: false, num_ref: [0, 0], list_entries: [[], []], mvd_l1_zero: false, cabac_init: false, collocated_from_l0: true,
-        collocated_ref: 0, weights: .None, max_merge: 5, qp: 26, cb_qp_offset: 0, cr_qp_offset: 0, cu_chroma_qp_offset: false,
-        deblocking_disabled: pps.deblocking_disabled, beta_offset: 0, tc_offset: 0, loop_filter_across: pps.loop_filter_across_slices, entry_points: [], data_at: 0,
-    }
-    if kind is .I { return h }
-    for l in 0..(if kind is .B { 2u64 } else { 1 }) {
-        h.num_ref[l] = 1 + rng.below(4).to_u32()
-        if pps.lists_modification && used > 1 && rng.below(2) == 0 { h.list_entries[l] = [rng.below(used.to_u64()).to_u32() for _ in 0..h.num_ref[l]] }
-    }
-    h.cabac_init = pps.cabac_init_present && rng.below(2) == 0
-    h.collocated_from_l0 = !h.temporal_mvp || !(kind is .B) || rng.below(2) == 0
-    if h.temporal_mvp { h.collocated_ref = rng.below(h.num_ref[if h.collocated_from_l0 { 0u64 } else { 1 }].to_u64()).to_u32() }
-    h.max_merge = 1 + rng.below(5).to_u32()
-    if pps.weighted_pred { h.weights = .Some(random_weights(sps, h.num_ref, mut rng)) }
-    h
-}
-
-priv fn short_term_of(poc: i32, kept: [Kept]) -> transfuse.hevc.ShortTermSet {
-    let set = transfuse.hevc.ShortTermSet { before: [], after: [] }
-    let deltas = [transfuse.hevc.RpsEntry { delta: k.poc - poc, used: k.used } for k in kept if !k.long]
-    deltas.sort_by { (a: transfuse.hevc.RpsEntry, b: transfuse.hevc.RpsEntry) -> std.Ordering => if a.delta < b.delta { .Less } else if a.delta > b.delta { .Greater } else { .Equal } }
-    for e in deltas { if e.delta > 0 { set.after.push(e) } }
-    for i in 0..deltas.len() { let e = deltas[deltas.len() - 1 - i]; if e.delta < 0 { set.before.push(e) } }
-    set
-}
-
-/// In order of the cycles of the count's lower bits between them and the picture, as they are coded.
-priv fn long_term_of(poc: i32, bits: i32, kept: [Kept]) -> Vec<transfuse.hevc.LongTermRef> {
-    let found = [transfuse.hevc.LongTermRef { poc: k.poc - poc, has_msb: true, used: k.used } for k in kept if k.long]
-    found.sort_by { (a: transfuse.hevc.LongTermRef, b: transfuse.hevc.LongTermRef) -> std.Ordering => if (a.poc + poc) >> bits > (b.poc + poc) >> bits { .Less } else if (a.poc + poc) >> bits < (b.poc + poc) >> bits { .Greater } else { .Equal } }
-    found
-}
-
-priv fn random_weights(sps: transfuse.hevc.Sps, num_ref: [u32; 2], mut rng: std.rand.Rng) -> transfuse.hevc.WeightTable {
-    let denom = rng.below(8).to_i32()
-    let table = transfuse.hevc.WeightTable { luma_denom: denom.to_u32(), chroma_denom: denom.to_u32(), lists: [[], []] }
-    let chroma = !(sps.chroma is .Mono)
-    let up = (sps.luma_bits - 8).to_i32()
-    for l in 0..2u64 {
-        for _ in 0..num_ref[l] {
-            let one = 1i32 << denom
-            let weight = transfuse.hevc.Weight { w: [one; 3], o: [0; 3] }
-            for c in 0..(if chroma { 3u64 } else { 1 }) {
-                if rng.below(2) == 0 { continue }
-                weight.w[c] += rng.below(41).to_i32() - 20
-                weight.o[c] = (rng.below(41).to_i32() - 20) << up
-            }
-            table.lists[l].push(weight)
-        }
-    }
-    table
-}
-
-/// Addresses where slices start. With wavefronts a slice that starts inside a row has to end there.
-priv fn slice_starts(sps: transfuse.hevc.Sps, wavefront: bool, mut rng: std.rand.Rng) -> Vec<u64> {
-    let all = sps.ctbs_wide * sps.ctbs_high
-    let marks = [false for _ in 0..all]
-    marks[0] = true
-    for _ in 0..rng.below(4) {
-        let at = rng.below(all)
-        marks[if wavefront { at / sps.ctbs_wide * sps.ctbs_wide } else { at }] = true
-    }
-    [i for i in 0..all if marks[i]]
-}
-
-priv fn slice_header(shared: transfuse.hevc.SliceHeader, sps: transfuse.hevc.Sps, at: u64, mut rng: std.rand.Rng) -> transfuse.hevc.SliceHeader {
-    let h = shared.clone()
-    h.segment_addr = at.to_u32()
-    h.slice_addr = at.to_u32()
-    h.qp = 12 + rng.below(40).to_i32()
-    h.sao_luma = sps.sao && rng.below(2) == 0
-    h.sao_chroma = sps.sao && !(sps.chroma is .Mono) && rng.below(2) == 0
-    if rng.below(8) == 0 {
-        h.kind = .I
-        h.num_ref = [0, 0]
-        h.list_entries = [[], []]
-        h.weights = .None
-        h.collocated_from_l0 = true
-        h.collocated_ref = 0
-        h.cabac_init = false
-        h.max_merge = 5
-    }
-    if !(h.sao_luma || h.sao_chroma || !h.deblocking_disabled) { return h }
-    if shared.loop_filter_across && rng.below(8) == 0 { h.loop_filter_across = false }
-    h
-}
-
-/// Random coding units for the blocks that `s` has marked as part of the slice.
-priv fn fill_slice(mut s: transfuse.hevc.PictureSyntax, sps: transfuse.hevc.Sps, h: transfuse.hevc.SliceHeader, mut rng: std.rand.Rng) -> Vec<transfuse.hevc.encode.CodingUnit> {
-    let cus: Vec<transfuse.hevc.encode.CodingUnit> = []
-    let from = h.segment_addr.to_u64()
-    // The longest vectors in this slice, in quarter samples.
-    let reach = pick([4u64, 64, 1024, 4 * sps.height, 32767], mut rng)
-    // From few large blocks to many small ones.
-    let splits = 1 + rng.below(6)
-    for at in from..s.ctbs.len() {
-        if s.ctbs[at].slice != s.ctbs[from].slice { break }
-        s.ctbs[at].sao = random_sao(sps, h, mut rng)
-        let (x, y) = (at % sps.ctbs_wide << sps.log2_ctb.to_u64(), at / sps.ctbs_wide << sps.log2_ctb.to_u64())
-        fill_node(mut s, mut cus, sps, h, x, y, sps.log2_ctb, reach, splits, mut rng)
-    }
-    cus
-}
-
-priv fn random_sao(sps: transfuse.hevc.Sps, h: transfuse.hevc.SliceHeader, mut rng: std.rand.Rng) -> [transfuse.hevc.Sao; 3] {
-    let out: [transfuse.hevc.Sao; 3] = [.Off; 3]
-    let most = (1u64 << (std.num.min(sps.luma_bits, 10) - 5).to_u64())
-    if h.sao_luma { out[0] = random_offsets(rng.below(3), rng.below(4), most, mut rng) }
-    if h.sao_chroma {
-        let (kind, class) = (rng.below(3), rng.below(4))
-        for c in 1..3u64 { out[c] = random_offsets(kind, class, most, mut rng) }
-    }
-    out
-}
-
-/// `most`: one above the largest offset.
-priv fn random_offsets(kind: u64, class: u64, most: u64, mut rng: std.rand.Rng) -> transfuse.hevc.Sao {
-    let o = [0i16; 4]
-    for v in mut o { v = rng.below(most).to_i16() }
-    if kind == 0 { return .Off }
-    if kind == 1 {
-        for v in mut o { if rng.below(2) == 0 { v = -v } }
-        return .Band { first: rng.below(32).to_u8(), offsets: o }
-    }
-    .Edge { class: class.to_u8(), offsets: [o[0], o[1], -o[2], -o[3]] }
-}
-
-priv fn fill_node(mut s: transfuse.hevc.PictureSyntax, mut cus: Vec<transfuse.hevc.encode.CodingUnit>, sps: transfuse.hevc.Sps, h: transfuse.hevc.SliceHeader, x: u64, y: u64, log2: u32, reach: u64, splits: u64, mut rng: std.rand.Rng) {
-    let size = 1u64 << log2.to_u64()
-    let must = x + size > sps.width || y + size > sps.height || (h.kind is .I && log2 > 5)
-    if must || (log2 > 3 && rng.below(8) < splits) {
-        let half = size / 2
-        for i in 0..4u64 {
-            let (cx, cy) = (x + (i & 1) * half, y + (i >> 1) * half)
-            if cx < sps.width && cy < sps.height { fill_node(mut s, mut cus, sps, h, cx, cy, log2 - 1, reach, splits, mut rng) }
-        }
-        return
-    }
-    let cu = transfuse.hevc.encode.CodingUnit {
-        x: x.to_u16(), y: y.to_u16(), log2: log2.to_u8(), skip: false, intra: h.kind is .I || (log2 <= 5 && rng.below(8) == 0), part: .P2Nx2N,
-        luma_modes: [rng.below(35).to_u8(); 4], chroma_modes: [4; 4], qp: h.qp.to_i8(), pus_at: s.pus.len().to_u32(), pus_len: 0, tbs_at: s.tbs.len().to_u32(), tbs_len: 0,
-    }
-    if !cu.intra { fill_inter(mut s, mut cu, sps, h, reach, mut rng) }
-    // Only a unit in one piece has coefficients, and one that is larger than any transform block has none.
-    if cu.intra || (!cu.skip && cu.part is .P2Nx2N && log2 <= sps.log2_max_tb && (s.pus[cu.pus_at.to_u64()].merge || rng.below(2) == 0)) { fill_residual(mut s, cu, sps, mut rng) }
-    cu.pus_len = s.pus.len().to_u32() - cu.pus_at
-    cu.tbs_len = s.tbs.len().to_u32() - cu.tbs_at
-    cus.push(cu)
-}
-
-priv fn fill_inter(mut s: transfuse.hevc.PictureSyntax, mut cu: transfuse.hevc.encode.CodingUnit, sps: transfuse.hevc.Sps, h: transfuse.hevc.SliceHeader, reach: u64, mut rng: std.rand.Rng) {
-    let log2 = cu.log2.to_u32()
-    let size = 1u64 << log2.to_u64()
-    cu.skip = rng.below(4) == 0
-    if !cu.skip && rng.below(2) == 0 {
-        cu.part = if sps.amp && log2 > sps.log2_min_cb { pick([transfuse.hevc.PartMode.P2NxN, .PNx2N, .P2NxnU, .P2NxnD, .PnLx2N, .PnRx2N], mut rng) } else { pick([transfuse.hevc.PartMode.P2NxN, .PNx2N], mut rng) }
-    }
-    let cut = match cu.part { .P2Nx2N | .PNxN => 0, .P2NxN | .PNx2N => size / 2, .P2NxnU | .PnLx2N => size / 4, .P2NxnD | .PnRx2N => size * 3 / 4 }
-    let upright = cu.part is .PNx2N | .PnLx2N | .PnRx2N
-    for part in 0..(if cut == 0 { 1u64 } else { 2 }) {
-        let from = if part == 0 { 0 } else { cut }
-        let long = if cut == 0 { size } else if part == 0 { cut } else { size - cut }
-        let (dx, dy, w, high) = if upright { (from, 0u64, long, size) } else { (0u64, from, size, long) }
-        // One in one piece without coefficients would be a skipped one.
-        let merge = cu.skip || (rng.below(4) == 0 && (cut > 0 || log2 <= sps.log2_max_tb))
-        let pu = transfuse.hevc.Pu {
-            x: cu.x + dx.to_u16(), y: cu.y + dy.to_u16(), w: w.to_u8(), h: high.to_u8(), cu_x: cu.x, cu_y: cu.y, cu_log2: cu.log2, mode: cu.part, part: part.to_u8(),
-            merge, merge_idx: if merge { rng.below(h.max_merge.to_u64()).to_u8() } else { 0 }, refs: [-1; 2], mvds: [transfuse.hevc.Mv { x: 0, y: 0 }; 2], mvp: [0; 2],
-        }
-        if !merge {
-            // 8x4 and 4x8 units have one reference.
-            let lists = if !(h.kind is .B) { 1u64 } else { 1 + rng.below(if w + high == 12 { 2 } else { 3 }) }
-            for l in 0..2u64 {
-                if (lists >> l) & 1 == 0 { continue }
-                pu.refs[l] = rng.below(h.num_ref[l].to_u64()).to_i8()
-                pu.mvp[l] = rng.below(2).to_u8()
-                if !(l == 1 && lists == 3 && h.mvd_l1_zero) { pu.mvds[l] = transfuse.hevc.Mv { x: random_length(std.num.min(reach, 256), mut rng), y: random_length(reach, mut rng) } }
-            }
-        }
-        s.pus.push(pu)
-    }
-}
-
-priv fn random_length(reach: u64, mut rng: std.rand.Rng) -> i16 {
-    let v = rng.below(reach + 1).to_i32()
-    // Whole samples need no lines beyond the block.
-    let v = if rng.below(4) == 0 { v & -4 } else { v }
-    (if rng.below(2) == 0 { -v } else { v }).to_i16()
-}
-
-/// One transform block per plane, each with one coefficient or none.
-priv fn fill_residual(mut s: transfuse.hevc.PictureSyntax, cu: transfuse.hevc.encode.CodingUnit, sps: transfuse.hevc.Sps, mut rng: std.rand.Rng) {
-    let intra = if cu.intra { cu.luma_modes[0] } else { transfuse.hevc.INTER }
-    let luma = transfuse.hevc.Tb { x: cu.x, y: cu.y, plane: 0, log2: cu.log2, intra, residual: .None, qp: cu.qp }
-    put_block(mut s, luma, !cu.intra || rng.below(2) == 0, mut rng)
-    if sps.chroma is .Mono { return }
-    let (sx, sy) = (sps.chroma.shift_x(), sps.chroma.shift_y())
-    let log2 = cu.log2 - sx.to_u8()
-    for plane in 1..3u8 {
-        for lower in 0..(if sps.chroma is .C422 { 2u16 } else { 1 }) {
-            let y = (cu.y >> sy.to_u16()) + lower * (1u16 << log2.to_u16())
-            // 4:2:2 has another scan for some modes.
-            put_block(mut s, transfuse.hevc.Tb { x: cu.x >> sx.to_u16(), y, plane, log2, ..luma }, !(cu.intra && sps.chroma is .C422) && rng.below(4) == 0, mut rng)
-        }
-    }
-}
-
-priv fn put_block(mut s: transfuse.hevc.PictureSyntax, t: transfuse.hevc.Tb, coded: bool, mut rng: std.rand.Rng) {
-    if !coded { s.tbs.push(t); return }
-    let level = 1 + rng.below(1u64 << rng.below(7)).to_i32()
-    s.tbs.push(transfuse.hevc.Tb { residual: .Transform, levels_at: s.levels.len().to_u32(), levels_len: 1, ..t })
-    s.levels.push(transfuse.hevc.pack_level(if rng.below(2) == 0 { -level } else { level }, rng.below(1u64 << (2 * t.log2).to_u64()).to_u32()))
-}
+fn pick<T: Copy>(from: [T], mut rng: std.rand.Rng) -> T { from[rng.below(from.len())] }

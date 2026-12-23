@@ -1,0 +1,44 @@
+namespace transfuse.fuzz
+
+/// A decoded picture that later ones may refer to.
+@derive(Copy)
+struct Kept { poc: i32, long: bool, used: bool }
+
+/// Order counts of `count` pictures in decoding order, those of each group shuffled.
+fn random_order(count: u64, group: u64, mut rng: std.rand.Rng) -> Vec<i32> {
+    let out: Vec<i32> = [0]
+    while out.len() < count {
+        let from = out.len()
+        let to = std.num.min(from + group, count)
+        for i in from..to { out.push(i.to_i32()) }
+        for i in from..to { out.swap(i, from + rng.below(to - from)) }
+    }
+    out
+}
+
+/// Drops pictures beyond `most` and some others, and chooses which of the rest the next picture predicts from. Those with a
+/// count below `long` can become long-term references, whose counts must not lie ahead of a picture's.
+fn choose_refs(mut kept: Vec<Kept>, most: u64, long: i32, mut rng: std.rand.Rng) {
+    while kept.len() > most { let _ = kept.remove(if most == 1 { 0 } else { rng.below(kept.len()) }) ?? kept[0] }
+    if kept.len() > 1 && rng.below(4) == 0 { let _ = kept.remove(rng.below(kept.len())) ?? kept[0] }
+    for k in mut kept {
+        k.used = most == 1 || rng.below(4) > 0
+        if k.poc < long && rng.below(6) == 0 { k.long = true }
+    }
+}
+
+fn short_term_of(poc: i32, kept: [Kept]) -> transfuse.hevc.ShortTermSet {
+    let set = transfuse.hevc.ShortTermSet { before: [], after: [] }
+    let deltas = [transfuse.hevc.RpsEntry { delta: k.poc - poc, used: k.used } for k in kept if !k.long]
+    deltas.sort_by { (a: transfuse.hevc.RpsEntry, b: transfuse.hevc.RpsEntry) -> std.Ordering => if a.delta < b.delta { .Less } else if a.delta > b.delta { .Greater } else { .Equal } }
+    for e in deltas { if e.delta > 0 { set.after.push(e) } }
+    for i in 0..deltas.len() { let e = deltas[deltas.len() - 1 - i]; if e.delta < 0 { set.before.push(e) } }
+    set
+}
+
+/// In order of the cycles of the count's lower bits between them and the picture, as they are coded.
+fn long_term_of(poc: i32, bits: i32, kept: [Kept]) -> Vec<transfuse.hevc.LongTermRef> {
+    let found = [transfuse.hevc.LongTermRef { poc: k.poc - poc, has_msb: true, used: k.used } for k in kept if k.long]
+    found.sort_by { (a: transfuse.hevc.LongTermRef, b: transfuse.hevc.LongTermRef) -> std.Ordering => if (a.poc + poc) >> bits > (b.poc + poc) >> bits { .Less } else if (a.poc + poc) >> bits < (b.poc + poc) >> bits { .Greater } else { .Equal } }
+    found
+}

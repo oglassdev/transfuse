@@ -1,0 +1,47 @@
+namespace transfuse.fuzz
+
+/// FFmpeg must show what `r` says, and have no complaints. Uses the file `path` for a moment.
+fn check_with_ffmpeg(r: Reference, path: str) -> Vec<Fault> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if r.stream.is_empty() { return [] }
+    std.sys.Fs.write(path, r.stream)?
+    defer std.sys.Fs.remove(path) ?? ()
+    let format = match r.codec { .H264 => "h264", .Hevc => "hevc" }
+    let cmd = std.sys.command("ffmpeg")
+    for a in ["-nostdin", "-v", "warning", "-threads", "1", "-probesize", "100M", "-analyzeduration", "100M", "-f", format.clone(), "-i", path.clone(), "-fps_mode", "passthrough", "-noautoscale", "-f", "rawvideo", "-"] { cmd.args.push(a.clone()) }
+    let run = std.sys.run_bytes(cmd, 0)?
+    let faults: Vec<Fault> = []
+    // Other parts of FFmpeg warn of things like low frame rates.
+    let log = [l.clone() for l in std.text.from_utf8_lossy(run.stderr).lines() if l.starts_with("[$format @")]
+    if !log.is_empty() || !(run.status is .Code { code: 0 }) { faults.push(fault("FFmpeg complains", std.text.join(log, "\n"))) }
+    let grey = grey_chroma(r)
+    let at = 0u64
+    for i in 0..r.shown.len() {
+        let middle = std.num.min(at + r.shown[i].len(), run.stdout.len())
+        let to = std.num.min(middle + grey.len(), run.stdout.len())
+        if difference(r.shown[i], run.stdout[at..middle], i) is .Some(what) {
+            faults.push(fault("FFmpeg shows something else", what))
+            return faults
+        }
+        if grey.view_of() != run.stdout[middle..to] { faults.push(fault("FFmpeg shows something else", "picture $i: chroma that isn't grey")) }
+        at = to
+    }
+    if at != run.stdout.len() { faults.push(fault("FFmpeg shows too many pictures", "${run.stdout.len() - at} more bytes")) }
+    faults
+}
+
+/// The planes that FFmpeg puts after every monochrome H.264 picture.
+priv fn grey_chroma(r: Reference) -> Vec<u8> {
+    if r.codec is .Hevc { return [] }
+    let format = try transfuse.stream_format(r.stream, transfuse.bits.split_annexb(r.stream), r.codec)
+    let .Ok(f) = format else { return [] }
+    if !(f.chroma is .Mono) { return [] }
+    let samples = 2 * ((f.width + 1) / 2) * ((f.height + 1) / 2)
+    if f.bits == 8 { return Vec.filled(samples, 128u8) }
+    let half = 1u32 << (f.bits - 1)
+    let out: Vec<u8> = []
+    for _ in 0..samples {
+        out.push((half & 255).to_u8())
+        out.push((half >> 8).to_u8())
+    }
+    out
+}

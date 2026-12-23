@@ -1,0 +1,55 @@
+namespace transfuse.fuzz
+
+/// A stream as its NAL units, each without start code.
+struct Units { codec: transfuse.Codec, list: Vec<Vec<u8>> }
+
+fn Units.split(codec: transfuse.Codec, data: [u8]) -> Units {
+    Units { codec, list: [data[n.from..n.to].to_vec() for n in transfuse.bits.split_annexb(data)] }
+}
+
+/// The units with start codes.
+fn Units.parts(u: Units) -> Vec<Vec<u8>> { with_start_codes(u.list) }
+
+fn with_start_codes(units: [Vec<u8>]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for n in units {
+        let part: Vec<u8> = [0, 0, 0, 1]
+        part.push_bytes(n)
+        out.push(move part)
+    }
+    out
+}
+
+@derive(Copy, Eq)
+enum Role { Slice, Sps, OtherSet, Other }
+
+fn Units.role(u: Units, i: u64) -> Role {
+    let first = u.list[i][0].to_u32()
+    match u.codec {
+        .H264 => match first & 31 { 1 | 5 => .Slice, 7 => .Sps, 8 => .OtherSet, _ => .Other },
+        .Hevc => {
+            let kind = (first >> 1) & 63
+            if kind <= 21 { .Slice } else if kind == 33 { .Sps } else if kind == 32 || kind == 34 { .OtherSet } else { .Other }
+        },
+    }
+}
+
+fn header_len(codec: transfuse.Codec) -> u64 { match codec { .H264 => 1, .Hevc => 2 } }
+
+/// Keeps a part short enough to decode in some milliseconds: the parameter sets and slices of a
+/// random length, usually from the start.
+fn Units.shorten(mut u: Units, mut rng: std.rand.Rng) {
+    let budget = [6_000u64, 25_000, 100_000, 250_000][rng.below(4)]
+    let skip = if rng.below(8) == 0 { rng.below(u.list.len()) } else { 0 }
+    let kept: Vec<Vec<u8>> = []
+    let slices = 0u64
+    for i in 0..u.list.len() {
+        let slice = u.role(i) == Role.Slice
+        if slice && i < skip { continue }
+        if slice && slices > 0 && u.list[i].len() > budget { break }
+        budget = budget.saturating_sub(u.list[i].len())
+        kept.push(u.list[i].clone())
+        if slice { slices += 1 }
+    }
+    if !kept.is_empty() { u.list = move kept }
+}
