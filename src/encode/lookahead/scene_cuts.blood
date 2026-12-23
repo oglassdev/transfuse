@@ -24,7 +24,7 @@ priv fn Lookahead.is_cut(la: Lookahead, i: u64, end: u64, since_key: u64) -> boo
         let f = la.frames[m - la.base]
         for d in m + 1 - i..m + 3 - i {
             if !f.has_before(d) { continue }
-            if f.best_before(d).sum.to_f64() < threshold * f.intra_sum.to_f64() { return false }
+            if f.best_before(d).outline.to_f64() < threshold * f.intra_outline.to_f64() { return false }
         }
     }
     true
@@ -43,4 +43,4 @@ priv fn Lookahead.is_calm(la: Lookahead, jump: u64, n: u64, picture: |u64| -> u6
 priv const MAX_REPEATS: u64 = 6
 
 /// Cost of predicting picture `i` from the one before.
-priv fn Lookahead.step_change(la: Lookahead, i: u64) -> u64 { la.frames[i - la.base].best_before(1).sum }
+priv fn Lookahead.step_change(la: Lookahead, i: u64) -> u64 { la.frames[i - la.base].best_before(1).outline }

@@ -79,7 +79,14 @@ fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.h264.Frame], pl
     let progress = std.Vec.zeroed_atomic_u64(high * transfuse.h264.PROGRESS_STEP)
     let starts = [std.sync.Mutex.new(contexts) for _ in 0..high]
     let front = Wavefront { edges, contexts: starts, progress, wide }
-    std.tasks.par_for_chunks_mut(mut j.rows, 1) { y, mut one => for job in mut one { analyse_row(c, front, y, mut job) } }
+    let rows: Vec<std.sync.Mutex<RowJob>> = Vec.with_capacity(high)
+    for _ in 0..high { rows.push(std.sync.Mutex.new(j.rows.pop() ?? RowJob.new())) }
+    let row_len = 16 * layout.row
+    let from = transfuse.media.LEAD_ROWS * layout.row
+    std.tasks.par_for_chunks_mut(mut j.work.picture.samples.slice_mut(from, from + high * row_len), row_len) { y, mut samples =>
+        analyse_into(c, front, y, rows[y], mut samples)
+    }
+    for m in move rows { j.rows.push(std.sync.Mutex.into_inner(move m)) }
     for m in move starts { let _ = std.sync.Mutex.into_inner(move m) }
     for m in move edges { let _ = std.sync.Mutex.into_inner(move m) }
 
@@ -87,6 +94,13 @@ fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.h264.Frame], pl
     let edges_in = transfuse.h264.DeblockContext { layout, target, pps: s.pps, slices: j.slices, syntax: j.syntax, motion: j.work.motion }
     transfuse.h264.deblock_picture(edges_in, mut j.lines, mut j.work.picture.samples)
     j.stream = write_slice(j.syntax, s.sps, pps, j.slices[0].header)
+}
+
+/// Analyses row `y` into `samples` and `slot`, which no other thread touches.
+priv fn analyse_into(c: PictureContext, front: Wavefront, y: u64, slot: std.sync.Mutex<RowJob>, mut samples: [i16]) {
+    let job = slot.with { mut held => std.mem.replace(mut held, RowJob.new()) }
+    analyse_row(c, front, y, mut job, mut samples)
+    slot.with { mut held => held = move job }
 }
 
 /// The motion of a list's first picture, or `none`.
@@ -128,7 +142,5 @@ priv fn PictureJob.gather(mut j: PictureJob, wide: u64, high: u64) {
             transfuse.encode.copy_into(mut j.work.motion.refs[l], first * 4, row.motion.refs[l][0..wide * 4])
             transfuse.encode.copy_into(mut j.work.motion.pics[l], first * 4, row.motion.pics[l][0..wide * 4])
         }
-        let row_len = 16 * j.work.picture.layout.row
-        transfuse.encode.copy_into(mut j.work.picture.samples, transfuse.media.LEAD_ROWS * j.work.picture.layout.row + y * row_len, row.samples)
     }
 }

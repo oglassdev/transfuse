@@ -3,7 +3,7 @@ namespace transfuse.encode
 /// Pictures analysed together, so that threads have work.
 priv const BATCH: u64 = 8
 
-/// Fills in the costs of new pictures: intra, and inter against every reference in reach.
+/// Fills in the costs of new pictures: intra, and inter against every reference in reach for the blocks that choices look at.
 fn Lookahead.analyse(mut la: Lookahead) needs { std.tasks.Tasks } {
     let from = la.analysed
     let n = la.frames.len()
@@ -15,6 +15,7 @@ fn Lookahead.analyse(mut la: Lookahead) needs { std.tasks.Tasks } {
     let at = from
     for costs in move intra {
         la.frames[at].intra_sum = costs.fold(0u64) { a, v => a + v.to_u64() }
+        la.frames[at].intra_outline = size.outline { i => costs[i] }
         la.frames[at].intra = move costs
         la.frames[at].texture = texture_offsets(la.frames[at], la.o.texture)
         if la.o.tree > 0.0 { la.frames[at].information = own_information(la.frames[at]) }
@@ -71,4 +72,84 @@ priv fn search_after(frames: [LowFrame], i: u64, distances: [u64], size: LowSize
         inters.push(inter_costs(f.luma.view_of(), ref.luma.view_of(), f.intra.view_of(), size, closer, d, find_pan(f.profile, ref.profile), settled))
     }
     (move inters, [])
+}
+
+/// A prediction that a chosen step needs for all blocks.
+@derive(Copy)
+priv struct Missing { frame: u64, distance: u64, from: Source }
+@derive(Copy, Eq)
+priv enum Source { Before, After, Faded }
+
+/// Fills in the other blocks for the pictures and references of `steps`.
+fn Lookahead.complete(mut la: Lookahead, steps: [Step]) needs { std.tasks.Tasks } {
+    let base = la.base
+    let size = la.size
+    let settled = la.o.settled
+    let missing: Vec<Missing> = []
+    for s in steps {
+        let f = la.frames[s.frame - base]
+        match s.kind {
+            .Intra => {}
+            .Forward => {
+                let d = s.frame - s.lo
+                if !f.best_before(d).complete {
+                    let faded = f.faded.any { w => w.inter.distance == d }
+                    missing.push(Missing { frame: s.frame - base, distance: d, from: if faded { .Faded } else { .Before } })
+                }
+            }
+            .Between => {
+                if !f.before[place_of(f.before, s.frame - s.lo)].complete { missing.push(Missing { frame: s.frame - base, distance: s.frame - s.lo, from: .Before }) }
+                if !f.after[place_of(f.after, s.hi - s.frame)].complete { missing.push(Missing { frame: s.frame - base, distance: s.hi - s.frame, from: .After }) }
+            }
+        }
+    }
+    let frames = la.frames.view_of()
+    let found = std.tasks.par_map_dynamic(missing.view_of(), 1) { m => complete_one(frames, m, size, settled) }
+    let i = 0u64
+    for inter in move found {
+        let m = missing[i]
+        let d = m.distance
+        match m.from {
+            .Before => {
+                let k = place_of(la.frames[m.frame].before, d)
+                la.frames[m.frame].before[k] = move inter
+            }
+            .After => {
+                let k = place_of(la.frames[m.frame].after, d)
+                la.frames[m.frame].after[k] = move inter
+            }
+            .Faded => {
+                let k = la.frames[m.frame].faded.find_index { w => w.inter.distance == d } ?? 0
+                la.frames[m.frame].faded[k].inter = move inter
+            }
+        }
+        i += 1
+    }
+
+    let between = [s for s in steps if s.kind is .Between && la.frames[s.frame - base].pair(s.frame - s.lo, s.hi - s.frame).blocks.is_empty()]
+    let now = la.frames.view_of()
+    let pairs = std.tasks.par_map_dynamic(between.view_of(), 1) { s => pair_costs(now, base, s, size) }
+    let j = 0u64
+    for blocks in move pairs {
+        let s = between[j]
+        let f = s.frame - base
+        let k = la.frames[f].place_of_pair(s.frame - s.lo, s.hi - s.frame)
+        la.frames[f].pairs[k].sum = blocks.fold(0u64) { a, b => a + b.cost.to_u64() }
+        la.frames[f].pairs[k].blocks = move blocks
+        j += 1
+    }
+}
+
+priv fn complete_one(frames: [LowFrame], m: Missing, size: LowSize, settled: i32) -> Inter {
+    let f = frames[m.frame]
+    let d = m.distance
+    match m.from {
+        .Before => complete_costs(f.luma.view_of(), frames[m.frame - d].luma.view_of(), f.intra.view_of(), size, f.before[place_of(f.before, d)], settled),
+        .After => complete_costs(f.luma.view_of(), frames[m.frame + d].luma.view_of(), f.intra.view_of(), size, f.after[place_of(f.after, d)], settled),
+        .Faded => {
+            let at = f.faded.find_index { w => w.inter.distance == d } ?? 0
+            let weighted = apply_fade(frames[m.frame - d].luma.view_of(), f.faded[at].luma)
+            complete_costs(f.luma.view_of(), weighted.view_of(), f.intra.view_of(), size, f.faded[at].inter, settled)
+        }
+    }
 }

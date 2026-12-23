@@ -79,13 +79,7 @@ fn Lookahead.compare_pairs(mut la: Lookahead, end: u64) needs { std.tasks.Tasks 
     }
     let frames = la.frames.view_of()
     let size = la.size
-    let pairs = std.tasks.par_map_dynamic(wanted.view_of(), 1) { s =>
-        let f = frames[s.frame - base]
-        pair_costs(
-            f.luma.view_of(), frames[s.lo - base].luma.view_of(), frames[s.hi - base].luma.view_of(), f.intra.view_of(),
-            size, f.before[place_of(f.before, s.frame - s.lo)], f.after[place_of(f.after, s.hi - s.frame)],
-        )
-    }
+    let pairs = std.tasks.par_map_dynamic(wanted.view_of(), 1) { s => pair_outline(frames, base, s, size) }
     let i = 0u64
     for pair in move pairs {
         la.frames[wanted[i].frame - base].pairs.push(move pair)
@@ -128,8 +122,8 @@ priv fn Lookahead.arrange_scene(la: Lookahead, from: u64, last: u64, mut out: Ve
             let b = la.runs.list[r].length
             if b >= j { continue }
             let hi = from + j
-            let between = la.runs.list[r].steps.fold(0u64) { a, s => a + la.pair_cost(hi - b - 1, s) }
-            let c = best[j - b - 1] + la.frames[hi - la.base].best_before(b + 1).sum + between * B_PERCENT / 100
+            let between = la.runs.list[r].steps.fold(0u64) { a, s => a + la.frames[hi - b - 1 + s.frame - la.base].pair(s.frame - s.lo, s.hi - s.frame).outline }
+            let c = best[j - b - 1] + la.frames[hi - la.base].best_before(b + 1).outline + between * B_PERCENT / 100
             if c <= cost { cost = c; choice = r }
         }
         best.push(cost)
@@ -154,15 +148,11 @@ priv fn Lookahead.arrange_scene(la: Lookahead, from: u64, last: u64, mut out: Ve
 /// resulting picture types on libx264 at constant QP was most efficient between 80 and 90.
 priv const B_PERCENT: u64 = 85
 
-priv fn Lookahead.pair_cost(la: Lookahead, before: u64, s: Step) -> u64 {
-    la.frames[before + s.frame - la.base].pair(s.frame - s.lo, s.hi - s.frame).sum
-}
-
 /// The estimated SATD of a picture coded as `s`.
 fn Lookahead.step_cost(la: Lookahead, s: Step) -> u64 {
     match s.kind {
         .Intra => la.frames[s.frame - la.base].intra_sum,
         .Forward => la.frames[s.frame - la.base].best_before(s.frame - s.lo).sum,
-        .Between => la.pair_cost(0, s),
+        .Between => la.frames[s.frame - la.base].pair(s.frame - s.lo, s.hi - s.frame).sum,
     }
 }

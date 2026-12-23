@@ -113,6 +113,7 @@ priv fn Lookahead.plan_run(mut la: Lookahead) -> bool needs { std.tasks.Tasks } 
     let end = std.num.min(known, la.start + la.o.window)
     la.compare_pairs(end)
     let steps = la.arrange(end)
+    la.complete(steps.view_of())
 
     // The first run ends with the first step that isn't a B picture, in display order.
     let count = 1u64

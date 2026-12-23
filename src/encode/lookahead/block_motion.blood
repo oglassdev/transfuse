@@ -7,9 +7,13 @@ pub struct Shift { pub x: i32, pub y: i32 }
 /// Blocks of one picture predicted from the one `distance` pictures away.
 struct Inter {
     distance: u64
+    /// Whether all blocks are known or only those that choices look at.
+    complete: bool
     shifts: Vec<Shift>
     costs: Vec<u16>
-    /// Of the cheaper of this and intra prediction, over all blocks.
+    /// Of the cheaper of this and intra prediction, over the blocks that choices look at.
+    outline: u64
+    /// The same over all blocks.
     sum: u64
 }
 
@@ -30,30 +34,65 @@ priv fn shift_cost(s: Shift, p: Shift) -> i32 { LOW_LAMBDA * (code_length(s.x - 
 @inline(always)
 priv fn median(a: i32, b: i32, c: i32) -> i32 { std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c)) }
 
-/// Predicts every block of `cur` from `ref`, which is `distance` pictures away. `closer`
+/// Predicts the blocks of `cur` that choices look at from `ref`, which is `distance` pictures away. `closer`
 /// has the same picture's predictions from closer ones, nearest first, and `pan` its motion as a whole.
 /// Blocks with a sum of absolute differences up to `settled` aren't searched further.
 priv fn inter_costs(cur: [i16], ref: [i16], intra: [u16], size: LowSize, closer: [Inter], distance: u64, pan: Shift, settled: i32) -> Inter {
     let n = size.wide * size.high
-    let shifts: Vec<Shift> = Vec.with_capacity(n)
-    let costs: Vec<u16> = Vec.with_capacity(n)
-    let sum = 0u64
     let zero = Shift { x: 0, y: 0 }
+    let shifts: Vec<Shift> = Vec.filled(n, zero)
+    let costs: Vec<u16> = Vec.filled(n, 0u16)
     let known = closer.len()
+    let e = size.every
     for by in 0..size.high {
         for bx in 0..size.wide {
+            if !size.counts(bx, by) { continue }
             let i = by * size.wide + bx
-            let left = if bx > 0 { shifts[i - 1] } else { zero }
-            let top = if by > 0 { shifts[i - size.wide] } else { left }
-            let corner = if by > 0 && bx + 1 < size.wide { shifts[i - size.wide + 1] } else { top }
+            let left = if bx > 0 { shifts[i - e] } else { zero }
+            let top = if by > 0 { shifts[i - e * size.wide] } else { left }
+            let corner = if by > 0 && bx + e < size.wide { shifts[i - e * size.wide + e] } else { top }
             let further = if known > 0 { extend(closer[known - 1].shifts[i], closer[known - 1].distance.to_i32(), distance.to_i32()) } else { zero }
             let (s, cost) = search_block(cur, ref, size, bx * 8, by * 8, [left, top, corner, further, pan], settled)
-            shifts.push(s)
-            costs.push(cost.to_u16())
-            sum += std.num.min(cost.to_u16(), intra[i]).to_u64()
+            shifts[i] = s
+            costs[i] = cost.to_u16()
         }
     }
-    Inter { distance, shifts: move shifts, costs: move costs, sum }
+    let outline = size.outline { i => std.num.min(costs[i], intra[i]) }
+    Inter { distance, complete: e == 1, shifts: move shifts, costs: move costs, outline, sum: outline }
+}
+
+/// Predicts the other blocks too, from what their neighbours on several sides found.
+priv fn complete_costs(cur: [i16], ref: [i16], intra: [u16], size: LowSize, some: Inter, settled: i32) -> Inter {
+    let shifts = some.shifts.clone()
+    let costs = some.costs.clone()
+    let (w, h, e) = (size.wide, size.high, size.every)
+    // Rows with known blocks come first.
+    for pass in 0..2u64 {
+        for by in 0..h {
+            if (by % e == 0) != (pass == 0) { continue }
+            for bx in 0..w {
+                if size.counts(bx, by) { continue }
+                let i = by * w + bx
+                let left = if bx > 0 { shifts[i - 1] } else { Shift { x: 0, y: 0 } }
+                let near = if pass == 0 {
+                    let top = if by > 0 { shifts[i - e * w] } else { left }
+                    let right = if bx + 1 < w { shifts[i + 1] } else { top }
+                    let below = i + (if by + e < h { e * w } else { 0 })
+                    [left, right, top, if below > i { shifts[below - 1] } else { left }, if below > i && bx + 1 < w { shifts[below + 1] } else { left }]
+                } else {
+                    let top = shifts[i - w]
+                    let below = if by + 1 < h { shifts[i + w] } else { top }
+                    [left, top, below, if bx + 1 < w { shifts[i - w + 1] } else { top }, if bx + 1 < w && by + 1 < h { shifts[i + w + 1] } else { below }]
+                }
+                let (s, cost) = search_block(cur, ref, size, bx * 8, by * 8, near, settled)
+                shifts[i] = s
+                costs[i] = cost.to_u16()
+            }
+        }
+    }
+    let sum = 0u64
+    for i in 0..w * h { sum += std.num.min(costs[i], intra[i]).to_u64() }
+    Inter { distance: some.distance, complete: true, shifts: move shifts, costs: move costs, outline: some.outline, sum }
 }
 /// Motion over `from` pictures continued to `to`.
 @inline(always) @overflow(wrap)
@@ -182,22 +221,39 @@ priv fn BlockSearch.cross(mut b: BlockSearch, distance: i32) {
 /// Which prediction a block of a B picture uses: bit 0 for list 0, bit 1 for list 1, 0 for intra.
 @derive(Copy)
 struct PairBlock { cost: u16, lists: u8 }
-/// Blocks of a B picture between the pictures `back` earlier and `ahead` later.
-struct Pair { back: u64, ahead: u64, blocks: Vec<PairBlock>, sum: u64 }
+/// Blocks of a B picture between the pictures `back` earlier and `ahead` later. Until a step needs them, only the cost of
+/// those that choices look at is known.
+struct Pair { back: u64, ahead: u64, blocks: Vec<PairBlock>, outline: u64, sum: u64 }
 
-/// Chooses between both references, their average and intra for every block.
-priv fn pair_costs(cur: [i16], ref0: [i16], ref1: [i16], intra: [u16], size: LowSize, a: Inter, b: Inter) -> Pair {
-    let blocks: Vec<PairBlock> = Vec.with_capacity(size.wide * size.high)
-    let sum = 0u64
-    for i in 0..size.wide * size.high {
-        let best = PairBlock { cost: intra[i], lists: 0 }
-        if a.costs[i] < best.cost { best = PairBlock { cost: a.costs[i], lists: 1 } }
-        if b.costs[i] < best.cost { best = PairBlock { cost: b.costs[i], lists: 2 } }
-        let (x, y) = (i % size.wide * 8, i / size.wide * 8)
-        let mean = satd_of(block_of(cur, size, x, y), means(shifted(ref0, size, x, y, a.shifts[i]), shifted(ref1, size, x, y, b.shifts[i]))) + 4 * LOW_LAMBDA
-        if mean < best.cost.to_i32() { best = PairBlock { cost: mean.to_u16(), lists: 3 } }
-        sum += best.cost.to_u64()
-        blocks.push(best)
+/// The pictures of a B picture's prediction.
+priv struct Between { cur: [i16], ref0: [i16], ref1: [i16], intra: [u16], size: LowSize, a: view Inter, b: view Inter }
+
+priv fn Between.of(frames: [LowFrame], base: u64, s: Step, size: LowSize) -> Between {
+    let f = frames[s.frame - base]
+    Between {
+        cur: f.luma.view_of(), ref0: frames[s.lo - base].luma.view_of(), ref1: frames[s.hi - base].luma.view_of(), intra: f.intra.view_of(), size,
+        a: f.before[place_of(f.before, s.frame - s.lo)], b: f.after[place_of(f.after, s.hi - s.frame)],
     }
-    Pair { back: a.distance, ahead: b.distance, blocks: move blocks, sum }
+}
+
+/// Chooses between both references, their average and intra for block `i`.
+@inline
+priv fn Between.choose(p: Between, i: u64) -> PairBlock {
+    let best = PairBlock { cost: p.intra[i], lists: 0 }
+    if p.a.costs[i] < best.cost { best = PairBlock { cost: p.a.costs[i], lists: 1 } }
+    if p.b.costs[i] < best.cost { best = PairBlock { cost: p.b.costs[i], lists: 2 } }
+    let (x, y) = (i % p.size.wide * 8, i / p.size.wide * 8)
+    let mean = satd_of(block_of(p.cur, p.size, x, y), means(shifted(p.ref0, p.size, x, y, p.a.shifts[i]), shifted(p.ref1, p.size, x, y, p.b.shifts[i]))) + 4 * LOW_LAMBDA
+    if mean < best.cost.to_i32() { best = PairBlock { cost: mean.to_u16(), lists: 3 } }
+    best
+}
+
+priv fn pair_costs(frames: [LowFrame], base: u64, s: Step, size: LowSize) -> Vec<PairBlock> {
+    let p = Between.of(frames, base, s, size)
+    [p.choose(i) for i in 0..size.wide * size.high]
+}
+
+priv fn pair_outline(frames: [LowFrame], base: u64, s: Step, size: LowSize) -> Pair {
+    let p = Between.of(frames, base, s, size)
+    Pair { back: s.frame - s.lo, ahead: s.hi - s.frame, blocks: [], outline: size.outline { i => p.choose(i).cost }, sum: 0 }
 }

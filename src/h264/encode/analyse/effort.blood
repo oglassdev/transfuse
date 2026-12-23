@@ -73,8 +73,9 @@ fn Effort.of(level: u32) -> Effort {
             e.search.plain_halves = true
             e.part_search = SearchEffort.of(0)
             e.part_search.plain_halves = true
-            e.promise_b = 14
-            e.halves = 14
+            e.promise_p = 14
+            e.promise_b = 13
+            e.halves = 16
             e.pair_lead = 15
             e.margin = 0
             e.intra_tries = 1
@@ -83,7 +84,7 @@ fn Effort.of(level: u32) -> Effort {
         1 => {
             e.part_search = SearchEffort.of(0)
             e.part_search.plain_halves = true
-            e.halves = 14
+            e.halves = 16
             e.margin = 0
             e.intra_tries = 1
         }
@@ -91,7 +92,9 @@ fn Effort.of(level: u32) -> Effort {
             e.part_search = SearchEffort.of(1)
             e.part_search.pattern = .Diamond
             e.part_search.plain_halves = true
-            e.halves = 16
+            e.promise_p = 14
+            e.promise_b = 14
+            e.halves = 17
             e.margin = 1
             e.intra_tries = 2
         }

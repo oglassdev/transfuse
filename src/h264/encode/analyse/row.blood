@@ -7,11 +7,9 @@ struct RowJob {
     mvds: Vec<transfuse.h264.Mv>
     /// By column; the macroblocks above the current one follow, for vector prediction.
     motion: transfuse.h264.Motion
-    /// The reconstructed samples, a chunk of the picture's buffer.
-    samples: Vec<i16>
 }
 
-fn RowJob.new() -> RowJob { RowJob { mbs: [], levels: [], mvds: [], motion: transfuse.h264.Motion.new(), samples: [] } }
+fn RowJob.new() -> RowJob { RowJob { mbs: [], levels: [], mvds: [], motion: transfuse.h264.Motion.new() } }
 
 /// What analysing a row works with besides the macroblock itself.
 struct Workbench {
@@ -27,11 +25,10 @@ struct Workbench {
 
 /// Empties the job and sizes its buffers.
 @overflow(wrap)
-priv fn RowJob.reset(mut job: RowJob, wide: u64, samples: u64) {
+priv fn RowJob.reset(mut job: RowJob, wide: u64) {
     job.mbs.clear()
     job.levels.clear()
     job.mvds.clear()
-    if job.samples.len() != samples { job.samples = Vec.filled(samples, 0i16) }
     for l in 0..2u64 {
         transfuse.h264.refill(mut job.motion.mvs[l], (wide + ABOVE_PLACES) * 16, STILL)
         transfuse.h264.refill(mut job.motion.refs[l], (wide + ABOVE_PLACES) * 4, -1)
@@ -39,13 +36,13 @@ priv fn RowJob.reset(mut job: RowJob, wide: u64, samples: u64) {
     }
 }
 
-/// Chooses modes for macroblock row `y`, codes and reconstructs it.
+/// Chooses modes for macroblock row `y`, codes it and reconstructs it into `samples`, its part of the picture.
 @overflow(wrap)
-fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
+fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob, mut samples: [i16]) {
     let wide = c.sps.mbs_wide
     let layout = c.source.layout
     let rows = transfuse.h264.RowGeometry.of(layout, .Frame, false)
-    job.reset(wide, rows.rows * layout.row)
+    job.reset(wide)
     let cur = Current.new(c, y)
     let start = if y > 0 { front.contexts_of(y - 1) } else { c.contexts }
     let kind = c.slice.header.kind
@@ -68,7 +65,7 @@ fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
         w.frozen.ctx = w.running.ctx
         if best.levels.len() > 0 { w.costs.rebuild(w.running.ctx, kind, c.params.chroma) }
         if x == std.num.min(1, wide - 1) { front.leave_contexts(y, w.running.ctx) }
-        cur.commit(c.shape, best, mut job, rows)
+        cur.commit(c.shape, best, mut job, mut samples, rows)
         cur.left = right
         cur.run = run
         front.put(x, y, edge_of(c.shape, best, bottom, job.motion, x))

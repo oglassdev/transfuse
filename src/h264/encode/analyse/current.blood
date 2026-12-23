@@ -100,7 +100,7 @@ priv fn copy_rows(from: [i16], row: u64, mut to: [i16], to_row: u64, w: u64, h: 
 
 /// Stores the chosen macroblock.
 @overflow(wrap)
-fn Current.commit(mut cur: Current, shape: transfuse.h264.Shape, best: Trial, mut job: RowJob, rows: transfuse.h264.RowGeometry) {
+fn Current.commit(mut cur: Current, shape: transfuse.h264.Shape, best: Trial, mut job: RowJob, mut samples: [i16], rows: transfuse.h264.RowGeometry) {
     let mb = best.mb
     mb.levels_at = job.levels.len().to_u32()
     mb.levels_len = best.levels.len().to_u32()
@@ -111,7 +111,7 @@ fn Current.commit(mut cur: Current, shape: transfuse.h264.Shape, best: Trial, mu
     for p in 0..shape.planes {
         let w = shape.width[p]
         let from = transfuse.h264.PLANE_AT[p]
-        copy_plane(best.s, from, transfuse.h264.STRIDE, mut job.samples.view_of_mut(), rows.at[p] + cur.x * w, rows.stride[p], w, shape.height[p])
+        copy_plane(best.s, from, transfuse.h264.STRIDE, mut samples, rows.at[p] + cur.x * w, rows.stride[p], w, shape.height[p])
         for r in 0..shape.height[p] { cur.around[from + r * transfuse.h264.STRIDE - 1] = best.s[from + r * transfuse.h264.STRIDE + w - 1] }
     }
 }

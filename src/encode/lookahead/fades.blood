@@ -23,24 +23,36 @@ priv fn apply_fade(ref: [i16], f: PlaneWeight) -> Vec<i16> {
     out
 }
 
+/// The error of block `i` predicted with weights, where `s` or no motion shows.
+priv fn faded_cost(cur: LowFrame, ref: LowFrame, size: LowSize, f: PlaneWeight, s: Shift, i: u64) -> u16 {
+    let (x, y) = (i % size.wide * 8, i / size.wide * 8)
+    let block = block_of(cur.luma.view_of(), size, x, y)
+    let still = satd_of(block, faded_rows(shifted(ref.luma.view_of(), size, x, y, Shift { x: 0, y: 0 }), f))
+    let moved = if s.x == 0 && s.y == 0 { still } else { satd_of(block, faded_rows(shifted(ref.luma.view_of(), size, x, y, s), f)) }
+    std.num.min(still, moved).to_u16()
+}
+/// `apply_fade` for a block. Products of 8-bit samples and scales fit.
+@inline(always) @overflow(wrap)
+priv fn faded_rows(p: [simd<i16, 16>; 4], f: PlaneWeight) -> [simd<i16, 16>; 4] {
+    let (scale, offset) = (transfuse.mc.splat16(f.scale.to_i16()), transfuse.mc.splat16(f.offset.to_i16()))
+    let out = p
+    for k in 0..4u64 {
+        let v = ((p[k] * scale + transfuse.mc.splat16(32)) >> 6) + offset
+        out[k] = std.simd.i16x16.min(std.simd.i16x16.max(v, transfuse.mc.splat16(0)), transfuse.mc.splat16(255))
+    }
+    out
+}
+
 /// Weighted prediction of `cur` from `ref`, if it beats `plain` clearly.
 priv fn faded_costs(cur: LowFrame, ref: LowFrame, size: LowSize, plain: Inter, closer: [Inter], pan: Shift, settled: i32) -> Option<Faded> {
     let .Some(luma) = estimate_fade(cur.stats[0], ref.stats[0]) else { return .None }
-    let weighted = apply_fade(ref.luma.view_of(), luma)
     // A quick look, without a search, at a quarter of the blocks.
-    let (before, after) = (0u64, 0u64)
-    let i = 0u64
-    while i < plain.costs.len() {
-        let (x, y) = (i % size.wide * 8, i / size.wide * 8)
-        let block = block_of(cur.luma.view_of(), size, x, y)
-        let still = satd_of(block, shifted(weighted.view_of(), size, x, y, Shift { x: 0, y: 0 }))
-        let c = std.num.min(still, satd_of(block, shifted(weighted.view_of(), size, x, y, plain.shifts[i])))
-        before += std.num.min(plain.costs[i], cur.intra[i]).to_u64()
-        after += std.num.min(c, cur.intra[i].to_i32()).to_u64()
-        i += 4
-    }
+    let some = LowSize { every: 2, ..size }
+    let before = some.outline { i => std.num.min(plain.costs[i], cur.intra[i]) }
+    let after = some.outline { i => std.num.min(faded_cost(cur, ref, size, luma, plain.shifts[i], i), cur.intra[i]) }
     if after * 64 >= before * 63 { return .None }
+    let weighted = apply_fade(ref.luma.view_of(), luma)
     let inter = inter_costs(cur.luma.view_of(), weighted.view_of(), cur.intra.view_of(), size, closer, plain.distance, pan, settled)
-    if inter.sum * 32 >= plain.sum * 31 { return .None }
+    if inter.outline * 32 >= plain.outline * 31 { return .None }
     .Some(Faded { luma, inter: move inter })
 }

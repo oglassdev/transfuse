@@ -122,9 +122,9 @@ fn Lookahead.window_complexity(la: Lookahead, end: u64) -> f64 {
     let sum = 0u64
     for i in la.start..end {
         let f = la.frames[i - la.base]
-        sum += if f.before.is_empty() { f.intra_sum } else { f.best_before(1).sum }
+        sum += if f.before.is_empty() { f.intra_outline } else { f.best_before(1).outline }
     }
-    let average = sum.to_f64() / ((end - la.start) * la.size.wide * la.size.high).to_f64()
+    let average = sum.to_f64() / ((end - la.start) * la.size.outline { _ => 1u16 }).to_f64()
     6.0 * (1.0 - COMPLEXITY_SHARE) * std.f64.log2((average + 1.0) / TYPICAL_COST)
 }
 /// Cost of an average macroblock of ordinary video at half size.
