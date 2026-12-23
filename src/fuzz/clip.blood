@@ -42,12 +42,11 @@ pub fn make_clip(codec: transfuse.Codec, mut rng: std.rand.Rng) -> (Recipe, Vec<
     let count = std.num.min(1 + rng.below(40), 1 + budget / area)
     // Enough pictures for the numbers in slice headers to wrap.
     if area <= 1024 && rng.below(8) == 0 { count = 130 + rng.below(170) }
-    // The HEVC encoder refuses all but the first ones.
-    let samples = SAMPLES[rng.below(if codec is .Hevc && rng.below(20) > 0 { 7 } else { SAMPLES.len() })]
+    let samples = SAMPLES[rng.below(SAMPLES.len())]
     let (chroma, bits) = transfuse.h264.encode.sample_format(samples) ?? (transfuse.media.Chroma.C420, 8u32)
     let format = transfuse.h264.encode.VideoFormat { width, height, chroma, bits, rate: if rng.below(50) == 0 { [0xffff_ffff, 1] } else { random_rate(mut rng) } }
     let options = random_options(codec, mut rng)
-    let refused_size = (codec is .Hevc && !(chroma is .C420)) || width == 0 || height == 0 || (!(chroma is .Mono) && (width % (1 << chroma.shift_x()) != 0 || height % (1 << chroma.shift_y()) != 0))
+    let refused_size = width == 0 || height == 0 || (!(chroma is .Mono) && (width % (1 << chroma.shift_x()) != 0 || height % (1 << chroma.shift_y()) != 0))
     let expected: Expected = if refused_size || format.rate[0] > 0x7fff_ffff { .Error } else { .Pictures { count } }
 
     let raw = rng.below(3) == 0

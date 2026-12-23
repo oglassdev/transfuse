@@ -15,7 +15,7 @@ pub struct Encoded {
     bits: u32
     /// What `stream` is.
     codec: transfuse.Codec
-    /// What FFmpeg puts after a monochrome picture: grey chroma planes.
+    /// What FFmpeg puts after a monochrome H.264 picture: grey chroma planes.
     grey: Vec<u8>
     /// Pictures the encoder couldn't make small enough for the limit on the buffer.
     missed: u64
@@ -87,11 +87,10 @@ priv fn Encoded.encode(mut e: Encoded, r: Recipe, parts: [Vec<u8>]) -> (u64, Opt
             let input = transfuse.Input.open(fd, r.raw, r.rate)?
             let format = input.format
             e.bits = format.bits
-            e.grey = grey_chroma(format)
+            e.grey = grey_chroma(r.codec, format)
             if r.signal is .Some(s) { format.signal = s }
             signal = format.signal
             rate = format.rate
-            if r.codec is .Hevc && !(format.chroma is .C420) { fail transfuse.media.Error.Unsupported { what: "encoding H.265 other than 4:2:0" } }
             let options = transfuse.h264.encode.EncodeOptions { format, ..r.options }
             match r.codec {
                 .H264 => {
@@ -141,8 +140,8 @@ priv fn Encoded.encode(mut e: Encoded, r: Recipe, parts: [Vec<u8>]) -> (u64, Opt
     (sources.len(), error)
 }
 
-priv fn grey_chroma(f: transfuse.h264.encode.VideoFormat) -> Vec<u8> {
-    if !(f.chroma is .Mono) { return [] }
+priv fn grey_chroma(codec: transfuse.Codec, f: transfuse.h264.encode.VideoFormat) -> Vec<u8> {
+    if codec is .Hevc || !(f.chroma is .Mono) { return [] }
     let samples = 2 * ((f.width + 1) / 2) * ((f.height + 1) / 2)
     if f.bits == 8 { return Vec.filled(samples, 128u8) }
     let half = 1u32 << (f.bits - 1)

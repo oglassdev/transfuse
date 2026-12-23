@@ -2,7 +2,15 @@
 
 An experiment: a small FFmpeg-style media tool written from scratch in [Blood](https://github.com/anomalyco/blood), compared against FFmpeg for correctness and speed.
 
-It starts with H.264 and HEVC decoding from raw `.h264` and `.h265` files. Nothing decodes yet.
+It decodes and encodes H.264 and HEVC as raw streams, without containers or audio:
+
+```sh
+transfuse decode in.264 -o out.yuv
+transfuse encode in.y4m -o out.264 --crf 23
+transfuse encode in.264 -o out.265 --codec hevc
+```
+
+Decoded pictures match FFmpeg's bit for bit on the conformance streams that FFmpeg decodes correctly; `just conform` lists the results.
 
 ## Develop
 
