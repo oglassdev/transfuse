@@ -20,13 +20,12 @@ fn Tail.new(f: transfuse.media.Format, crop: transfuse.media.Crop) -> Tail {
     }
 }
 
-/// Adds row `y` to the picture, filters it, and puts the lines that become final into `canvas` if others refer to the picture.
-fn Tail.take_row(mut t: Tail, s: Setup, j: Sheet, row: RowJob, y: u64, canvas: [transfuse.media.Canvas]) {
+/// Adds row `y` to the picture, and filters it.
+fn Tail.take_row(mut t: Tail, s: Setup, j: Sheet, row: RowJob, y: u64) {
     let h = j.slices[0].header
     if y == 0 { t.start(s, h) }
     t.gather(s, h, row, y)
-    let lines = t.filter.take_row(s.sps, s.pps_of(h), j.slices, mut t.syntax, t.motion, j.source, y, mut t.picture)
-    for c in canvas { c.fill_lines(t.picture, lines.from, lines.to) }
+    t.filter.take_row(s.sps, s.pps_of(h), j.slices, mut t.syntax, t.motion, j.source, y, mut t.picture)
 }
 
 priv fn Tail.start(mut t: Tail, s: Setup, h: transfuse.hevc.SliceHeader) {

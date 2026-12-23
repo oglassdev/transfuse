@@ -10,6 +10,8 @@ pub struct Encoder {
     /// Source pictures without a plan, by display number.
     sources: Vec<Source>
     pushed: u64
+    /// How many the lookahead has.
+    seen: u64
     /// Reconstructed pictures by slot, as after the last one written.
     pool: Vec<transfuse.media.Picture>
     shelves: Shelves
@@ -49,6 +51,8 @@ priv const AHEAD_LEAST: u64 = 8
 priv const AHEAD: u64 = 24
 /// How many of them are finished before others are planned.
 priv const AT_LEAST: u64 = 4
+/// How many pictures the lookahead takes while others are coded.
+priv const AT_ONCE: u64 = 8
 /// The most if plans depend on the sizes of earlier pictures.
 priv const AHEAD_STEERED: u64 = 8
 
@@ -67,7 +71,7 @@ pub fn Encoder.new(options: transfuse.encode.EncodeOptions) -> Encoder {
     Encoder {
         lookahead: transfuse.encode.Lookahead.new(planning(options)), order: SliceOrder.new(ref_frames(options)),
         setup: Setup { sps: move sps, pps: [move pps, move weighted], geometry: move geometry, effort: move effort, prices: table },
-        dpb: transfuse.hevc.Dpb.new(), sources: [], pushed: 0, pool: [], shelves: Shelves.new(), shelf_of: [], free: [], writers: [], jobs: [], written: 0, spare: [], spare_rows: SpareRows { benches: [], jobs: [] },
+        dpb: transfuse.hevc.Dpb.new(), sources: [], pushed: 0, seen: 0, pool: [], shelves: Shelves.new(), shelf_of: [], free: [], writers: [], jobs: [], written: 0, spare: [], spare_rows: SpareRows { benches: [], jobs: [] },
         pace: if options.kept_limit() is .Some(_) { .Limited } else if options.rate is .Bitrate { .. } { .Steered } else { .Free }, clock: move clock,
     }
 }
@@ -80,16 +84,22 @@ priv const LOSSLESS_LAMBDA: u32 = 384
 pub fn Encoder.push<E>(
     mut e: Encoder, move source: transfuse.media.Picture, mut out: Vec<u8>, emit: |transfuse.media.Picture| -> () from {} fails E
 ) needs { std.tasks.Tasks } fails E {
-    e.lookahead.push(source)
     e.sources.push(Source { frame: e.pushed, picture: move source })
     e.pushed += 1
+    if e.pace is .Free {
+        if e.pushed - e.seen >= (if std.tasks.Tasks.width() < 2 { 1 } else { AT_ONCE }) { e.advance_freely<E>(false, mut out, emit)? }
+        return
+    }
+    e.lookahead.push(e.sources[e.sources.len() - 1].picture)
     e.advance<E>(mut out, emit)?
 }
 
 /// Codes all pictures that are left and ends the stream.
 pub fn Encoder.finish<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails E {
-    e.lookahead.finish()
-    e.advance<E>(mut out, emit)?
+    if e.pace is .Free { e.advance_freely<E>(true, mut out, emit)? } else {
+        e.lookahead.finish()
+        e.advance<E>(mut out, emit)?
+    }
     e.finish_jobs<E>(e.jobs.len(), mut out, emit)?
     let actions: Vec<transfuse.hevc.Action> = []
     e.dpb.flush(mut actions)
@@ -112,11 +122,54 @@ priv fn Encoder.act<E>(e: Encoder, actions: [transfuse.hevc.Action], emit: |tran
 
 priv fn free_window(threads: u64) -> u64 { if threads < 2 { 1 } else { std.num.min(AHEAD_LEAST + threads, AHEAD) } }
 
+/// As `advance` where plans don't depend on sizes: pictures are planned while earlier ones are coded.
+priv fn Encoder.advance_freely<E>(mut e: Encoder, last: bool, mut out: Vec<u8>, emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails E {
+    let most = free_window(std.tasks.Tasks.width())
+    let goal = if e.jobs.len() == most { std.num.min(AT_ONCE, most) } else { 0 }
+    let plans = e.plan_and_code(goal, last)
+    e.finish_jobs<E>(goal, mut out, emit)?
+    for plan in move plans {
+        if e.jobs.len() == most { e.finish_jobs<E>(std.num.min(AT_LEAST, most), mut out, emit)? }
+        e.begin(move plan)
+    }
+}
+
+/// Finishes at least the first `goal` jobs and makes the plans that new pictures allow at the same time.
+priv fn Encoder.plan_and_code(mut e: Encoder, goal: u64, last: bool) -> Vec<transfuse.encode.Plan> needs { std.tasks.Tasks } {
+    let fresh = e.sources.len() - (e.pushed - e.seen)
+    let looking = std.sync.Mutex.new(std.mem.replace(mut e.lookahead, no_lookahead()))
+    let sources = e.sources[fresh..]
+    let plans: Vec<transfuse.encode.Plan> = scope {
+        let planning = fork { look(looking, sources, last) }
+        run_jobs(mut e.jobs, e.written, goal, e.setup, mut e.shelves, mut e.spare_rows)
+        std.tasks.Task.join_ok(move planning)
+    }
+    e.lookahead = std.sync.Mutex.into_inner(move looking)
+    e.seen = e.pushed
+    plans
+}
+
+/// Holds the place of the lookahead while another thread has it.
+priv fn no_lookahead() -> transfuse.encode.Lookahead {
+    transfuse.encode.Lookahead.new(transfuse.encode.LookaheadOptions { mbs_wide: 0, mbs_high: 0, frame_rate: 1.0, rate: .Lossless })
+}
+
+/// The plans that these pictures allow, the `last` ones or not.
+priv fn look(la: std.sync.Mutex<transfuse.encode.Lookahead>, sources: [Source], last: bool) -> Vec<transfuse.encode.Plan> needs { std.tasks.Tasks } {
+    la.with { mut l => plan_ahead(mut l, sources, last) }
+}
+priv fn plan_ahead(mut la: transfuse.encode.Lookahead, sources: [Source], last: bool) -> Vec<transfuse.encode.Plan> needs { std.tasks.Tasks } {
+    let plans: Vec<transfuse.encode.Plan> = []
+    for s in sources { la.push(s.picture) }
+    if last { la.finish() }
+    while la.next() is .Some(plan) { plans.push(move plan) }
+    plans
+}
+
 /// Plans pictures and codes them, except that the last ones may wait for others to be coded with.
 priv fn Encoder.advance<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails E {
-    let most = if e.pace is .Free { free_window(std.tasks.Tasks.width()) } else { AHEAD_STEERED }
     loop {
-        if e.jobs.len() == most { e.finish_jobs<E>(match e.pace { .Free => std.num.min(AT_LEAST, most), .Steered => 1, .Limited => most }, mut out, emit)? }
+        if e.jobs.len() == AHEAD_STEERED { e.finish_jobs<E>(if e.pace is .Limited { AHEAD_STEERED } else { 1 }, mut out, emit)? }
         let .Some(plan) = e.lookahead.next() else { return }
         // A picture may have to be coded again to fit the buffer, so nothing can refer to it before.
         if e.pace is .Limited {
@@ -165,7 +218,6 @@ priv fn Encoder.begin(mut e: Encoder, move plan: transfuse.encode.Plan) {
 priv fn Encoder.free_shelf(mut e: Encoder) -> u64 {
     if e.free.try_pop() is .Some(at) { return at }
     let format = e.setup.sps.format()
-    e.shelves.canvases.push(transfuse.media.Canvas.new(format))
     e.shelves.planes.push(RefPlanes.new(format))
     e.writers.push(0)
     e.writers.len() - 1
@@ -204,9 +256,7 @@ priv fn Encoder.finish_jobs<E>(mut e: Encoder, count: u64, mut out: Vec<u8>, emi
 }
 
 /// Works until the first `goal` jobs are finished.
-priv fn Encoder.run(mut e: Encoder, goal: u64) needs { std.tasks.Tasks } {
-    if !e.jobs[..goal].all({ j => j.progress.written }) { run_jobs(mut e.jobs, e.written, goal, e.setup, mut e.shelves, mut e.spare_rows) }
-}
+priv fn Encoder.run(mut e: Encoder, goal: u64) needs { std.tasks.Tasks } { run_jobs(mut e.jobs, e.written, goal, e.setup, mut e.shelves, mut e.spare_rows) }
 
 /// Appends what goes before the slice of the next picture: parameter sets if it is a key picture, and its times.
 priv fn Encoder.put_leading(mut e: Encoder, mut out: Vec<u8>) {

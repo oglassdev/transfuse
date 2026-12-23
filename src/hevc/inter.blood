@@ -6,7 +6,7 @@ priv struct Source { slot: u64, idx: u64, mv: Mv }
 
 /// A prediction unit in luma, or in one chroma plane. `x`, `y` are the block's place in the plane.
 @derive(Copy)
-priv struct PlaneBlock {
+struct PlaneBlock {
     p: u64
     x: i32
     y: i32
@@ -22,7 +22,7 @@ priv struct PlaneBlock {
 
 /// How to join the predictions of both lists (8.5.3.3.4.3). `offset` is `o0`, or `o0 + o1 + 1` for two.
 @derive(Copy)
-priv struct Weights { w0: i32, w1: i32, log2: i32, offset: i32 }
+struct Weights { w0: i32, w1: i32, log2: i32, offset: i32 }
 
 /// What the steps of one unit share.
 priv struct UnitJob {
@@ -194,7 +194,7 @@ priv fn two_plane_slow(j: UnitJob, r0: Reference, r1: Reference, b: PlaneBlock, 
 
 /// (8-265) to (8-274), or `.None` where the default process gives the same samples.
 @inline @overflow(wrap)
-priv fn weights_one(t: WeightTable, e: Weight, b: PlaneBlock) -> Option<Weights> {
+fn weights_one(t: WeightTable, e: Weight, b: PlaneBlock) -> Option<Weights> {
     let denom = (if b.chroma { t.chroma_denom } else { t.luma_denom }).to_i32()
     if e.w[b.p] == (1i32 << denom) && e.o[b.p] == 0 { return .None }
     .Some(Weights { w0: e.w[b.p], w1: 0, log2: denom + out_shift(b.bits), offset: e.o[b.p] })

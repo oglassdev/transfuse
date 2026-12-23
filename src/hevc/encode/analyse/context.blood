@@ -5,10 +5,10 @@ struct PictureContext {
     sps: view transfuse.hevc.Sps
     pps: view transfuse.hevc.Pps
     slice: view transfuse.hevc.Slice
-    /// Decoded pictures by the slots in `slice`, and what searching needs of the references. `plane_of` says which are whose,
-    /// by list and `ref_idx`.
-    frames: [transfuse.media.Canvas]
+    /// The references and their weighted copies. By list and `ref_idx`, `frame_of` says where the references are, and
+    /// `plane_of` what to search: the copy if there is one.
     planes: [std.sync.Shared<RefPlanes>]
+    frame_of: [[u8; 16]; 2]
     plane_of: [[u8; 16]; 2]
     motion: transfuse.hevc.SliceMotion
     /// Motion of `ColPic`, or empty.

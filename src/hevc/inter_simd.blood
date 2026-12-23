@@ -341,7 +341,8 @@ priv fn blend_block(r0: Reference, r1: Reference, b: PlaneBlock, k: Weights, bot
 }
 
 @overflow(wrap)
-priv fn blend_strip(first: [i16], second: [i16], b: PlaneBlock, k: Weights, both: bool, to: u64, mut out: [i16]) {
+/// Weighs predictions that a strip kernel kept.
+fn blend_strip(first: [i16], second: [i16], b: PlaneBlock, k: Weights, both: bool, to: u64, mut out: [i16]) {
     let weights = transfuse.mc.pairs(k.w0.to_i16(), k.w1.to_i16())
     let half = if both { 0 } else { 1i32 << (k.log2 - 1) }
     let round = std.simd.i32x8.splat(BIAS * (k.w0 + k.w1) + half + (k.offset << k.log2))

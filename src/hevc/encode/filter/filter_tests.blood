@@ -44,7 +44,7 @@ priv fn encoder_filter(mut s: FilterScene, source: transfuse.media.Picture, lamb
     for c in mut s.syntax.ctbs { c.sao = [.Off; 3] }
     let f = transfuse.hevc.encode.RowFilter.new()
     f.start(s.slices[0].header, lambda)
-    for y in 0..s.sps.ctbs_high { let _ = f.take_row(s.sps, s.pps, s.slices, mut s.syntax, s.motion, source, y, mut picture) }
+    for y in 0..s.sps.ctbs_high { f.take_row(s.sps, s.pps, s.slices, mut s.syntax, s.motion, source, y, mut picture) }
     transfuse.hevc.encode.allow_offsets(s.syntax, mut s.slices[0].header)
 }
 

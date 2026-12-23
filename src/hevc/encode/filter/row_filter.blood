@@ -15,10 +15,6 @@ struct RowFilter {
     kept: Vec<i16>
 }
 
-/// The luma lines of a picture that became final.
-@derive(Copy)
-struct FinalLines { from: u64, to: u64 }
-
 fn RowFilter.new() -> RowFilter { RowFilter { lambda: .None, offsets: OffsetChoice.new(), part: [], bottom: [], line: [], kept: [] } }
 
 /// Begins a picture. Call this before the first row.
@@ -34,7 +30,7 @@ fn RowFilter.start(mut f: RowFilter, h: transfuse.hevc.SliceHeader, lambda: Opti
 fn RowFilter.take_row(
     mut f: RowFilter, sps: transfuse.hevc.Sps, pps: transfuse.hevc.Pps, slices: [transfuse.hevc.Slice], mut syntax: transfuse.hevc.PictureSyntax,
     motion: transfuse.hevc.Motion, source: transfuse.media.Picture, y: u64, mut picture: transfuse.media.Picture,
-) -> FinalLines {
+) {
     let l = picture.layout
     let size = 1u64 << sps.log2_ctb
     let (y0, y1) = (y * size, std.num.min((y + 1) * size, sps.height))
@@ -65,17 +61,18 @@ fn RowFilter.take_row(
         }
         transfuse.hevc.sao_row(ctx, y, if last { .Whole } else { .Upper }, mut f.part, first_row, f.line, [], mut f.kept)
     }
-    let done = FinalLines { from: if y == 0 { 0 } else { y0 - transfuse.hevc.HELD_ROWS }, to: if last { sps.height } else { y1 - transfuse.hevc.HELD_ROWS } }
+    // The luma lines that became final.
+    let from = if y == 0 { 0 } else { y0 - transfuse.hevc.HELD_ROWS }
+    let to = if last { sps.height } else { y1 - transfuse.hevc.HELD_ROWS }
     for p in 0..3u64 {
         let plane = l.planes[p]
         if plane.width == 0 { continue }
         let sy = if p == 0 { 0 } else { l.format.chroma.shift_y() }
-        for line in (done.from >> sy)..(done.to >> sy) {
+        for line in (from >> sy)..(to >> sy) {
             let at = plane.at + line * plane.stride
             transfuse.encode.copy_into(mut picture.samples, at, f.part[at - first_row * l.row..at - first_row * l.row + plane.width])
         }
     }
-    done
 }
 
 /// Sets the slice flags for the offsets a picture has.

@@ -1,0 +1,72 @@
+namespace transfuse.hevc.encode
+
+/// Puts the prediction of one unit in place (8.5.3.3). It may go on to the right of the unit.
+@overflow(wrap)
+fn Workbench.predict_block(mut w: Workbench, c: PictureContext, g: Guess) {
+    let b = SearchBlock { x: g.pu.x.to_u64(), y: g.pu.y.to_u64(), w: g.pu.w.to_u64(), h: g.pu.h.to_u64() }
+    let u = g.unit
+    let slot = c.frame_of[0][(u.refs[0] & 15).to_u64()].to_u64()
+    if u.refs[0] >= 0 && u.refs[1] >= 0 {
+        for p in 0..c.shape.count {
+            c.planes[slot].with { r => w.keep_side(c, r, b, u.mvs[0], p) }
+            c.planes[c.frame_of[1][(u.refs[1] & 15).to_u64()].to_u64()].with { r => w.add_side(c, r, b, u.mvs[1], p) }
+        }
+    } else if u.refs[0] >= 0 { c.planes[slot].with { r => w.predict_from_one(c, r, b, u, 0) } }
+    else { c.planes[c.frame_of[1][(u.refs[1] & 15).to_u64()].to_u64()].with { r => w.predict_from_one(c, r, b, u, 1) } }
+}
+
+/// Where a block of a plane goes.
+@inline(always) @overflow(wrap)
+priv fn place_in(cur: Current, f: PlaneShape, b: SearchBlock, p: u64) -> u64 { canvas_at(p, (b.x - cur.x) >> f.x[p], (b.y - cur.y) >> f.y[p]) }
+
+/// Keeps one of two sides of plane `p` in `work`.
+@overflow(wrap)
+priv fn Workbench.keep_side(mut w: Workbench, c: PictureContext, r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, p: u64) {
+    draw_kept(r.plane(p), r.strip_of(b, v, p, c.shape), b.w >> c.shape.x[p], mut w.work.mid, mut w.work.kept)
+}
+
+/// Predicts plane `p` from the kept side and this one.
+@overflow(wrap)
+priv fn Workbench.add_side(mut w: Workbench, c: PictureContext, r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, p: u64) {
+    let to = place_in(w.cur, c.shape, b, p)
+    draw_double(r.plane(p), r.strip_of(b, v, p, c.shape), b.w >> c.shape.x[p], w.work.kept, mut w.work.mid, mut w.s[to..])
+}
+
+@overflow(wrap)
+priv fn Workbench.predict_from_one(mut w: Workbench, c: PictureContext, r: RefPlanes, b: SearchBlock, unit: transfuse.hevc.MotionUnit, l: u64) {
+    for p in 0..c.shape.count {
+        let s = r.strip_of(b, unit.mvs[l], p, c.shape)
+        let wide = b.w >> c.shape.x[p]
+        let to = place_in(w.cur, c.shape, b, p)
+        let block = transfuse.hevc.PlaneBlock { p, x: 0, y: 0, w: wide, h: s.h, bits: s.bits, chroma: p > 0, to, row: CANVAS_ROW }
+        let .Some(k) = c.weights_of(l, unit.refs[l].to_u64(), block) else {
+            draw_single(r.plane(p), s, wide, mut w.work.mid, mut w.s[to..])
+            continue
+        }
+        draw_kept(r.plane(p), s, wide, mut w.work.mid, mut w.work.kept)
+        let x = 0u64
+        while x < wide {
+            let kept = w.work.kept[x * s.h..(x + 16) * s.h]
+            transfuse.hevc.blend_strip(kept, kept, block, k, false, to + x, mut w.s)
+            x += 16
+        }
+    }
+}
+
+@inline
+priv fn PictureContext.weights_of(c: PictureContext, l: u64, r: u64, b: transfuse.hevc.PlaneBlock) -> Option<transfuse.hevc.Weights> {
+    let .Some(table) = c.slice.header.weights else { return .None }
+    if r < table.lists[l].len() { transfuse.hevc.weights_one(table, table.lists[l][r], b) } else { .None }
+}
+
+@inline(always)
+priv fn RefPlanes.plane(r: RefPlanes, p: u64) -> [i16] { if p == 0 { r.full[..] } else if p == 1 { r.cb[..] } else { r.cr[..] } }
+
+/// How to interpolate a block of plane `p` into a canvas.
+@inline(always) @overflow(wrap)
+priv fn RefPlanes.strip_of(r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, p: u64, f: PlaneShape) -> transfuse.hevc.Strip {
+    let (x, y) = r.place(b, v)
+    let h = b.h >> f.y[p]
+    if p > 0 { return transfuse.hevc.Strip { row: CANVAS_ROW, ..r.chroma_strip(x, y, h) } }
+    transfuse.hevc.Strip { at: r.at(x >> 2, y >> 2), stride: r.stride, fx: (x & 3).to_u64(), fy: (y & 3).to_u64(), narrow: false, h, bits: r.bits, chroma: false, row: CANVAS_ROW }
+}

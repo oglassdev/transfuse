@@ -2,13 +2,12 @@ namespace transfuse.hevc.encode
 
 /// Pictures as references, by shelf. Pictures are coded out of order, so the decoder's slots can't say where they are.
 struct Shelves {
-    canvases: Vec<transfuse.media.Canvas>
     planes: Vec<RefPlanes>
     /// Weighted copies for the picture that uses weights now.
     copies: Vec<RefPlanes>
 }
 
-fn Shelves.new() -> Shelves { Shelves { canvases: [], planes: [], copies: [] } }
+fn Shelves.new() -> Shelves { Shelves { planes: [], copies: [] } }
 
 /// A job while workers share it. Whoever has something locked is the only one who wants it.
 linear struct Flight {
@@ -28,7 +27,6 @@ linear struct Desk { board: Board, lent: Lent }
 struct Hall {
     setup: view Setup
     flights: [Flight]
-    canvases: [transfuse.media.Canvas]
     desk: view std.sync.Mutex<Desk>
     spare: view std.sync.Mutex<SpareRows>
     gate: view std.sync.Semaphore
@@ -40,6 +38,7 @@ linear struct Grown { work: Work, planes: std.sync.Shared<RefPlanes> }
 
 /// Works on all jobs at once until the first `goal` are finished. The others stay as far as they are.
 fn run_jobs(mut jobs: Vec<PictureJob>, first: u64, goal: u64, s: Setup, mut shelves: Shelves, mut spare: SpareRows) needs { std.tasks.Tasks } {
+    if jobs[..goal].all({ j => j.progress.written }) { return }
     let flights: Vec<Flight> = Vec.new_linear()
     let states: Vec<Progress> = []
     let own_jobs = std.mem.take(mut jobs)
@@ -59,7 +58,7 @@ fn run_jobs(mut jobs: Vec<PictureJob>, first: u64, goal: u64, s: Setup, mut shel
     let width = std.tasks.Tasks.width()
     let grown: std.sync.Channel<Grown> = std.sync.Channel.new(width)
     {
-        let hall = Hall { setup: s, flights, canvases: shelves.canvases, desk, spare: spare_lock, gate, grown }
+        let hall = Hall { setup: s, flights, desk, spare: spare_lock, gate, grown }
         let _ = std.tasks.run_workers(width) { _ => hall.work() }
     }
     std.sync.Channel.close_drain(move grown) { move c => drop_grown(move c) }
@@ -189,16 +188,15 @@ priv fn Hall.work(h: Hall) {
 priv fn Flight.extend(f: Flight, s: Setup, mut r: RefPlanes, from: u64, to: u64) { f.tail.with { mut t => t.extend(s, mut r, from, to) } }
 
 priv fn Hall.block(h: Hall, f: Flight, planes: [std.sync.Shared<RefPlanes>], x: u64, y: u64) {
-    if f.sheet.col(h.setup) is .Some(at) { planes[at].with { r => h.code_block(f, f.sheet.context(h.setup, h.canvases, planes, r.motion), x, y) } }
-    else { h.code_block(f, f.sheet.context(h.setup, h.canvases, planes, []), x, y) }
+    if f.sheet.col(h.setup) is .Some(at) { planes[at].with { r => h.code_block(f, f.sheet.context(h.setup, planes, r.motion), x, y) } }
+    else { h.code_block(f, f.sheet.context(h.setup, planes, []), x, y) }
 }
 priv fn Hall.code_block(h: Hall, f: Flight, c: PictureContext, x: u64, y: u64) { f.rows[y].with { mut r => r.code_block(c, x, y, f.edges, h.spare) } }
 
 priv fn Hall.filter(h: Hall, f: Flight, y: u64) {
-    let canvas = if f.sheet.shelf is .Some(at) { h.canvases[at..at + 1] } else { h.canvases[..0] }
     let row = RowJob.new()
     f.rows[y].with { mut r => std.mem.swap(mut r.job, mut row) }
-    f.tail.with { mut t => t.take_row(h.setup, f.sheet, row, y, canvas) }
+    f.tail.with { mut t => t.take_row(h.setup, f.sheet, row, y) }
     h.spare.with { mut s => s.jobs.push(std.mem.replace(mut row, RowJob.new())) }
 }
 
