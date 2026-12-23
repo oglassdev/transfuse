@@ -30,9 +30,11 @@ fn parameter_sets(o: transfuse.encode.EncodeOptions) -> (transfuse.h264.Sps, tra
         reorder_frames: .Some(reordered), max_dec_buffering: .Some(refs), frame_rate: .Some(f.rate), signal,
         hrd: o.hrd_of(2, longest_run(o), reordered.to_u64()),
     }
+    // Chroma follows the same QPs as in 4:2:0, but has twice the samples to get wrong.
+    let finer = if f.chroma is .C422 && !(o.rate is .Lossless) { -1i32 } else { 0 }
     let pps = transfuse.h264.Pps {
         id: 0, sps_id: 0, cabac: true, bottom_poc: false, slice_groups: 1, num_ref: [refs, 1], weighted_pred: false,
-        weighted_bipred: 0, qp: 26, chroma_qp_offset: [0, 0], deblocking_control: true, constrained_intra: false,
+        weighted_bipred: 0, qp: 26, chroma_qp_offset: [finer, finer], deblocking_control: true, constrained_intra: false,
         redundant_pic_cnt: false, transform_8x8: true, scaling: [],
     }
     (move sps, move pps)
