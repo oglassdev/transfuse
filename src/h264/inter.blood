@@ -78,9 +78,8 @@ fn predict_run(
     let s0 = j.source(j.l0, j.r0[0], j.m0[0])
     let s1 = j.source(j.l1, j.r1[0], j.m1[0])
     if !together || !j.is_plain(s0, s1) { predict_parts(j, mb, together, mut out, mut pad); return 1 }
-    let first = RunMotion.of(motion, mb_addr)
     let n = 1u64
-    while mb_x + n < mbs.len() && mbs[mb_x + n].may_continue(mb) && first.has(motion, mb_addr + n) { n += 1 }
+    while mb_x + n < mbs.len() && mbs[mb_x + n].slice == mb.slice && mbs[mb_x + n].predicts_from_frames() && motion.is_whole(mb_addr + n) && motion.is_same(mb_addr, mb_addr + n) { n += 1 }
     predict_plain(j, s0, s1, Region { x: 0, y: 0, w: 16 * n, h: 16 }, mut out, mut pad)
     n
 }
@@ -89,43 +88,15 @@ fn predict_run(
 @inline(always)
 fn Mb.predicts_from_frames(mb: Mb) -> bool { mb.kind is .Inter && !(mb.switching is .Coded) }
 
-/// The motion of a macroblock's first block, spread over eight.
-priv struct RunMotion { m0: simd<i16, 16>, m1: simd<i16, 16>, r0: i8, r1: i8 }
-
+/// Whether macroblocks `a` and `b`, which both have one motion, have the same.
 @inline(always) @overflow(wrap)
-priv fn RunMotion.of(m: Motion, mb: u64) -> RunMotion {
-    RunMotion {
-        m0: first_mv(load_mvs(m.mvs[0], mb)), m1: first_mv(load_mvs(m.mvs[1], mb)),
-        r0: m.refs[0][mb * 4], r1: m.refs[1][mb * 4],
-    }
+priv fn Motion.is_same(m: Motion, a: u64, b: u64) -> bool {
+    m.refs[0][a * 4] == m.refs[0][b * 4] && m.refs[1][a * 4] == m.refs[1][b * 4] && m.mvs[0][a * 16] == m.mvs[0][b * 16] && m.mvs[1][a * 16] == m.mvs[1][b * 16]
 }
 
+/// Whether a macroblock's parts are predicted as one.
 @inline(always)
-priv fn first_mv(m: MvRows) -> simd<i16, 16> { of_pairs(std.simd.i32x8.splat(pairs_of(m.a).to_array()[0])) }
-
-/// Whether all of macroblock `mb` has this motion.
-@inline(always) @overflow(wrap)
-priv fn RunMotion.has(r: RunMotion, m: Motion, mb: u64) -> bool {
-    let q0 = m.refs[0][mb * 4..mb * 4 + 4]
-    let q1 = m.refs[1][mb * 4..mb * 4 + 4]
-    if q0[0] != r.r0 || q0[1] != r.r0 || q0[2] != r.r0 || q0[3] != r.r0 || q1[0] != r.r1 || q1[1] != r.r1 || q1[2] != r.r1 || q1[3] != r.r1 { return false }
-    let a = load_mvs(m.mvs[0], mb)
-    let b = load_mvs(m.mvs[1], mb)
-    (((a.a ^ r.m0) | (a.b ^ r.m0) | (b.a ^ r.m1) | (b.b ^ r.m1)) == transfuse.mc.splat16(0)).bitmask() == 0xffff
-}
-
-/// Whether a macroblock has one motion. Not worth looking for where it was coded with two.
-@inline(always)
-priv fn moves_together(mb: Mb, m: Motion, at: u64) -> bool {
-    match mb.part {
-        .P16x16 => true,
-        .P8x8 => RunMotion.of(m, at).has(m, at),
-        _ => false,
-    }
-}
-
-@inline(always)
-priv fn Mb.may_continue(mb: Mb, run: Mb) -> bool { mb.slice == run.slice && mb.part is .P16x16 | .P8x8 && mb.predicts_from_frames() }
+priv fn moves_together(mb: Mb, m: Motion, at: u64) -> bool { mb.part is .P16x16 || m.is_whole(at) }
 
 @inline(always) @overflow(wrap)
 priv fn MbJob.of(
@@ -219,8 +190,41 @@ priv fn predict_region(j: MbJob, x: u64, y: u64, w: u64, h: u64, mut out: [i16],
 /// Predicts without weights. `r` may be several macroblocks wide.
 @inline(always)
 priv fn predict_plain(j: MbJob, s0: Option<Source>, s1: Option<Source>, r: Region, mut out: [i16], mut pad: [i16]) {
+    if r.w >= 16 && is_whole_vector(s0) && is_whole_vector(s1) && predict_whole(j, s0, s1, r, mut out) { return }
     if s0 is .Some(a) { interpolate(j, a, r, mut out, mut pad, j.dst, false) }
     if s1 is .Some(b) { interpolate(j, b, r, mut out, mut pad, j.dst, s0 is .Some(_)) }
+}
+
+/// Whether a vector has no fraction for luma, nor for chroma in 4:2:0.
+@inline(always)
+priv fn is_whole_vector(s: Option<Source>) -> bool { if s is .Some(a) { ((a.mv.x | a.mv.y) & 7) == 0 } else { true } }
+
+/// Predicts from whole samples, or returns false if they aren't inside the picture. Only for frames in 4:2:0.
+@inline(never) @overflow(wrap)
+priv fn predict_whole(j: MbJob, s0: Option<Source>, s1: Option<Source>, r: Region, mut out: [i16]) -> bool {
+    let a = s0 ?? (s1 ?? return false)
+    let b = s1 ?? a
+    if !(a.structure is .Frame) || j.header.colour_plane is .Some(_) { return false }
+    let from: view transfuse.media.Canvas = j.frames[a.slot]
+    let other: view transfuse.media.Canvas = j.frames[b.slot]
+    if from.is_deep() != other.is_deep() || !(from.layout.format.chroma is .C420) { return false }
+    let (x, y) = (j.x + r.x.to_i32(), j.y + r.y.to_i32())
+    let near = transfuse.media.Area { x: x + (a.mv.x.to_i32() >> 2), y: y + (a.mv.y.to_i32() >> 2), w: r.w, h: r.h }
+    let far = transfuse.media.Area { x: x + (b.mv.x.to_i32() >> 2), y: y + (b.mv.y.to_i32() >> 2), w: r.w, h: r.h }
+    if !from.planes[0].holds(near) || !from.planes[0].holds(far) { return false }
+    for p in 0..3u64 {
+        let c: u64 = if p == 0 { 0 } else { 1 }
+        let half = if p == 0 { 0i32 } else { 1 }
+        let to = j.dst.at[p] + (r.y >> c) * j.dst.row[p] + (r.x >> c)
+        let (w, h) = (r.w >> c, r.h >> c)
+        let end = to + (h - 1) * j.dst.row[p] + w
+        let both = s0 is .Some(_) && s1 is .Some(_)
+        let (u, v) = (from.planes[p], other.planes[p])
+        let (x0, y0, x1, y1) = (near.x >> half, near.y >> half, far.x >> half, far.y >> half)
+        if from.is_deep() { transfuse.media.store_whole_samples<transfuse.media.DeepRows>(from.deep_rows(u, x0, y0), other.deep_rows(v, x1, y1), both, w, h, mut out[to..end], j.dst.row[p]) }
+        else { transfuse.media.store_whole_samples<transfuse.media.ByteRows>(from.byte_rows(u, x0, y0), other.byte_rows(v, x1, y1), both, w, h, mut out[to..end], j.dst.row[p]) }
+    }
+    true
 }
 
 /// Whether the prediction is the sample from one list or the average from both (8-273).

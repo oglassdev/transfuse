@@ -364,11 +364,35 @@ priv fn unlike(a: [i32; 2], b: [i32; 2], mask: u32) -> u32 { if ((a[0] ^ b[0]) |
 @inline(always)
 priv fn swapped(a: [i32; 2]) -> [i32; 2] { [a[1], a[0]] }
 
+@inline(always) @overflow(wrap)
+priv fn is_near(a: Mv, b: Mv, most_y: i32) -> bool {
+    let x = a.x.to_i32() - b.x.to_i32()
+    let y = a.y.to_i32() - b.y.to_i32()
+    x <= 3 && x >= -3 && y <= most_y && y >= -most_y
+}
+
+/// bS is at least 1 between two macroblocks that have one motion each.
+@inline(always) @overflow(wrap)
+priv fn moved_apart(m: Motion, g: FilterGrid, a: u64, b: u64) -> bool {
+    if a == b { return false }
+    // A field's rows are two frame rows apart.
+    let most: i32 = if g.field { 1 } else { 3 }
+    let pa = [m.pics[0][a * 4], m.pics[1][a * 4]]
+    let pb = [m.pics[0][b * 4], m.pics[1][b * 4]]
+    let va = [m.mvs[0][a * 16], m.mvs[1][a * 16]]
+    let vb = [m.mvs[0][b * 16], m.mvs[1][b * 16]]
+    // The two sides may name the same pictures through opposite lists.
+    !(pa == pb && is_near(va[0], vb[0], most) && is_near(va[1], vb[1], most)) && !(pa == swapped(pb) && is_near(va[0], vb[1], most) && is_near(va[1], vb[0], most))
+}
+
 @inline(never) @overflow(wrap)
 priv fn moved_blocks(m: Motion, g: FilterGrid, addr: u64, left: u64, up: u64) -> MovedBlocks {
     let own = g.first_mb + addr
     let beside = g.first_mb + left
     let over = g.first_mb + up
+    if m.is_whole(own) && m.is_whole(beside) && m.is_whole(over) {
+        return MovedBlocks { v: if moved_apart(m, g, own, beside) { 0x1111 } else { 0 }, h: if moved_apart(m, g, own, over) { 0x000f } else { 0 } }
+    }
     let p0: [i32] = m.pics[0]
     let p1: [i32] = m.pics[1]
     let o0 = p0[own * 4..own * 4 + 4]

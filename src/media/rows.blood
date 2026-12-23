@@ -55,6 +55,86 @@ pub fn Canvas.deep_rows(c: Canvas, p: Plane, x: i32, y: i32) -> DeepRows from { 
     DeepRows { words: c.words, at: first >> 2, skew: first & 3, step: p.stride >> 2 }
 }
 
+/// Stores `h` rows of `w` samples of `a` in rows `row` apart, or with `both` the averages of `a` and `b`, rounded up. `w` is a
+/// multiple of eight.
+@inline(always) @overflow(wrap)
+pub fn store_whole_samples<R: WordRows>(a: R, b: R, both: bool, w: u64, h: u64, mut dst: [i16], row: u64) {
+    if a.is_aligned() && b.is_aligned() { store_columns<R>(a, b, both, false, w, h, mut dst, row) } else { store_columns<R>(a, b, both, true, w, h, mut dst, row) }
+}
+
+/// Along rows the processor would wait for one line of the cache at a time. Down a column it waits for many at once.
+@inline(always) @overflow(wrap)
+priv fn store_columns<R: WordRows>(a: R, b: R, both: bool, skewed: bool, w: u64, h: u64, mut dst: [i16], row: u64) {
+    let x = 0u64
+    while x + 32 <= w {
+        for y in 0..h { a.store_part(b, both, skewed, x, y, 4, mut dst[y * row + x..y * row + x + 32]) }
+        x += 32
+    }
+    while x < w {
+        for y in 0..h { a.store_part(b, both, skewed, x, y, 1, mut dst[y * row + x..y * row + x + 8]) }
+        x += 8
+    }
+}
+
+/// Rows of whole samples in words.
+pub trait WordRows {
+    /// Whether the first sample is a word's first.
+    fn is_aligned(r: Self) -> bool
+    /// Stores `n` times eight samples from column `x` of row `y`. A constant `skewed` is false only if both are aligned.
+    fn store_part(a: Self, b: Self, both: bool, skewed: bool, x: u64, y: u64, n: u64, mut dst: [i16])
+}
+
+impl WordRows for ByteRows {
+    @inline(always)
+    fn is_aligned(r: ByteRows) -> bool { r.skew == 0 }
+
+    @inline(always) @overflow(wrap)
+    fn store_part(a: ByteRows, b: ByteRows, both: bool, skewed: bool, x: u64, y: u64, n: u64, mut dst: [i16]) {
+        // A block without a skew may end with the canvas.
+        let len = if skewed { n + 1 } else { n }
+        let p = a.words[a.at + (x >> 3) + y * a.step..a.at + (x >> 3) + y * a.step + len]
+        let q = b.words[b.at + (x >> 3) + y * b.step..b.at + (x >> 3) + y * b.step + len]
+        for i in 0..n {
+            let v = word_from(p, i, 8 * a.skew, skewed)
+            if both { v = average(v, word_from(q, i, 8 * b.skew, skewed), 0xfefe_fefe_fefe_fefe) }
+            std.simd.i16x8.store_slice(widen_eight(v), mut dst, 8 * i)
+        }
+    }
+}
+
+impl WordRows for DeepRows {
+    @inline(always)
+    fn is_aligned(r: DeepRows) -> bool { r.skew == 0 }
+
+    @inline(always) @overflow(wrap)
+    fn store_part(a: DeepRows, b: DeepRows, both: bool, skewed: bool, x: u64, y: u64, n: u64, mut dst: [i16]) {
+        let len = if skewed { 2 * n + 1 } else { 2 * n }
+        let p = a.words[a.at + (x >> 2) + y * a.step..a.at + (x >> 2) + y * a.step + len]
+        let q = b.words[b.at + (x >> 2) + y * b.step..b.at + (x >> 2) + y * b.step + len]
+        for i in 0..n {
+            let t = [0u8; 16]
+            for k in 0..2u64 {
+                let v = word_from(p, 2 * i + k, 16 * a.skew, skewed)
+                if both { v = average(v, word_from(q, 2 * i + k, 16 * b.skew, skewed), 0xfffe_fffe_fffe_fffe) }
+                std.bytes.store_u64_le_slice(mut t, 8 * k, v)
+            }
+            std.simd.i16x8.store_slice(std.simd.i16x8.load(t, 0), mut dst, 8 * i)
+        }
+    }
+}
+
+/// The word that starts `bits` into word `i`.
+@inline(always) @overflow(wrap)
+priv fn word_from(w: [std.sync.Atomic<u64>], i: u64, bits: u64, skewed: bool) -> u64 {
+    let v = w[i].load(.Relaxed)
+    // Two shifts, since none of 64 bits exists for a skew of 0.
+    if skewed { (v >> bits) | ((w[i + 1].load(.Relaxed) << 1) << (63 - bits)) } else { v }
+}
+
+/// `(a + b + 1) >> 1` in every sample: what both have, and half of the rest. `mask` leaves out each one's lowest bit.
+@inline(always) @overflow(wrap)
+priv fn average(a: u64, b: u64, mask: u64) -> u64 { (a | b) - (((a ^ b) & mask) >> 1) }
+
 impl Rows for PadRows {
     @inline(always) @overflow(wrap)
     fn row(r: PadRows, y: u64, wide: bool) -> simd<i16, 16> { std.simd.i16x16.load_slice(r.samples, r.at + y * r.stride) }

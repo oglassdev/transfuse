@@ -368,6 +368,26 @@ test "every quarter position and partition shape matches the specification" {
     }
 }
 
+test "whole samples and their averages match the specification" {
+    let depths: [u32; 3] = [8, 10, 14]
+    let r = std.rand.seeded(3)
+    for bits in depths {
+        let c = a_scene(a_format(.C420, bits), .B, .Frame, mut r)
+        c.mb_x = 1
+        c.mb_y = 1
+        for round in 0..90u64 {
+            for l in 0..2u64 {
+                let v = Mv { x: (r.range_i32(-9, 9) * 8).to_i16(), y: (r.range_i32(-9, 9) * 8).to_i16() }
+                let used = round % 3 == 2 || round % 3 == l
+                let ref = if used { r.below(4).to_i8() } else { -1 }
+                for q in 0..4u64 { c.motion.refs[l][q] = ref }
+                for b in 0..16u64 { c.motion.mvs[l][b] = if used { v } else { Mv { x: 0, y: 0 } } }
+            }
+            assert matches_spec(c)
+        }
+    }
+}
+
 test "random partitions, lists, weights and structures match the specification" (seed: u64) {
     let r = std.rand.seeded(seed + 77)
     let chromas: [transfuse.media.Chroma; 4] = [.C420, .C420, .C422, .C444]

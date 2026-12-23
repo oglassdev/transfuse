@@ -66,6 +66,7 @@ priv fn deblock_scene(seed: u64, chroma: transfuse.media.Chroma, bits: u32, stru
         fields: field, field: [field for _ in 0..wide * high], refs: [[], []],
         mvs: [[Mv { x: 0, y: 0 } for _ in 0..wide * high * 16], [Mv { x: 0, y: 0 } for _ in 0..wide * high * 16]],
         pics: [[-1 for _ in 0..wide * high * 4], [-1 for _ in 0..wide * high * 4]],
+        whole: [!mbaff for _ in 0..wide * high],
     }
     let lowest = -6 * (bits.to_i32() - 8)
     let mbs: Vec<Mb> = []
@@ -96,7 +97,7 @@ priv fn deblock_scene(seed: u64, chroma: transfuse.media.Chroma, bits: u32, stru
         }
         if n.one_in(3) { mb.coded = 0 }
         let whole = n.one_in(3)
-        if !whole { mb.part = .P8x8 }
+        if !whole { mb.part = .P8x8; motion.whole[first + i] = false }
         let at = (first + i) * 4
         for q in 0..4u64 {
             let used = n.below(3)

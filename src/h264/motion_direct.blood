@@ -217,26 +217,40 @@ priv fn min_positive(a: i32, b: i32) -> i32 {
     if a >= 0 && b >= 0 { std.num.min(a, b) } else { std.num.max(a, b) }
 }
 
-/// 8.4.1.2.2. `near` holds the macroblock's own neighbours, whichever quadrants are direct.
-@overflow(wrap)
-priv fn spatial_direct(m: Motion, near: [Trio; 2], s: SliceMotion, sps: Sps, col: Motion, mb: u64, quads: u8, mut out: Direct) {
-    let refs = [UNUSED; 2]
-    let mvs = [ZERO; 2]
+/// What the neighbours of a macroblock give it in spatial direct prediction, by list.
+@derive(Copy)
+struct SpatialMotion { refs: [i32; 2], mvs: [Mv; 2] }
+
+@inline(always)
+fn SpatialMotion.of(near: [Trio; 2]) -> SpatialMotion {
+    let v = SpatialMotion { refs: [UNUSED; 2], mvs: [ZERO; 2] }
     for l in 0..2u64 {
         let n = near[l]
         let ref = min_positive(n.a.ref, min_positive(n.b.ref, n.c.ref))
         if ref >= 0 {
-            refs[l] = ref
-            mvs[l] = median(n.a, n.b, n.c, ref)
+            v.refs[l] = ref
+            v.mvs[l] = median(n.a, n.b, n.c, ref)
         }
     }
-    if refs[0] < 0 && refs[1] < 0 { refs = [0, 0] }
+    if v.refs[0] < 0 && v.refs[1] < 0 { v.refs = [0, 0] }
+    v
+}
+
+/// Whether co-located blocks matter, which is only where they could zero a vector.
+@inline(always)
+fn SpatialMotion.may_stand_still(v: SpatialMotion, s: SliceMotion) -> bool {
+    s.short_term && ((v.refs[0] == 0 && v.mvs[0] != ZERO) || (v.refs[1] == 0 && v.mvs[1] != ZERO))
+}
+
+/// 8.4.1.2.2. `v` comes from the macroblock's own neighbours, whichever quadrants are direct.
+@overflow(wrap)
+priv fn spatial_direct(m: Motion, v: SpatialMotion, s: SliceMotion, sps: Sps, col: Motion, mb: u64, quads: u8, mut out: Direct) {
+    let SpatialMotion { refs, mvs } = v
     out.refs = [[refs[0]; 4], [refs[1]; 4]]
     out.mvs = [[mvs[0]; 16], [mvs[1]; 16]]
-    // Co-located blocks matter only where they could zero a vector.
+    if !v.may_stand_still(s) { return }
     let zero0 = refs[0] == 0 && mvs[0] != ZERO
     let zero1 = refs[1] == 0 && mvs[1] != ZERO
-    if !s.short_term || !(zero0 || zero1) { return }
     for q in 0..4u64 {
         if ((quads >> q.to_u8()) & 1) == 0 { continue }
         let first = (q & 2) * 4 + (q & 1) * 2

@@ -1,8 +1,8 @@
 namespace transfuse.pipeline
 
-/// Pictures on their way at once, at most. More of them are a little faster but take more memory: with 16 threads
-/// 14 instead of 10 made HEVC 3% faster and took 25% more. Fewer threads get two more pictures than threads.
-priv const MOST_PICTURES: u64 = 10
+/// Pictures on their way at once, at most. Fewer threads get two more pictures than threads. With 16 threads 18 are 16%
+/// faster than 10 in H.264, where a large picture holds up those that depend on it while it is parsed, and 7% in HEVC.
+priv const MOST_PICTURES: u64 = 18
 
 /// How threads that ran out of work sleep.
 struct Gate<J, S, M> { reports: std.sync.Channel<Report<J, S, M>>, workers: std.sync.Semaphore, control: std.sync.Semaphore }
@@ -259,7 +259,8 @@ fn leave<P: Source<J, S>, J: std.Portable, S: std.Portable, M: std.Portable, E>(
             }
             if !(ticket.failure is .None) { return give_up<E>(ticket, pool, emit)? }
             for x in ticket.due { emit(x.decoded(pool))? }
-            for b in ticket.freed { buffers.release(b, pool) }
+            for at in ticket.freed { buffers.release(at, pool) }
+            board.with { mut b => for at in ticket.freed { b.free_motion(at) } }
         },
         .Err(still) => drop_drawn<J, S, M>(move still),
     }

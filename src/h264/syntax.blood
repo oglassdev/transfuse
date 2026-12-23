@@ -176,7 +176,12 @@ pub struct Motion {
     pub pics: [Vec<i32>; 2]
     /// By macroblock: decoded as a field macroblock.
     pub field: Vec<bool>
+    /// By macroblock: all its blocks have the same motion. May be false or missing where they do.
+    pub whole: Vec<bool> = []
 }
+
+@inline(always)
+fn Motion.is_whole(m: Motion, mb: u64) -> bool { mb < m.whole.len() && m.whole[mb] }
 
 /// One slot of the decoder's picture pool.
 pub struct Frame {

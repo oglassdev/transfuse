@@ -15,7 +15,8 @@ pub fn wait_for(counts: [std.sync.Atomic<u64>], at: u64, need: u64) {
 
 @cold
 priv fn wait_long(counts: [std.sync.Atomic<u64>], at: u64, need: u64) {
-    for _ in 0..4000u64 { if counts[at].load(.Acquire) >= need { return } }
+    // The row above is usually microseconds ahead, while waking up from a nap takes many times that.
+    for _ in 0..300000u64 { if counts[at].load(.Acquire) >= need { return } }
     let nap = std.sync.WaitFlag.new()
     while counts[at].load(.Acquire) < need { let _ = nap.wait_timeout(20_000) }
     std.sync.WaitFlag.close(move nap)
@@ -237,6 +238,16 @@ fn Board.set_job<J: std.Portable, S: std.Portable, M: std.Portable>(mut b: Board
 
 fn Board.set_motion<J: std.Portable, S: std.Portable, M: std.Portable>(mut b: Board<J, S, M>, at: u64, move m: std.sync.Shared<M>) {
     let old = std.mem.replace(mut b.motions[at], .Some(move m))
+    b.reuse_motion(move old)
+}
+
+/// Takes back the motion of a buffer that nobody needs any more.
+fn Board.free_motion<J: std.Portable, S: std.Portable, M: std.Portable>(mut b: Board<J, S, M>, at: u64) {
+    let old = std.mem.replace(mut b.motions[at], .None)
+    b.reuse_motion(move old)
+}
+
+priv fn Board.reuse_motion<J: std.Portable, S: std.Portable, M: std.Portable>(mut b: Board<J, S, M>, move old: Option<std.sync.Shared<M>>) {
     if move old is .Some(o) {
         // Alone here, nobody can share it again.
         if o.strong_count() == 1 { b.spare.push_linear(move o) } else { std.sync.Shared.release(move o) }
