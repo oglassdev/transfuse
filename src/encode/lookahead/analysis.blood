@@ -16,6 +16,8 @@ fn Lookahead.analyse(mut la: Lookahead) needs { std.tasks.Tasks } {
     for costs in move intra {
         la.frames[at].intra_sum = costs.fold(0u64) { a, v => a + v.to_u64() }
         la.frames[at].intra = move costs
+        la.frames[at].texture = texture_offsets(la.frames[at], la.o.texture)
+        if la.o.tree > 0.0 { la.frames[at].information = own_information(la.frames[at]) }
         at += 1
     }
 

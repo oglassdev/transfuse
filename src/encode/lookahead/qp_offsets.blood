@@ -16,9 +16,9 @@ fn Lookahead.offsets(la: Lookahead, steps: [Step], count: u64, end: u64) -> Vec<
         let i = used - 1 - back
         let s = steps[i]
         let f = la.frames[s.frame - la.base]
-        let offsets = texture_offsets(f, la.o.texture)
+        let offsets = f.texture.clone()
         if la.o.tree > 0.0 {
-            let information = own_information(f, offsets.view_of())
+            let information: view Vec<f32> = f.information
             let total: Vec<f32> = [information[m] + gains[s.frame - first].future[m] for m in 0..n]
             propagate(la.frames.view_of(), la.base, la.size, s, total.view_of(), mut gains, first, hidden)
             if i < count {
@@ -41,8 +41,8 @@ priv fn texture_offsets(f: LowFrame, strength: f64) -> Vec<f32> {
 priv const MEAN_MASKING: f32 = 8.0
 
 /// A macroblock's information that later pictures can reuse, in SATD: more where QP is lower.
-priv fn own_information(f: LowFrame, texture: [f32]) -> Vec<f32> {
-    [f.intra[i].to_f32() * std.f32.exp2(-texture[i] / 6.0) for i in 0..f.intra.len()]
+priv fn own_information(f: LowFrame) -> Vec<f32> {
+    [f.intra[i].to_f32() * std.f32.exp2(-f.texture[i] / 6.0) for i in 0..f.intra.len()]
 }
 
 /// How much the rest of the window gains from each macroblock of a picture, in SATD.
@@ -96,6 +96,10 @@ priv fn passed_on(f: LowFrame, i: u64, inter: u16, own: f32, hidden: f32) -> f32
 /// outside the picture go to its edge.
 @inline(always) @overflow(wrap)
 priv fn credit(mut to: Vec<f32>, size: LowSize, i: u64, s: Shift, amount: f32) {
+    if s.x == 0 && s.y == 0 {
+        to[i] += amount
+        return
+    }
     let x = (i % size.wide).to_i32() * 16 + s.x
     let y = (i / size.wide).to_i32() * 16 + s.y
     let fx = (x & 15).to_f32() / 16.0

@@ -49,10 +49,11 @@ priv fn align(cur: [i32], ref: [i32]) -> i32 {
 }
 @overflow(wrap)
 priv fn distance_between(a: [i32], b: [i32]) -> u64 {
-    let sum = 0i64
+    // Enough for 8K: 3840 sums of up to 2160 samples.
+    let sum = 0u32
     for i in 0..std.num.min(a.len(), b.len()) {
         let d = a[i] - b[i]
-        sum += (if d < 0 { -d } else { d }).to_i64()
+        sum += (if d < 0 { -d } else { d }).to_u32()
     }
     sum.to_u64()
 }

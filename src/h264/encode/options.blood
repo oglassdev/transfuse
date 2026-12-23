@@ -14,7 +14,5 @@ fn planning(o: transfuse.encode.EncodeOptions) -> transfuse.encode.LookaheadOpti
         scene_cuts: o.scene_cuts,
         settled: if o.effort <= 1 { 128 } else { 64 },
         texture: match o.tune { .Psnr => 0.0, .Ssim => 2.0 },
-        // PSNR gains nothing from more than this, while SSIM keeps improving.
-        tree: match o.tune { .Psnr => 1.4, .Ssim => 2.0 },
     }
 }

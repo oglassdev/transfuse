@@ -43,9 +43,13 @@ fn SliceOrder.header(mut s: SliceOrder, sps: transfuse.h264.Sps, p: transfuse.en
         poc_lsb: (2 * p.order).to_u32() & ((1u32 << sps.poc_lsb_bits) - 1), delta_poc_bottom: 0, delta_poc: [0, 0], redundant_pic_cnt: 0,
         direct_spatial: true, num_ref: [p.refs[0].len().to_u32(), p.refs[1].len().to_u32()], ref_changes: move changes,
         weights: weight_table(p), no_output_of_prior_pics: false, long_term_idr: false, adaptive_marking: !mmco.is_empty(), mmco: move mmco,
-        cabac_init_idc: 0, qp: p.qp, deblock_mode: if sps.lossless { 1 } else { 0 }, alpha_offset: 0, beta_offset: 0, data_pos: 0,
+        cabac_init_idc: 0, qp: p.qp, deblock_mode: if sps.lossless { 1 } else { 0 }, alpha_offset: FILTER_LESS, beta_offset: 0, data_pos: 0,
     }
 }
+
+/// Added to the QP by which the deblocking filter decides what an edge is. Filtering a bit less keeps more texture
+/// for SSIM, and PSNR doesn't mind.
+priv const FILTER_LESS: i32 = -2
 
 priv fn weight_table(p: transfuse.encode.Plan) -> Option<transfuse.h264.WeightTable> {
     let .Some(weights) = p.weights else { return .None }

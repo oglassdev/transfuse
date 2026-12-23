@@ -33,6 +33,9 @@ struct LowFrame {
     /// By block: SATD of the best intra prediction.
     intra: Vec<u16>
     intra_sum: u64
+    /// QP offsets from texture, and `own_information` with them.
+    texture: Vec<f32>
+    information: Vec<f32>
     /// Predicted from earlier and from later pictures, nearest first.
     before: Vec<Inter>
     after: Vec<Inter>
@@ -55,7 +58,7 @@ fn LowFrame.new(p: transfuse.media.Picture, size: LowSize) -> LowFrame {
             plane_stats(p, 1, chroma_shift), plane_stats(p, 2, chroma_shift),
         ],
         masking: masking(p.samples.view_of(), plane, size, shift),
-        profile: profile_of(luma.view_of(), size), luma: move luma, intra: [], intra_sum: 0, before: [], after: [], faded: [], pairs: [],
+        profile: profile_of(luma.view_of(), size), luma: move luma, intra: [], intra_sum: 0, texture: [], information: [], before: [], after: [], faded: [], pairs: [],
     }
 }
 
@@ -125,9 +128,14 @@ priv fn stats_of(s: [i16], at: u64, stride: u64, w: u64, h: u64, shift: u32) -> 
     let squares = 0i64
     for y in 0..h {
         let from = at + y * stride
-        let (a, b) = sums(s[from..from + w])
-        sum += a
-        squares += b
+        // So many squares of 10 bits fit 32 bits.
+        let x = 0u64
+        while x < w {
+            let (a, b) = sums(s[from + x..from + std.num.min(x + 4096, w)])
+            sum += a.to_i64()
+            squares += b.to_i64()
+            x += 4096
+        }
     }
     let n = (w * h).to_f64()
     let unit = (1u64 << shift.to_u64()).to_f64()
@@ -136,12 +144,12 @@ priv fn stats_of(s: [i16], at: u64, stride: u64, w: u64, h: u64, shift: u32) -> 
     PlaneStats { mean: mean / unit, deviation: std.f64.sqrt(variance) / unit }
 }
 @overflow(wrap)
-priv fn sums(row: [i16]) -> (i64, i64) {
-    let sum = 0i64
-    let squares = 0i64
+priv fn sums(row: [i16]) -> (u32, u32) {
+    let sum = 0u32
+    let squares = 0u32
     for v in row {
-        sum += v.to_i64()
-        squares += (v.to_i32() * v.to_i32()).to_i64()
+        sum += v.to_u32()
+        squares += v.to_u32() * v.to_u32()
     }
     (sum, squares)
 }
