@@ -1,10 +1,9 @@
 namespace transfuse.h264.encode
 
 /// The best by absolute differences of the search so far, the `starts` and up to `steps` rounds of half
-/// samples around whichever of these is best. If all neighbours of the result were tried, says too in which direction
-/// the better ones are.
+/// samples around whichever of these is best. Says too which sides of it are left for quarter samples, like `Fine.sides`.
 @overflow(wrap)
-fn Hunt.halves(mut t: Hunt, part: SearchPart, starts: [transfuse.h264.Mv], steps: u32) -> (transfuse.h264.Mv, Option<[i32; 2]>) {
+fn Hunt.halves(mut t: Hunt, part: SearchPart, starts: [transfuse.h264.Mv], steps: u32) -> (transfuse.h264.Mv, u32) {
     let best = vector(t.x * 4, t.y * 4)
     let px = ((t.src.x + part.x) * 4).to_i32()
     let py = ((t.src.y + part.y) * 4).to_i32()
@@ -14,7 +13,7 @@ fn Hunt.halves(mut t: Hunt, part: SearchPart, starts: [transfuse.h264.Mv], steps
         let cost = block_sad(t.src.samples[..], t.from, t.r.samples, s, t.r.row, t.w, t.h) + t.goal.vector_cost(v.x.to_i32(), v.y.to_i32())
         if cost < t.cost { t.cost = cost; best = v }
     }
-    if (best.x | best.y) & 1 != 0 { return (best, .None) }
+    if (best.x | best.y) & 1 != 0 { return (best, ALL_SIDES) }
     for _ in 0..steps {
         let from = best
         let at = [0u64; 4]
@@ -29,9 +28,9 @@ fn Hunt.halves(mut t: Hunt, part: SearchPart, starts: [transfuse.h264.Mv], steps
             let cost = sads[i] + t.goal.vector_cost(near[i].x.to_i32(), near[i].y.to_i32())
             if cost < t.cost { t.cost = cost; best = near[i] }
         }
-        if best == from { return (best, .Some([if sads[0] < sads[1] { -1 } else { 1 }, if sads[2] < sads[3] { -1 } else { 1 }])) }
+        if best == from { return (best, better_sides(sads)) }
     }
-    (best, .None)
+    (best, ALL_SIDES)
 }
 
 /// The state of a sub-sample search, which goes by luma alone.
@@ -43,7 +42,16 @@ struct Fine {
     y: i32
     cost: u32
     error: u32
+    /// Neighbours worth a try, bit `i` for `NEAR_X[i]` and `NEAR_Y[i]`: the better of each opposite pair where a wider
+    /// step has tried both.
+    sides: u32
 }
+
+const ALL_SIDES: u32 = 15
+
+/// The cheaper neighbour across and that down.
+@inline(always)
+priv fn better_sides(costs: [u32; 4]) -> u32 { (if costs[0] < costs[1] { 1u32 } else { 2 }) | (if costs[2] < costs[3] { 4 } else { 8 }) }
 
 /// The neighbours: 4 across and down, then the corners. Each is opposite the next or the last.
 priv const NEAR_X: [i32; 8] = [-1, 1, 0, 0, -1, 1, -1, 1]
@@ -53,14 +61,23 @@ priv const NEAR_Y: [i32; 8] = [0, 0, -1, 1, -1, 1, 1, -1]
 /// between the better two of those.
 @overflow(wrap)
 fn Fine.refine(mut f: Fine, r: RefPlanes, step: i32, rounds: u32, corner: bool) {
-    // The neighbour that was the middle before.
+    // The neighbour that was the middle before, and what it cost.
     let back = 4u64
+    let before = 0xffff_ffffu32
     for _ in 0..rounds {
-        let (x, y) = (f.x, f.y)
+        let (x, y, cost) = (f.x, f.y, f.cost)
         let costs = [0xffff_ffffu32; 4]
-        for i in 0..4u64 { if i != back { costs[i] = f.offer(r, x + step * NEAR_X[i], y + step * NEAR_Y[i]) } }
+        for i in 0..4u64 {
+            if i != back && ((f.sides >> i.to_u32()) & 1) != 0 { costs[i] = f.offer(r, x + step * NEAR_X[i], y + step * NEAR_Y[i]) }
+        }
         if corner { f.offer(r, x + (if costs[0] < costs[1] { -step } else { step }), y + (if costs[2] < costs[3] { -step } else { step })) }
-        if f.x == x && f.y == y { return }
+        if f.x == x && f.y == y {
+            if back < 4 { costs[back] = before }
+            f.sides = better_sides(costs)
+            return
+        }
+        f.sides = ALL_SIDES
+        before = cost
         back = if f.y == y { one_if(f.x < x).to_u64() } else if f.x == x { 2 + one_if(f.y < y).to_u64() } else { 4 }
     }
 }

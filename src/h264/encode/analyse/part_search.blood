@@ -46,12 +46,17 @@ fn Search.none() -> Search {
     }
 }
 
-/// Whether quadrants look worth a search of their own: the places for them that the whole macroblock's search came
-/// past cost at most `limit` 16ths of the best whole one.
+/// Places in `PartSeeds.costs`.
+const QUADS: [u64; 4] = [0, 1, 2, 3]
+const HALVES_ACROSS: [u64; 2] = [4, 5]
+const HALVES_DOWN: [u64; 2] = [6, 7]
+
+/// Whether some of the parts in `PartSeeds.costs`, which make up a macroblock, look worth a search of their own: the places
+/// for them that the whole macroblock's search came past cost at most `limit` 16ths of the best whole one.
 @overflow(wrap)
-fn Search.quads_promise(s: Search, limit: u64) -> bool {
+fn Search.promises(s: Search, parts: [u64], limit: u64) -> bool {
     let sum = 0u64
-    for q in 0..4u64 { sum += std.num.min(s.part_rough[0][q], s.part_rough[1][q]).to_u64() }
+    for i in parts { sum += std.num.min(s.part_rough[0][i & 7], s.part_rough[1][i & 7]).to_u64() }
     sum * 16 <= s.rough.to_u64() * limit
 }
 
@@ -136,6 +141,9 @@ fn half_part(wide: bool, i: u64) -> SearchPart {
 @overflow(wrap)
 fn quad_part(q: u64) -> SearchPart { SearchPart { x: (q & 1) * 8, y: (q & 2) * 4, w: 8, h: 8 } }
 
+/// Predict from both lists only if neither costs more than this many 16ths of the other.
+priv const PAIR_GAP: u64 = 24
+
 /// The best of one part predicted from list 0, list 1 or both. `types` is what saying which costs, by
 /// `PartFound.lists() - 1`.
 @overflow(wrap)
@@ -147,7 +155,7 @@ fn Current.search_both(cur: Current, c: PictureContext, s: Search, one: [PartFou
         best.cost += types[1]
     }
     if one[0].ref[0] < 0 || one[1].ref[1] < 0 { return best }
-    if std.num.max(one[0].cost, one[1].cost).to_u64() * 16 > std.num.min(one[0].cost, one[1].cost).to_u64() * c.effort.pair_gap { return best }
+    if std.num.max(one[0].cost, one[1].cost).to_u64() * 16 > std.num.min(one[0].cost, one[1].cost).to_u64() * PAIR_GAP { return best }
     let at = [one[0].ref[0].to_u64() & 15, one[1].ref[1].to_u64() & 15]
     let extra = s.ref_cost[0][at[0]] + s.ref_cost[1][at[1]] + types[2]
     let goals = [

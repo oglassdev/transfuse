@@ -169,17 +169,13 @@ priv fn run_search(
         .MultiHexagon => t.multi_hexagon(effort.reach),
     }
     seeds = t.seeds
-    let f = Fine { src, part, goal, x: 0, y: 0, cost: 4294967295, error: 0 }
+    let f = Fine { src, part, goal, x: 0, y: 0, cost: 4294967295, error: 0, sides: ALL_SIDES }
     if effort.plain_halves && t.cost < goal.refine_below {
         let rough = t.cost
-        let (v, towards) = t.halves(part, starts.mvs[0..std.num.min(starts.count, effort.exact)], effort.half_steps)
+        let (v, sides) = t.halves(part, starts.mvs[0..std.num.min(starts.count, effort.exact)], effort.half_steps)
         f.offer(r, v.x.to_i32(), v.y.to_i32())
-        if effort.quarter_steps == 1 && towards is .Some(d) {
-            f.offer(r, f.x + d[0], f.y)
-            f.offer(r, f.x, f.y + d[1])
-        } else {
-            f.refine(r, 1, effort.quarter_steps, effort.square)
-        }
+        f.sides = sides
+        f.refine(r, 1, effort.quarter_steps, effort.square)
         return f.found(r, effort.chroma, rough)
     }
     f.offer(r, t.x * 4, t.y * 4)

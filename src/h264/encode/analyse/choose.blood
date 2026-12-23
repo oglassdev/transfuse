@@ -6,7 +6,7 @@ priv fn choose(c: PictureContext, cur: Current, mut m: transfuse.h264.Motion, mu
     k.leader = 0
     cur.restart(c.shape, if inter { .Inter } else { .I16x16 }, mut k.first)
     if inter { cur.try_inter(c, mut w, mut m, mut k) }
-    if !inter || c.effort.doubt_inter || k.best().mb.cbp != 0 { cur.try_intra(c, mut w, inter, mut k) }
+    if !inter || k.best().mb.cbp != 0 || !cur.costs_up_to(k.best(), c.effort.settle / 2) { cur.try_intra(c, mut w, inter, mut k) }
     cur.try_samples(c, mut w, mut k)
     if k.leader == 0 { cur.rebuild(c, mut k.first) } else { cur.rebuild(c, mut k.others[(k.leader - 1) & 1]) }
     transfuse.h264.store_direct(mut m, cur.x, k.best().motion, c.motion)
@@ -51,6 +51,9 @@ priv fn Current.fill_samples(cur: Current, c: PictureContext, mut w: Workbench, 
 priv const INTRA_GAP_P: u64 = 32
 priv const INTRA_GAP_B: u64 = 18
 
+/// Modes tried in full for each Intra 4x4 and 8x8 block of an I picture.
+priv const STILL_TRIES: u64 = 4
+
 /// Tries intra macroblocks, after `inter` only if they have a chance.
 @overflow(wrap)
 priv fn Current.try_intra(cur: Current, c: PictureContext, mut w: Workbench, inter: bool, mut k: Contest) {
@@ -62,8 +65,7 @@ priv fn Current.try_intra(cur: Current, c: PictureContext, mut w: Workbench, int
     let limit = k.best().cost
     let chroma = cur.finish_whole(c, mut w, limit, mut k.others[i])
     k.judge()
-    let tries = if inter { c.effort.intra_tries } else { c.effort.still_tries }
-    if tries == 0 { return }
+    let tries = if inter { c.effort.intra_tries } else { STILL_TRIES }
     let lead = if inter { c.effort.intra_lead } else { ANY }
     for eight in [true, false] {
         let limit = k.best().cost

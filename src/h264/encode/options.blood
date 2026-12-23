@@ -1,6 +1,6 @@
 namespace transfuse.h264.encode
 
-fn longest_run(o: transfuse.encode.EncodeOptions) -> u64 { o.max_b ?? (if o.effort == 0 { 3 } else { 7 }) }
+fn longest_run(o: transfuse.encode.EncodeOptions) -> u64 { o.max_b ?? 7 }
 
 /// Levels of B pictures that others refer to, if there are references enough.
 priv const PYRAMID: u64 = 3

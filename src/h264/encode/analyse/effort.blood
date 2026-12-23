@@ -20,111 +20,58 @@ struct Effort {
     /// Settle for a skipped macroblock when its whole error is worth fewer than this many bits and no
     /// residual is worth coding.
     skip_worth: u64
-    /// Settle for a whole macroblock if it needs no residual.
-    settle: bool
+    /// Settle for a whole macroblock that costs at most this many bits, or half as many again if it needs no residual.
+    /// An inter macroblock without a residual and at most half the bits leaves no hope for intra.
+    settle: u64
     /// Search quadrants in P and in B pictures only if the whole macroblock's search came past places for them that
     /// together cost at most this many 16ths of the best place for the whole.
     promise_p: u64
     promise_b: u64
+    /// The same for halves in either direction.
+    promise_halves: u64
     /// Search halves only if quadrants, where searched, cost at most this many 16ths of the whole macroblock.
     halves: u64
-    /// Predict from both lists only if neither costs more than this many 16ths of the other.
-    pair_gap: u64
     /// Refine both vectors together only if their average costs at most this many 16ths of the best list.
     pair_lead: u64
     /// Divisions whose prediction costs up to this many 16ths more than the best are tried in full.
     margin: u64
-    /// Modes tried in full for each Intra 4x4 and 8x8 block, up to 4, in I pictures and in others. 0 turns
-    /// them off.
-    still_tries: u64
+    /// Modes tried in full for each Intra 4x4 and 8x8 block in P and B pictures, 1 to 4.
     intra_tries: u64
-    /// Try intra even where inter needs no residual.
-    doubt_inter: bool
     /// Give up Intra 4x4 and 8x8 in P and B pictures when after a quadrant they cost this many 16ths of a
     /// proportional share of the best.
     intra_lead: u64
 }
 
-priv const ANY: u64 = 0xffff
+const ANY: u64 = 0xffff
 
-/// The settings of a level from 0, the fastest, to 5, the smallest output. The others differ from level 3 as listed.
+/// The settings of a level from 0, the fastest, to 5, the smallest output.
 fn Effort.of(level: u32) -> Effort {
-    let e = Effort {
-        search: SearchEffort.of(4), part_search: SearchEffort.of(2), ref_frames: 8, pair_refs: 1, enough: 64, ref_gap: 20, part_gap: 20, small_parts: true,
-        skip_worth: 64, settle: true, promise_p: 16, promise_b: 15, halves: 18, pair_gap: 24, pair_lead: 16, margin: 4, still_tries: 4, intra_tries: 3, doubt_inter: false,
-        intra_lead: 22,
+    let i = std.num.min(level, 5).to_u64()
+    let search = SearchEffort { plain_halves: i < 4, ..SearchEffort.of([0u32, 3, 3, 4, 4, 4][i]) }
+    if i == 0 {
+        search.reach = 16
+        search.exact = 3
     }
-    e.part_search.plain_halves = true
+    let part_search = SearchEffort { plain_halves: true, ..SearchEffort.of([0u32, 0, 1, 2, 2, 3][i]) }
     // The whole macroblock's search leaves good places to start from.
-    e.part_search.pattern = .Diamond
-    if level < 3 {
-        e.search = SearchEffort.of(3)
-        e.search.plain_halves = true
-        e.ref_frames = 5
-        e.ref_gap = 16
-        e.part_gap = if level == 2 { 20 } else { 0 }
-        e.small_parts = false
+    if i < 5 { part_search.pattern = .Diamond }
+    Effort {
+        search, part_search,
+        ref_frames: [5u32, 5, 5, 6, 8, 8][i],
+        pair_refs: [1u64, 1, 1, 1, 1, 2][i],
+        enough: [64u64, 64, 64, 64, 32, 0][i],
+        ref_gap: [16u64, 16, 16, 20, 20, 20][i],
+        part_gap: [0u64, 0, 20, 20, 22, 22][i],
+        small_parts: i >= 4,
+        skip_worth: [64u64, 64, 64, 64, 32, 32][i],
+        settle: [96u64, 80, 64, 64, 48, 40][i],
+        promise_p: [14u64, 16, 14, 15, ANY, ANY][i],
+        promise_b: [13u64, 15, 14, 14, ANY, ANY][i],
+        promise_halves: [16u64, 16, ANY, ANY, ANY, ANY][i],
+        halves: [16u64, 16, 17, 18, 17, 18][i],
+        pair_lead: [15u64, 16, 16, 16, 16, 18][i],
+        margin: [0u64, 0, 1, 2, 4, 8][i],
+        intra_tries: [1u64, 1, 2, 3, 3, 4][i],
+        intra_lead: [18u64, 22, 22, 22, 22, 28][i],
     }
-    match level {
-        0 => {
-            e.search = SearchEffort.of(0)
-            e.search.reach = 16
-            e.search.exact = 3
-            e.search.plain_halves = true
-            e.part_search = SearchEffort.of(0)
-            e.part_search.plain_halves = true
-            e.promise_p = 14
-            e.promise_b = 13
-            e.halves = 16
-            e.pair_lead = 15
-            e.margin = 0
-            e.intra_tries = 1
-            e.intra_lead = 18
-        }
-        1 => {
-            e.part_search = SearchEffort.of(0)
-            e.part_search.plain_halves = true
-            e.halves = 16
-            e.margin = 0
-            e.intra_tries = 1
-        }
-        2 => {
-            e.part_search = SearchEffort.of(1)
-            e.part_search.pattern = .Diamond
-            e.part_search.plain_halves = true
-            e.promise_p = 14
-            e.promise_b = 14
-            e.halves = 17
-            e.margin = 1
-            e.intra_tries = 2
-        }
-        3 => {}
-        4 => {
-            e.promise_p = ANY
-            e.promise_b = ANY
-            e.part_gap = 22
-            e.enough = 32
-            e.skip_worth = 32
-            e.settle = false
-            e.halves = 17
-            e.doubt_inter = true
-        }
-        _ => {
-            e.part_search = SearchEffort.of(3)
-            e.part_search.plain_halves = true
-            e.part_gap = 22
-            e.pair_refs = 2
-            e.promise_p = ANY
-            e.promise_b = ANY
-            e.enough = 0
-            e.skip_worth = 32
-            e.settle = false
-            e.pair_lead = 18
-            e.margin = 8
-            e.intra_tries = 4
-            e.doubt_inter = true
-            e.intra_lead = 28
-        }
-    }
-    e
 }

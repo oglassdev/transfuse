@@ -108,12 +108,22 @@ fn Current.try_divisions(cur: Current, c: PictureContext, mut w: Workbench, mut 
     }
 }
 
-/// An error worth this many bits leaves other ways to code a macroblock hardly anything to gain.
+/// A macroblock that costs this many bits leaves other ways to code it hardly anything to gain.
 priv const SETTLED_BITS: u64 = 16
 
 /// Whether a skipped macroblock costs so little that nothing else needs a look.
 @inline @overflow(wrap)
-fn Current.is_cheap(cur: Current, skip: Trial) -> bool { skip.cost <= 256 * SETTLED_BITS * cur.lambda.ssd }
+fn Current.is_cheap(cur: Current, skip: Trial) -> bool { cur.costs_up_to(skip, SETTLED_BITS) }
+
+@inline(always) @overflow(wrap)
+fn Current.costs_up_to(cur: Current, t: Trial, bits: u64) -> bool { t.cost <= 256 * bits * cur.lambda.ssd }
+
+/// Whether dividing a whole macroblock isn't worth a try.
+@inline @overflow(wrap)
+fn Current.is_done(cur: Current, c: PictureContext, whole: Trial) -> bool {
+    let bits = c.effort.settle
+    cur.costs_up_to(whole, if whole.mb.cbp == 0 { bits + bits / 2 } else { bits })
+}
 
 /// Whether a skipped macroblock is good enough: `errors`, those of its prediction, are small and none of its
 /// residual is worth coding.

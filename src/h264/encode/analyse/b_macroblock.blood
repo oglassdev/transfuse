@@ -98,20 +98,20 @@ fn Current.try_b(cur: Current, c: PictureContext, mut w: Workbench, mut m: trans
     whole.cost = f.cost
     let least = std.num.min(whole.cost, direct.cost)
     cur.try_divisions(c, mut w, mut m, [move direct, move whole], least, mut k)
-    if c.effort.settle && k.best().mb.cbp == 0 { return }
+    if cur.is_done(c, k.best()) { return }
 
     let grids = [transfuse.h264.Grid.around(m, cur.near, 0), transfuse.h264.Grid.around(m, cur.near, 1)]
     let masks = [0xffffu32; 2]
     if c.effort.part_gap == 0 { for l in 0..2u64 { masks[l] = 1u32 | (1u32 << std.num.max(one[l].ref[l], 0).to_u32()) } }
     let quads = cur.division(.P8x8)
-    if s.quads_promise(c.effort.promise_b) {
+    if s.promises(QUADS, c.effort.promise_b) {
         quads = cur.search_b_quads(c, mut w, s, grids, d, errors, masks)
         if quads.cost.to_u64() * 16 > least.to_u64() * c.effort.halves {
             cur.try_divisions(c, mut w, mut m, [quads], least, mut k)
             return
         }
     }
-    let across = cur.search_b_halves(c, mut w, s, grids, true, masks)
-    let down = cur.search_b_halves(c, mut w, s, grids, false, masks)
+    let across = if s.promises(HALVES_ACROSS, c.effort.promise_halves) { cur.search_b_halves(c, mut w, s, grids, true, masks) } else { cur.division(.P16x8) }
+    let down = if s.promises(HALVES_DOWN, c.effort.promise_halves) { cur.search_b_halves(c, mut w, s, grids, false, masks) } else { cur.division(.P8x16) }
     cur.try_divisions(c, mut w, mut m, [across, down, quads], least, mut k)
 }

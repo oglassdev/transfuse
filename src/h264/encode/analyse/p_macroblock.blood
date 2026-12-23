@@ -126,13 +126,13 @@ fn Current.try_p(cur: Current, c: PictureContext, mut w: Workbench, mut m: trans
     whole.cost = found[0].cost + cur.bins_cost(mut w) { mut b => put_mb_type_p(mut b, 0) }
     let least = whole.cost
     cur.try_divisions(c, mut w, mut m, [move whole], least, mut k)
-    if c.effort.settle && k.best().mb.cbp == 0 { return }
+    if cur.is_done(c, k.best()) { return }
 
     // Parts look at the best references of the whole macroblock's search.
     let grids = [transfuse.h264.Grid.around(m, cur.near, 0), transfuse.h264.Grid.around(m, cur.near, 1)]
     let mask = if c.effort.part_gap > 0 { 0xffffu32 } else { 1u32 | (1u32 << found[0].ref[0].to_u32()) }
     let quads = cur.division(.P8x8)
-    if s.quads_promise(c.effort.promise_p) {
+    if s.promises(QUADS, c.effort.promise_p) {
         quads = cur.search_quads(c, mut w, s, grids, mask)
         if quads.cost.to_u64() * 16 > least.to_u64() * c.effort.halves {
             cur.try_divisions(c, mut w, mut m, [quads], least, mut k)
@@ -140,7 +140,7 @@ fn Current.try_p(cur: Current, c: PictureContext, mut w: Workbench, mut m: trans
         }
         for q in 0..4u64 { mask |= 1u32 << quads.mb.refs[0][q].to_u32() }
     }
-    let across = cur.search_halves(c, mut w, s, grids, true, mask)
-    let down = cur.search_halves(c, mut w, s, grids, false, mask)
+    let across = if s.promises(HALVES_ACROSS, c.effort.promise_halves) { cur.search_halves(c, mut w, s, grids, true, mask) } else { cur.division(.P16x8) }
+    let down = if s.promises(HALVES_DOWN, c.effort.promise_halves) { cur.search_halves(c, mut w, s, grids, false, mask) } else { cur.division(.P8x16) }
     cur.try_divisions(c, mut w, mut m, [across, down, quads], least, mut k)
 }
