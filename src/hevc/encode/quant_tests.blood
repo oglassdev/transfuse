@@ -51,6 +51,8 @@ fn a_rule(qp: i32, bits: u32, trellis: bool) -> QuantRule {
 fn check_blocks(seed: u64, trellis: bool, sign_hiding: bool, skip_allowed: bool) {
     let r = Random { state: seed }
     let t = QuantScratch.new()
+    let total = 0.0f32
+    let told = 0.0f32
     for round in 0..1600u64 {
         let bits = if round % 5 == 4 { 10u32 } else { 8 }
         let qp = r.below(52 + 6 * (bits - 8).to_u64()).to_i32()
@@ -67,18 +69,106 @@ fn check_blocks(seed: u64, trellis: bool, sign_hiding: bool, skip_allowed: bool)
         assert levels.len() == 1 + c.levels_len.to_u64()
         let e = q.estimate(mut t, b, from, Samples { data: s, at: 0, stride: 32 })
         assert e.bits == c.bits && e.error == c.error && e.levels_len == c.levels_len
-        // The integer matrices are only nearly orthogonal.
-        assert std.f32.abs(c.energy - squared_error(source, s, n)) <= 4.0 + 0.012 * c.energy
+        // The integer matrices are only nearly orthogonal, and the first pass rounds.
+        assert std.f32.abs(c.energy - squared_error(source, s, n)) <= 4.0 + 0.04 * (n * n).to_f32() + 0.012 * c.energy
 
+        if sign_hiding { assert signs_hide(levels[1..], b) }
         t.reconstruct(b, c.residual, levels[1..], mut s, 0, 32)
-        // Rounding samples adds up to 1/12 each on average, but less where the error is small.
+        // Each sample rounds by up to a half, in the worst case all in step with the error.
         let real = squared_error(source, s, n)
-        let size = (n * n).to_f32()
-        assert std.f32.abs(real - c.error) <= 4.0 + 0.2 * size + 0.15 * c.error + 0.0001 * c.energy
+        let rounding = (n * n).to_f32() / 4.0
+        assert std.f32.abs(real - c.error) <= 4.0 + rounding + 2.0 * std.f32.sqrt(rounding * c.error) + 0.0001 * c.energy
+        if real > 4.0 * rounding {
+            total += real
+            told += c.error
+        }
     }
+    assert std.f32.abs(total / told - 1.0) < 0.01
 }
 
 test "dead-zone levels reconstruct with the error the quantiser says" { check_blocks(1, false, false, false) }
+test "dead-zone levels can hide signs" { check_blocks(2, false, true, false) }
+test "searched levels reconstruct with the error the quantiser says" {
+    check_blocks(3, true, false, true)
+    check_blocks(4, true, true, true)
+}
+
+/// Whether the parity of each sub-block tells the sign of its last level where a decoder expects that.
+fn signs_hide(levels: [i32], b: TbSpec) -> bool {
+    let i = 0u64
+    let n = b.log2.to_u64()
+    while i < levels.len() {
+        let place = transfuse.hevc.position_of(levels[i])
+        let group = (place >> (n + 2), (place & ((1u64 << n) - 1)) >> 2)
+        let (first, last) = (0u64, 0u64)
+        let sum = 0i32
+        let from = i
+        while i < levels.len() {
+            let p = transfuse.hevc.position_of(levels[i])
+            if (p >> (n + 2), (p & ((1u64 << n) - 1)) >> 2) != group { break }
+            let order = transfuse.hevc.ORDER4[b.scan() * 16 + ((p >> n) & 3) * 4 + (p & 3)].to_u64()
+            if i == from { first = order }
+            last = order
+            sum += transfuse.hevc.level_of(levels[i])
+            i += 1
+        }
+        if first - last > 3 && ((sum & 1) != 0) != (transfuse.hevc.level_of(levels[i - 1]) < 0) { return false }
+    }
+    true
+}
+
+/// The least cost of any choice among the candidates of the search for the coefficients left in `rest`.
+fn least_cost(costs: ResidualCosts, mut t: QuantScratch, b: BlockKind, weight: f32, rest: u32) -> f32 {
+    if rest == 0 {
+        if t.sig[0] == 0 { return std.f32.INFINITY }
+        let sig = t.sig[0].to_u32()
+        if b.sign_hiding && hides_sign(sig) {
+            let sum = 0i32
+            for i in 0..16u64 { sum += t.l[i].to_i32() }
+            if ((sum & 1) != 0) != (t.x[cell_at(b, 0, sig.trailing_zeros().to_u64())] < 0.0) { return std.f32.INFINITY }
+        }
+        return t.error(16) * weight + costs.measure(t, b)
+    }
+    let n = rest.trailing_zeros()
+    let cell = cell_at(b, 0, n.to_u64())
+    let top = std.f32.round(std.f32.abs(t.x[cell]))
+    let least = std.f32.INFINITY
+    for m in [top, top - 1.0, 0.0] {
+        if m == 0.0 && top > 2.0 { continue }
+        t.l[cell] = m
+        t.sig[0] = if m == 0.0 { t.sig[0] & ~(1u16 << n.to_u16()) } else { t.sig[0] | (1u16 << n.to_u16()) }
+        least = std.f32.min(least, least_cost(costs, mut t, b, weight, rest & (rest - 1)))
+    }
+    least
+}
+
+test "the search finds the cheapest levels of a 4x4 block" {
+    let r = Random { state: 9 }
+    let t = QuantScratch.new()
+    for round in 0..600u64 {
+        let qp = r.below(52).to_i32()
+        let costs = ResidualCosts.build(transfuse.hevc.Contexts.new(round % 3, qp).states)
+        let b = BlockKind { log2: 2, chroma: round / 3 % 2, scan: r.below(3), sign_hiding: round % 4 > 1 }
+        let weight = 256.0 * (4.0 + r.below(16).to_f32())
+        let sig = 0u32
+        for i in 0..16u64 { t.x[i] = 0.0; t.l[i] = 0.0 }
+        for _ in 0..1 + r.below(7) {
+            let n = r.below(16)
+            let cell = cell_at(b, 0, n)
+            // One block in eight has levels with long escape codes.
+            t.x[cell] = r.around(if round % 8 == 0 { 4000 } else { 300 }).to_f32() / 100.0
+            t.l[cell] = std.f32.round(std.f32.abs(t.x[cell]))
+            if t.l[cell] > 0.0 { sig |= 1u32 << n.to_u32() } else { sig &= ~(1u32 << n.to_u32()) }
+        }
+        if sig == 0 { continue }
+        t.sig[0] = sig.to_u16()
+        assert costs.search(mut t, b, weight)
+        let found = t.error(16) * weight + costs.measure(t, b)
+        t.sig[0] = 0
+        let least = least_cost(costs, mut t, b, weight, sig)
+        assert std.f32.abs(found - least) <= 0.1 + 0.0001 * least
+    }
+}
 
 test "the transform of a basis function is one coefficient" {
     let t = QuantScratch.new()

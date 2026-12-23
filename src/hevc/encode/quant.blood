@@ -96,12 +96,14 @@ pub fn QuantScratch.new() -> QuantScratch {
 @derive(Copy)
 struct Picked {
     any: bool
-    /// In units of squared steps.
     error: f32
     energy: f32
+    /// Of `residual_coding()`.
+    bits: f32
 }
 
 /// Divides the first `n * n` cells of `x` by the quantiser step, rounds, and marks the nonzero levels in `sig`.
+/// Errors are in squared steps.
 @inline(always) @overflow(wrap)
 fn QuantScratch.quantise(mut t: QuantScratch, b: BlockKind, norm: u64, per: f32, keep: f32) -> Picked {
     // Adding and subtracting this rounds to nearest, which with half a step less rounds down.
@@ -149,7 +151,7 @@ fn QuantScratch.quantise(mut t: QuantScratch, b: BlockKind, norm: u64, per: f32,
             t.sig[i & 63] = sig.to_u16()
         }
     }
-    Picked { any: all != 0, error: std.simd.f32x8.reduce_add(error), energy: std.simd.f32x8.reduce_add(energy) }
+    Picked { any: all != 0, error: std.simd.f32x8.reduce_add(error), energy: std.simd.f32x8.reduce_add(energy), bits: 0.0 }
 }
 
 priv const LEVEL_SCALE: [f32; 6] = [40.0, 45.0, 51.0, 57.0, 64.0, 72.0]
@@ -159,6 +161,17 @@ priv const LEVEL_SCALE: [f32; 6] = [40.0, 45.0, 51.0, 57.0, 64.0, 72.0]
 fn TbSpec.scale(b: TbSpec) -> f32 {
     let qp = std.num.clamp(b.qp, 0, 99)
     LEVEL_SCALE[(qp % 6).to_u64()] * (16u32 << (qp / 6).to_u32()).to_f32() / (1u32 << (b.bits + b.log2 - 5)).to_f32()
+}
+
+/// The squared error of the levels in squared steps.
+@overflow(wrap)
+fn QuantScratch.error(t: QuantScratch, size: u64) -> f32 {
+    let sum = std.simd.f32x8.splat(0.0)
+    for i in 0..size / 8 {
+        let d = std.simd.f32x8.abs(std.simd.f32x8.load_slice(t.x, 8 * i)) - std.simd.f32x8.load_slice(t.l, 8 * i)
+        sum = std.simd.f32x8.fma(d, d, sum)
+    }
+    std.simd.f32x8.reduce_add(sum)
 }
 
 /// Chooses levels with the DCT, DST or `transform_skip_flag`.
@@ -177,7 +190,13 @@ fn Quantizer.pick(q: Quantizer, mut t: QuantScratch, b: TbSpec, kind: BlockKind,
         per = (1u32 << (27 - b.bits + first_shift(b.log2, b.bits).to_u32())).to_f32() / b.scale()
         step = b.scale() * (1u32 << (12 + b.log2)).to_f32() / (1u32 << (27 - b.bits)).to_f32()
     }
-    let p = t.quantise(kind, norm, per, q.rule.keep)
+    let p = t.quantise(kind, norm, per, if q.rule.trellis { 0.5 } else { q.rule.keep })
+    if p.any {
+        let weight = step * step * 256.0 / std.num.max(q.rule.lambda, 0.001)
+        if q.rule.trellis { p.any = q.costs.search(mut t, kind, weight) } else if b.sign_hiding { t.hide_signs(kind, weight) }
+        if q.rule.trellis || b.sign_hiding { p.error = t.error(1u64 << (2 * b.log2)) }
+    }
+    if p.any { p.bits = q.costs.measure(t, kind) }
     p.error *= step * step
     p.energy *= step * step
     p
@@ -202,13 +221,30 @@ pub fn Quantizer.estimate(q: Quantizer, mut t: QuantScratch, b: TbSpec, source: 
     let kind = b.kind()
     let cbf = q.costs.bins[b.cbf_ctx & 255]
     let p = q.pick(mut t, b, kind, false)
-    let none = Coded { residual: .None, levels_len: 0, error: p.energy, energy: p.energy, bits: cbf[0] }
-    if !p.any { return none }
-    let bits = cbf[1] + q.costs.measure(t, kind)
-    if (p.energy - p.error) * 256.0 <= (bits - cbf[0]) * q.rule.lambda { return none }
-    let count = 0u32
-    for i in 0..1u64 << (2 * (b.log2 - 2)) { count += t.sig[i & 63].popcount().to_u32() }
-    Coded { residual: .Transform, levels_len: count, error: p.error, energy: p.energy, bits }
+    let best = Coded { residual: .None, levels_len: 0, error: p.energy, energy: p.energy, bits: cbf[0] }
+    let flag = if b.skip_allowed && b.log2 == 2 { q.costs.bins[(transfuse.hevc.CTX_TRANSFORM_SKIP + kind.chroma) & 255] } else { [0.0f32; 2] }
+    let lambda = q.rule.lambda / 256.0
+    let transformed = cbf[1] + flag[0] + p.bits
+    if p.any && p.error + transformed * lambda < best.error + best.bits * lambda {
+        best = Coded { residual: .Transform, levels_len: 0, error: p.error, energy: p.energy, bits: transformed }
+    }
+    if b.skip_allowed && b.log2 == 2 {
+        let x = [0.0f32; 16]
+        let l = [0.0f32; 16]
+        for i in 0..16u64 { x[i] = t.x[i]; l[i] = t.l[i] }
+        let sig = t.sig[0]
+        let p = q.pick(mut t, b, kind, true)
+        let skipped = cbf[1] + flag[1] + p.bits
+        if p.any && p.error + skipped * lambda < best.error + best.bits * lambda {
+            best = Coded { residual: .Skip, levels_len: 0, error: p.error, energy: best.energy, bits: skipped }
+        } else {
+            for i in 0..16u64 { t.x[i] = x[i]; t.l[i] = l[i] }
+            t.sig[0] = sig
+        }
+    }
+    if best.residual is .None { return best }
+    for i in 0..1u64 << (2 * (b.log2 - 2)) { best.levels_len += t.sig[i & 63].popcount().to_u32() }
+    best
 }
 
 /// Appends the levels in coding order.
