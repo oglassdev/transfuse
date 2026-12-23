@@ -9,20 +9,20 @@ struct FoundPair { mvs: [transfuse.hevc.Mv; 2], mvps: [u8; 2], cost: u32 }
 /// If `start` costs more than `limit`, it is returned as it is.
 @overflow(wrap)
 fn search_pair(
-    src: CtuSource, planes: [RefPlanes], slots: [u64; 2], block: SearchBlock, goals: [SearchGoal; 2], effort: SearchEffort, start: [transfuse.hevc.Mv; 2], limit: u32,
-    mut pairs: PairErrors, mut work: SearchWork,
+    src: CtuSource, planes: [RefPlanes], slots: [u64; 2], block: SearchBlock, goals: [SearchGoal; 2], effort: PairEffort, start: [transfuse.hevc.Mv; 2], limit: u32,
+    mut pairs: TileErrors, mut work: SearchWork,
 ) -> FoundPair {
     let mvs = start
-    let f = Fine.of(src, planes[slots[0]], block, goals[1], effort, mvs[1])
-    let kept = Kept { luma: false, chroma: false }
+    let f = Fine.of(src, block, goals[1], mvs[1])
+    let kept = false
     let _ = f.offer_pair(planes, [Side { slot: slots[0], mv: mvs[0] }, Side { slot: slots[1], mv: mvs[1] }], f.x, f.y, mut kept, mut pairs, mut work)
     let near = f.cost + goals[0].cost_of(mvs[0]) <= limit
-    for round in 0..(if near { effort.pair_rounds.to_u64() } else { 0 }) {
+    for round in 0..(if near { effort.rounds } else { 0 }) {
         let l = (round + 1) & 1
         f.goal = goals[l]
         f.x = mvs[l].x.to_i32()
         f.y = mvs[l].y.to_i32()
-        if round > 0 { f.cost = f.luma + f.colour + goals[l].cost_of(mvs[l]) }
+        if round > 0 { f.cost = f.error + goals[l].cost_of(mvs[l]) }
         f.turn(planes, Side { slot: slots[1 - l], mv: mvs[1 - l] }, slots[l], effort, round, mut pairs, mut work)
         // The other vector already suits this one.
         if round > 0 && f.mv() == mvs[l] { break }
@@ -30,31 +30,29 @@ fn search_pair(
     }
     FoundPair {
         mvs, mvps: [goals[0].cheaper(mvs[0].x.to_i32(), mvs[0].y.to_i32()), goals[1].cheaper(mvs[1].x.to_i32(), mvs[1].y.to_i32())],
-        cost: f.luma + f.colour + goals[0].cost_of(mvs[0]) + goals[1].cost_of(mvs[1]),
+        cost: f.error + goals[0].cost_of(mvs[0]) + goals[1].cost_of(mvs[1]),
     }
 }
 
 /// Moves this vector, in the reference `slot`, while the other side stays.
 @overflow(wrap)
-priv fn Fine.turn(mut f: Fine, planes: [RefPlanes], held: Side, slot: u64, effort: SearchEffort, round: u64, mut pairs: PairErrors, mut work: SearchWork) {
+priv fn Fine.turn(mut f: Fine, planes: [RefPlanes], held: Side, slot: u64, effort: PairEffort, round: u64, mut pairs: TileErrors, mut work: SearchWork) {
     let sides = [held, Side { slot, mv: vector(0, 0) }]
-    let kept = Kept { luma: false, chroma: false }
-    if round < 2 && effort.pair_reach > 0 {
-        let (x, y) = f.best_mate(planes[held.slot], held.mv, planes[slot], effort.pair_reach, mut work)
+    let kept = false
+    if round < 2 && effort.reach > 0 {
+        let (x, y) = f.best_mate(planes[held.slot], held.mv, planes[slot], effort.reach, mut work)
         let _ = f.offer_pair(planes, sides, x, y, mut kept, mut pairs, mut work)
     }
-    let w = Walk.of(f, effort.pair_steps)
+    let w = Walk.of(f, effort.steps)
     while w.next(f) is .Some((x, y)) { w.tell(f.offer_pair(planes, sides, x, y, mut kept, mut pairs, mut work)) }
 }
 
 /// Tries a vector for the second side.
 @overflow(wrap)
-priv fn Fine.offer_pair(mut f: Fine, planes: [RefPlanes], sides: [Side; 2], x: i32, y: i32, mut kept: Kept, mut pairs: PairErrors, mut work: SearchWork) -> bool {
-    let .Some(extra) = f.bits(x, y) else { return false }
+priv fn Fine.offer_pair(mut f: Fine, planes: [RefPlanes], sides: [Side; 2], x: i32, y: i32, mut kept: bool, mut pairs: TileErrors, mut work: SearchWork) -> bool {
+    if f.bits(x, y) is .None { return false }
     let both = [sides[0], Side { mv: vector(x, y), ..sides[1] }]
-    let luma = double_luma(f.src, planes, f.block, both, mut kept, mut pairs.luma, mut work)
-    if !f.promising(luma + extra) { return false }
-    f.take(x, y, extra, luma, if f.chroma { double_chroma(f.src, planes, f.block, both, mut kept, mut pairs.chroma, mut work) } else { 0 })
+    f.offer_measured(x, y, double_luma(f.src, planes, f.block, both, mut kept, mut pairs, mut work))
 }
 
 /// The full-sample place in `r` near this vector that comes nearest to the source together with the vector `held`

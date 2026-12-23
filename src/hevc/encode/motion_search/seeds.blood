@@ -35,6 +35,17 @@ fn PartBests.offer(mut p: PartBests, cells: [simd<i32, 4>; 4], extra: i32, x: i3
     all
 }
 
+/// Ways to divide a unit into two.
+const DIVISIONS: [transfuse.hevc.PartMode; 6] = [.P2NxN, .PNx2N, .P2NxnU, .P2NxnD, .PnLx2N, .PnRx2N]
+
+/// What the two parts of each of `DIVISIONS` cost together, each at its best place.
+@overflow(wrap)
+fn PartBests.division_costs(p: PartBests) -> [u32; 6] {
+    let a = p.cost[0].to_array()
+    let b = p.cost[1].to_array()
+    [(a[0] + a[1]).to_u32(), (a[2] + a[3]).to_u32(), (a[4] + a[5]).to_u32(), (a[6] + a[7]).to_u32(), (b[0] + b[1]).to_u32(), (b[2] + b[3]).to_u32()]
+}
+
 @inline(always) @overflow(wrap)
 fn PartBests.better(mut p: PartBests, i: u64, cost: simd<i32, 8>, x: i32, y: i32) {
     let lanes = std.simd.boolx8.bitmask(cost < p.cost[i])
@@ -126,4 +137,12 @@ fn SearchSeeds.keep(mut s: SearchSeeds, x: u64, y: u64, side: u64, mv: transfuse
     let i = square_at(x, y, side)
     s.whole[i % 85] = mv
     if parts is .Some(p) { s.parts[i % 21] = p.place }
+}
+
+/// The best places for the 4x4 cells of an 8x8 block, as the search of the 16x16 block around it found them.
+@overflow(wrap)
+fn SearchSeeds.cells(s: SearchSeeds, x: u64, y: u64) -> [i32; 4] {
+    let parts = s.parts[square_at(x, y, 16) % 21]
+    let at = 16 + (y / 8 & 1) * 8 + (x / 8 & 1) * 2
+    [parts[at & 31], parts[(at + 1) & 31], parts[(at + 4) & 31], parts[(at + 5) & 31]]
 }

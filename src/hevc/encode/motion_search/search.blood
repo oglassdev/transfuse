@@ -1,9 +1,17 @@
 namespace transfuse.hevc.encode
 
-/// A vector with its cost: the prediction's `block_satd` plus the bits of `mvd` times lambda. `mvp` tells which
+/// A vector with its cost: the luma prediction's `block_satd` plus the bits of `mvd` times lambda. `mvp` tells which
 /// predictor is cheaper.
 @derive(Copy)
-struct Found { mv: transfuse.hevc.Mv, mvp: u8, cost: u32 }
+struct Found {
+    mv: transfuse.hevc.Mv
+    mvp: u8
+    cost: u32
+    /// Costs in full samples, with absolute differences as errors: of the block, and for squares from 16x16 on of
+    /// its `DIVISIONS`.
+    full: u32
+    divided: [u32; 6]
+}
 
 /// Finds a vector for a block. Squares of 16, 32 and 64 note in `seeds` what they learn about the smaller
 /// blocks inside, so search larger blocks first. The result costs no more than the first of the predictors, the
@@ -14,22 +22,31 @@ fn search(
     mut seeds: SearchSeeds, mut work: SearchWork,
 ) -> Found {
     let (x, y) = (block.x - src.x, block.y - src.y)
-    let starts = Starts.of(goal, seeds.of(x, y, block.w, block.h), candidates)
+    let known = seeds.of(x, y, block.w, block.h)
+    let starts = Starts.of(goal, known, candidates)
     let square = block.w == block.h && block.w > 8
     let t = Hunt.of(src.luma, src.from(block), r, block, goal, square)
     transfuse.encode.visit(mut t, starts.places)
-    t.follow(effort)
+    // The search of a larger block has looked around this place already.
+    if t.is_at(known[0]) || block.w == block.h && t.is_at(known[1]) { transfuse.encode.diamond(mut t, effort.reach) } else { t.follow(effort) }
 
     let full = vector(t.x * 4, t.y * 4)
-    let f = Fine.of(src, r, block, goal, effort, full)
+    let f = Fine.of(src, block, goal, full)
     let _ = f.offer(r, f.x, f.y, mut seeds, mut work)
     for v in starts.mvs[0..std.num.min(starts.count, effort.exact)] {
         if v != full { let _ = f.offer(r, v.x.to_i32(), v.y.to_i32(), mut seeds, mut work) }
     }
     let placed = f.halves(r, mut seeds, mut work)
     f.quarters(r, if placed { effort.quarter_steps } else { std.num.max(effort.quarter_steps, 1) }, mut seeds, mut work)
+    let divided = if square { t.parts.division_costs() } else { [NEVER; 6] }
     if block.w == block.h { seeds.keep(x, y, block.w, f.mv(), if square { .Some(t.parts) } else { .None }) }
-    Found { mv: f.mv(), mvp: goal.cheaper(f.x, f.y), cost: f.cost }
+    Found { mv: f.mv(), mvp: goal.cheaper(f.x, f.y), cost: f.cost, full: t.cost.to_u32(), divided }
+}
+
+/// The same vector for a block that has other predictors.
+@overflow(wrap)
+fn Found.aimed(f: Found, from: SearchGoal, to: SearchGoal) -> Found {
+    Found { mvp: to.cheaper(f.mv.x.to_i32(), f.mv.y.to_i32()), cost: f.cost - from.cost_of(f.mv) + to.cost_of(f.mv), ..f }
 }
 
 /// Where a search starts: the first `count` are distinct vectors, the predictors first.

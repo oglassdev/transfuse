@@ -73,6 +73,10 @@ priv fn Hunt.offer(mut t: Hunt, x: i32, y: i32, cost: i32) {
     if cost < t.cost { t.cost = cost; t.x = x; t.y = y }
 }
 
+/// Whether the best place is that of this vector, other than 0.
+@inline(always) @overflow(wrap)
+fn Hunt.is_at(t: Hunt, v: transfuse.hevc.Mv) -> bool { v.x.to_i32() == t.x * 4 && v.y.to_i32() == t.y * 4 && (t.x | t.y) != 0 }
+
 /// Follows a pattern from the best place so far.
 fn Hunt.follow(mut t: Hunt, effort: SearchEffort) {
     match effort.pattern {

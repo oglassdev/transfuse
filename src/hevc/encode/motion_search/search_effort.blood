@@ -19,21 +19,19 @@ struct SearchEffort {
     quarter_steps: u32
     /// How many starting vectors compete at their exact place too, the predictors first.
     exact: u64
-    /// Count chroma error below full samples.
-    chroma: bool
-    /// How often `search_pair` goes through the two vectors in turn, how many quarter samples it moves one each
-    /// time, and before that how many full samples.
-    pair_rounds: u32
-    pair_steps: u32
-    pair_reach: i32
 }
+
+/// How often `search_pair` goes through the two vectors in turn, how many quarter samples it moves one each
+/// time, and before that how many full samples.
+@derive(Copy, Eq)
+struct PairEffort { rounds: u64, steps: u32, reach: i32 }
 
 /// `level` from 0, the fastest, to 3.
 fn SearchEffort.of(level: u32) -> SearchEffort {
     match level {
-        0 => SearchEffort { pattern: .Diamond, reach: 8, quarter_steps: 0, exact: 1, chroma: false, pair_rounds: 1, pair_steps: 1, pair_reach: 0 },
-        1 => SearchEffort { pattern: .MultiHexagon { wide_from: 64 }, reach: 16, quarter_steps: 0, exact: 2, chroma: false, pair_rounds: 2, pair_steps: 2, pair_reach: 0 },
-        2 => SearchEffort { pattern: .MultiHexagon { wide_from: 32 }, reach: 16, quarter_steps: 1, exact: 4, chroma: true, pair_rounds: 2, pair_steps: 2, pair_reach: 0 },
-        _ => SearchEffort { pattern: .MultiHexagon { wide_from: 0 }, reach: 16, quarter_steps: 2, exact: 16, chroma: true, pair_rounds: 4, pair_steps: 2, pair_reach: 4 },
+        0 => SearchEffort { pattern: .Diamond, reach: 8, quarter_steps: 0, exact: 1 },
+        1 => SearchEffort { pattern: .MultiHexagon { wide_from: 64 }, reach: 16, quarter_steps: 0, exact: 2 },
+        2 => SearchEffort { pattern: .MultiHexagon { wide_from: 32 }, reach: 16, quarter_steps: 1, exact: 4 },
+        _ => SearchEffort { pattern: .MultiHexagon { wide_from: 0 }, reach: 16, quarter_steps: 1, exact: 4 },
     }
 }

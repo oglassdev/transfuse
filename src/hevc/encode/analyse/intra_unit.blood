@@ -26,7 +26,7 @@ priv fn Workbench.choose_luma(mut w: Workbench, c: PictureContext, price: Price,
     let base = w.job.marks()
     let best = HUGE
     let mode = l.modes[0]
-    for i in 0..std.num.min(c.effort.intra_tries, 4) {
+    for i in 0..(if c.slice.header.kind is .I { 4 } else { std.num.min(c.effort.intra_tries, 4) }) {
         if l.costs[i] == NEVER || l.costs[i].to_u64() * 16 > l.costs[0].to_u64() * c.effort.intra_margin { break }
         lines.predict(l.modes[i], mut w.s, at, CANVAS_ROW)
         let cost = price.of(w.code_block(c, price, b, l.modes[i])) + mode_bits(candidates, l.modes[i]).to_f32()

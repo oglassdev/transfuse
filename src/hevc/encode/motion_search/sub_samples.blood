@@ -5,18 +5,16 @@ struct Fine {
     src: view CtuSource
     block: SearchBlock
     goal: SearchGoal
-    chroma: bool
     x: i32
     y: i32
     cost: u32
-    /// Luma's and chroma's part of `cost`.
-    luma: u32
-    colour: u32
+    /// The part of `cost` that is error.
+    error: u32
 }
 
 /// `v` is where a search for a pair starts.
-fn Fine.of(src: CtuSource, r: RefPlanes, block: SearchBlock, goal: SearchGoal, effort: SearchEffort, v: transfuse.hevc.Mv) -> Fine {
-    Fine { src, block, goal, chroma: effort.chroma && r.cb.len() > 0, x: v.x.to_i32(), y: v.y.to_i32(), cost: 4294967295, luma: 0, colour: 0 }
+fn Fine.of(src: CtuSource, block: SearchBlock, goal: SearchGoal, v: transfuse.hevc.Mv) -> Fine {
+    Fine { src, block, goal, x: v.x.to_i32(), y: v.y.to_i32(), cost: NEVER, error: 0 }
 }
 
 @inline(always)
@@ -41,14 +39,14 @@ fn Fine.halves(mut f: Fine, r: RefPlanes, mut seeds: SearchSeeds, mut work: Sear
     let back = NOWHERE
     let before = 0u32
     for _ in 0..HALF_STEPS {
-        let (x, y, middle) = (f.x, f.y, f.luma)
+        let (x, y, middle) = (f.x, f.y, f.error)
         let to = NOWHERE
         let near = [0u32; 4]
         for i in 0..4u64 {
             let (nx, ny) = (x + 2 * NEAR_X[i], y + 2 * NEAR_Y[i])
             if i == back { near[i] = before; continue }
             near[i] = single_luma(f.src, r, f.block, vector(nx, ny), mut seeds.luma, mut work)
-            if f.offer_measured(r, nx, ny, near[i], mut seeds, mut work) { to = i }
+            if f.offer_measured(nx, ny, near[i]) { to = i }
         }
         if to == NOWHERE {
             let (dx, dy) = (leaning(near[0], middle, near[1]), leaning(near[2], middle, near[3]))
@@ -110,16 +108,19 @@ fn Fine.quarters(mut f: Fine, r: RefPlanes, rounds: u32, mut seeds: SearchSeeds,
 /// Tries a vector, and returns whether it is the best so far.
 fn Fine.offer(mut f: Fine, r: RefPlanes, x: i32, y: i32, mut seeds: SearchSeeds, mut work: SearchWork) -> bool {
     if f.bits(x, y) is .None { return false }
-    let luma = single_luma(f.src, r, f.block, vector(x, y), mut seeds.luma, mut work)
-    f.offer_measured(r, x, y, luma, mut seeds, mut work)
+    f.offer_measured(x, y, single_luma(f.src, r, f.block, vector(x, y), mut seeds.luma, mut work))
 }
 
-/// The same with luma's part of the error known.
-@overflow(wrap)
-priv fn Fine.offer_measured(mut f: Fine, r: RefPlanes, x: i32, y: i32, luma: u32, mut seeds: SearchSeeds, mut work: SearchWork) -> bool {
+/// The same with its error known.
+@inline(always) @overflow(wrap)
+fn Fine.offer_measured(mut f: Fine, x: i32, y: i32, error: u32) -> bool {
     let .Some(extra) = f.bits(x, y) else { return false }
-    if !f.promising(luma + extra) { return false }
-    f.take(x, y, extra, luma, if f.chroma { single_chroma(f.src, r, f.block, vector(x, y), mut seeds.chroma, mut work) } else { 0 })
+    if error + extra >= f.cost { return false }
+    f.x = x
+    f.y = y
+    f.cost = error + extra
+    f.error = error
+    true
 }
 
 /// The cost of a vector's bits, unless that alone rules it out.
@@ -128,19 +129,4 @@ fn Fine.bits(f: Fine, x: i32, y: i32) -> Option<u32> {
     if x < -32768 || x > 32767 || y < -32768 || y > 32767 { return .None }
     let extra = f.goal.vector_cost(x, y)
     if extra >= f.cost { .None } else { .Some(extra) }
-}
-
-/// Whether a cost without chroma would be the best with as much of it as the best has. Chroma mostly differs little.
-@inline(always) @overflow(wrap)
-fn Fine.promising(f: Fine, cost: u32) -> bool { cost + f.colour <= f.cost }
-
-@inline(always) @overflow(wrap)
-fn Fine.take(mut f: Fine, x: i32, y: i32, extra: u32, luma: u32, colour: u32) -> bool {
-    if luma + colour + extra >= f.cost { return false }
-    f.x = x
-    f.y = y
-    f.cost = luma + colour + extra
-    f.luma = luma
-    f.colour = colour
-    true
 }

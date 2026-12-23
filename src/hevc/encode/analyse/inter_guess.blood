@@ -12,9 +12,11 @@ struct Prospect {
     blocks: [SearchBlock; 2]
     /// The references to search, as bits by list.
     refs: [u32; 2]
+    /// Search for pairs of vectors too.
+    pairs: bool
 }
 
-const ALL_REFS: u32 = 0xffff_ffff
+const ALL_REFS: [u32; 2] = [0xffff_ffff; 2]
 priv const STILL: transfuse.hevc.Mv = transfuse.hevc.Mv { x: 0, y: 0 }
 
 @inline @overflow(wrap)
@@ -57,7 +59,7 @@ fn Workbench.merge_guesses(mut w: Workbench, c: PictureContext, p: Prospect, i: 
         let seen = false
         for g in 0..count { seen = seen || out[g].unit == unit }
         if seen { continue }
-        let cost = motion_error(w.search, c.planes, c.plane_of, p.blocks[i], unit, c.effort.search.chroma, mut w.seeds, mut w.pairs, mut w.work) + p.bits(k.to_u32() + 1)
+        let cost = motion_error(w.search, c.planes, c.plane_of, p.blocks[i], unit, c.effort.chroma, mut w.seeds, mut w.pairs, mut w.work) + p.bits(k.to_u32() + 1)
         let at = count
         while at > 0 && out[at - 1].cost > cost {
             out[at] = out[at - 1]
@@ -69,16 +71,27 @@ fn Workbench.merge_guesses(mut w: Workbench, c: PictureContext, p: Prospect, i: 
     count
 }
 
-/// The best vector of a unit by list, and what it was searched with.
-priv struct OneSided { sides: [Guess; 2], goals: [SearchGoal; 2] }
+/// What a search found for a unit.
+struct Searched {
+    best: Guess
+    /// The best reference by list.
+    refs: [i8; 2]
+    /// The least of `Found.full` and `Found.divided`.
+    full: u32
+    divided: [u32; 6]
+}
 
-/// Searches unit `i` in its references, then for a pair of them. Returns the best, and the best reference by list.
+/// The best vector of a unit by list, and what it was searched with. `tried` has the searches of list 0
+/// by `ref_idx` if list 1 has the same pictures.
+priv struct OneSided { sides: [Guess; 2], goals: [SearchGoal; 2], tried: Vec<(u64, SearchGoal, Found)>, full: u32, divided: [u32; 6] }
+
+/// Searches unit `i` in its references, then for a pair of them.
 @overflow(wrap)
-fn Workbench.search_guess(mut w: Workbench, c: PictureContext, p: Prospect, i: u64, merges: [Guess]) -> (Guess, [i8; 2]) {
+fn Workbench.search_guess(mut w: Workbench, c: PictureContext, p: Prospect, i: u64, merges: [Guess]) -> Searched {
     let two_lists = c.slice.header.kind is .B
     let none = p.no_guess(w.cur, i)
     none.pu.merge = false
-    let one = OneSided { sides: [none; 2], goals: [SearchGoal { preds: [STILL; 2], lambda: p.price.lambda.sad }; 2] }
+    let one = OneSided { sides: [none; 2], goals: [SearchGoal { preds: [STILL; 2], lambda: p.price.lambda.sad }; 2], tried: [], full: NEVER, divided: [NEVER; 6] }
     for l in 0..(if two_lists { 2u64 } else { 1 }) {
         for r in 0..c.slice.refs.lists[l].len() {
             // Averaging needs another picture than the best so far.
@@ -88,11 +101,12 @@ fn Workbench.search_guess(mut w: Workbench, c: PictureContext, p: Prospect, i: u
     }
     let (a, b) = (one.sides[0].cost, one.sides[1].cost)
     let best = if b < a { one.sides[1] } else { one.sides[0] }
-    let chosen = [one.sides[0].unit.refs[0], one.sides[1].unit.refs[1]]
-    let near = a != NEVER && b != NEVER && std.num.max(a, b).to_u64() * 16 <= best.cost.to_u64() * c.effort.pair_gap
+    let refs = [one.sides[0].unit.refs[0], one.sides[1].unit.refs[1]]
+    let near = p.pairs && a != NEVER && b != NEVER && std.num.max(a, b) / 2 <= best.cost
     // 8x4 and 4x8 units can't have two vectors.
     if near && p.blocks[i].w + p.blocks[i].h != 12 { w.search_both(c, p, i, one, mut best) }
-    (best, chosen)
+    if c.effort.chroma && best.cost != NEVER { best.cost += chroma_error(w.search, c.planes, c.plane_of, p.blocks[i], best.unit, mut w.seeds, mut w.pairs, mut w.work) }
+    Searched { best, refs, full: one.full, divided: one.divided }
 }
 
 /// Searches unit `i` in reference `r` of list `l`.
@@ -106,17 +120,26 @@ priv fn Workbench.search_ref(mut w: Workbench, c: PictureContext, p: Prospect, i
         transfuse.hevc.predict_mv(w.job.motion.view_of(), w.cur.scope, c.motion, c.col, units, l, target, 0),
         transfuse.hevc.predict_mv(w.job.motion.view_of(), w.cur.scope, c.motion, c.col, units, l, target, 1),
     ]
-    let starts = [STILL; 7]
-    let count = 0u64
-    for g in merges { if g.unit.refs[l] >= 0 && count < 5 { starts[count] = g.unit.mvs[l]; count += 1 } }
-    if r == 0 {
-        let at = (block.y + block.h / 2) / 16 * ((c.sps.width + 15) / 16) + (block.x + block.w / 2) / 16
-        if at < c.hints[l].len() { starts[count] = vector(4 * c.hints[l][at].x, 4 * c.hints[l][at].y); count += 1 }
-    } else if one.sides[l].unit.refs[l] >= 0 { starts[count] = one.sides[l].unit.mvs[l]; count += 1 }
     let goal = SearchGoal { preds, lambda: p.price.lambda.sad }
-    let slot = c.plane_of[l][r & 15].to_u64()
-    let effort = if p.part is .P2Nx2N && block.w > 8 { c.effort.search } else { c.effort.part_search }
-    let f = search(w.search, c.planes[slot], block, goal, effort, starts[0..count], mut w.seeds[slot], mut w.work)
+    let f = Found { mv: STILL, mvp: 0, cost: NEVER, full: NEVER, divided: [NEVER; 6] }
+    let earlier = false
+    // List 0 has the same picture.
+    if l == 1 && c.mirrored { for t in one.tried { if t.0 == r { f = t.2.aimed(t.1, goal); earlier = true } } }
+    if !earlier {
+        let starts = [STILL; 7]
+        let count = 0u64
+        for g in merges { if g.unit.refs[l] >= 0 && count < 5 { starts[count] = g.unit.mvs[l]; count += 1 } }
+        if r == 0 {
+            let at = (block.y + block.h / 2) / 16 * ((c.sps.width + 15) / 16) + (block.x + block.w / 2) / 16
+            if at < c.hints[l].len() { starts[count] = vector(4 * c.hints[l][at].x, 4 * c.hints[l][at].y); count += 1 }
+        } else if one.sides[l].unit.refs[l] >= 0 { starts[count] = one.sides[l].unit.mvs[l]; count += 1 }
+        let slot = c.plane_of[l][r & 15].to_u64()
+        let effort = if p.part is .P2Nx2N && block.w > 8 { c.effort.search } else { c.effort.part_search }
+        f = search(w.search, c.planes[slot], block, goal, effort, starts[0..count], mut w.seeds[slot], mut w.work)
+        if c.mirrored { one.tried.push((r, goal, f)) }
+    }
+    one.full = std.num.min(one.full, f.full)
+    for k in 0..6u64 { one.divided[k] = std.num.min(one.divided[k], f.divided[k]) }
     let cost = f.cost + p.bits(2 + (if c.slice.header.kind is .B { 2 } else { 0 }) + ref_bits(list.len(), r))
     if cost >= one.sides[l].cost { return }
     one.sides[l].cost = cost
@@ -131,8 +154,8 @@ priv fn Workbench.search_both(mut w: Workbench, c: PictureContext, p: Prospect, 
     let lists = c.slice.refs.lists
     let refs = [one.sides[0].unit.refs[0].to_u64(), one.sides[1].unit.refs[1].to_u64()]
     let f = search_pair(
-        w.search, c.planes, [c.plane_of[0][refs[0] & 15].to_u64(), c.plane_of[1][refs[1] & 15].to_u64()], p.blocks[i], one.goals, c.effort.search,
-        [one.sides[0].unit.mvs[0], one.sides[1].unit.mvs[1]], best.cost + best.cost / 32, mut w.pairs, mut w.work,
+        w.search, c.planes, [c.plane_of[0][refs[0] & 15].to_u64(), c.plane_of[1][refs[1] & 15].to_u64()], p.blocks[i], one.goals, c.effort.pairs,
+        [one.sides[0].unit.mvs[0], one.sides[1].unit.mvs[1]], best.cost + best.cost / 32, mut w.pairs.luma, mut w.work,
     )
     let cost = f.cost + p.bits(4 + ref_bits(lists[0].len(), refs[0]) + ref_bits(lists[1].len(), refs[1]))
     if cost >= best.cost { return }

@@ -30,6 +30,7 @@ struct Best {
 /// syntax, motion, samples and neighbours as after coding the node.
 @overflow(wrap)
 fn Workbench.choose_tree(mut w: Workbench, c: PictureContext, n: Quad) -> f32 {
+    w.wanted[(n.depth + 1) % 5] = ALL_REFS
     if n.log2 >= c.group_log2() { w.run.start_group(c.params, w.cur.x + n.x, w.cur.y + n.y) }
     if n.x + n.size > w.cur.sides.wide || n.y + n.size > w.cur.sides.high { return w.code_children(c, n, HUGE) }
     let before = w.job.marks()

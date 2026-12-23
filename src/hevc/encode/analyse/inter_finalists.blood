@@ -6,15 +6,11 @@ struct Finalist { part: transfuse.hevc.PartMode, units: [Guess; 2], cost: u32, c
 /// The best ways so far, best first.
 struct Finalists {
     list: [Finalist; 4]
-    /// The best estimate without a division.
-    limit: u32
-    /// The references that divisions search, as bits by list.
-    refs: [u32; 2]
 }
 
-fn Finalists.new(none: Guess, limit: u32, refs: [u32; 2]) -> Finalists {
+fn Finalists.new(none: Guess) -> Finalists {
     let nobody = Finalist { part: .P2Nx2N, units: [none, none], cost: NEVER, coded: false }
-    Finalists { list: [nobody.clone(), nobody.clone(), nobody.clone(), nobody], limit, refs }
+    Finalists { list: [nobody.clone(), nobody.clone(), nobody.clone(), nobody] }
 }
 
 /// Puts a way in its place among the best.
@@ -37,43 +33,69 @@ fn Finalists.finish(mut f: Finalists, c: PictureContext, mut w: Workbench, whole
         if g.coded { continue }
         f.list[i].coded = true
         let (_, blocks) = blocks_of(w.cur, whole.n, g.part)
-        w.code_guesses(c, Prospect { part: g.part, blocks, ..whole }, g.units, mut best)
+        let _ = w.code_guesses(c, Prospect { part: g.part, blocks, ..whole }, g.units, mut best)
     }
 }
 
-/// Estimates divisions into halves, then those into unequal parts in the better direction.
-fn Finalists.divide(mut f: Finalists, c: PictureContext, mut w: Workbench, n: Quad) {
-    let across = f.estimate(c, mut w, n, .P2NxN)
-    let down = f.estimate(c, mut w, n, .PNx2N)
-    if n.log2 > c.effort.amp_to || n.log2 <= c.sps.log2_min_cb || !comes_close(std.num.min(across, down), f.limit, c.effort.amp_margin) { return }
-    for part in (if across <= down { [transfuse.hevc.PartMode.P2NxnU, .P2NxnD] } else { [transfuse.hevc.PartMode.PnLx2N, .PnRx2N] }) { let _ = f.estimate(c, mut w, n, part) }
+/// Estimates the divisions that the search of the whole unit speaks for.
+@overflow(wrap)
+fn Finalists.divide(mut f: Finalists, c: PictureContext, mut w: Workbench, p: Prospect, found: Searched) {
+    let limit = f.list[0].cost
+    if p.n.log2 == 3 {
+        let (across, down) = w.cuts(c, p.n, found.best)
+        if across { f.estimate(c, mut w, p, .P2NxN, limit) }
+        if down { f.estimate(c, mut w, p, .PNx2N, limit) }
+        return
+    }
+    let left = found.divided
+    // Unequal parts come last.
+    let count = if p.n.log2 > c.effort.amp_to { 2u64 } else { 6 }
+    for _ in 0..c.effort.divisions {
+        let k = 0u64
+        for i in 1..count { if left[i] < left[k % 6] { k = i } }
+        if left[k % 6] == NEVER || left[k % 6].to_u64() * 256 > found.full.to_u64() * (256 - c.effort.division_gain) { return }
+        left[k % 6] = NEVER
+        f.estimate(c, mut w, p, DIVISIONS[k % 6], limit)
+    }
+}
+
+/// Whether the best places of the 4x4 cells of an 8x8 unit speak for dividing it across and down.
+priv fn Workbench.cuts(w: Workbench, c: PictureContext, n: Quad, g: Guess) -> (bool, bool) {
+    let l = if g.unit.refs[0] >= 0 { 0u64 } else { 1 }
+    if g.unit.refs[l] < 0 { return (false, false) }
+    let cells = w.seeds[c.plane_of[l][(g.unit.refs[l] & 15).to_u64()].to_u64()].cells(n.x, n.y)
+    let (rows, columns) = (cells[0] == cells[1] && cells[2] == cells[3], cells[0] == cells[2] && cells[1] == cells[3])
+    if rows && columns { (false, false) } else if c.effort.divide_unclear { (true, true) } else { (rows, columns) }
 }
 
 /// Whether a cost is at most `margin` 16ths of another.
 @inline @overflow(wrap)
 fn comes_close(cost: u32, of: u32, margin: u64) -> bool { cost != NEVER && cost.to_u64() * 16 <= of.to_u64() * margin }
 
-/// Estimates a division into two units. Returns its cost, or part of it if that is too much already.
+/// Bits that a vector of its own has to save over merging, which mostly turns out better than it looks.
+const OWN_BITS: u32 = 3
+
+/// Estimates a division into two units, or gives up where the first is dear enough already. `limit` is the best
+/// estimate without a division.
 @overflow(wrap)
-priv fn Finalists.estimate(mut f: Finalists, c: PictureContext, mut w: Workbench, n: Quad, part: transfuse.hevc.PartMode) -> u32 {
-    let (_, blocks) = blocks_of(w.cur, n, part)
-    let p = Prospect { n, price: c.price(n.qp), part, blocks, refs: f.refs }
+priv fn Finalists.estimate(mut f: Finalists, c: PictureContext, mut w: Workbench, whole: Prospect, part: transfuse.hevc.PartMode, limit: u32) {
+    let (_, blocks) = blocks_of(w.cur, whole.n, part)
+    let p = Prospect { part, blocks, ..whole }
     let none = p.no_guess(w.cur, 0)
     let units = [none; 2]
     let total = p.bits(2)
     for i in 0..2u64 {
         let merges = [none; 5]
         let count = w.merge_guesses(c, p, i, mut merges)
-        let (own, _) = w.search_guess(c, p, i, merges[0..count])
-        units[i] = if own.cost < merges[0].cost { own } else { merges[0] }
+        let own = w.search_guess(c, p, i, merges[0..count]).best
+        units[i] = if own.cost != NEVER && own.cost + p.bits(OWN_BITS) < merges[0].cost { own } else { merges[0] }
         total += units[i].cost
         // The second unit's candidates depend on the first.
         if i == 0 {
-            if !comes_close(total, f.limit, c.effort.division_margin) { return total }
+            if !comes_close(total, limit, 18) { return }
             fill_motion(mut w.job.motion, w.cur, blocks[0], units[0].unit)
         }
     }
     fill_motion(mut w.job.motion, w.cur, blocks[0], transfuse.hevc.NO_MOTION)
     f.offer(part, units, total)
-    total
 }

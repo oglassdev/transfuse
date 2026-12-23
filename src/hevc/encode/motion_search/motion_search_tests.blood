@@ -179,7 +179,7 @@ test "a search reports its true cost and never loses to its candidates" (seed: u
         for i in 0..cur.samples.len() { cur.samples[i] = std.num.clamp(c.frames[0].samples[i].to_i32() + r.range_i32(-9, 9), 0, 255).to_i16() }
         let work = SearchWork.new()
         let src = CtuSource.new()
-        let effort = SearchEffort.of(3)
+        let effort = SearchEffort { exact: 16, ..SearchEffort.of(3) }
         for _ in 0..3 {
             let seeds = SearchSeeds.new()
             src.load(cur, 0, r.below(2) * 64)
@@ -189,14 +189,13 @@ test "a search reports its true cost and never loses to its candidates" (seed: u
                 let goal = SearchGoal { preds: [short_vector(mut r), short_vector(mut r)], lambda: r.below(4000).to_u32() }
                 let candidates = [short_vector(mut r), short_vector(mut r), vector(-32768, 32767)]
                 let f = search(src, planes, b, goal, effort, candidates, mut seeds, mut work)
-                let both = defined_errors(src, b, decoded_block(mut c, b, one_vector(f.mv)))
-                let error = both[0] + both[1]
+                let error = defined_errors(src, b, decoded_block(mut c, b, one_vector(f.mv)))[0]
                 assert f.cost == error + goal.cost_of(f.mv)
                 let alone = SearchGoal { preds: [goal.preds[f.mvp.to_u64()]; 2], ..goal }
                 assert alone.cost_of(f.mv) == f.cost - error
                 for v in [candidates[0], candidates[1], candidates[2], goal.preds[0], goal.preds[1], vector(0, 0)] {
                     let other = defined_errors(src, b, decoded_block(mut c, b, one_vector(v)))
-                    assert f.cost <= other[0] + other[1] + goal.cost_of(v)
+                    assert f.cost <= other[0] + goal.cost_of(v)
                 }
             }
         }
@@ -222,15 +221,14 @@ test "a pair search reports the true cost of the mean and never loses to its sta
             let goals = [SearchGoal { preds: [short_vector(mut r), short_vector(mut r)], lambda: r.below(2000).to_u32() }; 2]
             goals[1].preds[0] = short_vector(mut r)
             let start = [vector(truth[0].x.to_i32() + 2, truth[0].y.to_i32() - 1), vector(truth[1].x.to_i32(), truth[1].y.to_i32() + 3)]
-            let effort = SearchEffort.of((i % 4).to_u32())
+            let effort = PairEffort { rounds: 1 + i % 3, steps: 1 + (i % 2).to_u32(), reach: (i % 4).to_i32() }
             let pairs = PairErrors.new()
-            let f = search_pair(src, planes, [0, 1], b, goals, effort, start, 4294967295, mut pairs, mut work)
+            let f = search_pair(src, planes, [0, 1], b, goals, effort, start, 4294967295, mut pairs.luma, mut work)
             let cost = [0u32; 2]
             let ends = [start, f.mvs]
             for k in 0..2u64 {
                 u.mvs = ends[k]
-                let both = defined_errors(src, b, decoded_block(mut c, b, u))
-                cost[k] = both[0] + (if effort.chroma { both[1] } else { 0 }) + goals[0].cost_of(u.mvs[0]) + goals[1].cost_of(u.mvs[1])
+                cost[k] = defined_errors(src, b, decoded_block(mut c, b, u))[0] + goals[0].cost_of(u.mvs[0]) + goals[1].cost_of(u.mvs[1])
             }
             assert f.cost == cost[1] && f.cost <= cost[0]
         }
@@ -257,7 +255,6 @@ test "searches of large blocks tell smaller ones where they moved" {
         let work = SearchWork.new()
         let goal = SearchGoal { preds: [vector(0, 0); 2], lambda: 64 }
         let effort = SearchEffort.of(3)
-        effort.chroma = false
         let seeds = SearchSeeds.new()
         let _ = search(src, planes, SearchBlock { x: 64, y: 64, w: 64, h: 64 }, goal, effort, [], mut seeds, mut work)
         // Even without steps of its own, each part finds its motion.
