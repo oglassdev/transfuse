@@ -14,3 +14,8 @@ test "references left to the effort do not raise the level" {
     let (asked, _) = EncodeOptions { format: VideoFormat { width: 1920, height: 1080, rate: [24, 1] }, refs: .Some(16) }.sets()
     assert [asked.level, asked.max_ref_frames] == [51, 16]
 }
+
+test "no number of references goes beyond the highest level" {
+    let (sps, _) = EncodeOptions { format: VideoFormat { width: 8192, height: 4320, rate: [24, 1] }, refs: .Some(16) }.sets()
+    assert sps.level == 60 && sps.max_ref_frames == 5
+}

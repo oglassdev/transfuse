@@ -1,0 +1,97 @@
+namespace transfuse.fuzz
+
+/// What a run of pictures shows.
+@derive(Copy)
+priv struct Scene {
+    look: Look
+    seed: u64
+    /// Side of the squares of some looks.
+    period: u64
+    /// Luma samples per picture.
+    pan: [i64; 2]
+    low: i64
+    high: i64
+    /// How much of the contrast goes with every picture, in 64ths, and what is added to all samples.
+    fade: i64
+    lift: i64
+    /// Largest change of a sample that is new in every picture.
+    grain: u64
+    /// Whether a square of opposite brightness moves across.
+    square: bool
+}
+
+@derive(Copy)
+priv enum Look { Flat, Noise, Static, Checks, Ramp, Texture, Squares, Rows }
+
+priv fn Scene.random(mut rng: std.rand.Rng) -> Scene {
+    let slow = [rng.range_i64(-3, 4), rng.range_i64(-3, 4)]
+    let fast = [rng.range_i64(-70, 71), rng.range_i64(-40, 41)]
+    let bounds: [i64; 2] = [[0i64, 255], [16, 235], [0, 30], [225, 255], [100, 140]][rng.below(5)]
+    Scene {
+        look: [Look.Flat, .Noise, .Static, .Checks, .Ramp, .Texture, .Texture, .Squares, .Rows][rng.below(9)],
+        seed: rng.next(), period: 1 + rng.below(20), pan: [[0i64, 0], slow, fast][rng.below(3)], low: bounds[0], high: bounds[1],
+        fade: if rng.below(4) == 0 { rng.range_i64(1, 9) } else { 0 }, lift: if rng.below(4) == 0 { rng.range_i64(-12, 13) } else { 0 },
+        grain: if rng.below(4) == 0 { 1 + rng.below(12) } else { 0 }, square: rng.below(3) == 0,
+    }
+}
+
+@overflow(wrap)
+priv fn mix(seed: u64, a: u64, b: u64, c: u64) -> u64 { std.rand.splitmix_mix(seed + a * 0x9e37_79b9_7f4a_7c15 + b * 0xc2b2_ae3d_27d4_eb4f + c * 0x1656_67b1_9e37_79f9) }
+
+/// Sample `(x, y)` of a plane, in luma samples, `t` pictures into the scene.
+priv fn Scene.sample(s: Scene, plane: u64, x: u64, y: u64, t: u64) -> u8 {
+    let time = t.to_i64()
+    // Far enough from 0 for any pan.
+    let u = (x.to_i64() + s.pan[0] * time + 1_000_000).to_u64()
+    let v = (y.to_i64() + s.pan[1] * time + 1_000_000).to_u64()
+    let bright = match s.look {
+        .Flat => (s.seed >> 8 * plane) & 255,
+        .Noise => mix(s.seed, u, v, plane) & 255,
+        .Static => mix(s.seed, u, v, plane + 3 * t) & 255,
+        .Checks => (u / s.period + v / s.period) % 2 * 255,
+        .Ramp => (u * 3 + v * 2 + plane * 50) / 4 % 256,
+        .Texture => 30 + (u % 512) * (v % 512) / 16 % 90 + (u / 8 + v / 8) % 2 * 60 + plane * 10,
+        .Squares => (mix(s.seed, u / s.period, v / s.period, plane) & 1) * 255,
+        .Rows => v % 2 * 255,
+    }
+    let inside = s.square && (x + 7 * t) % 90 < 20 && (y + 3 * t) % 70 < 24
+    let value = s.low + (if inside { 255 - bright } else { bright }).to_i64() * (s.high - s.low) / 255
+    value = value * std.num.max(64 - s.fade * time, 0) / 64 + s.lift * time
+    if s.grain > 0 { value += (mix(s.seed + 1, x, y, plane + 3 * t) % s.grain).to_i64() }
+    std.num.clamp(value, 0, 255).to_u8()
+}
+
+priv fn Scene.picture(s: Scene, width: u64, height: u64, t: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for plane in 0..3u64 {
+        let k = if plane == 0 { 1u64 } else { 2 }
+        for y in 0..(height + k - 1) / k { for x in 0..(width + k - 1) / k { out.push(s.sample(plane, x * k, y * k, t)) } }
+    }
+    out
+}
+
+/// Planar 4:2:0 pictures with cuts, repeated pictures and single pictures from another scene.
+pub fn film(width: u64, height: u64, count: u64, mut rng: std.rand.Rng) -> Vec<Vec<u8>> {
+    let cuts = [0u64, 0, 4, 20][rng.below(4)]
+    let repeats = [0u64, 0, 30, 80][rng.below(4)]
+    let flashes = [0u64, 0, 0, 15][rng.below(4)]
+    let scene = Scene.random(mut rng)
+    let other = Scene.random(mut rng)
+    let t = 0u64
+    let out: Vec<Vec<u8>> = []
+    for i in 0..count {
+        if i > 0 && rng.below(100) < repeats {
+            let again = out[i - 1].clone()
+            out.push(move again)
+            continue
+        }
+        if rng.below(100) < cuts {
+            other = scene
+            scene = Scene.random(mut rng)
+            t = 0
+        }
+        out.push(if rng.below(100) < flashes { other.picture(width, height, t) } else { scene.picture(width, height, t) })
+        t += 1
+    }
+    out
+}

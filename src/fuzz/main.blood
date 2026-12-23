@@ -1,9 +1,9 @@
 namespace transfuse.fuzz
 
 @derive(cli.Command)
-@cli.Command(name: "fuzz", about: "Decodes damaged conformance streams. Each must decode or end in a typed error, without a trap, a hang or much memory")
+@cli.Command(name: "fuzz", about: "Decodes damaged conformance streams and encodes generated pictures. Nothing may trap, hang or take much memory, and our decoder and FFmpeg must show exactly what the encoder kept")
 pub struct Cli {
-    @cli.Command(positional: true, value_name: "FILTER", help: "Only streams whose codec/name contains one of these, ignoring case")
+    @cli.Command(positional: true, value_name: "FILTER", help: "Only streams whose codec/name contains one of these, ignoring case, and the encoder only with the filter `encode`")
     pub filters: Vec<str>
     @cli.Command(default: "50", value_name: "N", help: "How long to look for failures")
     pub seconds: u64
@@ -13,7 +13,7 @@ pub struct Cli {
     pub seed: u64
     @cli.Command(value_name: "N", help: "Run only this case")
     pub case_number: Option<u64>
-    @cli.Command(short: "t", default: "1,4", value_name: "LIST", help: "Decoder threads. Every case runs with each of these, and the results must be the same")
+    @cli.Command(short: "t", default: "1,4", value_name: "LIST", help: "Threads per process. Every case runs with each of these, and the results must be the same")
     pub threads: str
     @cli.Command(short: "j", value_name: "N", help: "Processes at once (default: up to 8, fewer when memory is short)")
     pub jobs: Option<u64>
@@ -23,11 +23,13 @@ pub struct Cli {
     pub memory: u64
     @cli.Command(default: "corpus", value_name: "DIR", help: "Folder with the conformance streams")
     pub corpus: str
-    @cli.Command(default: "out/fuzz-found", value_name: "DIR", help: "Where to put the streams that fail")
+    @cli.Command(default: "out/fuzz-found", value_name: "DIR", help: "Where to put the files that fail")
     pub out: str
+    @cli.Command(default: "1", value_name: "N", help: "Let FFmpeg check one in N encoded streams, or 0 for none")
+    pub ffmpeg: u64
     @cli.Command(value_name: "FIRST,STEP,COUNT", help: "Used by the program itself: run these cases in this process")
     pub worker: Option<str>
-    @cli.Command(value_name: "CODEC:PATH", help: "Used by the program itself: decode this file in this process")
+    @cli.Command(value_name: "PATH", help: "Used by the program itself: run --case-number with this file in this process")
     pub file: Option<str>
 }
 
@@ -43,23 +45,27 @@ pub fn main() -> u8 {
 }
 
 priv fn run_all(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
-    if c.file is .Some(file) {
-        let path = file.replace("h264:", "").replace("hevc:", "")
-        let _ = run_case(0, if file.starts_with("h264:") { .H264 } else { .Hevc }, std.sys.Fs.read(path)?)?
-        return 0
-    }
     let everything = transfuse.conform.find_streams(c.corpus)?
     let filters = [std.text.lower(f) for f in c.filters]
     let streams = [s.clone() for s in everything if is_wanted(s, filters)]
-    if streams.is_empty() { fail std.sys.io(.Invalid, "no stream matches") }
+    let supply = Supply { encode: filters.is_empty() || filters.contains("encode"), streams: move streams, everything: move everything, seed: c.seed }
+    if supply.streams.is_empty() && !supply.encode { fail std.sys.io(.Invalid, "no stream matches") }
+    if c.file is .Some(path) {
+        let number = c.case_number ?? 0
+        let one = supply.case(number)?
+        if one.job is .Encode { recipe } { one.job = .Encode { recipe: Recipe { expected: .Any, ..recipe } } }
+        one.parts = [std.sys.Fs.read(path)?]
+        let _ = run_case(number, one, if c.ffmpeg > 0 { .Some("$path.h264") } else { .None })?
+        return 0
+    }
     if c.worker is .Some(lane) {
         let words = [w.parse_u64() ?? 0 for w in lane.split(",")]
         if words.len() != 3 { fail std.sys.io(.Invalid, "--worker") }
         for i in 0..words[2] {
             let number = words[0] + i * words[1]
-            let one = make_case(streams, everything, c.seed, number)?
+            let checked = c.ffmpeg > 0 && std.rand.splitmix_mix(number) % c.ffmpeg == 0
             // Memory stays with the process, so the cases after a large one need a new one to be measured.
-            if run_case(number, one.codec, one.data)? > 300_000 { break }
+            if run_case(number, supply.case(number)?, if checked { .Some("${c.out}/seed${c.seed}-case$number.h264") } else { .None })? > 300_000 { break }
         }
         return 0
     }
@@ -67,7 +73,7 @@ priv fn run_all(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process
     let threads = [w.parse_u64() ?? 0 for w in c.threads.split(",")]
     for t in threads { if t < 1 || t > 64 { fail std.sys.io(.Invalid, "--threads") } }
     std.sys.Fs.make_dir_all(c.out)?
-    let selection = ["--seed", "${c.seed}", "--corpus", c.corpus.clone()].to_vec()
+    let selection = ["--seed", "${c.seed}", "--corpus", c.corpus.clone(), "--out", c.out.clone()].to_vec()
     for f in c.filters { selection.push(f.clone()) }
     let setup = Setup { program: std.sys.Process.self_path()?, selection, timeout_ns: c.timeout * 1_000_000_000, limit_mb: c.memory }
     let jobs = std.num.max(1, c.jobs ?? std.num.min(transfuse.conform.default_jobs(), 8))
@@ -80,22 +86,27 @@ priv fn run_all(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process
     let logs = std.tasks.for_n_bounded(lanes * threads.len(), std.num.max(jobs, threads.len()), |i: u64| -> Log {
         let k = i / threads.len()
         let count = if single { 1 } else if c.cases is .Some(n) { (n + lanes - 1 - k) / lanes } else { endless }
-        watch(Lane { first: c.case_number ?? k, step: lanes, count, threads: threads[i % threads.len()] }, setup, stop)
+        watch(Lane { first: c.case_number ?? k, step: lanes, count, threads: threads[i % threads.len()], ffmpeg: if i % threads.len() == 0 { c.ffmpeg } else { 0 } }, setup, stop)
     })
     let found = collect(logs, threads)
     std.sys.Stdio.write_out(summary(logs, (std.sys.Clock.now() - from) / 1_000_000_000))?
     for i in 0..found.len() {
         let f = found[i]
-        let one = make_case(streams, everything, c.seed, f.number)?
-        let codec = transfuse.conform.codec_name(one.codec)
-        let path = "${c.out}/$codec-seed${c.seed}-case${f.number}.bin"
+        let one = supply.case(f.number)?
+        let source = one.source.clone()
+        let kind = match one.job { .Decode { codec } => transfuse.conform.codec_name(codec), .Encode { .. } => "encode" }
+        let path = "${c.out}/$kind-seed${c.seed}-case${f.number}.${if one.job is .Decode { .. } { "bin" } else { "video" }}"
+        let command = match one.job {
+            .Decode { .. } => "out/transfuse decode $path -o /dev/null -t ${f.threads}",
+            .Encode { recipe } => "out/transfuse encode $path -o $path.h264 ${recipe.arguments()} -t ${f.threads}",
+        }
         let counts = if f.kind == DEPENDS { [threads[0], f.threads].to_vec() } else { [f.threads].to_vec() }
-        let again = shrink(one, f.kind, counts, path, setup, 20_000_000_000)
+        let again = shrink(move one, f.number, f.kind, counts, path, setup, 20_000_000_000)
         let chosen = [" $a" for a in c.filters]
         let runs = std.text.join(["$t" for t in counts], ",")
-        let note = if again { "" } else { "   # not reduced: it didn't fail again" }
-        std.sys.Stdio.write_out("\n${f.kind}\n  $codec, ${f.count} case(s), first ${f.number} from ${one.source} with ${f.threads} thread(s)\n  ${f.text.trim().replace("\n", "\n  ")}\n")?
-        std.sys.Stdio.write_out("  just fuzz${std.text.join(chosen, "")} --seed ${c.seed} --case-number ${f.number} -t $runs\n  out/transfuse decode $path -o /dev/null -t ${f.threads}$note\n")?
+        let note = if again { "" } else { "   # not reduced: the file alone doesn't fail in the same way" }
+        std.sys.Stdio.write_out("\n${f.kind}\n  $kind, ${f.count} case(s), first ${f.number} from $source with ${f.threads} thread(s)\n  ${f.text.trim().replace("\n", "\n  ")}\n")?
+        std.sys.Stdio.write_out("  just fuzz${std.text.join(chosen, "")} --seed ${c.seed} --case-number ${f.number} -t $runs\n  $command$note\n")?
     }
     if found.is_empty() { 0 } else { 1 }
 }
@@ -146,17 +157,17 @@ priv fn note(mut found: Vec<Found>, f: Failure, threads: u64) {
 }
 
 priv fn summary(logs: [Log], seconds: u64) -> str {
-    let (cases, pictures, decoded, errors, failures) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    let (cases, pictures, fine, errors, failures) = (0u64, 0u64, 0u64, 0u64, 0u64)
     let slowest = (0u64, 0u64)
     let largest = (0u64, 0u64)
     for l in logs {
         cases += l.cases
         pictures += l.pictures
-        decoded += l.decoded
+        fine += l.fine
         errors += l.errors
         failures += l.failures.len()
         if l.slowest.0 > slowest.0 { slowest = l.slowest }
         if l.largest.0 > largest.0 { largest = l.largest }
     }
-    "$cases cases in $seconds s: $decoded decoded, $errors ended in an error, $failures failed; $pictures pictures came out\nslowest ${slowest.0} ms (case ${slowest.1}), most memory ${largest.0 / 1024} MB (case ${largest.1})\n"
+    "$cases cases in $seconds s: $fine went through, $errors ended in an error, $failures failed; $pictures pictures came out\nslowest ${slowest.0} ms (case ${slowest.1}), most memory ${largest.0 / 1024} MB (case ${largest.1})\n"
 }

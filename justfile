@@ -48,8 +48,9 @@ build:
 @bench *args:
     python3 tools/bench.py --shared "{{shared}}" "$@"
 
-# Decode damaged streams for about a minute, looking for traps, hangs and runaway memory, e.g.
-# `just fuzz`, `just fuzz hevc --seed 7 --seconds 600`. Run `just build` first.
+# Decode damaged streams and encode generated pictures for about a minute, looking for traps, hangs,
+# runaway memory and streams that decode to something else than the encoder kept, e.g. `just fuzz`,
+# `just fuzz encode`, `just fuzz hevc --seed 7 --seconds 600`. Run `just build` first.
 [positional-arguments]
 @fuzz *args:
     out/fuzz --corpus "{{shared}}/corpus" "$@"

@@ -7,11 +7,13 @@ pub fn Units.split(codec: transfuse.Codec, data: [u8]) -> Units {
     Units { codec, list: [data[n.from..n.to].to_vec() for n in transfuse.bits.split_annexb(data)] }
 }
 
-pub fn Units.join(u: Units) -> Vec<u8> {
-    let out: Vec<u8> = []
+/// The units with start codes.
+pub fn Units.parts(u: Units) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
     for n in u.list {
-        out.push_bytes([0, 0, 0, 1])
-        out.push_bytes(n)
+        let part: Vec<u8> = [0, 0, 0, 1]
+        part.push_bytes(n)
+        out.push(move part)
     }
     out
 }

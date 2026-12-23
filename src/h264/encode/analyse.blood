@@ -232,12 +232,18 @@ priv fn Current.try_inter(cur: Current, c: PictureContext, mut w: Workbench, mut
     if c.params.kind is .P { cur.try_p(c, mut w, mut m, mut best) } else { cur.try_b(c, mut w, mut m, mut best) }
 }
 
+/// Try intra only if Intra 16x16 predicts at most this many 16ths as badly as inter. B pictures predict from
+/// both sides, so intra has to come closer to have a chance there.
+priv const INTRA_GAP_P: u64 = 40
+priv const INTRA_GAP_B: u64 = 18
+
 /// Replaces `best` with an intra macroblock if one is cheaper. After `inter`, `best` is what it has to beat.
 @overflow(wrap)
 priv fn Current.try_intra(cur: Current, c: PictureContext, mut w: Workbench, inter: bool, mut best: Trial) {
     let whole = cur.trial(.I16x16)
     let error = cur.predict_whole(mut whole)
-    if inter && error.to_u64() * 16 > w.inter_cost.to_u64() * c.effort.intra_gap { return }
+    let gap = if c.params.kind is .B { INTRA_GAP_B } else { INTRA_GAP_P }
+    if inter && error.to_u64() * 16 > w.inter_cost.to_u64() * gap { return }
     cur.finish_whole(c, mut w, mut whole)
     if whole.cost < best.cost { best = whole }
     let tries = if inter { c.effort.intra_tries } else { c.effort.still_tries }

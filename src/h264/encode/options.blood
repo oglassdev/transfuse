@@ -26,12 +26,12 @@ pub struct EncodeOptions {
 
 priv fn EncodeOptions.longest_run(o: EncodeOptions) -> u64 { o.max_b ?? (if o.effort == 0 { 3 } else { 7 }) }
 
-/// The references asked for, or as many as the effort can use without raising the stream's level:
+/// The references asked for, as far as the highest level allows them, or as many as the effort can use without raising the stream's level:
 /// many players stop at the level that the picture size and rate need.
 priv fn EncodeOptions.ref_frames(o: EncodeOptions) -> u32 {
-    if o.refs is .Some(n) { return n }
     let coded = coded_format(o.format.width, o.format.height)
     let (wide, high) = (coded.width / 16, coded.height / 16)
+    if o.refs is .Some(n) { return std.num.min(n, std.num.max(LEVELS[LEVELS.len() - 1][3] / (wide * high), 1).to_u32()) }
     // Every player in use decodes level 3.1.
     let room = std.num.max(level_for(wide, high, o.format.rate, 1)[3], 18000)
     std.num.clamp(room / (wide * high), 1, Effort.of(o.effort).ref_frames.to_u64()).to_u32()
@@ -84,6 +84,9 @@ priv const LEVELS: [[u64; 4]; 17] = [
     [32, 216000, 5120, 20480], [40, 245760, 8192, 32768], [42, 522240, 8704, 34816], [50, 589824, 22080, 110400],
     [51, 983040, 36864, 184320], [52, 2073600, 36864, 184320], [60, 4177920, 139264, 696320], [62, 16711680, 139264, 696320],
 ]
+
+/// `MaxFS` of the highest level.
+const MOST_MBS: u64 = 139264
 
 /// The row of the lowest level for the picture size, speed and number of references, or of the highest.
 priv fn level_for(wide: u64, high: u64, rate: [u32; 2], refs: u32) -> [u64; 4] {

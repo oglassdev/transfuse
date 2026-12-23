@@ -4,7 +4,7 @@ namespace transfuse.fuzz
 pub struct Setup {
     /// This program.
     pub program: str
-    /// Arguments that select the streams and the seed.
+    /// Arguments that select the cases.
     pub selection: Vec<str>
     pub timeout_ns: u64
     /// Peak resident memory above this is a failure. 0 for no limit.
@@ -13,7 +13,7 @@ pub struct Setup {
 
 /// Something a case did that it must not do.
 pub struct Failure {
-    /// The same for failures with the same cause: a trap and where it happened, `hang` or `memory`.
+    /// The same for failures with the same cause: a trap and where it happened, `hang`, `memory` or a fault.
     pub kind: str
     /// The whole message.
     pub text: str
@@ -24,7 +24,8 @@ pub struct Failure {
 pub struct Log {
     pub cases: u64
     pub pictures: u64
-    pub decoded: u64
+    /// Cases that ended without an error.
+    pub fine: u64
     pub errors: u64
     pub slowest: (u64, u64)
     pub largest: (u64, u64)
@@ -32,11 +33,18 @@ pub struct Log {
     pub failures: Vec<Failure>
 }
 
-pub fn Log.new() -> Log { Log { cases: 0, pictures: 0, decoded: 0, errors: 0, slowest: (0, 0), largest: (0, 0), outcomes: [], failures: [] } }
+pub fn Log.new() -> Log { Log { cases: 0, pictures: 0, fine: 0, errors: 0, slowest: (0, 0), largest: (0, 0), outcomes: [], failures: [] } }
 
 /// The cases one chain of child processes runs: `first`, `first + step` and so on.
 @derive(Copy)
-pub struct Lane { pub first: u64, pub step: u64, pub count: u64, pub threads: u64 }
+pub struct Lane {
+    pub first: u64
+    pub step: u64
+    pub count: u64
+    pub threads: u64
+    /// Of how many encoder cases FFmpeg checks one, or 0 for none.
+    pub ffmpeg: u64
+}
 
 /// Runs a lane until `stop_ns`. When a child ends, the next one goes on from there.
 pub fn watch(lane: Lane, setup: Setup, stop_ns: u64) -> Log needs { std.sys.Process, std.sys.Clock } {
@@ -44,7 +52,7 @@ pub fn watch(lane: Lane, setup: Setup, stop_ns: u64) -> Log needs { std.sys.Proc
     let next = lane.first
     let left = lane.count
     while left > 0 && std.sys.Clock.now() < stop_ns {
-        let args = ["--worker", "$next,${lane.step},$left"].to_vec()
+        let args = ["--worker", "$next,${lane.step},$left", "--ffmpeg", "${lane.ffmpeg}"].to_vec()
         for a in setup.selection { args.push(a.clone()) }
         let before = log.cases
         let stopped = try { follow(args, lane.threads, setup, stop_ns, mut log)? } catch {
@@ -64,8 +72,9 @@ pub fn watch(lane: Lane, setup: Setup, stop_ns: u64) -> Log needs { std.sys.Proc
 /// Runs one child until it ends, fails or reaches `stop_ns`, and returns whether it was the last.
 priv fn follow(args: [str], threads: u64, setup: Setup, stop_ns: u64, mut log: Log) -> bool needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let cmd = std.sys.command("bash")
-    // Address space beyond this makes an allocation trap instead of taking the machine's memory.
-    let space = if setup.limit_mb == 0 { "unlimited" } else { "${1024 * (3 * setup.limit_mb + 1024)}" }
+    // Address space beyond this makes an allocation trap instead of taking the machine's memory. Every
+    // thread reserves far more than it uses.
+    let space = if setup.limit_mb == 0 { "unlimited" } else { "${1024 * (3 * setup.limit_mb + 1024 * threads)}" }
     for a in ["-c", "ulimit -c 0; ulimit -v $space; export BLOOD_THREADS=$threads; exec \"$$@\"", "bash", setup.program.clone()] { cmd.args.push(a.clone()) }
     for a in args { cmd.args.push(a.clone()) }
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
@@ -102,6 +111,9 @@ priv fn follow(args: [str], threads: u64, setup: Setup, stop_ns: u64, mut log: L
                 running = .Some(words[1].parse_u64() ?? 0)
                 since = std.sys.Clock.now()
                 last = ""
+            } else if words[0] == "wrong" && words.len() > 2 {
+                let what = std.text.join(words[2..].to_vec(), " ")
+                log.failures.push(Failure { kind: what.split(": ")[0].clone(), text: what, number: running ?? 0 })
             } else if words[0] == "done" && words.len() > 5 {
                 log.add(words, setup.limit_mb)
                 running = .None
@@ -144,7 +156,7 @@ priv fn Log.add(mut l: Log, words: [str], limit_mb: u64) {
     let kb = words[3].parse_u64() ?? 0
     l.cases += 1
     l.pictures += words[4].parse_u64() ?? 0
-    if words[6] == "decoded" { l.decoded += 1 } else { l.errors += 1 }
+    if words[6] == "decoded" || words[6] == "encoded" { l.fine += 1 } else { l.errors += 1 }
     if ms > l.slowest.0 { l.slowest = (ms, number) }
     if kb > l.largest.0 { l.largest = (kb, number) }
     l.outcomes.push((number, std.text.join(words[4..].to_vec(), " ")))

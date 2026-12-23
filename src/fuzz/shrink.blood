@@ -1,9 +1,11 @@
 namespace transfuse.fuzz
 
-/// Whether decoding `data` in child processes, one per thread count, ends in a failure of `kind`.
-priv fn fails_alike(codec: transfuse.Codec, data: [u8], kind: str, threads: [u64], path: str, setup: Setup) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+/// Whether running case `number` with the file `data` in child processes, one per thread count, ends in a
+/// failure of `kind`.
+priv fn fails_alike(data: [u8], number: u64, kind: str, threads: [u64], path: str, setup: Setup) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     std.sys.Fs.write_atomic(path, data) ?? return false
-    let args = ["--file", "${transfuse.conform.codec_name(codec)}:$path"].to_vec()
+    let args = ["--file", path.clone(), "--case-number", "$number", "--ffmpeg", if kind.starts_with("FFmpeg") { "1" } else { "0" }].to_vec()
+    for a in setup.selection { args.push(a.clone()) }
     let logs: Vec<Log> = []
     for t in threads {
         let log = Log.new()
@@ -13,33 +15,36 @@ priv fn fails_alike(codec: transfuse.Codec, data: [u8], kind: str, threads: [u64
     collect(logs, threads).any({ f => f.kind == kind })
 }
 
-/// Drops units, then the ends of units, as long as decoding still fails in the same way. Leaves the
+/// Drops parts, then the ends of NAL units, as long as the case still fails in the same way. Leaves the
 /// result in `path` and says whether the failure happened again at all. Gives up after `budget_ns`.
-pub fn shrink(c: Case, kind: str, threads: [u64], path: str, setup: Setup, budget_ns: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn shrink(move c: Case, number: u64, kind: str, threads: [u64], path: str, setup: Setup, budget_ns: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let stop = std.sys.Clock.now() + budget_ns
-    let best = Units.split(c.codec, c.data)
-    if !fails_alike(c.codec, best.join(), kind, threads, path, setup) {
-        std.sys.Fs.write_atomic(path, c.data) ?? ()
+    if !fails_alike(c.data(), number, kind, threads, path, setup) {
+        std.sys.Fs.write_atomic(path, c.data()) ?? ()
         return false
     }
-    let step = std.num.max(1, best.list.len() / 2)
+    // A video file needs its header.
+    let first = if c.job is .Encode { .. } { 1u64 } else { 0 }
+    let step = std.num.max(1, c.parts.len() / 2)
     loop {
-        let at = 0u64
-        while at < best.list.len() && std.sys.Clock.now() < stop {
-            let to = std.num.min(best.list.len(), at + step)
-            let fewer = Units { codec: c.codec, list: [best.list[i].clone() for i in 0..best.list.len() if i < at || i >= to] }
-            if fails_alike(c.codec, fewer.join(), kind, threads, path, setup) { best = move fewer } else { at = to }
+        let at = first
+        while at < c.parts.len() && std.sys.Clock.now() < stop {
+            let to = std.num.min(c.parts.len(), at + step)
+            let fewer = Case { job: c.job, source: c.source.clone(), parts: [c.parts[i].clone() for i in 0..c.parts.len() if i < at || i >= to] }
+            if fails_alike(fewer.data(), number, kind, threads, path, setup) { c = move fewer } else { at = to }
         }
         if step == 1 { break }
         step /= 2
     }
-    for i in 0..best.list.len() {
-        while best.list[i].len() > 1 && std.sys.Clock.now() < stop {
-            let whole = best.list[i].clone()
-            best.list[i].truncate(whole.len() / 2)
-            if !fails_alike(c.codec, best.join(), kind, threads, path, setup) { best.list[i] = move whole; break }
+    if c.job is .Decode { .. } {
+        for i in 0..c.parts.len() {
+            while c.parts[i].len() > 1 && std.sys.Clock.now() < stop {
+                let whole = c.parts[i].clone()
+                c.parts[i].truncate(whole.len() / 2)
+                if !fails_alike(c.data(), number, kind, threads, path, setup) { c.parts[i] = move whole; break }
+            }
         }
     }
-    std.sys.Fs.write_atomic(path, best.join()) ?? ()
+    std.sys.Fs.write_atomic(path, c.data()) ?? ()
     true
 }

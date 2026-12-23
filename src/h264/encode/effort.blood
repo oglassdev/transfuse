@@ -36,8 +36,6 @@ struct Effort {
     intra_tries: u64
     /// Try intra even where inter needs no residual.
     doubt_inter: bool
-    /// In P and B pictures, try intra only if Intra 16x16 predicts at most this many 16ths as badly as inter.
-    intra_gap: u64
     /// Give up Intra 4x4 and 8x8 in P and B pictures when after a quadrant they cost this many 16ths of a
     /// proportional share of the best.
     intra_lead: u64
@@ -49,7 +47,7 @@ priv const ANY: u64 = 0xffff
 fn Effort.of(level: u32) -> Effort {
     let e = Effort {
         search: SearchEffort.of(4), part_search: SearchEffort.of(2), ref_frames: 8, pair_refs: 1, enough: 64, ref_gap: 20, all_refs: true, small_parts: true,
-        skip_worth: 64, settle: true, halves: 18, pair_gap: 24, pair_lead: 16, margin: 4, still_tries: 4, intra_tries: 3, doubt_inter: false, intra_gap: 40,
+        skip_worth: 64, settle: true, halves: 18, pair_gap: 24, pair_lead: 16, margin: 4, still_tries: 4, intra_tries: 3, doubt_inter: false,
         intra_lead: 22,
     }
     e.part_search.plain_halves = true
@@ -72,8 +70,7 @@ fn Effort.of(level: u32) -> Effort {
             e.pair_lead = 15
             e.margin = 0
             e.intra_tries = 1
-            e.intra_gap = 21
-            e.intra_lead = 16
+            e.intra_lead = 18
         }
         1 => {
             e.part_search = SearchEffort.of(0)
@@ -81,7 +78,6 @@ fn Effort.of(level: u32) -> Effort {
             e.halves = 14
             e.margin = 0
             e.intra_tries = 1
-            e.intra_gap = 24
         }
         2 => {
             e.part_search = SearchEffort.of(1)
@@ -89,7 +85,6 @@ fn Effort.of(level: u32) -> Effort {
             e.halves = 16
             e.margin = 1
             e.intra_tries = 2
-            e.intra_gap = 28
         }
         3 => {}
         4 => {

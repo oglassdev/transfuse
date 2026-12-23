@@ -40,7 +40,10 @@ pub fn VideoReader.open(fd: std.os.Fd, raw: Option<VideoFormat>) -> VideoReader 
     if f.width == 0 || f.height == 0 || f.width % 2 != 0 || f.height % 2 != 0 || f.width > 16384 || f.height > 16384 {
         fail .Unsupported { what: "picture size" }
     }
-    if f.rate[0] == 0 || f.rate[1] == 0 { fail .Unsupported { what: "frame rate" } }
+    let coded = coded_format(f.width, f.height)
+    if coded.width * coded.height > 256 * MOST_MBS { fail .Unsupported { what: "picture size" } }
+    // The stream counts fields, two for every frame, in 32 bits.
+    if f.rate[0] == 0 || f.rate[1] == 0 || f.rate[0] > 0x7fff_ffff { fail .Unsupported { what: "frame rate" } }
     r
 }
 
