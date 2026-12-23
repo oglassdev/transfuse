@@ -50,7 +50,7 @@ test "the encoder's picture is what a decoder shows, and nearer to the source by
                     let deblocked = s.samples.clone()
                     reference_deblock(s, true, mut deblocked)
                     reference_deblock(s, false, mut deblocked)
-                    let gain = encoder_filter(mut s, source, transfuse.hevc.encode.SaoRule { lambda: [8.0, 6.0], effort: .Full }, mut picture)
+                    let gain = encoder_filter(mut s, source, transfuse.hevc.encode.SaoRule { lambda: [8.0, 6.0], on: true }, mut picture)
                     assert gain.blocks > 0
                     assert s.slices[0].header.sao_luma
                     let want = [0i16 for _ in 0..s.layout.len]
@@ -69,7 +69,7 @@ test "without offsets the encoder only deblocks" {
         let (s, source, picture) = encoder_scene(mut d, filter_formats(8, 8)[0], 5)
         let want = s.samples.clone()
         deblock_picture(s.context(), mut want)
-        let gain = encoder_filter(mut s, source, transfuse.hevc.encode.SaoRule { lambda: [8.0, 6.0], effort: .Off }, mut picture)
+        let gain = encoder_filter(mut s, source, transfuse.hevc.encode.SaoRule { lambda: [8.0, 6.0], on: false }, mut picture)
         assert gain.blocks == 0
         assert !needs_sao(s.context())
         assert !s.slices[0].header.sao_luma && !s.slices[0].header.sao_chroma
@@ -152,7 +152,7 @@ test "no offsets of a block are cheaper than the chosen ones" {
                 let header: view SliceHeader = s.slices[0].header
                 let kind = Contexts.new(init_type(header.kind, header.cabac_init), header.qp).states[CTX_SAO_TYPE]
                 least = std.num.min(least + sao_bin_bits(mut kind, 1), 0.0)
-                let gain = encoder_filter(mut s, source, transfuse.hevc.encode.SaoRule { lambda: [lambda.to_f32(), lambda.to_f32()], effort: .Full }, mut picture)
+                let gain = encoder_filter(mut s, source, transfuse.hevc.encode.SaoRule { lambda: [lambda.to_f32(), lambda.to_f32()], on: true }, mut picture)
                 assert (gain.bits.to_f64() - gain.error.to_f64() / lambda - least).abs() < 0.01
                 if gain.blocks > 0 { used += 1 }
             }
@@ -165,7 +165,7 @@ test "the choice of offsets doesn't depend on the number of threads" {
     let d = FilterDice { state: 53 }
     let (s, source, many) = encoder_scene(mut d, transfuse.media.Format { width: 264, height: 264, chroma: .C420, luma_bits: 8, chroma_bits: 8 }, 4)
     let one = transfuse.media.Picture { layout: many.layout, samples: many.samples.clone(), crop: many.crop }
-    let rule = transfuse.hevc.encode.SaoRule { lambda: [8.0, 6.0], effort: .Light }
+    let rule = transfuse.hevc.encode.SaoRule { lambda: [8.0, 6.0], on: true }
     provide { std.tasks.PoolTasks } { encoder_filter(mut s, source, rule, mut many) }
     let chosen = [c.sao for c in s.syntax.ctbs]
     provide { std.tasks.Tasks.Deterministic } { encoder_filter(mut s, source, rule, mut one) }

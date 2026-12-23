@@ -34,7 +34,7 @@ fn choose_sao(ctx: transfuse.hevc.FilterContext, source: [i16], samples: [i16], 
     let work = Vec.filled(wide * ctx.sps.ctbs_high, NO_WORK)
     std.tasks.par_for_chunks_mut(mut work, wide) { row, mut blocks =>
         let stats = Vec.filled(wide, [NO_STATS; 3])
-        gather_stats(ctx, row, source, samples, if rule.effort is .Light { 2 } else { 1 }, mut stats)
+        gather_stats(ctx, row, source, samples, mut stats)
         for x in 0..blocks.len() {
             blocks[x].stats = stats[x]
             blocks[x].options = block_options(ctx, rule, row * wide + x, stats[x])

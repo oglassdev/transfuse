@@ -14,19 +14,19 @@ fn RefPlanes.place(r: RefPlanes, b: SearchBlock, mv: transfuse.hevc.Mv) -> (i32,
 /// Luma error of the prediction from one reference.
 @overflow(wrap)
 fn single_luma(src: CtuSource, r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, mut tiles: TileErrors, mut work: SearchWork) -> u32 {
-    if !is_tiled(b) { return measured_luma(src, r, b, v, false, mut work.shares, mut work.mid, mut work.pred) }
+    if !is_tiled(b) { return measured_luma(src, r, b, v, false, mut work.shares, mut work.pred) }
     let spot = tiles.find([Side { slot: 0, mv: v }.key(), 0], b)
-    let twice = if spot.known { tiles.sum(spot.at, b) } else { measured_luma(src, r, b, v, true, mut tiles.errors[spot.at..], mut work.mid, mut work.pred) }
+    let twice = if spot.known { tiles.sum(spot.at, b) } else { measured_luma(src, r, b, v, true, mut tiles.errors[spot.at..], mut work.pred) }
     (twice + 1) >> 1
 }
 
 /// `block_satd` of the prediction, or if `apart` `tile_satds`.
 @overflow(wrap)
-priv fn measured_luma(src: CtuSource, r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, apart: bool, mut shares: [u32], mut mid: [i16], mut pred: [i16]) -> u32 {
+priv fn measured_luma(src: CtuSource, r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, apart: bool, mut shares: [u32], mut pred: [i16]) -> u32 {
     let from = src.from(b)
     let (x, y) = r.place(b, v)
     if (x | y) & 1 != 0 {
-        draw_single(r.full, r.luma_strip(x, y, b.h), b.w, mut mid, mut pred)
+        r.draw_luma(x, y, b.w, b.h, .Single, [], mut pred)
         return satd_shares(src.luma, from, pred, 0, WORK_ROW, b, apart, mut shares)
     }
     let at = r.at(x >> 2, y >> 2)
@@ -93,12 +93,12 @@ priv fn pair_key(sides: [Side; 2]) -> [u64; 2] {
 @overflow(wrap)
 priv fn keep_luma(r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, mut work: SearchWork) {
     let (x, y) = r.place(b, v)
-    draw_kept(r.full, r.luma_strip(x, y, b.h), b.w, mut work.mid, mut work.kept)
+    r.draw_luma(x, y, b.w, b.h, .Keep, [], mut work.kept)
 }
 @overflow(wrap)
 priv fn draw_luma(r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, mut work: SearchWork) {
     let (x, y) = r.place(b, v)
-    draw_double(r.full, r.luma_strip(x, y, b.h), b.w, work.kept, mut work.mid, mut work.pred)
+    r.draw_luma(x, y, b.w, b.h, .Double, work.kept, mut work.pred)
 }
 
 @overflow(wrap)

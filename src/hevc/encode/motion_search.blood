@@ -502,9 +502,9 @@ fn Fine.bits(f: Fine, x: i32, y: i32) -> Option<u32> {
     let extra = f.goal.vector_cost(x, y)
     if extra >= f.cost { .None } else { .Some(extra) }
 }
-/// Whether a cost without chroma leaves room for some, which mostly differs little between neighbours.
+/// Whether a cost without chroma would be the best with as much of it as the best has. Chroma mostly differs little.
 @inline(always) @overflow(wrap)
-fn Fine.promising(f: Fine, cost: u32) -> bool { cost + f.colour / 4 * 3 < f.cost }
+fn Fine.promising(f: Fine, cost: u32) -> bool { cost + f.colour <= f.cost }
 @inline(always) @overflow(wrap)
 fn Fine.take(mut f: Fine, x: i32, y: i32, extra: u32, luma: u32, colour: u32) -> bool {
     if luma + colour + extra >= f.cost { return false }

@@ -1,19 +1,11 @@
 namespace transfuse.hevc.encode
 
-/// How hard to look for sample adaptive offsets.
-@derive(Copy, Eq)
-pub enum SaoEffort {
-    Off,
-    /// Statistics from every other row of samples.
-    Light,
-    Full,
-}
-
 @derive(Copy)
 pub struct SaoRule {
     /// Squared error, at the coded bit depth, that is worth one bit at the slice QP: luma and chroma.
     pub lambda: [f32; 2]
-    pub effort: SaoEffort
+    /// Look for offsets.
+    pub on: bool
 }
 
 /// Turns the reconstruction in `picture` into what a decoder shows: deblocks it, chooses the sample
@@ -31,7 +23,7 @@ pub fn filter_picture(
     for c in mut syntax.ctbs { c.sao = [.Off; 3] }
     let gain = SaoGain {}
     let on = [false, false]
-    if sps.sao && !(rule.effort is .Off) {
+    if sps.sao && rule.on {
         let (chosen, flags, g) = choose_sao(transfuse.hevc.FilterContext { sps, pps, slices, syntax, motion, layout }, source.samples, picture.samples, rule)
         on = flags
         gain = g
