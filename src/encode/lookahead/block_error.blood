@@ -36,20 +36,6 @@ priv fn satd8x4(d0: simd<i16, 8>, d1: simd<i16, 8>, d2: simd<i16, 8>, d3: simd<i
     hadamard_rows(a + c, a - c) + hadamard_rows(b + d, b - d)
 }
 
-/// Row of the reference at a half-sample position. `fx` and `fy` are 0 or 1.
-@inline(always) @overflow(wrap)
-priv fn half_row(s: [i16], at: u64, stride: u64, fx: i32, fy: i32) -> simd<i16, 8> {
-    let one = splat8(1)
-    let a = s[at..at + 9]
-    if fy == 0 {
-        if fx == 0 { return load8(a, 0) }
-        return (load8(a, 0) + load8(a, 1) + one) >> one
-    }
-    let b = s[at + stride..at + stride + 9]
-    if fx == 0 { return (load8(a, 0) + load8(b, 0) + one) >> one }
-    (load8(a, 0) + load8(a, 1) + load8(b, 0) + load8(b, 1) + splat8(2)) >> splat8(2)
-}
-
 /// `std.num.clamp`, which isn't inlined.
 @inline(always)
 fn within(v: i32, least: i32, most: i32) -> i32 { std.num.min(std.num.max(v, least), most) }
@@ -62,113 +48,87 @@ priv fn place(size: LowSize, x: u64, y: u64, s: Shift) -> u64 {
     (size.at.to_i32() + py * size.stride.to_i32() + px).to_u64()
 }
 
+/// Eight rows of eight samples: row `i` in the lower half of vector `i` and row `i + 4` in the upper half.
+@inline(always) @overflow(wrap)
+priv fn rows8(s: [i16], at: u64, stride: u64) -> [simd<i16, 16>; 4] {
+    // Tells the compiler that nothing below overflows.
+    let w = stride & 0xffff
+    let r = s[at..at + 7 * w + 8]
+    [two_rows(r, 0, 4 * w), two_rows(r, w, 4 * w), two_rows(r, 2 * w, 4 * w), two_rows(r, 3 * w, 4 * w)]
+}
+
+@inline(always)
+priv fn two_rows(s: [i16], at: u64, step: u64) -> simd<i16, 16> { narrow_rows(s, at, step, 8, true) }
+
 /// The 8x8 block being predicted.
 @inline(always) @overflow(wrap)
-priv fn copy_block(cur: [i16], size: LowSize, x: u64, y: u64) -> [i16; 64] {
-    let out = [0i16; 64]
-    for i in 0..8u64 {
-        let from = size.at + (y + i) * size.stride + x
-        let row = cur[from..from + 8]
-        for j in 0..8u64 { out[8 * i + j] = row[j] }
-    }
-    out
-}
+priv fn block_of(cur: [i16], size: LowSize, x: u64, y: u64) -> [simd<i16, 16>; 4] { rows8(cur, size.at + y * size.stride + x, size.stride) }
 
-/// Two rows of eight samples.
-@inline(always)
-priv fn rows16(s: [i16], at: u64, stride: u64) -> simd<i16, 16> {
-    let a = load8(s, at).to_array()
-    let b = load8(s, at + stride).to_array()
-    std.simd.i16x16.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-}
-
-/// Sum of absolute differences at a shift by whole samples.
+/// The prediction of the block at `(x, y)` shifted by `s`.
 @inline(always) @overflow(wrap)
-priv fn sad_whole(cur: [i16; 64], ref: [i16], size: LowSize, x: u64, y: u64, s: Shift) -> i32 {
-    // Tells the compiler that nothing below overflows.
-    let w = size.stride & 0xffff
+priv fn shifted(ref: [i16], size: LowSize, x: u64, y: u64, s: Shift) -> [simd<i16, 16>; 4] {
     let at = place(size, x, y, s)
-    let r = ref[at..at + 7 * w + 8]
-    let c = cur[0..64]
-    let sum = transfuse.mc.splat16(0)
-    for i in 0..4u64 {
-        let d = std.simd.i16x16.load_slice(c, 16 * i) - rows16(r, 2 * i * w, w)
-        sum = sum + std.simd.i16x16.max(d, transfuse.mc.splat16(0) - d)
-    }
-    std.simd.i32x8.reduce_add(std.simd.i16x16.madd(sum, transfuse.mc.splat16(1)))
-}
-
-/// The same at a shift by half a sample across, down or both.
-@overflow(wrap)
-priv fn sad_half(cur: [i16; 64], ref: [i16], size: LowSize, x: u64, y: u64, s: Shift) -> i32 {
-    let w = size.stride & 0xffff
-    let at = place(size, x, y, s)
-    let r = ref[at..at + 8 * w + 9]
-    let c = cur[0..64]
-    // From the first sample to the other one or two pairs of a prediction.
-    let right = (s.x & 1).to_u64()
-    let down = (s.y & 1).to_u64() * w
-    let sum = transfuse.mc.splat16(0)
-    for i in 0..4u64 {
-        let k = 2 * i * w
-        let p = if right != 0 && down != 0 {
-            (rows16(r, k, w) + rows16(r, k + 1, w) + rows16(r, k + w, w) + rows16(r, k + w + 1, w) + transfuse.mc.splat16(2)) >> transfuse.mc.splat16(2)
-        } else {
-            (rows16(r, k, w) + rows16(r, k + right + down, w) + transfuse.mc.splat16(1)) >> transfuse.mc.splat16(1)
-        }
-        let d = std.simd.i16x16.load_slice(c, 16 * i) - p
-        sum = sum + std.simd.i16x16.max(d, transfuse.mc.splat16(0) - d)
-    }
-    std.simd.i32x8.reduce_add(std.simd.i16x16.madd(sum, transfuse.mc.splat16(1)))
+    if is_whole(s) { return rows8(ref, at, size.stride) }
+    let w = size.stride
+    let a = rows8(ref, at, w)
+    if s.y & 1 == 0 { return means(a, rows8(ref, at + 1, w)) }
+    if s.x & 1 == 0 { return means(a, rows8(ref, at + w, w)) }
+    let b = rows8(ref, at + 1, w)
+    let c = rows8(ref, at + w, w)
+    let d = rows8(ref, at + w + 1, w)
+    let two = transfuse.mc.splat16(2)
+    [(a[0] + b[0] + c[0] + d[0] + two) >> two, (a[1] + b[1] + c[1] + d[1] + two) >> two, (a[2] + b[2] + c[2] + d[2] + two) >> two, (a[3] + b[3] + c[3] + d[3] + two) >> two]
 }
 
 @inline(always)
 priv fn is_whole(s: Shift) -> bool { ((s.x | s.y) & 1) == 0 }
+
 @inline(always)
-priv fn sad_at(cur: [i16; 64], ref: [i16], size: LowSize, x: u64, y: u64, s: Shift) -> i32 {
-    if is_whole(s) { sad_whole(cur, ref, size, x, y, s) } else { sad_half(cur, ref, size, x, y, s) }
+priv fn means(a: [simd<i16, 16>; 4], b: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
+    [transfuse.mc.mean16(a[0], b[0]), transfuse.mc.mean16(a[1], b[1]), transfuse.mc.mean16(a[2], b[2]), transfuse.mc.mean16(a[3], b[3])]
 }
 
-@overflow(wrap)
-priv fn satd_at(cur: [i16; 64], ref: [i16], size: LowSize, x: u64, y: u64, s: Shift) -> i32 {
-    let at = place(size, x, y, s)
-    let w = size.stride
-    let (fx, fy) = (s.x & 1, s.y & 1)
-    let c = cur[0..64]
-    let sum = splat8(0)
-    for half in 0..2u64 {
-        let a = 32 * half
-        let b = at + 4 * half * w
-        sum = sum + satd8x4(
-            load8(c, a) - half_row(ref, b, w, fx, fy), load8(c, a + 8) - half_row(ref, b + w, w, fx, fy),
-            load8(c, a + 16) - half_row(ref, b + 2 * w, w, fx, fy), load8(c, a + 24) - half_row(ref, b + 3 * w, w, fx, fy),
-        )
-    }
-    total8(sum)
-}
-
-/// SATD of the average of two predictions.
-@overflow(wrap)
-priv fn satd_mean(cur: [i16], ref0: [i16], ref1: [i16], size: LowSize, x: u64, y: u64, s0: Shift, s1: Shift) -> i32 {
-    let from = size.at + y * size.stride + x
-    let at0 = place(size, x, y, s0)
-    let at1 = place(size, x, y, s1)
-    let w = size.stride
-    let sum = splat8(0)
-    for half in 0..2u64 {
-        let i = 4 * half * w
-        sum = sum + satd8x4(
-            mean_diff(cur, ref0, ref1, from + i, at0 + i, at1 + i, w, s0, s1),
-            mean_diff(cur, ref0, ref1, from + i + w, at0 + i + w, at1 + i + w, w, s0, s1),
-            mean_diff(cur, ref0, ref1, from + i + 2 * w, at0 + i + 2 * w, at1 + i + 2 * w, w, s0, s1),
-            mean_diff(cur, ref0, ref1, from + i + 3 * w, at0 + i + 3 * w, at1 + i + 3 * w, w, s0, s1),
-        )
-    }
-    total8(sum)
-}
+/// Absolute differences, in part added up.
 @inline(always) @overflow(wrap)
-priv fn mean_diff(cur: [i16], ref0: [i16], ref1: [i16], from: u64, at0: u64, at1: u64, w: u64, s0: Shift, s1: Shift) -> simd<i16, 8> {
-    let one = splat8(1)
-    let p = half_row(ref0, at0, w, s0.x & 1, s0.y & 1) + half_row(ref1, at1, w, s1.x & 1, s1.y & 1)
-    load8(cur, from) - ((p + one) >> one)
+priv fn sizes(a: [simd<i16, 16>; 4], b: [simd<i16, 16>; 4]) -> simd<i16, 16> { size16(a[0] - b[0]) + size16(a[1] - b[1]) + size16(a[2] - b[2]) + size16(a[3] - b[3]) }
+/// Sums of neighbouring lanes.
+@inline(always)
+priv fn beside(v: simd<i16, 16>) -> simd<i32, 8> { std.simd.i16x16.madd(v, transfuse.mc.splat16(1)) }
+
+/// Sum of absolute differences.
+priv fn sad_at(block: [simd<i16, 16>; 4], ref: [i16], size: LowSize, x: u64, y: u64, s: Shift) -> i32 {
+    std.simd.i32x8.reduce_add(beside(sizes(block, shifted(ref, size, x, y, s))))
+}
+
+/// The same for blocks that start at the first three of `at`.
+@inline(always) @overflow(wrap)
+priv fn three_sads(block: [simd<i16, 16>; 4], ref: [i16], at: [u64; 3], stride: u64) -> simd<i32, 4> {
+    totals_of(
+        beside(sizes(block, rows8(ref, at[0], stride))), beside(sizes(block, rows8(ref, at[1], stride))), beside(sizes(block, rows8(ref, at[2], stride))),
+        std.simd.i32x8.splat(0),
+    )
+}
+
+/// For the blocks one sample up, left, right and down from `at`.
+@inline(always) @overflow(wrap)
+priv fn cross_sads(block: [simd<i16, 16>; 4], ref: [i16], at: u64, stride: u64) -> simd<i32, 4> {
+    totals_of(
+        beside(sizes(block, rows8(ref, at - stride, stride))), beside(sizes(block, rows8(ref, at - 1, stride))),
+        beside(sizes(block, rows8(ref, at + 1, stride))), beside(sizes(block, rows8(ref, at + stride, stride))),
+    )
+}
+
+/// The same at half the distance.
+@inline(always) @overflow(wrap)
+priv fn half_cross_sads(block: [simd<i16, 16>; 4], ref: [i16], at: u64, stride: u64) -> simd<i32, 4> {
+    let c = rows8(ref, at, stride)
+    totals_of(
+        beside(sizes(block, means(c, rows8(ref, at - stride, stride)))), beside(sizes(block, means(c, rows8(ref, at - 1, stride)))),
+        beside(sizes(block, means(c, rows8(ref, at + 1, stride)))), beside(sizes(block, means(c, rows8(ref, at + stride, stride)))),
+    )
+}
+
+@inline(always) @overflow(wrap)
+priv fn satd_of(block: [simd<i16, 16>; 4], p: [simd<i16, 16>; 4]) -> i32 {
+    total_of(transformed4(block[0] - p[0], block[1] - p[1], block[2] - p[2], block[3] - p[3])).to_i32()
 }

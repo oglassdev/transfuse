@@ -109,12 +109,11 @@ priv fn Current.try_skip(cur: Current, c: PictureContext, mut w: Workbench, mut 
     cur.finish(c, mut w, mut t)
 }
 
-/// Makes `best`, an empty trial, the best macroblock of a P slice that isn't intra.
+/// Tries the macroblocks of a P slice that aren't intra. The first of `k` is still empty.
 @overflow(wrap)
-fn Current.try_p(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, mut best: Trial) {
-    cur.try_skip(c, mut w, mut m, mut best)
-    if cur.settles(c, mut w, best, quad_errors(cur, best.s, c.shape, true)) { return }
-    let skip = Skipped { motion: best.motion.clone(), s: best.s }
+fn Current.try_p(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, mut k: Contest) {
+    cur.try_skip(c, mut w, mut m, mut k.first)
+    if cur.settles(c, mut w, k.first, quad_errors(cur, k.first.s, c.shape, true)) { return }
     let before: [transfuse.h264.Mv] = c.before.mvs[0]
     let at = (cur.y * c.sps.mbs_wide + cur.x) * 16
     let then = if at + 16 <= before.len() { [before[at + 5], before[at + 15]] } else { [STILL; 2] }
@@ -123,19 +122,19 @@ fn Current.try_p(cur: Current, c: PictureContext, mut w: Workbench, mut m: trans
     whole.add(WHOLE_PART, found[0])
     whole.cost = found[0].cost + cur.bins_cost(mut w) { mut b => put_mb_type_p(mut b, 0) }
     let least = whole.cost
-    cur.try_divisions(c, mut w, mut m, [move whole], skip, least, mut best)
-    if c.effort.settle && best.mb.cbp == 0 { return }
+    cur.try_divisions(c, mut w, mut m, [move whole], least, mut k)
+    if c.effort.settle && k.best().mb.cbp == 0 { return }
 
     // Parts look at the best references of the whole macroblock's search.
     let grids = [transfuse.h264.Grid.around(m, cur.near, 0), transfuse.h264.Grid.around(m, cur.near, 1)]
     let mask = if c.effort.all_refs { 0xffffu32 } else { 1u32 | (1u32 << found[0].ref[0].to_u32()) }
     let quads = cur.search_quads(c, mut w, s, grids, mask)
     if quads.cost.to_u64() * 16 > least.to_u64() * c.effort.halves {
-        cur.try_divisions(c, mut w, mut m, [quads], skip, least, mut best)
+        cur.try_divisions(c, mut w, mut m, [quads], least, mut k)
         return
     }
     for q in 0..4u64 { mask |= 1u32 << quads.mb.refs[0][q].to_u32() }
     let across = cur.search_halves(c, mut w, s, grids, true, mask)
     let down = cur.search_halves(c, mut w, s, grids, false, mask)
-    cur.try_divisions(c, mut w, mut m, [across, down, quads], skip, least, mut best)
+    cur.try_divisions(c, mut w, mut m, [across, down, quads], least, mut k)
 }

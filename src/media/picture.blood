@@ -80,7 +80,7 @@ pub struct Picture {
 
 pub fn Picture.new(f: Format, crop: Crop) -> Picture {
     let layout = Layout.of(f)
-    Picture { layout, crop, samples: [0i16 for _ in 0..layout.len] }
+    Picture { layout, crop, samples: Vec.filled(layout.len, 0i16) }
 }
 
 /// What to add to stored samples: above 14 bits they are stored less half their range, so that 16 bits fit.

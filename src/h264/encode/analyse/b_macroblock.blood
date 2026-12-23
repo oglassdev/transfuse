@@ -67,21 +67,20 @@ priv fn Current.search_b_quads(
     d
 }
 
-/// Makes `best`, an empty trial, the best macroblock of a B slice that isn't intra.
+/// Tries the macroblocks of a B slice that aren't intra. The first of `k` is still empty.
 @overflow(wrap)
-fn Current.try_b(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, mut best: Trial) {
+fn Current.try_b(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, mut k: Contest) {
     let direct = cur.division(.P8x8)
     direct.mb.sub = [.S4x4; 4]
     direct.mb.direct = 15
     transfuse.h264.direct_motion(m, cur.near, c.motion, c.sps, c.colocated, cur.y * c.sps.mbs_wide + cur.x, 15, mut direct.motion)
-    best.mb = direct.mb
-    best.mb.skip = true
-    best.motion = direct.motion.clone()
-    cur.predict(c, mut m, mut best)
-    let errors = quad_errors(cur, best.s, c.shape, c.effort.search.chroma)
-    cur.finish(c, mut w, mut best)
-    if cur.settles(c, mut w, best, errors) { return }
-    let skip = Skipped { motion: best.motion.clone(), s: best.s }
+    k.first.mb = direct.mb
+    k.first.mb.skip = true
+    k.first.motion = direct.motion.clone()
+    cur.predict(c, mut m, mut k.first)
+    let errors = quad_errors(cur, k.first.s, c.shape, c.effort.search.chroma)
+    cur.finish(c, mut w, mut k.first)
+    if cur.settles(c, mut w, k.first, errors) { return }
     let inc = direct_inc(cur.left, cur.top)
     direct.cost = errors[0] + errors[1] + errors[2] + errors[3] + cur.bins_cost(mut w) { mut b => put_mb_type_b(mut b, inc, 0) }
 
@@ -94,18 +93,18 @@ fn Current.try_b(cur: Current, c: PictureContext, mut w: Workbench, mut m: trans
     whole.add(WHOLE_PART, f)
     whole.cost = f.cost
     let least = std.num.min(whole.cost, direct.cost)
-    cur.try_divisions(c, mut w, mut m, [move direct, move whole], skip, least, mut best)
-    if c.effort.settle && best.mb.cbp == 0 { return }
+    cur.try_divisions(c, mut w, mut m, [move direct, move whole], least, mut k)
+    if c.effort.settle && k.best().mb.cbp == 0 { return }
 
     let grids = [transfuse.h264.Grid.around(m, cur.near, 0), transfuse.h264.Grid.around(m, cur.near, 1)]
     let masks = [0xffffu32; 2]
     if !c.effort.all_refs { for l in 0..2u64 { masks[l] = 1u32 | (1u32 << std.num.max(one[l].ref[l], 0).to_u32()) } }
     let quads = cur.search_b_quads(c, mut w, s, grids, d, errors, masks)
     if quads.cost.to_u64() * 16 > least.to_u64() * c.effort.halves {
-        cur.try_divisions(c, mut w, mut m, [quads], skip, least, mut best)
+        cur.try_divisions(c, mut w, mut m, [quads], least, mut k)
         return
     }
     let across = cur.search_b_halves(c, mut w, s, grids, true, masks)
     let down = cur.search_b_halves(c, mut w, s, grids, false, masks)
-    cur.try_divisions(c, mut w, mut m, [across, down, quads], skip, least, mut best)
+    cur.try_divisions(c, mut w, mut m, [across, down, quads], least, mut k)
 }

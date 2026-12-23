@@ -31,7 +31,7 @@ priv fn RowJob.reset(mut job: RowJob, wide: u64, samples: u64) {
     job.mbs.clear()
     job.levels.clear()
     job.mvds.clear()
-    if job.samples.len() != samples { job.samples = [0i16 for _ in 0..samples] }
+    if job.samples.len() != samples { job.samples = Vec.filled(samples, 0i16) }
     for l in 0..2u64 {
         transfuse.h264.refill(mut job.motion.mvs[l], (wide + ABOVE_PLACES) * 16, STILL)
         transfuse.h264.refill(mut job.motion.refs[l], (wide + ABOVE_PLACES) * 4, -1)
@@ -53,7 +53,7 @@ fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
         scratch: QuantScratch.new(), running: AdaptiveCost { ctx: start }, frozen: FrozenCost { ctx: start }, costs: ResidualCosts.build(start, kind, c.params.chroma), inter_cost: 0,
     }
     let above_left = MbEdge.none()
-    let best = cur.trial(.I16x16)
+    let k = Contest.new()
     let above = if y > 0 { front.take(0, y - 1) } else { MbEdge.none() }
     for x in 0..wide {
         let above_right = if y > 0 && x + 1 < wide { front.take(x + 1, y - 1) } else { MbEdge.none() }
@@ -61,7 +61,8 @@ fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
         put_above(mut job.motion, wide, above)
         put_above(mut job.motion, wide + 1, above_right)
         put_above(mut job.motion, wide + 2, above_left)
-        choose(c, cur, mut job.motion, mut w, mut best)
+        choose(c, cur, mut job.motion, mut w, mut k)
+        let best: view Trial = k.best()
         let run = cur.run
         let _ = put_macroblock(mut w.running, c.params, cur.left, cur.top, best.mb, best.levels.view_of(), best.mvds, mut run)
         w.frozen.ctx = w.running.ctx

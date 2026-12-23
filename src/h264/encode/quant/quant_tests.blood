@@ -208,7 +208,8 @@ test "the trellis finds the cheapest levels and never loses to a dead zone" {
     for round in 0..400u64 {
         let qp = r.below(52)
         let cat = if round % 4 == 0 { 0u32 } else { 2 }
-        let costs = LevelCosts.build(transfuse.h264.initial_contexts(if round % 2 == 0 { .I } else { .P }, 0, qp.to_i32()), cat, 16)
+        let costs = LevelCosts.new()
+        costs.set(transfuse.h264.initial_contexts(if round % 2 == 0 { .I } else { .P }, 0, qp.to_i32()), cat, 16)
         let q = quants.for4(0, qp)
         let t = QuantScratch.new()
         let x = [0.0f32; 16]

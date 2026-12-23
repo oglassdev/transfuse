@@ -45,7 +45,7 @@ fn Sides.whole(m: Sides) -> Edges {
 /// along the top. Entry 0 repeats the first sample and the last sample is repeated once, so sample
 /// `(-1, y)` is at `n - y`, the corner at `n + 1` and `(x, -1)` at `n + 2 + x`.
 @inline(always) @overflow(wrap)
-priv fn edge(s: [i16], at: u64, n: u64, top_right: bool) -> [i16; 34] {
+fn edge(s: [i16], at: u64, n: u64, top_right: bool) -> [i16; 34] {
     let e = [0i16; 34]
     let above = s[at - STRIDE - 1..at - STRIDE + 2 * n]
     for i in 0..2 * n + 1 { e[n + 1 + i] = above[i] }

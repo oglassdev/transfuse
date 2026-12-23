@@ -134,11 +134,15 @@ struct Starts {
 @inline(always) @overflow(wrap)
 priv fn Starts.of(goal: SearchGoal, candidates: [transfuse.h264.Mv]) -> Starts {
     let s = Starts { mvs: [transfuse.h264.Mv { x: 0, y: 0 }; 16], count: 0, places: transfuse.encode.StartPlaces.new() }
+    // Each vector sets one of 64 bits, so that most new ones are known to be new at once.
+    let seen = 0u64
     for i in 0..std.num.min(candidates.len(), 14) + 2 {
         let v = goal.range.clamp(if i == 0 { goal.pred } else if i == 1 { transfuse.h264.Mv { x: 0, y: 0 } } else { candidates[i - 2] })
+        let bit = 1u64 << ((v.x.to_i32() + 9 * v.y.to_i32()) & 63).to_u64()
         let known = false
-        for k in 0..s.count { if s.mvs[k & 15] == v { known = true } }
+        if seen & bit != 0 { for k in 0..s.count { if s.mvs[k & 15] == v { known = true } } }
         if known { continue }
+        seen |= bit
         s.mvs[s.count & 15] = v
         s.count += 1
         s.places.add((v.x.to_i32() + 2) >> 2, (v.y.to_i32() + 2) >> 2)

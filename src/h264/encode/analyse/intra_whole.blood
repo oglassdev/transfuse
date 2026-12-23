@@ -23,23 +23,30 @@ fn Current.chain(cur: Current, mut s: [i16], at: u64, w: u64, h: u64, vertical: 
 @overflow(wrap)
 fn Current.predict_whole(cur: Current, shape: transfuse.h264.Shape, mut t: Trial) -> u32 {
     let best = 0xffff_ffffu32
+    let last = 0u8
     for mode in 0..4u8 {
         if !cur.has_sides(mode == 0 || mode == 3, mode == 1 || mode == 3) { continue }
-        let s = cur.around
+        last = mode
+        cur.predict_in(shape, mut t.s, mode)
         let cost = 0u32
-        for p in 0..planes_like_luma(shape.chroma) {
-            let at = transfuse.h264.PLANE_AT[p]
-            transfuse.h264.predict16(mut s, at, mode, cur.sides.whole(), shape.bits[p])
-            if cur.lossless && mode < 2 { cur.chain(mut s, at, 16, 16, mode == 0) }
-            cost += cur.satd_of(s, at, 16, 16)
-        }
+        for p in 0..planes_like_luma(shape.chroma) { cost += cur.satd_of(t.s, transfuse.h264.PLANE_AT[p], 16, 16) }
         if cost < best {
             best = cost
-            t.s = s
             t.mb.luma16_mode = mode
         }
     }
+    if last != t.mb.luma16_mode { cur.predict_in(shape, mut t.s, t.mb.luma16_mode) }
     best + cur.bits_cost(3 * 256)
+}
+
+/// Predicts all planes coded like luma in an Intra 16x16 mode.
+@inline @overflow(wrap)
+priv fn Current.predict_in(cur: Current, shape: transfuse.h264.Shape, mut s: [i16], mode: u8) {
+    for p in 0..planes_like_luma(shape.chroma) {
+        let at = transfuse.h264.PLANE_AT[p]
+        transfuse.h264.predict16(mut s, at, mode, cur.sides.whole(), shape.bits[p])
+        if cur.lossless && mode < 2 { cur.chain(mut s, at, 16, 16, mode == 0) }
+    }
 }
 
 /// Finishes an Intra 16x16 trial that `predict_whole` started.
@@ -53,24 +60,30 @@ fn Current.finish_whole(cur: Current, c: PictureContext, mut w: Workbench, mut t
 
 /// Predicts chroma that has a mode of its own in the one that fits best, and returns it.
 @overflow(wrap)
-fn Current.predict_chroma(cur: Current, shape: transfuse.h264.Shape, mut out: [i16; 1632]) -> u8 {
+fn Current.predict_chroma(cur: Current, shape: transfuse.h264.Shape, mut s: [i16]) -> u8 {
     if !has_own_chroma(shape.chroma) { return 0 }
     let best = 0xffff_ffffu32
     let chosen = 0u8
+    let last = 0u8
     for mode in 0..4u8 {
         if !cur.has_sides(mode >= 2, mode == 1 || mode == 3) { continue }
-        let s = out
+        last = mode
+        cur.predict_chroma_in(shape, mut s, mode)
         let cost = cur.bits_cost(if mode == 0 { 128 } else if mode == 1 { 512 } else { 768 })
-        for p in 1..3u64 {
-            transfuse.h264.predict_chroma(mut s, transfuse.h264.PLANE_AT[p], shape.height[p], mode, cur.sides, shape.bits[p])
-            if cur.lossless && (mode == 1 || mode == 2) { cur.chain(mut s, transfuse.h264.PLANE_AT[p], 8, shape.height[p], mode == 2) }
-            cost += cur.satd_of(s, transfuse.h264.PLANE_AT[p], 8, shape.height[p])
-        }
+        for p in 1..3u64 { cost += cur.satd_of(s, transfuse.h264.PLANE_AT[p], 8, shape.height[p]) }
         if cost < best {
             best = cost
             chosen = mode
-            out = s
         }
     }
+    if last != chosen { cur.predict_chroma_in(shape, mut s, chosen) }
     chosen
+}
+
+@inline @overflow(wrap)
+priv fn Current.predict_chroma_in(cur: Current, shape: transfuse.h264.Shape, mut s: [i16], mode: u8) {
+    for p in 1..3u64 {
+        transfuse.h264.predict_chroma(mut s, transfuse.h264.PLANE_AT[p], shape.height[p], mode, cur.sides, shape.bits[p])
+        if cur.lossless && (mode == 1 || mode == 2) { cur.chain(mut s, transfuse.h264.PLANE_AT[p], 8, shape.height[p], mode == 2) }
+    }
 }

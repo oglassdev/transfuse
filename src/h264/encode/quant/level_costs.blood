@@ -25,10 +25,11 @@ priv fn escape(m: i32) -> f32 {
     256.0 * (2 * zeros + 1).to_f32()
 }
 
-/// For blocks of ctxBlockCat `cat` that have `count` coefficients.
+fn LevelCosts.new() -> LevelCosts { LevelCosts { enter: [0.0; 64], also: [0.0; 64], level: [0.0; 128], flag: [[0.0; 2]; 4] } }
+
+/// Fills in the costs for blocks of ctxBlockCat `cat` that have `count` coefficients.
 @overflow(wrap)
-fn LevelCosts.build(ctx: [u8; 1024], cat: u32, count: u32) -> LevelCosts {
-    let c = LevelCosts { enter: [0.0; 64], also: [0.0; 64], level: [0.0; 128], flag: [[0.0; 2]; 4] }
+fn LevelCosts.set(mut c: LevelCosts, ctx: [u8; 1024], cat: u32, count: u32) {
     let zeros = 0u32
     for i in 0..count - 1 {
         let at = i.to_u64()
@@ -62,5 +63,4 @@ fn LevelCosts.build(ctx: [u8; 1024], cat: u32, count: u32) -> LevelCosts {
     }
     let first = transfuse.h264.CODED_BLOCK_FLAG[(cat & 15).to_u64()].to_u32()
     for inc in 0..4u32 { c.flag[inc.to_u64()] = [bin_cost(ctx, first + inc, 0).to_f32(), bin_cost(ctx, first + inc, 1).to_f32()] }
-    c
 }

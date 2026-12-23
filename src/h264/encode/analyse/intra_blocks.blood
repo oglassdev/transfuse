@@ -55,15 +55,19 @@ priv fn Current.predict_block(cur: Current, shape: transfuse.h264.Shape, mut s: 
 @derive(Copy)
 struct RankedModes { modes: [u8; 4], costs: [u32; 4], count: u64 }
 
-/// Ranks up to `count` modes. Overwrites the block in `s`.
+/// Ranks up to `count` modes. May overwrite the block in `s`.
 @inline(always) @overflow(wrap)
 priv fn Current.rank_modes(cur: Current, shape: transfuse.h264.Shape, ctx: [u8; 1024], mut s: [i16], b: IntraBlock, count: u64) -> RankedModes {
     let r = RankedModes { modes: [2; 4], costs: [0xffff_ffff; 4], count: std.num.min(count, 4) }
+    let simple = !b.eight && !cur.lossless && planes_like_luma(shape.chroma) == 1
+    let errors = if simple { small_mode_errors(cur.source, s, block_at(0, b.n), b.near, shape.bits[0]) } else { [0u32; 12] }
     for mode in 0..9u8 {
         if !has_edges(b.near, mode) { continue }
-        cur.predict_block(shape, mut s, b, mode)
-        let cost = cur.bits_cost(mode_bits(ctx, mode.to_u32(), b.predicted))
-        for p in 0..planes_like_luma(shape.chroma) { cost += cur.satd_of(s, block_at(p, b.n), b.size(), b.size()) }
+        let cost = cur.bits_cost(mode_bits(ctx, mode.to_u32(), b.predicted)) + errors[mode.to_u64()]
+        if !simple {
+            cur.predict_block(shape, mut s, b, mode)
+            for p in 0..planes_like_luma(shape.chroma) { cost += cur.satd_of(s, block_at(p, b.n), b.size(), b.size()) }
+        }
         let to = r.count
         while to > 0 && cost < r.costs[to - 1] {
             if to < r.count { r.costs[to] = r.costs[to - 1]; r.modes[to] = r.modes[to - 1] }
@@ -139,8 +143,8 @@ priv fn Current.code_block(cur: Current, c: PictureContext, mut w: Workbench, mu
 /// Intra 4x4 or, if `eight`, 8x8, with `tries` modes of each block tried in full. Gives up once it costs more than
 /// `limit`, or after a quadrant more than `lead` 16ths of its share of it.
 @overflow(wrap)
-fn Current.try_blocks(cur: Current, c: PictureContext, mut w: Workbench, eight: bool, limit: u64, lead: u64, tries: u64) -> Trial {
-    let t = cur.trial(if eight { .I8x8 } else { .I4x4 })
+fn Current.try_blocks(cur: Current, c: PictureContext, mut w: Workbench, eight: bool, limit: u64, lead: u64, tries: u64, mut t: Trial) {
+    cur.restart(c.shape, if eight { .I8x8 } else { .I4x4 }, mut t)
     t.mb.transform8 = eight
     let planes = planes_like_luma(c.shape.chroma)
     let flags = [FlagGrid.of(cur.left, cur.top, 0, 1, eight); 3]
@@ -163,13 +167,12 @@ fn Current.try_blocks(cur: Current, c: PictureContext, mut w: Workbench, eight: 
         let raster = transfuse.h264.Z_TO_RASTER[n & 15].to_u64()
         for k in (if eight { [0u64, 1, 4, 5] } else { [0u64, 0, 0, 0] }) { t.mb.modes[raster + k] = done.mode }
         spent += done.cost
-        if spent > budget { return move t }
-        if (eight || (n & 3) == 3) && spent * 64.0 > budget * (lead * ((n >> 2) + 1)).to_f32() { return move t }
+        if spent > budget { return }
+        if (eight || (n & 3) == 3) && spent * 64.0 > budget * (lead * ((n >> 2) + 1)).to_f32() { return }
     }
     if planes > 1 { group_planes(mut t.levels) }
     t.mb.chroma_mode = cur.predict_chroma(c.shape, mut t.s)
     let q = cur.quantizer(c, w.costs, false)
     cur.code_chroma(c, q, mut w.scratch, mut t)
     cur.finish(c, mut w, mut t)
-    move t
 }

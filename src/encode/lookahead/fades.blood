@@ -32,9 +32,9 @@ priv fn faded_costs(cur: LowFrame, ref: LowFrame, size: LowSize, plain: Inter, c
     let i = 0u64
     while i < plain.costs.len() {
         let (x, y) = (i % size.wide * 8, i / size.wide * 8)
-        let block = copy_block(cur.luma.view_of(), size, x, y)
-        let still = satd_at(block, weighted.view_of(), size, x, y, Shift { x: 0, y: 0 })
-        let c = std.num.min(still, satd_at(block, weighted.view_of(), size, x, y, plain.shifts[i]))
+        let block = block_of(cur.luma.view_of(), size, x, y)
+        let still = satd_of(block, shifted(weighted.view_of(), size, x, y, Shift { x: 0, y: 0 }))
+        let c = std.num.min(still, satd_of(block, shifted(weighted.view_of(), size, x, y, plain.shifts[i])))
         before += std.num.min(plain.costs[i], cur.intra[i]).to_u64()
         after += std.num.min(c, cur.intra[i].to_i32()).to_u64()
         i += 4

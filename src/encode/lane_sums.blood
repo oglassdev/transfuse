@@ -28,7 +28,12 @@ fn spread_beside(v: simd<i16, 16>) -> simd<i32, 8> {
 /// The sums of all lanes of each vector, which count as unsigned.
 @inline(always) @overflow(wrap)
 fn totals4(v: [simd<i16, 16>; 4]) -> simd<i32, 4> {
-    let s = pair_sums(pair_sums(spread16(v[0]), spread16(v[1])), pair_sums(spread16(v[2]), spread16(v[3]))).to_array()
+    totals_of(spread16(v[0]), spread16(v[1]), spread16(v[2]), spread16(v[3]))
+}
+/// The sums of all lanes of each vector.
+@inline(always) @overflow(wrap)
+fn totals_of(a: simd<i32, 8>, b: simd<i32, 8>, c: simd<i32, 8>, d: simd<i32, 8>) -> simd<i32, 4> {
+    let s = pair_sums(pair_sums(a, b), pair_sums(c, d)).to_array()
     std.simd.i32x4.from_array([s[0], s[1], s[2], s[3]]) + std.simd.i32x4.from_array([s[4], s[5], s[6], s[7]])
 }
 /// Sums of lanes 0-1 and 2-3 of each half of `a`, then of `b`.

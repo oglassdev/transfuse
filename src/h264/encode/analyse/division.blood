@@ -33,13 +33,10 @@ fn Division.add(mut d: Division, part: SearchPart, f: PartFound) {
     }
 }
 
-/// What a skipped macroblock would show.
-struct Skipped { motion: transfuse.h264.Direct, s: [i16; 1632] }
-
-/// Codes a division with the better transform. `skip` lends its prediction if it moves the same way.
+/// Codes a division with the better transform. If it moves like `skip`, its prediction is the same.
 @overflow(wrap)
-priv fn Current.try_division(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, d: Division, skip: Skipped) -> Trial {
-    let t = cur.trial(.Inter)
+priv fn Current.try_division(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, d: Division, skip: Trial, mut t: Trial) {
+    cur.restart(c.shape, .Inter, mut t)
     t.mb = d.mb
     for l in 0..2u64 {
         for i in 0..d.mvd_count[l] {
@@ -56,7 +53,6 @@ priv fn Current.try_division(cur: Current, c: PictureContext, mut w: Workbench, 
     if large { cur.code_luma(q, w.frozen.ctx, mut w.scratch, mut t) } else { t.take(q.luma4(mut w.scratch, cur.source, t.s, mut t.levels)) }
     cur.code_chroma(c, q, mut w.scratch, mut t)
     cur.finish(c, mut w, mut t)
-    move t
 }
 
 /// Codes the residual of luma with the cheaper of both transforms.
@@ -65,15 +61,18 @@ priv fn Current.code_luma(cur: Current, q: Quantizer, ctx: [u8; 1024], mut scrat
     let rate = cur.lambda.ssd.to_f32() / 65536.0
     let flag = 399 + transform8_inc(cur.left, cur.top)
     let r4 = q.luma4(mut scratch, cur.source, t.s, mut t.levels)
-    let levels: Vec<i32> = Vec.with_capacity(MOST_LEVELS)
-    let r8 = q.luma8(mut scratch, cur.source, t.s, mut levels)
+    let count = t.levels.len()
+    let r8 = q.luma8(mut scratch, cur.source, t.s, mut t.levels)
     let cost4 = r4.error + rate * (r4.bits + (if r4.cbp != 0 { bin_cost(ctx, flag, 0).to_f32() } else { 0.0 }))
     let cost8 = r8.error + rate * (r8.bits + (if r8.cbp != 0 { bin_cost(ctx, flag, 1).to_f32() } else { 0.0 }))
     if cost8 < cost4 {
-        t.levels = move levels
+        t.levels.drop_front(count)
         t.mb.transform8 = r8.cbp != 0
         t.take(r8)
-    } else { t.take(r4) }
+    } else {
+        t.levels.truncate(count)
+        t.take(r4)
+    }
 }
 
 priv fn moves_like(a: transfuse.h264.Direct, b: transfuse.h264.Direct) -> bool {
@@ -85,16 +84,15 @@ priv fn moves_like(a: transfuse.h264.Direct, b: transfuse.h264.Direct) -> bool {
 }
 
 /// Codes the divisions whose predictions cost little more than the best, which costs `least` or less.
-/// Replaces `best` if one is cheaper.
 @overflow(wrap)
-fn Current.try_divisions(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, ways: [Division], skip: Skipped, least: u32, mut best: Trial) {
+fn Current.try_divisions(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, ways: [Division], least: u32, mut k: Contest) {
     let floor = least
     for d in ways { floor = std.num.min(floor, d.cost) }
     w.inter_cost = floor
     for d in ways {
         if d.cost.to_u64() * 16 > floor.to_u64() * (16 + c.effort.margin) { continue }
-        let t = cur.try_division(c, mut w, mut m, d, skip)
-        if t.cost < best.cost { best = move t }
+        cur.try_division(c, mut w, mut m, d, k.first, mut k.others[k.next()])
+        k.judge()
     }
 }
 

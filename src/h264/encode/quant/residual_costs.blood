@@ -15,17 +15,16 @@ pub struct ResidualCosts {
 }
 
 pub fn ResidualCosts.build(ctx: [u8; 1024], kind: transfuse.h264.SliceKind, chroma: transfuse.media.Chroma) -> ResidualCosts {
-    let c = ResidualCosts { blocks: [], pattern: [[0.0; 2]; 12], luma16: [0.0; 2] }
+    let c = ResidualCosts { blocks: [LevelCosts.new() for _ in 0..(if chroma is .C444 { 14u64 } else { 6 })], pattern: [[0.0; 2]; 12], luma16: [0.0; 2] }
     c.rebuild(ctx, kind, chroma)
     c
 }
 
-/// Makes `c` what `build` would return.
+/// Makes `c` what `build` would return for the same kind of video.
 @overflow(wrap)
 pub fn ResidualCosts.rebuild(mut c: ResidualCosts, ctx: [u8; 1024], kind: transfuse.h264.SliceKind, chroma: transfuse.media.Chroma) {
-    c.blocks.clear()
-    for cat in 0..(if chroma is .C444 { 14u64 } else { 6 }) {
-        c.blocks.push(if cat == 3 && chroma is .C422 { LevelCosts.build(ctx, DC_422, 8) } else { LevelCosts.build(ctx, cat.to_u32(), LAST_INDEX[cat].to_u32() + 1) })
+    for cat in 0..c.blocks.len() {
+        if cat == 3 && chroma is .C422 { c.blocks[cat].set(ctx, DC_422, 8) } else { c.blocks[cat].set(ctx, cat.to_u32(), LAST_INDEX[cat].to_u32() + 1) }
     }
     for i in 0..12u32 { c.pattern[i.to_u64()] = [bin_cost(ctx, 73 + i, 0).to_f32(), bin_cost(ctx, 73 + i, 1).to_f32()] }
     let idx = if kind is .I { 6u32 } else if kind is .B { 33 } else { 18 }

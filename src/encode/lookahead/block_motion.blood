@@ -63,7 +63,7 @@ priv fn limit(s: Shift) -> Shift { Shift { x: within(s.x, -MAX_SHIFT, MAX_SHIFT)
 
 /// The search for the motion of one block.
 priv struct BlockSearch {
-    source: [i16; 64]
+    source: [simd<i16, 16>; 4]
     ref: [i16]
     size: LowSize
     x: u64
@@ -74,29 +74,24 @@ priv struct BlockSearch {
     cost: i32
 }
 
-/// Tries whole samples only.
-@inline(always) @overflow(wrap)
-priv fn BlockSearch.offer_whole(mut b: BlockSearch, s: Shift) -> bool {
-    let c = sad_whole(b.source, b.ref, b.size, b.x, b.y, s) + shift_cost(s, b.predicted)
+@inline(always)
+priv fn BlockSearch.take(mut b: BlockSearch, s: Shift, sad: i32) -> bool {
+    let c = sad + shift_cost(s, b.predicted)
     if c >= b.cost { return false }
     b.cost = c
     b.best = s
     true
 }
-
-@inline(always) @overflow(wrap)
-priv fn BlockSearch.offer(mut b: BlockSearch, s: Shift) {
-    let c = sad_at(b.source, b.ref, b.size, b.x, b.y, s) + shift_cost(s, b.predicted)
-    if c < b.cost { b.cost = c; b.best = s }
-}
+@inline(always)
+priv fn BlockSearch.offer(mut b: BlockSearch, s: Shift) -> bool { b.take(s, sad_at(b.source, b.ref, b.size, b.x, b.y, s)) }
 
 /// The best motion of a block and its cost. `near` are guesses, the first three those of its neighbours.
 @overflow(wrap)
 priv fn search_block(source: [i16], ref: [i16], size: LowSize, x: u64, y: u64, near: [Shift; 5], settled: i32) -> (Shift, i32) {
     let p = Shift { x: median(near[0].x, near[1].x, near[2].x), y: median(near[0].y, near[1].y, near[2].y) }
     let still = Shift { x: 0, y: 0 }
-    let b = BlockSearch { source: copy_block(source, size, x, y), ref, size, x, y, predicted: p, best: still, cost: std.i32.MAX }
-    b.offer_whole(still)
+    let b = BlockSearch { source: block_of(source, size, x, y), ref, size, x, y, predicted: p, best: still, cost: std.i32.MAX }
+    b.offer(still)
     let starts = [p, near[0], near[1], near[2], near[3], near[4]]
     for i in 0..6u64 {
         let seen = starts[i] == still
@@ -104,7 +99,16 @@ priv fn search_block(source: [i16], ref: [i16], size: LowSize, x: u64, y: u64, n
         if !seen { b.offer(starts[i]) }
     }
     if b.cost > settled { b.descend() }
-    (b.best, satd_at(b.source, ref, size, x, y, b.best) + shift_cost(b.best, p))
+    (b.best, satd_of(b.source, shifted(ref, size, x, y, b.best)) + shift_cost(b.best, p))
+}
+
+/// Whether nothing within two samples of `s`, which is whole, leaves the padding or is too far.
+@inline(always) @overflow(wrap)
+priv fn BlockSearch.is_free(b: BlockSearch, s: Shift) -> bool {
+    let px = b.x.to_i32() + (s.x >> 1)
+    let py = b.y.to_i32() + (s.y >> 1)
+    let far = std.num.max(std.num.max(s.x, -s.x), std.num.max(s.y, -s.y))
+    px >= 2 - 16 && px <= b.size.wide.to_i32() * 8 + 8 - 2 && py >= 2 - 16 && py <= b.size.high.to_i32() * 8 + 8 - 2 && far <= MAX_SHIFT - 4
 }
 
 /// Follows falling costs from the best place so far.
@@ -112,34 +116,68 @@ priv fn search_block(source: [i16], ref: [i16], size: LowSize, x: u64, y: u64, n
 priv fn BlockSearch.descend(mut b: BlockSearch) {
     if !is_whole(b.best) {
         b.cost = std.i32.MAX
-        b.offer_whole(Shift { x: b.best.x & -2, y: b.best.y & -2 })
+        b.offer(Shift { x: b.best.x & -2, y: b.best.y & -2 })
     }
     // Hexagons of radius 2. Each step only has the three corners the last one didn't see.
-    let from = 0u64
-    let count = 6u64
-    for _ in 0..16 {
-        let centre = b.best
-        let towards = 6u64
-        for k in from..from + count {
-            let corner = HEXAGON[k % 6]
-            if b.offer_whole(limit(Shift { x: centre.x + 2 * corner[0], y: centre.y + 2 * corner[1] })) { towards = k % 6 }
-        }
-        if towards == 6 { break }
-        from = towards + 5
-        count = 3
-    }
     let centre = b.best
-    for k in 0..4u64 { b.offer_whole(limit(Shift { x: centre.x + 2 * CROSS[k][0], y: centre.y + 2 * CROSS[k][1] })) }
-    for _ in 0..2 {
-        let centre = b.best
-        for k in 0..4u64 { b.offer(limit(Shift { x: centre.x + CROSS[k][0], y: centre.y + CROSS[k][1] })) }
-        if b.best == centre { break }
+    let towards = b.corners(centre, 0)
+    let second = b.corners(centre, 3)
+    if second < 6 { towards = second }
+    for _ in 1..16 {
+        if towards == 6 { break }
+        centre = b.best
+        towards = b.corners(centre, towards + 5)
+    }
+    centre = b.best
+    b.cross(2)
+    let moved = b.best != centre
+    centre = b.best
+    b.cross(1)
+    if b.best == centre { return }
+    // Of the last four places, one is where the step came from. Without a move the one ahead was tried before.
+    let step = Shift { x: b.best.x - centre.x, y: b.best.y - centre.y }
+    centre = b.best
+    for k in 0..4u64 {
+        let (x, y) = (CROSS[k][0], CROSS[k][1])
+        if (x == -step.x && y == -step.y) || (!moved && x == step.x && y == step.y) { continue }
+        b.offer(limit(Shift { x: centre.x + x, y: centre.y + y }))
     }
 }
 
 /// Clockwise.
 priv const HEXAGON: [[i32; 2]; 6] = [[-2, 0], [-1, -2], [1, -2], [2, 0], [1, 2], [-1, 2]]
 priv const CROSS: [[i32; 2]; 4] = [[0, -1], [-1, 0], [1, 0], [0, 1]]
+
+/// Tries three corners of the hexagon around `centre`, from number `from` on. Returns the new best, or 6 if none is better.
+@inline(always) @overflow(wrap)
+priv fn BlockSearch.corners(mut b: BlockSearch, centre: Shift, from: u64) -> u64 {
+    let k = [from % 6, (from + 1) % 6, (from + 2) % 6]
+    let towards = 6u64
+    if !b.is_free(centre) {
+        for i in k { if b.offer(limit(Shift { x: centre.x + 2 * HEXAGON[i][0], y: centre.y + 2 * HEXAGON[i][1] })) { towards = i } }
+        return towards
+    }
+    let at = place(b.size, b.x, b.y, centre).to_i64()
+    let w = b.size.stride.to_i64()
+    let places = [at, at, at]
+    for i in 0..3u64 { places[i] = at + HEXAGON[k[i]][1].to_i64() * w + HEXAGON[k[i]][0].to_i64() }
+    let sads = three_sads(b.source, b.ref, [places[0].to_u64(), places[1].to_u64(), places[2].to_u64()], b.size.stride).to_array()
+    for i in 0..3u64 { if b.take(Shift { x: centre.x + 2 * HEXAGON[k[i]][0], y: centre.y + 2 * HEXAGON[k[i]][1] }, sads[i]) { towards = k[i] } }
+    towards
+}
+
+/// Tries the four places a whole sample (`distance` is 2) or half a sample away from the best, which is whole.
+@inline(always) @overflow(wrap)
+priv fn BlockSearch.cross(mut b: BlockSearch, distance: i32) {
+    let centre = b.best
+    if !b.is_free(centre) {
+        for c in CROSS { b.offer(limit(Shift { x: centre.x + distance * c[0], y: centre.y + distance * c[1] })) }
+        return
+    }
+    let at = place(b.size, b.x, b.y, centre)
+    let sads = (if distance == 2 { cross_sads(b.source, b.ref, at, b.size.stride) } else { half_cross_sads(b.source, b.ref, at, b.size.stride) }).to_array()
+    for k in 0..4u64 { b.take(Shift { x: centre.x + distance * CROSS[k][0], y: centre.y + distance * CROSS[k][1] }, sads[k]) }
+}
 
 /// Which prediction a block of a B picture uses: bit 0 for list 0, bit 1 for list 1, 0 for intra.
 @derive(Copy)
@@ -155,7 +193,8 @@ priv fn pair_costs(cur: [i16], ref0: [i16], ref1: [i16], intra: [u16], size: Low
         let best = PairBlock { cost: intra[i], lists: 0 }
         if a.costs[i] < best.cost { best = PairBlock { cost: a.costs[i], lists: 1 } }
         if b.costs[i] < best.cost { best = PairBlock { cost: b.costs[i], lists: 2 } }
-        let mean = satd_mean(cur, ref0, ref1, size, i % size.wide * 8, i / size.wide * 8, a.shifts[i], b.shifts[i]) + 4 * LOW_LAMBDA
+        let (x, y) = (i % size.wide * 8, i / size.wide * 8)
+        let mean = satd_of(block_of(cur, size, x, y), means(shifted(ref0, size, x, y, a.shifts[i]), shifted(ref1, size, x, y, b.shifts[i]))) + 4 * LOW_LAMBDA
         if mean < best.cost.to_i32() { best = PairBlock { cost: mean.to_u16(), lists: 3 } }
         sum += best.cost.to_u64()
         blocks.push(best)

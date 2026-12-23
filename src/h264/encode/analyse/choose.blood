@@ -1,26 +1,33 @@
 namespace transfuse.h264.encode
 
-/// Makes `best` the best way to code the macroblock. Leaves its motion in place `cur.x` of `m`.
-priv fn choose(c: PictureContext, cur: Current, mut m: transfuse.h264.Motion, mut w: Workbench, mut best: Trial) {
+/// Finds the best way to code the macroblock. Leaves its motion in place `cur.x` of `m`.
+priv fn choose(c: PictureContext, cur: Current, mut m: transfuse.h264.Motion, mut w: Workbench, mut k: Contest) {
     let inter = !(c.params.kind is .I)
-    cur.restart(if inter { .Inter } else { .I16x16 }, mut best)
-    if inter { cur.try_inter(c, mut w, mut m, mut best) }
-    if !inter || c.effort.doubt_inter || best.mb.cbp != 0 { cur.try_intra(c, mut w, inter, mut best) }
-    cur.try_samples(c, mut w, mut best)
-    transfuse.h264.store_direct(mut m, cur.x, best.motion, c.motion)
+    k.leader = 0
+    cur.restart(c.shape, if inter { .Inter } else { .I16x16 }, mut k.first)
+    if inter { cur.try_inter(c, mut w, mut m, mut k) }
+    if !inter || c.effort.doubt_inter || k.best().mb.cbp != 0 { cur.try_intra(c, mut w, inter, mut k) }
+    cur.try_samples(c, mut w, mut k)
+    transfuse.h264.store_direct(mut m, cur.x, k.best().motion, c.motion)
 }
 
-priv fn Current.try_inter(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, mut best: Trial) {
-    if c.params.kind is .P { cur.try_p(c, mut w, mut m, mut best) } else { cur.try_b(c, mut w, mut m, mut best) }
+priv fn Current.try_inter(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, mut k: Contest) {
+    if c.params.kind is .P { cur.try_p(c, mut w, mut m, mut k) } else { cur.try_b(c, mut w, mut m, mut k) }
 }
 
-/// Stores the samples themselves in place of a `best` that costs more than they do.
+/// Stores the samples themselves if the best costs more than they do.
 @overflow(wrap)
-priv fn Current.try_samples(cur: Current, c: PictureContext, mut w: Workbench, mut best: Trial) {
+priv fn Current.try_samples(cur: Current, c: PictureContext, mut w: Workbench, mut k: Contest) {
     let bits = 0u64
     for p in 0..c.shape.planes { bits += c.shape.width[p] * c.shape.height[p] * c.shape.bits[p].to_u64() }
-    if best.cost <= cur.lambda.ssd * 256 * bits { return }
-    let t = cur.trial(.Pcm)
+    if k.best().cost <= cur.lambda.ssd * 256 * bits { return }
+    cur.fill_samples(c, mut w, mut k.others[k.next()])
+    k.judge()
+}
+
+@overflow(wrap)
+priv fn Current.fill_samples(cur: Current, c: PictureContext, mut w: Workbench, mut t: Trial) {
+    cur.restart(c.shape, .Pcm, mut t)
     t.mb.coded = 0xffff
     for p in 0..c.shape.planes {
         let at = transfuse.h264.PLANE_AT[p]
@@ -29,7 +36,6 @@ priv fn Current.try_samples(cur: Current, c: PictureContext, mut w: Workbench, m
         }
     }
     cur.finish(c, mut w, mut t)
-    if t.cost < best.cost { best = move t }
 }
 
 /// Try intra only if Intra 16x16 predicts at most this many 16ths as badly as inter. B pictures predict from
@@ -37,20 +43,22 @@ priv fn Current.try_samples(cur: Current, c: PictureContext, mut w: Workbench, m
 priv const INTRA_GAP_P: u64 = 40
 priv const INTRA_GAP_B: u64 = 18
 
-/// Replaces `best` with an intra macroblock if one is cheaper. After `inter`, `best` is what it has to beat.
+/// Tries intra macroblocks, after `inter` only if they have a chance.
 @overflow(wrap)
-priv fn Current.try_intra(cur: Current, c: PictureContext, mut w: Workbench, inter: bool, mut best: Trial) {
-    let whole = cur.trial(.I16x16)
-    let error = cur.predict_whole(c.shape, mut whole)
+priv fn Current.try_intra(cur: Current, c: PictureContext, mut w: Workbench, inter: bool, mut k: Contest) {
+    let i = k.next()
+    cur.restart(c.shape, .I16x16, mut k.others[i])
+    let error = cur.predict_whole(c.shape, mut k.others[i])
     let gap = if c.params.kind is .B { INTRA_GAP_B } else { INTRA_GAP_P }
     if inter && error.to_u64() * 16 > w.inter_cost.to_u64() * gap { return }
-    cur.finish_whole(c, mut w, mut whole)
-    if whole.cost < best.cost { best = move whole }
+    cur.finish_whole(c, mut w, mut k.others[i])
+    k.judge()
     let tries = if inter { c.effort.intra_tries } else { c.effort.still_tries }
     if tries == 0 { return }
     let lead = if inter { c.effort.intra_lead } else { ANY }
-    let large = cur.try_blocks(c, mut w, true, best.cost, lead, tries)
-    if large.cost < best.cost { best = move large }
-    let small = cur.try_blocks(c, mut w, false, best.cost, lead, tries)
-    if small.cost < best.cost { best = move small }
+    for eight in [true, false] {
+        let limit = k.best().cost
+        cur.try_blocks(c, mut w, eight, limit, lead, tries, mut k.others[k.next()])
+        k.judge()
+    }
 }

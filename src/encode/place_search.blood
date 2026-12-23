@@ -10,14 +10,22 @@ trait PlaceSearch {
 }
 
 /// The distinct places that a search starts from.
-struct StartPlaces { x: [i32; 16], y: [i32; 16], count: u64 }
+struct StartPlaces {
+    x: [i32; 16]
+    y: [i32; 16]
+    count: u64
+    /// Each place sets one of 64 bits, so that most new ones are known to be new at once.
+    seen: u64
+}
 
-fn StartPlaces.new() -> StartPlaces { StartPlaces { x: [0; 16], y: [0; 16], count: 0 } }
+fn StartPlaces.new() -> StartPlaces { StartPlaces { x: [0; 16], y: [0; 16], count: 0, seen: 0 } }
 
 /// Adds a place, at most 16 times.
 @inline(always) @overflow(wrap)
 fn StartPlaces.add(mut p: StartPlaces, x: i32, y: i32) {
-    for k in 0..p.count { if p.x[k & 15] == x && p.y[k & 15] == y { return } }
+    let bit = 1u64 << ((x + 9 * y) & 63).to_u64()
+    if p.seen & bit != 0 { for k in 0..p.count { if p.x[k & 15] == x && p.y[k & 15] == y { return } } }
+    p.seen |= bit
     p.x[p.count & 15] = x
     p.y[p.count & 15] = y
     p.count += 1

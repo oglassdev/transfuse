@@ -23,23 +23,61 @@ priv const MOST_LEVELS: u64 = 448
 
 const NO_MOTION: transfuse.h264.Direct = transfuse.h264.Direct { refs: [[-1; 4]; 2], mvs: [[STILL; 16]; 2] }
 
-/// A trial of nothing yet.
-fn Current.trial(cur: Current, kind: transfuse.h264.MbKind) -> Trial {
+priv fn Trial.new() -> Trial {
     Trial {
-        mb: transfuse.h264.Mb { kind, qp: cur.qp.to_i8(), bypass: cur.lossless }, mvds: [STILL; 32], mvd_count: 0, motion: NO_MOTION, levels: Vec.with_capacity(MOST_LEVELS), s: cur.around,
-        right: MbBorder {}, bottom: MbBorder {}, run: cur.run, cost: 0xffff_ffff_ffff_ffff,
+        mb: transfuse.h264.Mb {}, mvds: [STILL; 32], mvd_count: 0, motion: NO_MOTION, levels: Vec.with_capacity(MOST_LEVELS), s: [0; 1632],
+        right: MbBorder {}, bottom: MbBorder {}, run: QpRun { qp: 0 }, cost: NO_COST,
     }
 }
+priv const NO_COST: u64 = 0xffff_ffff_ffff_ffff
 
-/// Makes `t` a trial of nothing yet, in place.
-fn Current.restart(cur: Current, kind: transfuse.h264.MbKind, mut t: Trial) {
+/// The trials of a macroblock that are still of use. They keep their memory from macroblock to macroblock.
+struct Contest {
+    /// The first one, which later ones may borrow from. In P and B pictures it is the skipped macroblock.
+    first: Trial
+    /// The best of the others and the one to try next.
+    others: [Trial; 2]
+    /// 0 if the first is the best, or 1 more than the index of the best in `others`.
+    leader: u64
+}
+
+fn Contest.new() -> Contest { Contest { first: Trial.new(), others: [Trial.new(), Trial.new()], leader: 0 } }
+
+@inline(always)
+fn Contest.best(k: Contest) -> view Trial { if k.leader == 0 { k.first } else { k.others[(k.leader - 1) & 1] } }
+
+/// Which of `others` to try next.
+@inline(always)
+fn Contest.next(k: Contest) -> u64 { k.leader & 1 }
+
+/// Compares the one just tried with the best.
+@inline(always)
+fn Contest.judge(mut k: Contest) {
+    let i = k.next()
+    if k.others[i].cost < k.best().cost { k.leader = i + 1 }
+}
+
+/// Makes `t` a trial of nothing yet: only the neighbouring samples are in place.
+fn Current.restart(cur: Current, shape: transfuse.h264.Shape, kind: transfuse.h264.MbKind, mut t: Trial) {
     t.mb = transfuse.h264.Mb { kind, qp: cur.qp.to_i8(), bypass: cur.lossless }
     t.mvds = [STILL; 32]
     t.mvd_count = 0
     t.motion = NO_MOTION
     t.levels.clear()
-    t.s = cur.around
-    t.cost = 0xffff_ffff_ffff_ffff
+    cur.surround(shape, mut t.s)
+    t.cost = NO_COST
+}
+
+/// Puts the neighbouring samples around the macroblock in `s`.
+@inline(always) @overflow(wrap)
+priv fn Current.surround(cur: Current, shape: transfuse.h264.Shape, mut s: [i16; 1632]) {
+    for p in 0..shape.planes {
+        let at = transfuse.h264.PLANE_AT[p] - transfuse.h264.STRIDE - 8
+        // From left to right: 8 samples of which only the last matters, those above, and 8 to the right.
+        std.simd.i16x16.store_slice(transfuse.encode.row16(cur.around, at), mut s, at)
+        std.simd.i16x16.store_slice(transfuse.encode.row16(cur.around, at + 16), mut s, at + 16)
+        for r in 1..shape.height[p] + 1 { s[at + r * transfuse.h264.STRIDE + 7] = cur.around[at + r * transfuse.h264.STRIDE + 7] }
+    }
 }
 
 /// Rounding when levels aren't searched for.
