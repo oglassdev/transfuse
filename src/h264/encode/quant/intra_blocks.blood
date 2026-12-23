@@ -1,0 +1,83 @@
+namespace transfuse.h264.encode
+
+/// Puts all blocks of a plane before those of the next one, which is the coding order.
+@overflow(wrap)
+fn group_planes(mut levels: Vec<i32>) {
+    let from = std.mem.take(mut levels)
+    levels.reserve(from.len())
+    for plane in 0..3u32 {
+        let at = 0u64
+        while at < from.len() {
+            let header = from[at].to_u32()
+            let end = at + 1 + (header >> 8).to_u64()
+            if ((header & 255) >> 5) == plane { for i in at..end { levels.push(from[i]) } }
+            at = end
+        }
+    }
+}
+
+/// Copies a square block between scratch buffers.
+@inline @overflow(wrap)
+priv fn copy_square(from: [i16], mut to: [i16], at: u64, size: u64) {
+    for y in 0..size { transfuse.h264.put_row(mut to, at + y * transfuse.h264.STRIDE, from, at + y * transfuse.h264.STRIDE, size) }
+}
+
+/// Codes 4x4 block `n` of an Intra 4x4 macroblock over its prediction in `s`, in all planes coded like luma, and
+/// reconstructs it there. `incs` are those of `FlagGrid` by plane. `bits` leaves out `coded_block_pattern`;
+/// `coded` and `cbp` have the block's own bits.
+@overflow(wrap)
+pub fn Quantizer.block4(
+    c: Quantizer, mut t: QuantScratch, scales: transfuse.h264.Scales, source: [i16], mut s: [i16], n: u64, incs: [u64; 3], max: i32, mut out: Vec<i32>
+) -> Residual {
+    let list = if c.inter { 3u64 } else { 0 }
+    let r = Residual { coded: 0, cbp: 0, error: 0.0, bits: 0.0 }
+    for plane in 0..planes_like_luma(c.chroma) {
+        let at = block_at(plane, n)
+        forward4x2(source, s, at, c.plain, mut t.x, 0)
+        let p = c.pick4(mut t, c.rule_of(plane), c.steps4(plane), CATS[plane][2].to_u64(), 0, 0, incs[plane])
+        r.error += c.error_of(p.error)
+        r.bits += p.bits
+        if p.map == 0 { continue }
+        let from = out.len() + 1
+        t.put(mut out, (32 * plane + n).to_u32(), 0, 2, CELLS_4, 0, p.map)
+        if c.plain { copy_square(source, mut s, at, 4) } else { scales.dequant4(list + plane, c.qp[plane]).add_block4(mut s, at, out[from..], max) }
+        if plane == 0 { r.coded = 1u16 << transfuse.h264.Z_TO_RASTER[n & 15].to_u16() }
+        r.cbp = 1u8 << (n >> 2).to_u8()
+        r.planes |= 1u8 << plane.to_u8()
+    }
+    r
+}
+
+/// The same for 8x8 block `i` of an Intra 8x8 macroblock. `cbp` has the bits of the blocks before it. `bits`
+/// includes the block's own bit of `coded_block_pattern`.
+@overflow(wrap)
+pub fn Quantizer.block8(
+    c: Quantizer, mut t: QuantScratch, scales: transfuse.h264.Scales, source: [i16], mut s: [i16], i: u64, incs: [u64; 3], cbp: u8, max: i32, mut out: Vec<i32>
+) -> Residual {
+    let flag = c.costs.luma_bit(pattern_of(c.left), pattern_of(c.top), cbp.to_u32(), i.to_u32() & 3)
+    let maps = [0u64; 3]
+    let all = NOTHING
+    for plane in 0..planes_like_luma(c.chroma) {
+        forward8(source, s, block_at(plane, 4 * i), c.plain, mut t.x, 64 * plane)
+        // Only in 4:4:4 does an 8x8 block have a `coded_block_flag`.
+        let p = if c.chroma is .C444 { c.pick_flagged(mut t, c.rule_of(plane), c.steps8(plane), CATS[plane][3].to_u64(), 64 * plane, 64, CELL_INDEX_8, CELLS_8, 0, incs[plane]) }
+            else { t.pick(c.rule, c.costs.blocks[5], c.steps8(0), 0, 64, CELL_INDEX_8, CELLS_8, 0, flag[0] - flag[1]) }
+        maps[plane] = p.map
+        all.add(p)
+    }
+    if all.map == 0 || all.error + all.bits + flag[1] >= all.energy + flag[0] {
+        return Residual { coded: 0, cbp: 0, error: c.error_of(all.energy), bits: flag[0] }
+    }
+    let own = 1u8 << i.to_u8()
+    let r = Residual { coded: if maps[0] != 0 { coded_of(own) } else { 0 }, cbp: own, error: c.error_of(all.error), bits: all.bits + flag[1] }
+    for plane in 0..planes_like_luma(c.chroma) {
+        if maps[plane] == 0 { continue }
+        let at = block_at(plane, 4 * i)
+        let from = out.len() + 1
+        t.put(mut out, (32 * plane + 4 * i).to_u32(), 64 * plane, 3, CELLS_8, 0, maps[plane])
+        if c.plain { copy_square(source, mut s, at, 8) }
+        else { scales.dequant8(2 * plane + (if c.inter { 1 } else { 0 }), c.qp[plane]).add_block8(mut s, at, out[from..], max) }
+        r.planes |= 1u8 << plane.to_u8()
+    }
+    r
+}

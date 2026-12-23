@@ -1,0 +1,110 @@
+namespace transfuse.h264.encode
+
+/// Chroma DC coefficients of 4:2:0 keep their block order everywhere.
+priv const CELL_INDEX_DC4: [u8; 8] = [0, 1, 2, 3, 3, 3, 3, 3]
+/// Cells, which are blocks in raster order, by list index in 4:2:2: the inverse of `DC_INDEX_422`.
+priv const DC_CELLS_422: [u8; 8] = [0, 2, 1, 4, 6, 3, 5, 7]
+
+/// Codes the residual of both chroma planes in 4:2:0 and 4:2:2.
+pub fn Quantizer.chroma_planes(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], mut out: Vec<i32>) -> Residual {
+    if c.plain || c.chroma is .C422 { c.chroma_any(mut t, source, s, mut out) } else { c.chroma_in(mut t, source, s, false, false, mut out) }
+}
+
+@inline(never)
+priv fn Quantizer.chroma_any(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], mut out: Vec<i32>) -> Residual {
+    c.chroma_in(mut t, source, s, c.chroma is .C422, c.plain, mut out)
+}
+
+/// `tall` is for 4:2:2.
+@inline(always) @overflow(wrap)
+priv fn Quantizer.chroma_in(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], tall: bool, plain: bool, mut out: Vec<i32>) -> Residual {
+    let ac_maps = [[0u64; 8]; 2]
+    let ac = NOTHING
+    for p in 0..2u64 { ac_maps[p] = c.pick_chroma_ac(mut t, source, s, p, tall, plain, mut ac) }
+    let dc_maps = [0u64; 2]
+    let dc = NOTHING
+    for p in 0..2u64 {
+        let k = c.pick_chroma_dc(mut t, p, tall, plain)
+        dc_maps[p] = k.map
+        dc.add(k)
+    }
+
+    let r = c.keep_chroma(dc, ac)
+    if r.cbp > 0 {
+        for p in 0..2u64 {
+            let block = (p.to_u32() + 1) * 32 + transfuse.h264.DC_BLOCK
+            if dc_maps[p] != 0 { t.put(mut out, block, DC_AT + 16 * p, 0, if tall { DC_CELLS_422[0..8] } else { CELL_INDEX_DC4[0..8] }, 0, dc_maps[p]) }
+        }
+    }
+    if r.cbp == 32 {
+        for p in 0..2u64 {
+            for n in 0..(if tall { 8u64 } else { 4 }) { if ac_maps[p][n] != 0 { t.put(mut out, (32 * p + 32 + n).to_u32(), 128 * p + 16 * n, 2, CELLS_4, 1, ac_maps[p][n]) } }
+        }
+    }
+    r
+}
+
+/// Quantises the AC levels of Cb (`p` is 0) or Cr, adds what they cost to `sum` and returns their maps. Leaves the
+/// transformed DC coefficients in the scratch.
+@inline(always) @overflow(wrap)
+priv fn Quantizer.pick_chroma_ac(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], p: u64, tall: bool, plain: bool, mut sum: Picked) -> [u64; 8] {
+    let q = c.steps4(p + 1)
+    let rule = c.rule_of(1)
+    let absent = one_if(!c.inter).to_u8()
+    let left = c.left.near_flags(p + 1, absent, false)
+    let top = c.top.near_flags(p + 1, absent, false)
+    let flags = [0u64; 8]
+    let maps = [0u64; 8]
+    let dc = [0.0f32; 8]
+    for n in 0..(if tall { 8u64 } else { 4 }) {
+        let at = 128 * p + 16 * n
+        if (n & 1) == 0 { forward4x2(source, s, transfuse.h264.PLANE_AT[p + 1] + n * 2 * transfuse.h264.STRIDE, plain, mut t.x, at) }
+        dc[n] = if plain { t.x[at] } else { t.x[at] * 2.0 }
+        t.x[at] = 0.0
+        let a = if (n & 1) != 0 { flags[n - 1] } else { left[n >> 1].to_u64() }
+        let b = if n > 1 { flags[n - 2] } else { top[n].to_u64() }
+        let k = c.pick4(mut t, rule, q, 4, at, 1, a + 2 * b)
+        flags[n] = one_if(k.map != 0).to_u64()
+        maps[n] = k.map
+        sum.add(k)
+    }
+    let v = if plain { dc } else if tall { forward_dc8(dc) } else { forward_dc4(dc) }
+    for i in 0..8u64 { t.x[DC_AT + 16 * p + i] = v[i] }
+    maps
+}
+
+/// Quantises the DC levels that `pick_chroma_ac` left.
+@inline(always) @overflow(wrap)
+priv fn Quantizer.pick_chroma_dc(c: Quantizer, mut t: QuantScratch, p: u64, tall: bool, plain: bool) -> Picked {
+    let at = DC_AT + 16 * p
+    let rule = c.rule_of(1)
+    let list = (if c.inter { 4u64 } else { 1 }) + p
+    let inc = dc_flag_inc(c.left, c.top, p + 1, one_if(!c.inter).to_u8()).to_u64()
+    if tall {
+        let q = if plain { c.quants.whole() } else { c.quants.for_dc422(list, c.qp[p + 1]) }
+        c.pick_flagged(mut t, rule, q, 3, at, 8, DC_INDEX_422, DC_CELLS_422, 0, inc)
+    } else {
+        let q = if plain { c.quants.whole() } else { c.quants.for_dc(list, c.qp[p + 1]) }
+        c.pick_flagged(mut t, rule, q, 3, at, 8, CELL_INDEX_DC4, CELL_INDEX_DC4, 0, inc)
+    }
+}
+
+/// Chooses the chroma part of `coded_block_pattern`: nothing, the DC levels or all of them.
+@inline(always) @overflow(wrap)
+priv fn Quantizer.keep_chroma(c: Quantizer, dc: Picked, ac: Picked) -> Residual {
+    let bits = c.costs.chroma_pattern(pattern_of(c.left), pattern_of(c.top))
+    let least = bits[0] + dc.energy + ac.energy
+    let r = Residual { coded: 0, cbp: 0, error: dc.energy + ac.energy, bits: bits[0] }
+    if dc.map != 0 {
+        let cost = bits[1] + dc.bits + dc.error + ac.energy
+        if cost < least {
+            least = cost
+            r = Residual { coded: 0, cbp: 16, error: dc.error + ac.energy, bits: bits[1] + dc.bits }
+        }
+    }
+    if ac.map != 0 && bits[2] + dc.bits + dc.error + ac.bits + ac.error < least {
+        r = Residual { coded: 0, cbp: 32, error: dc.error + ac.error, bits: bits[2] + dc.bits + ac.bits }
+    }
+    r.error = c.error_of(r.error)
+    r
+}

@@ -1,0 +1,85 @@
+namespace transfuse.h264.encode
+
+/// Quantiser steps by list, `qP % 6` and cell, laid out like `Scales`. With them a coefficient of the
+/// forward transform divides into steps, and an error in steps turns into squared error of samples,
+/// because the transforms are orthogonal: `step = LevelScale * 2^(qP / 6) * basis norm`.
+pub struct Quants {
+    /// Steps per unit of coefficient at `qP / 6 == 0`.
+    priv per4: Vec<f32>
+    priv per8: Vec<f32>
+    /// Squared steps at `qP / 6 == 0`.
+    priv square4: Vec<f32>
+    priv square8: Vec<f32>
+    /// For DC coefficients that went through a transform of their own: the values of cell 0 all over.
+    priv per_dc: Vec<f32>
+    priv square_dc: Vec<f32>
+    priv ones: Vec<f32>
+}
+
+/// Squared norm of the forward transform's row for frequency `i`.
+priv fn norm4(i: u64) -> f32 { if i % 2 == 0 { 4.0 } else { 10.0 } }
+priv fn norm8(i: u64) -> f32 { if i % 2 == 1 { 9.03125 } else if i % 4 == 0 { 8.0 } else { 5.0 } }
+
+/// Squared norm of the inverse transform's row for frequency `i` of the 4x4 transform. In the 8x8
+/// transform both directions have the same rows.
+priv fn inverse_norm4(i: u64) -> f32 { if i % 2 == 0 { 4.0 } else { 2.5 } }
+
+pub fn Quants.build(s: transfuse.h264.Scales) -> Quants {
+    let q = Quants { per4: [], per8: [], square4: [], square8: [], per_dc: [], square_dc: [], ones: Vec.filled(64, 1.0f32) }
+    for table in 0..36u64 {
+        // Level scales have 4 fractional bits from the lists and 6 from the inverse transform.
+        let scales4: [i32] = s.s4[table * 16..table * 16 + 16]
+        for cell in 0..16u64 {
+            let (x, y) = (cell / 4, cell % 4)
+            let scale = scales4[y * 4 + x].to_f32() / 1024.0
+            let step = scale * std.f32.sqrt(inverse_norm4(x) * inverse_norm4(y))
+            q.square4.push(step * step)
+            q.per4.push(1.0 / (step * std.f32.sqrt(norm4(x) * norm4(y))))
+        }
+        let scales8: [i32] = s.s8[table * 64..table * 64 + 64]
+        for cell in 0..64u64 {
+            let (x, y) = (cell / 8, cell % 8)
+            let scale = scales8[y * 8 + x].to_f32() / 4096.0
+            q.square8.push(scale * scale * norm8(x) * norm8(y))
+            q.per8.push(1.0 / (scale * norm8(x) * norm8(y)))
+        }
+        let dc = scales4[0].to_f32() / 256.0
+        for _ in 0..16u64 {
+            q.square_dc.push(dc * dc)
+            q.per_dc.push(1.0 / (16.0 * dc))
+        }
+    }
+    q
+}
+
+/// The steps of one block: `per * down` steps per unit, `square * up` squared error per squared step.
+@derive(Copy)
+struct Steps { per: [f32], square: [f32], down: f32, up: f32 }
+
+@inline(always) @overflow(wrap)
+fn Steps.of(per: [f32], square: [f32], size: u64, list: u64, qp: u64) -> Steps {
+    let at = (list * 6 + qp % 6) * size
+    let e = (qp / 6).to_u32() & 15
+    Steps { per: per[at..at + size], square: square[at..at + size], down: 1.0 / (1u32 << e).to_f32(), up: (1u32 << (2 * e)).to_f32() }
+}
+
+// Lists and `qp` are those of `Scales.dequant4`, `dequant8` and `dequant_dc`.
+
+@inline
+fn Quants.for4(q: Quants, list: u64, qp: u64) -> Steps { Steps.of(q.per4, q.square4, 16, list, qp) }
+@inline
+fn Quants.for8(q: Quants, list: u64, qp: u64) -> Steps { Steps.of(q.per8, q.square8, 64, list, qp) }
+/// For the results of `forward_dc16`, and twice those of `forward_dc4`.
+@inline
+fn Quants.for_dc(q: Quants, list: u64, qp: u64) -> Steps { Steps.of(q.per_dc, q.square_dc, 16, list, qp) }
+/// For twice the results of `forward_dc8`, given the plane's own `qp`.
+@inline
+fn Quants.for_dc422(q: Quants, list: u64, qp: u64) -> Steps {
+    let s = Steps.of(q.per_dc, q.square_dc, 16, list, qp + 3)
+    s.up *= 0.5
+    s
+}
+
+/// Steps of 1, for residuals that aren't transformed.
+@inline
+fn Quants.whole(q: Quants) -> Steps { Steps { per: q.ones, square: q.ones, down: 1.0, up: 1.0 } }

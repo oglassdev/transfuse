@@ -1,0 +1,74 @@
+namespace transfuse.h264.encode
+
+/// What quantising the residuals of a macroblock depends on. Source and prediction are scratch buffers
+/// like the decoder's: `STRIDE` samples to a row, planes from `PLANE_AT`.
+pub struct Quantizer {
+    pub quants: view Quants
+    pub costs: view ResidualCosts
+    pub rule: QuantRule
+    /// `rule.lambda` for the squared error of chroma.
+    pub chroma_lambda: f32
+    pub chroma: transfuse.media.Chroma
+    /// `QP'Y` and `QP'c` by plane.
+    pub qp: [u64; 3]
+    /// Lossless: levels are the residual itself.
+    pub plain: bool
+    pub inter: bool
+    pub left: MbBorder
+    pub top: MbBorder
+}
+
+/// What a way to code a residual costs. Errors are measured on coefficients, which leaves out only
+/// the rounding and clipping of samples.
+@derive(Copy)
+pub struct Residual {
+    /// As in `Mb`; for chroma only `cbp`.
+    pub coded: u16
+    pub cbp: u8
+    /// Squared error. That of chroma counts as much as luma's that is worth as many bits.
+    pub error: f32
+    /// In 1/256 bit: levels, coded block flags and the part of `coded_block_pattern`. Off by a bit or so
+    /// when an 8x8 block with levels is dropped, since that changes the contexts of flags after it.
+    pub bits: f32
+    /// The planes with levels as bits, Y in bit 0. Only for single blocks.
+    pub planes: u8 = 0
+}
+
+/// Where block `n` in decoding order starts in the scratch buffers, in a plane coded like luma.
+@inline(always) @overflow(wrap)
+priv fn block_at(plane: u64, n: u64) -> u64 {
+    let raster = transfuse.h264.Z_TO_RASTER[n & 15].to_u64()
+    transfuse.h264.PLANE_AT[plane] + (raster >> 2) * 4 * transfuse.h264.STRIDE + (raster & 3) * 4
+}
+
+/// Squared error in 1/256 bit, and back.
+@inline(always)
+fn Quantizer.error_of(c: Quantizer, cost: f32) -> f32 { cost * std.num.max(c.rule.lambda, 0.001) / 256.0 }
+
+@inline(always)
+fn Quantizer.rule_of(c: Quantizer, plane: u64) -> QuantRule { if plane == 0 { c.rule } else { QuantRule { lambda: c.chroma_lambda, ..c.rule } } }
+
+/// Quantises one block that has a `coded_block_flag` and compares it with coding none of it. Returns bits
+/// with the flag.
+@inline(always) @overflow(wrap)
+fn Quantizer.pick_flagged(
+    c: Quantizer, mut t: QuantScratch, rule: QuantRule, q: Steps, cat: u64, at: u64, size: u64, index: [u8], cells: [u8], first: u64, inc: u64
+) -> Picked {
+    let flag = c.costs.blocks[cat].flag[inc & 3]
+    let p = t.pick(rule, c.costs.blocks[cat], q, at, size, index, cells, first, flag[0] - flag[1])
+    if p.map == 0 || p.error + p.bits + flag[1] >= p.energy + flag[0] {
+        return Picked { map: 0, bits: flag[0], error: p.energy, energy: p.energy }
+    }
+    p.bits += flag[1]
+    p
+}
+
+@inline(always) @overflow(wrap)
+fn Quantizer.pick4(c: Quantizer, mut t: QuantScratch, rule: QuantRule, q: Steps, cat: u64, at: u64, first: u64, inc: u64) -> Picked {
+    c.pick_flagged(mut t, rule, q, cat, at, 16, CELL_INDEX_4, CELLS_4, first, inc)
+}
+
+@inline(always) @overflow(wrap)
+fn Quantizer.steps4(c: Quantizer, plane: u64) -> Steps { if c.plain { c.quants.whole() } else { c.quants.for4((if c.inter { 3 } else { 0 }) + plane, c.qp[plane]) } }
+@inline(always) @overflow(wrap)
+fn Quantizer.steps8(c: Quantizer, plane: u64) -> Steps { if c.plain { c.quants.whole() } else { c.quants.for8(2 * plane + (if c.inter { 1 } else { 0 }), c.qp[plane]) } }

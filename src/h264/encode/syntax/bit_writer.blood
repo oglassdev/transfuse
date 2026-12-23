@@ -1,0 +1,57 @@
+namespace transfuse.h264.encode
+
+/// Writes the syntax elements of parameter sets and headers, most significant bit first.
+pub struct BitWriter {
+    priv bytes: Vec<u8>
+    /// The last `count` bits written, fewer than 8, not in `bytes` yet.
+    priv tail: u64
+    priv count: u32
+}
+
+pub fn BitWriter.new() -> BitWriter { BitWriter { bytes: [], tail: 0, count: 0 } }
+
+/// `u(n)` for `n` up to 32.
+@overflow(wrap)
+pub fn BitWriter.u(mut w: BitWriter, n: u32, v: u32) {
+    w.tail = (w.tail << n.to_u64()) | (v.to_u64() & ((1u64 << n.to_u64()) - 1))
+    w.count += n
+    while w.count >= 8 {
+        w.count -= 8
+        w.bytes.push((w.tail >> w.count.to_u64()).to_u8())
+    }
+    w.tail &= 255
+}
+
+pub fn BitWriter.flag(mut w: BitWriter, v: bool) { w.u(1, if v { 1 } else { 0 }) }
+
+/// `ue(v)` for `v` below 2^32 - 1.
+pub fn BitWriter.ue(mut w: BitWriter, v: u32) {
+    let zeros = 31 - (v + 1).leading_zeros()
+    w.u(zeros, 0)
+    w.u(zeros + 1, v + 1)
+}
+
+/// `se(v)`.
+@overflow(wrap)
+pub fn BitWriter.se(mut w: BitWriter, v: i32) { w.ue(if v > 0 { 2 * v.to_u32() - 1 } else { 2 * (-v).to_u32() }) }
+
+/// `rbsp_trailing_bits()`, and the finished payload.
+pub fn BitWriter.finish(move w: BitWriter) -> Vec<u8> {
+    w.u(1, 1)
+    w.align(0)
+    w.bytes
+}
+
+/// The payload of an SEI message, which has trailing bits only if it doesn't end with a byte.
+pub fn BitWriter.into_payload(move w: BitWriter) -> Vec<u8> { if w.count == 0 { w.bytes } else { w.finish() } }
+
+/// The lowest `n` bits of `v`.
+pub fn BitWriter.long(mut w: BitWriter, n: u32, v: u64) { w.u(n, (v & 0xffff_ffff).to_u32()) }
+
+/// Fills up the last byte with copies of `bit`, as before CABAC slice data, and returns the bytes.
+pub fn BitWriter.into_aligned(move w: BitWriter, bit: u32) -> Vec<u8> {
+    w.align(bit)
+    w.bytes
+}
+
+priv fn BitWriter.align(mut w: BitWriter, bit: u32) { while w.count != 0 { w.u(1, bit) } }

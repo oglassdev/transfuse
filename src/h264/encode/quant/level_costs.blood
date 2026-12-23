@@ -3,7 +3,6 @@ namespace transfuse.h264.encode
 /// What coding the levels of one kind of residual block costs, in 1/256 bit, with contexts as they are.
 /// Coding goes from the highest frequency down, and its state is one of eight: 0 at the start, 1 to 3
 /// after that many levels of magnitude 1 or more of them, 4 to 7 after one to four or more larger levels.
-@derive(Copy)
 struct LevelCosts {
     /// By list index: the first level coded is here, so all below it cost a zero each until found otherwise.
     enter: [f32; 64]
@@ -64,61 +63,4 @@ fn LevelCosts.build(ctx: [u8; 1024], cat: u32, count: u32) -> LevelCosts {
     let first = transfuse.h264.CODED_BLOCK_FLAG[(cat & 15).to_u64()].to_u32()
     for inc in 0..4u32 { c.flag[inc.to_u64()] = [bin_cost(ctx, first + inc, 0).to_f32(), bin_cost(ctx, first + inc, 1).to_f32()] }
     c
-}
-
-/// Highest level list index of a block by ctxBlockCat.
-priv const LAST_INDEX: [u8; 14] = [15, 14, 15, 3, 14, 63, 15, 14, 15, 63, 15, 14, 15, 63]
-
-/// What residuals cost with some state of a slice's contexts. Building one takes about a microsecond, so
-/// one per slice or per macroblock row will do.
-pub struct ResidualCosts {
-    /// By ctxBlockCat, from 6 only for 4:4:4. Number 3 is that of chroma DC blocks in 4:2:2 as well.
-    priv blocks: Vec<LevelCosts>
-    /// By context (from 73) and value: `coded_block_pattern`.
-    priv pattern: [[f32; 2]; 12]
-    /// The bin of `mb_type` that says whether an Intra 16x16 macroblock has luma AC levels.
-    luma16: [f32; 2]
-}
-
-pub fn ResidualCosts.build(ctx: [u8; 1024], kind: transfuse.h264.SliceKind, chroma: transfuse.media.Chroma) -> ResidualCosts {
-    let c = ResidualCosts { blocks: [], pattern: [[0.0; 2]; 12], luma16: [0.0; 2] }
-    c.rebuild(ctx, kind, chroma)
-    c
-}
-
-/// Makes `c` what `build` would return.
-@overflow(wrap)
-pub fn ResidualCosts.rebuild(mut c: ResidualCosts, ctx: [u8; 1024], kind: transfuse.h264.SliceKind, chroma: transfuse.media.Chroma) {
-    c.blocks.clear()
-    for cat in 0..(if chroma is .C444 { 14u64 } else { 6 }) {
-        c.blocks.push(if cat == 3 && chroma is .C422 { LevelCosts.build(ctx, DC_422, 8) } else { LevelCosts.build(ctx, cat.to_u32(), LAST_INDEX[cat].to_u32() + 1) })
-    }
-    for i in 0..12u32 { c.pattern[i.to_u64()] = [bin_cost(ctx, 73 + i, 0).to_f32(), bin_cost(ctx, 73 + i, 1).to_f32()] }
-    let idx = if kind is .I { 6u32 } else if kind is .B { 33 } else { 18 }
-    c.luma16 = [bin_cost(ctx, idx, 0).to_f32(), bin_cost(ctx, idx, 1).to_f32()]
-}
-
-/// The bit of 8x8 block `i` in `coded_block_pattern`, if `cbp` has the bits before it.
-@inline(always) @overflow(wrap)
-fn ResidualCosts.luma_bit(c: ResidualCosts, left: u32, top: u32, cbp: u32, i: u32) -> [f32; 2] {
-    let a = if (i & 1) == 0 { left >> (i + 1) } else { cbp >> (i - 1) }
-    let b = if i < 2 { top >> (i + 2) } else { cbp >> (i - 2) }
-    c.pattern[(((a & 1) ^ 1) + 2 * ((b & 1) ^ 1)).to_u64()]
-}
-
-@inline(always) @overflow(wrap)
-fn ResidualCosts.luma_pattern(c: ResidualCosts, left: u32, top: u32, cbp: u32) -> f32 {
-    let bits = 0.0f32
-    for i in 0..4u32 { bits += c.luma_bit(left, top, cbp, i)[((cbp >> i) & 1).to_u64()] }
-    bits
-}
-
-/// The chroma part of `coded_block_pattern`, by value.
-@inline(always) @overflow(wrap)
-fn ResidualCosts.chroma_pattern(c: ResidualCosts, left: u32, top: u32) -> [f32; 3] {
-    let l = left >> 4
-    let t = top >> 4
-    let any = c.pattern[(4 + one_if(l > 0) + 2 * one_if(t > 0)).to_u64()]
-    let ac = c.pattern[(8 + (l >> 1) + 2 * (t >> 1)).to_u64() % 12]
-    [any[0], any[1] + ac[0], any[1] + ac[1]]
 }

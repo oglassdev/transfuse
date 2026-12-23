@@ -1,0 +1,150 @@
+namespace transfuse.h264.encode
+
+/// What the macroblock syntax depends on besides its neighbours. Streams always allow 8x8 transforms and derive
+/// direct vectors for whole quadrants, and intra may predict from inter.
+@derive(Copy)
+pub struct CodeParams {
+    pub kind: transfuse.h264.SliceKind
+    pub num_ref: [u32; 2]
+    pub chroma: transfuse.media.Chroma
+    pub luma_bits: u32
+    pub chroma_bits: u32
+}
+
+pub fn CodeParams.of(sps: transfuse.h264.Sps, h: transfuse.h264.SliceHeader) -> CodeParams {
+    CodeParams {
+        kind: h.kind, num_ref: h.num_ref, chroma: sps.chroma, luma_bits: sps.luma_bits, chroma_bits: sps.chroma_bits,
+    }
+}
+
+/// Whether chroma has a prediction mode and transforms of its own, which it lacks in 4:4:4.
+@inline(always)
+fn has_own_chroma(c: transfuse.media.Chroma) -> bool { c is .C420 | .C422 }
+
+/// Planes coded like luma.
+@inline(always)
+fn planes_like_luma(c: transfuse.media.Chroma) -> u64 { if c is .C444 { 3 } else { 1 } }
+
+/// The quantiser that `mb_qp_delta` counts from.
+@derive(Copy, Eq)
+pub struct QpRun {
+    pub qp: i32
+    /// The previous macroblock had a nonzero `mb_qp_delta`.
+    pub changed: bool = false
+}
+
+/// Codes one macroblock: its skip flag in P and B slices, then `macroblock_layer()` (7.3.5), but not
+/// `end_of_slice_flag`. Returns its right and bottom borders, and moves `run` on.
+///
+/// `levels` are the macroblock's own and `mvds` start with its first. Blocks come in decoding order as
+/// `parse_slice` leaves them; coefficients within a block may come in any order. An 8x8 transform block
+/// whose `cbp` bit is set must have a nonzero level except in 4:4:4 video, because the syntax can't express anything
+/// else. `mb.qp` counts only if `cbp` isn't 0 or the macroblock is Intra 16x16.
+@overflow(wrap)
+pub fn put_macroblock<S: BinSink>(
+    mut s: S, p: CodeParams, left: MbBorder, top: MbBorder, mb: transfuse.h264.Mb, levels: [i32], mvds: [transfuse.h264.Mv], mut run: QpRun
+) -> (MbBorder, MbBorder) {
+    let is_b = p.kind is .B
+    if !(p.kind is .I) { put_skip(mut s, p.kind, one_if(left.available && !left.skip) + one_if(top.available && !top.skip), mb.skip) }
+    if mb.skip {
+        run.changed = false
+        let border = MbBorder { available: true, skip: true, inter: true, direct: is_b }
+        return (border, border)
+    }
+    let right = MbBorder { available: true }
+    let bottom = MbBorder { available: true }
+    let transform8 = false
+    if mb.kind is .Inter {
+        transform8 = put_inter(mut s, p, left, top, mb, mvds, mut right, mut bottom)
+    } else {
+        put_intra(mut s, p, left, top, mb, mut right, mut bottom)
+        if mb.kind is .Pcm {
+            s.samples(levels[0..256], p.luma_bits)
+            if levels.len() > 256 { s.samples(levels[256..], p.chroma_bits) }
+            run.changed = false
+            right.cbp = 0x2f
+            right.dc = 7
+            right.flags = [1; 12]
+            return (right, right)
+        }
+        transform8 = mb.kind is .I8x8
+    }
+    right.transform8 = transform8
+    bottom.transform8 = transform8
+    right.cbp = mb.cbp
+    bottom.cbp = mb.cbp
+    if mb.cbp == 0 && !(mb.kind is .I16x16) {
+        run.changed = false
+        return (right, bottom)
+    }
+
+    let delta = wrapped_delta(mb.qp.to_i32() - run.qp, p.luma_bits)
+    put_qp_delta(mut s, one_if(run.changed), delta)
+    run.changed = delta != 0
+    run.qp = mb.qp.to_i32()
+    put_residual(mut s, p, left, top, mb, transform8, levels, mut right, mut bottom)
+    (right, bottom)
+}
+
+/// `mb_qp_delta` for a difference of `QPY`, which wraps around its range (7-39).
+@inline(always) @overflow(wrap)
+priv fn wrapped_delta(d: i32, luma_bits: u32) -> i32 {
+    let offset = qp_lead(luma_bits)
+    if d < -26 - (offset >> 1) { d + 52 + offset } else if d > 25 + (offset >> 1) { d - 52 - offset } else { d }
+}
+
+/// `mb_type` of an intra macroblock, up to the coded block pattern or the samples.
+@overflow(wrap)
+priv fn put_intra<S: BinSink>(mut s: S, p: CodeParams, left: MbBorder, top: MbBorder, mb: transfuse.h264.Mb, mut right: MbBorder, mut bottom: MbBorder) {
+    let cbp = mb.cbp.to_u32()
+    let kind = match mb.kind {
+        .I16x16 => 1 + (mb.luma16_mode.to_u32() & 3) + 4 * (cbp >> 4) + (if (cbp & 15) != 0 { 12 } else { 0 }),
+        .Pcm => 25,
+        _ => 0u32,
+    }
+    match p.kind {
+        .I => put_mb_type_i(mut s, one_if(left.available && !left.blocks) + one_if(top.available && !top.blocks), kind),
+        .P => put_mb_type_p(mut s, 5 + kind),
+        .B => put_mb_type_b(mut s, direct_inc(left, top), 23 + kind),
+    }
+    if kind == 25 { return }
+    if kind == 0 { put_block_modes(mut s, left, top, mb, mut right, mut bottom) }
+    if has_own_chroma(p.chroma) { put_chroma_mode(mut s, one_if(left.available && left.chroma_mode) + one_if(top.available && top.chroma_mode), mb.chroma_mode.to_u32()) }
+    right.chroma_mode = mb.chroma_mode != 0
+    bottom.chroma_mode = mb.chroma_mode != 0
+    if kind == 0 { put_pattern(mut s, p, left, top, cbp) }
+}
+
+/// `transform_size_8x8_flag` and the modes of an Intra 4x4 or 8x8 macroblock.
+@inline @overflow(wrap)
+priv fn put_block_modes<S: BinSink>(mut s: S, left: MbBorder, top: MbBorder, mb: transfuse.h264.Mb, mut right: MbBorder, mut bottom: MbBorder) {
+    let eight = mb.kind is .I8x8
+    right.blocks = true
+    bottom.blocks = true
+    put_transform8(mut s, transform8_inc(left, top), eight)
+    let grid = ModeGrid.of(left, top)
+    let n = 0u64
+    while n < 16 {
+        let mode = mb.modes[transfuse.h264.Z_TO_RASTER[n].to_u64()]
+        put_intra4_mode(mut s, grid.predicted(n), mode.to_u32())
+        grid.set(n, eight, mode)
+        n += if eight { 4 } else { 1 }
+    }
+    for k in 0..4u64 {
+        right.modes[k] = mb.modes[3 + 4 * k].to_i8()
+        bottom.modes[k] = mb.modes[12 + k].to_i8()
+    }
+}
+
+@inline
+priv fn put_pattern<S: BinSink>(mut s: S, p: CodeParams, left: MbBorder, top: MbBorder, cbp: u32) {
+    put_coded_block_pattern(mut s, if left.available { left.cbp.to_u32() } else { 15 }, if top.available { top.cbp.to_u32() } else { 15 }, cbp, has_own_chroma(p.chroma))
+}
+
+/// ctxIdxInc of `transform_size_8x8_flag`.
+@inline(always)
+priv fn transform8_inc(left: MbBorder, top: MbBorder) -> u32 { one_if(left.available && left.transform8) + one_if(top.available && top.transform8) }
+
+/// ctxIdxInc of `mb_type` in B slices.
+@inline(always)
+priv fn direct_inc(left: MbBorder, top: MbBorder) -> u32 { one_if(left.available && !left.direct) + one_if(top.available && !top.direct) }

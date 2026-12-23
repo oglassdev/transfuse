@@ -1,0 +1,137 @@
+namespace transfuse.h264.encode
+
+/// Level list index by raster position, the inverse of the frame scans (table 8-13).
+priv const LIST_INDEX_4: [u8; 16] = [0, 1, 5, 6, 2, 4, 7, 12, 3, 8, 11, 13, 9, 10, 14, 15]
+priv const LIST_INDEX_8: [u8; 64] = [
+    0, 1, 5, 6, 14, 15, 27, 28, 2, 4, 7, 13, 16, 26, 29, 42,
+    3, 8, 12, 17, 25, 30, 41, 43, 9, 11, 18, 24, 31, 40, 44, 53,
+    10, 19, 23, 32, 39, 45, 52, 54, 20, 22, 33, 38, 46, 51, 55, 60,
+    21, 34, 37, 47, 50, 56, 59, 61, 35, 36, 48, 49, 57, 58, 62, 63,
+]
+
+/// Reads a macroblock's `levels` block by block.
+priv struct BlockCursor {
+    at: u64
+    /// Bit `i` stands for `list[i]`, the level at list index `i`.
+    map: u64
+    list: [i32; 64]
+}
+
+/// Loads the next block if it is `block`. Returns whether it has any levels.
+@inline(always) @overflow(wrap)
+priv fn BlockCursor.take(mut c: BlockCursor, levels: [i32], block: u32, index: [u8], first: u64) -> bool {
+    if c.at >= levels.len() { return false }
+    let header = levels[c.at].to_u32()
+    if (header & 255) != block { return false }
+    let from = c.at + 1
+    c.at = from + (header >> 8).to_u64()
+    let map = 0u64
+    for v in levels[from..c.at] {
+        let i = index[transfuse.h264.position_of(v) % index.len()].to_u64() - first
+        map |= 1u64 << (i & 63)
+        c.list[i & 63] = transfuse.h264.level_of(v)
+    }
+    c.map = map
+    map != 0
+}
+
+/// List index by raster position of chroma DC coefficients (8-304, 8-305).
+priv const DC_INDEX_420: [u8; 4] = [0, 1, 2, 3]
+priv const DC_INDEX_422: [u8; 8] = [0, 2, 1, 5, 3, 6, 4, 7]
+
+/// ctxBlockCat (table 9-42) by plane for its DC, AC, 4x4 and 8x8 blocks, if it's coded like luma.
+priv const CATS: [[u8; 4]; 3] = [[0, 1, 2, 5], [6, 7, 8, 9], [10, 11, 12, 13]]
+
+/// `residual()` (7.3.5.3).
+@overflow(wrap)
+priv fn put_residual<S: BinSink>(
+    mut s: S, p: CodeParams, left: MbBorder, top: MbBorder, mb: transfuse.h264.Mb, transform8: bool, levels: [i32], mut right: MbBorder, mut bottom: MbBorder
+) {
+    // Neighbours outside the slice count as coded for intra macroblocks (9.3.3.1.1.9).
+    let absent = if mb.kind is .Inter { 0u8 } else { 1u8 }
+    let c = BlockCursor { at: 0, map: 0, list: [0; 64] }
+    let dc = 0u8
+    for plane in 0..planes_like_luma(p.chroma) { put_like_luma(mut s, p, left, top, mb, transform8, plane, levels, mut c, mut dc, mut right, mut bottom) }
+    if mb.cbp > 15 { for plane in 1..3u64 { put_chroma_dc(mut s, left, top, plane, absent, p.chroma is .C422, levels, mut c, mut dc) } }
+    right.dc = dc
+    bottom.dc = dc
+    if mb.cbp > 31 { for plane in 1..3u64 { put_chroma_ac(mut s, left, top, plane, absent, if p.chroma is .C422 { 4 } else { 2 }, levels, mut c, mut right, mut bottom) } }
+    // A block left over is out of order, or in a part that `cbp` says is empty.
+    assert c.at == levels.len()
+}
+
+/// The DC block of a chroma plane that isn't coded like luma, `tall` in 4:2:2. Sets bit `plane` of `dc` if it has levels.
+@inline(always) @overflow(wrap)
+priv fn put_chroma_dc<S: BinSink>(mut s: S, left: MbBorder, top: MbBorder, plane: u64, absent: u8, tall: bool, levels: [i32], mut c: BlockCursor, mut dc: u8) {
+    let index: [u8] = if tall { DC_INDEX_422[0..8] } else { DC_INDEX_420[0..4] }
+    let coded = c.take(levels, (plane * 32).to_u32() + transfuse.h264.DC_BLOCK, index, 0)
+    put_coded_block_flag(mut s, 3, dc_flag_inc(left, top, plane, absent), coded)
+    if !coded { return }
+    dc |= 1u8 << plane.to_u8()
+    if tall { s.levels(DC_422, 7, c.map, c.list) } else { s.levels(3, 3, c.map, c.list) }
+}
+
+/// The AC blocks of such a plane, which are two wide and `rows` high.
+@inline(always) @overflow(wrap)
+priv fn put_chroma_ac<S: BinSink>(
+    mut s: S, left: MbBorder, top: MbBorder, plane: u64, absent: u8, rows: u64, levels: [i32], mut c: BlockCursor, mut right: MbBorder, mut bottom: MbBorder
+) {
+    let l = left.near_flags(plane, absent, false)
+    let t = top.near_flags(plane, absent, false)
+    let f = [0u32; 8]
+    for n in 0..2 * rows {
+        let a = if (n & 1) == 0 { l[n >> 1].to_u32() } else { f[n - 1] }
+        let b = if n < 2 { t[n].to_u32() } else { f[n - 2] }
+        let coded = c.take(levels, (plane * 32 + n).to_u32(), LIST_INDEX_4, 1)
+        put_coded_block_flag(mut s, 4, a + 2 * b, coded)
+        f[n] = one_if(coded)
+        if coded { s.levels(4, 14, c.map, c.list) }
+    }
+    for k in 0..rows { right.flags[4 * plane + k] = f[2 * k + 1].to_u8() }
+    for k in 0..2u64 { bottom.flags[4 * plane + k] = f[2 * rows - 2 + k].to_u8() }
+}
+
+/// `residual_luma()` of luma or a 4:4:4 chroma plane. Sets bit `plane` of `dc` if it has a DC block.
+@inline(always) @overflow(wrap)
+priv fn put_like_luma<S: BinSink>(
+    mut s: S, p: CodeParams, left: MbBorder, top: MbBorder, mb: transfuse.h264.Mb, transform8: bool, plane: u64, levels: [i32],
+    mut c: BlockCursor, mut dc: u8, mut right: MbBorder, mut bottom: MbBorder
+) {
+    let absent = if mb.kind is .Inter { 0u8 } else { 1u8 }
+    let all = p.chroma is .C444
+    let grid = FlagGrid.of(left, top, mb.kind is .Inter, plane, all && transform8)
+    let block = plane.to_u32() * 32
+    let cats = CATS[plane]
+    let cat = cats[2].to_u32()
+    let first = 0u64
+    if mb.kind is .I16x16 {
+        let coded = c.take(levels, block + transfuse.h264.DC_BLOCK, LIST_INDEX_4, 0)
+        put_coded_block_flag(mut s, cats[0].to_u32(), dc_flag_inc(left, top, plane, absent), coded)
+        if coded { s.levels(cats[0].to_u32(), 15, c.map, c.list) }
+        dc |= one_if(coded).to_u8() << plane.to_u8()
+        cat = cats[1].to_u32()
+        first = 1
+    }
+    for q in 0..4u64 {
+        if ((mb.cbp >> q.to_u8()) & 1) == 0 { continue }
+        if transform8 {
+            let coded = c.take(levels, block + (q * 4).to_u32(), LIST_INDEX_8, 0)
+            // Other formats have no flag to say that the block is empty.
+            if all { put_coded_block_flag(mut s, cats[3].to_u32(), grid.inc(q * 4).to_u32(), coded) } else { assert coded }
+            if !coded { continue }
+            s.levels(cats[3].to_u32(), 63, c.map, c.list)
+            grid.set8(q, true)
+            continue
+        }
+        for n in q * 4..q * 4 + 4 {
+            let coded = c.take(levels, block + n.to_u32(), LIST_INDEX_4, first)
+            put_coded_block_flag(mut s, cat, grid.inc(n).to_u32(), coded)
+            grid.set(n, coded)
+            if coded { s.levels(cat, 15 - first.to_u32(), c.map, c.list) }
+        }
+    }
+    for k in 0..4u64 {
+        right.flags[4 * plane + k] = grid.cells[12 + 8 * k]
+        bottom.flags[4 * plane + k] = grid.cells[33 + k]
+    }
+}

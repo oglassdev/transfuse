@@ -1,0 +1,27 @@
+namespace transfuse.h264.encode
+
+/// The buffer model for a limit, in the units that streams have for it, never above the limit. `ticks` is
+/// the number of clock ticks per picture and `run` the longest run of B pictures. None if the buffer fills
+/// within one tick of the 90 kHz clock that streams give delays in.
+pub fn EncodeOptions.hrd_of(o: EncodeOptions, ticks: u64, run: u64, reorder: u64) -> Option<transfuse.media.Hrd> {
+    if !o.hrd || o.rate is .Lossless { return .None }
+    let limit = o.limit ?? return .None
+    let h = transfuse.media.Hrd {
+        bits_per_second: 64 * std.f64.clamp(limit.bits_per_second / 64.0, 1.0, 4.0e9).to_u64(), bits: 16 * std.f64.clamp(limit.bits / 16.0, 1.0, 4.0e9).to_u64(),
+        initial_delay_len: 32, removal_delay_len: transfuse.media.field_len(ticks * std.num.min(o.max_key, 1 << 32)), output_delay_len: transfuse.media.field_len(ticks * (run + reorder)),
+    }
+    if h.bits * 90000 < h.bits_per_second { return .None }
+    h.initial_delay_len = transfuse.media.field_len(h.window())
+    .Some(h)
+}
+
+/// The limit to keep to: with buffer signalling, what the stream says exactly. Lossless streams can't keep to any.
+pub fn EncodeOptions.kept_limit(o: EncodeOptions) -> Option<BufferLimit> {
+    if o.rate is .Lossless { return .None }
+    let h = o.hrd_of(1, 0, 0) ?? return o.limit
+    let rate = h.bits_per_second.to_f64()
+    .Some(BufferLimit { bits_per_second: rate, bits: h.window().to_f64() * rate / 90000.0 })
+}
+
+/// `initial_cpb_removal_delay` of a picture before which `la` has reported all others.
+pub fn Lookahead.initial_delay(la: Lookahead, h: transfuse.media.Hrd) -> u64 { std.num.clamp(std.f64.ceil(la.rate.buffered_seconds() * 90000.0 - 0.000001).to_u64(), 1, h.window()) }

@@ -1,0 +1,37 @@
+namespace transfuse.h264.encode
+
+/// When decoders take coded pictures out of their buffer and show them, one at a time. Buffering periods
+/// start with IDR pictures.
+pub struct PictureClock {
+    coded: u64
+    /// Coding order numbers of the first picture of this period and of the last reference picture.
+    period: u64
+    kept: u64
+    reorder: u64
+}
+
+/// Distances are in pictures.
+@derive(Copy)
+pub struct PictureTimes {
+    pub starts_period: bool
+    /// Decoding time since the start of the period. For its first picture, since the start of the one before.
+    pub since_start: u64
+    /// Since the last reference picture.
+    pub since_kept: u64
+    pub until_shown: u64
+}
+
+/// `reorder`: the most pictures that come before another in coding order and after it in display order.
+pub fn PictureClock.new(reorder: u64) -> PictureClock { PictureClock { coded: 0, period: 0, kept: 0, reorder } }
+
+/// The times of the next picture in coding order, with display number `frame`.
+pub fn PictureClock.next(mut c: PictureClock, frame: u64, idr: bool, reference: bool) -> PictureTimes {
+    let t = PictureTimes {
+        starts_period: idr, since_start: c.coded - c.period, since_kept: c.coded - c.kept,
+        until_shown: (frame + c.reorder).saturating_sub(c.coded),
+    }
+    if idr { c.period = c.coded }
+    if reference { c.kept = c.coded }
+    c.coded += 1
+    t
+}

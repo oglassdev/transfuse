@@ -121,13 +121,7 @@ fn Current.try_blocks(cur: Current, c: PictureContext, mut w: Workbench, eight: 
     let planes = planes_like_luma(c.shape.chroma)
     let flags = [FlagGrid.of(cur.left, cur.top, false, 0, eight); 3]
     for p in 1..planes { flags[p] = FlagGrid.of(cur.left, cur.top, false, p, eight) }
-    let modes = [0i8; 40]
-    let l = cur.left.predictors()
-    let u = cur.top.predictors()
-    for k in 0..4u64 {
-        modes[8 + 8 * k] = l[k]
-        modes[1 + k] = u[k]
-    }
+    let modes = ModeGrid.of(cur.left, cur.top)
     let spent = 0.0f32
     let budget = limit.to_f32() / 65536.0
     let rate = cur.lambda.ssd.to_f32() / 65536.0
@@ -137,8 +131,7 @@ fn Current.try_blocks(cur: Current, c: PictureContext, mut w: Workbench, eight: 
         let (bx, by) = (raster & 3, raster >> 2)
         let near = if eight { cur.sides.block(bx >> 1, by >> 1, 1, i != 3) }
             else { cur.sides.block(bx, by, 0, ((transfuse.h264.NO_TOP_RIGHT >> n.to_u32()) & 1) == 0) }
-        let cell = CELL[n & 15].to_u64()
-        let predicted = predicted_mode(modes[cell - 1], modes[cell - 8])
+        let predicted = modes.predicted(n)
 
         // The most promising modes by prediction error.
         let costs = [0xffff_ffffu32; 4]
@@ -204,7 +197,7 @@ fn Current.try_blocks(cur: Current, c: PictureContext, mut w: Workbench, eight: 
             let coded = ((done.planes >> p.to_u8()) & 1) != 0
             if eight { flags[p].set8(i, coded) } else { flags[p].set(n, coded) }
         }
-        for k in (if eight { [0u64, 1, 8, 9] } else { [0u64, 0, 0, 0] }) { modes[cell + k] = chosen.to_i8() }
+        modes.set(n, eight, chosen)
         for k in (if eight { [0u64, 1, 4, 5] } else { [0u64, 0, 0, 0] }) { t.mb.modes[raster + k] = chosen }
         spent += best
         if spent > budget { return move t }

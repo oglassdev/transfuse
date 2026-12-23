@@ -1,0 +1,44 @@
+namespace transfuse.h264.encode
+
+/// `put_levels` with contexts as they are, as sums without unpredictable branches.
+@overflow(wrap)
+priv fn frozen_levels(ctx: [u8; 1024], cat: u32, end: u32, map: u64, list: [i32; 64]) -> u32 {
+    let last = 63 - map.leading_zeros().to_u32()
+    let bits = if last < end { bin_cost(ctx, significant_ctx(cat, last), 1) + bin_cost(ctx, last_ctx(cat, last), 1) } else { 0 }
+    let rest = map
+    for i in 0..last {
+        let coded = (rest & 1).to_u32()
+        rest >>= 1
+        bits += bin_cost(ctx, significant_ctx(cat, i), coded) + (bin_cost(ctx, last_ctx(cat, i), 0) & (0 - coded))
+    }
+    let base = transfuse.h264.ABS_LEVEL[(cat & 15).to_u64()].to_u32()
+    let t = LevelState {}
+    let left = map
+    while left != 0 {
+        let at = 63 - left.leading_zeros()
+        left ^= 1u64 << at
+        let sign = list[at & 63] >> 31
+        let m = ((list[at & 63] ^ sign) - sign).to_u32()
+        let big = one_if(m > 1)
+        bits += bin_cost(ctx, base + t.one, big) + BYPASS_COST
+        bits += (rest_cost(m, bin_cost(ctx, base + t.more, 1), bin_cost(ctx, base + t.more, 0))) & (0 - big)
+        t = t.after(cat, m)
+    }
+    bits
+}
+
+/// The bins of magnitude `m` above 1 after the first one, given the costs of a further 1 and of the closing 0.
+@inline(always) @overflow(wrap)
+priv fn rest_cost(m: u32, step: u32, stop: u32) -> u32 {
+    if m < 15 { return (m - 2) * step + stop }
+    // An Exp-Golomb code of order 0 follows the 13 bins.
+    let zeros = 31 - (m - 14).leading_zeros()
+    13 * step + (2 * zeros + 1) * BYPASS_COST
+}
+
+/// The cost of a nonzero level of magnitude `m` with its sign, given the block's first context for levels.
+@inline(always) @overflow(wrap)
+priv fn level_cost(ctx: [u8; 1024], base: u32, t: LevelState, m: u32) -> u32 {
+    if m == 1 { return bin_cost(ctx, base + t.one, 0) + BYPASS_COST }
+    bin_cost(ctx, base + t.one, 1) + BYPASS_COST + rest_cost(m, bin_cost(ctx, base + t.more, 1), bin_cost(ctx, base + t.more, 0))
+}

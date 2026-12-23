@@ -32,6 +32,19 @@ fn LevelCosts.search(c: LevelCosts, mut t: QuantScratch, at: u64, cells: [u8], f
         let cell = cells[map.trailing_zeros() + first].to_u64()
         return c.search_one(mut t, at + cell, square[cell] * scale, map)
     }
+    let (best, energy) = c.try_all(mut t, at, cells, first, square, scale, map)
+    let ends = std.simd.f32x8.to_array(best)
+    let state = 1u64
+    for s in 2..8u64 { if ends[s] < ends[state] { state = s } }
+    if ends[state] == std.f32.INFINITY { return Picked { map: 0, bits: 0.0, error: energy, energy } }
+    let (kept, error) = t.take_best(at, cells, first, square, scale, map, state)
+    Picked { map: kept, bits: ends[state] - error, error, energy }
+}
+
+/// The forward pass: puts the costs of all candidates in `t.trace`. Returns the least cost by final state, and that
+/// of no levels at all.
+@inline(always) @overflow(wrap)
+priv fn LevelCosts.try_all(c: LevelCosts, mut t: QuantScratch, at: u64, cells: [u8], first: u64, square: [f32], scale: f32, map: u64) -> (simd<f32, 8>, f32) {
     let none = std.f32.INFINITY
     // By state: the least cost of the levels so far, taking all further ones to be zero.
     let best = std.simd.f32x8.from_array([0.0, none, none, none, none, none, none, none])
@@ -71,15 +84,17 @@ fn LevelCosts.search(c: LevelCosts, mut t: QuantScratch, at: u64, cells: [u8], f
         best = next
         row += 32
     }
+    (best, energy)
+}
 
-    let ends = std.simd.f32x8.to_array(best)
-    let state = 1u64
-    for s in 2..8u64 { if ends[s] < ends[state] { state = s } }
-    let total = ends[state]
-    if total == none { return Picked { map: 0, bits: 0.0, error: energy, energy } }
+/// The way back from the final state `end`: puts the chosen levels in `t.l`, and returns their map and error.
+@inline(always) @overflow(wrap)
+priv fn QuantScratch.take_best(mut t: QuantScratch, at: u64, cells: [u8], first: u64, square: [f32], scale: f32, map: u64, end: u64) -> (u64, f32) {
+    let state = end
     let error = 0.0f32
     let kept = 0u64
-    left = map
+    let left = map
+    let row = 32 * map.popcount()
     while left != 0 {
         let k = left.trailing_zeros()
         left &= left - 1
@@ -88,7 +103,7 @@ fn LevelCosts.search(c: LevelCosts, mut t: QuantScratch, at: u64, cells: [u8], f
         let u = std.f32.abs(t.x[(at + cell) & 1023])
         let n = t.l[(at + cell) & 1023].to_i32()
         let chosen = 0i32
-        let cost = none
+        let cost = std.f32.INFINITY
         let from = state
         if n <= 2 {
             cost = t.trace[(row + state) & 2047]
@@ -115,7 +130,7 @@ fn LevelCosts.search(c: LevelCosts, mut t: QuantScratch, at: u64, cells: [u8], f
         if chosen != 0 { kept |= 1u64 << k }
         state = from
     }
-    Picked { map: kept, bits: total - error, error, energy }
+    (kept, error)
 }
 
 /// `search` where all magnitudes are 1, which leaves states 0 to 3. Gives up on levels that cost over

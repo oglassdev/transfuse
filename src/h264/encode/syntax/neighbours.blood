@@ -1,0 +1,75 @@
+namespace transfuse.h264.encode
+
+/// What the coding of the macroblocks to the right or below needs to know of a macroblock: that of its
+/// right column or bottom row.
+@derive(Copy, Eq)
+pub struct MbBorder {
+    /// False outside the slice; nothing else counts then.
+    pub available: bool = false
+    pub skip: bool = false
+    pub inter: bool = false
+    /// Intra 4x4 or 8x8.
+    pub blocks: bool = false
+    /// B_Skip or B_Direct_16x16.
+    pub direct: bool = false
+    pub transform8: bool = false
+    /// `intra_chroma_pred_mode` isn't 0.
+    pub chroma_mode: bool = false
+    pub cbp: u8 = 0
+    /// `coded_block_flag` of the DC blocks of Y, Cb and Cr, from bit 0.
+    pub dc: u8 = 0
+    /// `coded_block_flag` of the bordering 4x4 blocks, four for each plane. 4:2:0 only uses the first two of
+    /// chroma, and 4:2:2 all four in a column but two in a row.
+    pub flags: [u8; 12] = [0; 12]
+    /// Intra 4x4 prediction modes; 2 in macroblocks that have none.
+    pub modes: [i8; 4] = [2; 4]
+    /// `ref_idx > 0` by `list * 2 + half`.
+    pub refs: [u8; 4] = [0; 4]
+    /// `[list * 4 + block]`: absolute `mvd`, capped at 255, as `x | y << 16`.
+    pub mvd: [u32; 8] = [0; 8]
+}
+
+/// The flags along the border as neighbours of plane `p`'s blocks, `absent` outside the slice (9.3.3.1.1.9).
+/// With `only8`, for the 8x8 blocks of 4:4:4 video, blocks of the 4x4 transform don't count.
+@inline(always) @overflow(wrap)
+fn MbBorder.near_flags(b: MbBorder, p: u64, absent: u8, only8: bool) -> [u8; 4] {
+    if !b.available { return [absent; 4] }
+    // In 4:4:4 only PCM macroblocks have chroma bits in `cbp`.
+    if only8 && !b.transform8 && b.cbp != 0x2f { return [0; 4] }
+    [b.flags[4 * p], b.flags[4 * p + 1], b.flags[4 * p + 2], b.flags[4 * p + 3]]
+}
+
+// Values of 4x4 blocks sit on grids eight wide where block `(x, y)` is cell `9 + 8 * y + x`, so its left
+// and top neighbours are cells -1 and -8.
+
+/// The grid cell of 4x4 block `n` in decoding order.
+priv const CELL: [u8; 16] = [9, 10, 17, 18, 11, 12, 19, 20, 25, 26, 33, 34, 27, 28, 35, 36]
+
+/// The modes of a macroblock's Intra 4x4 or 8x8 blocks and of those next to it, -1 outside the slice.
+@derive(Copy)
+struct ModeGrid { priv cells: [i8; 40] }
+
+@inline @overflow(wrap)
+fn ModeGrid.of(left: MbBorder, top: MbBorder) -> ModeGrid {
+    let g = ModeGrid { cells: [0; 40] }
+    for k in 0..4u64 {
+        g.cells[8 + 8 * k] = if left.available { left.modes[k] } else { -1 }
+        g.cells[1 + k] = if top.available { top.modes[k] } else { -1 }
+    }
+    g
+}
+
+/// `predIntra4x4PredMode` or `predIntra8x8PredMode` of block `n` in decoding order (8.3.1.1).
+@inline(always) @overflow(wrap)
+fn ModeGrid.predicted(g: ModeGrid, n: u64) -> u32 {
+    let cell = CELL[n & 15].to_u64()
+    let least = std.num.min(g.cells[cell - 1], g.cells[cell - 8]).to_i32()
+    if least < 0 { 2 } else { least.to_u32() }
+}
+
+/// Sets block `n`, or if `eight` the 8x8 block that starts with it.
+@inline(always) @overflow(wrap)
+fn ModeGrid.set(mut g: ModeGrid, n: u64, eight: bool, mode: u8) {
+    let cell = CELL[n & 15].to_u64()
+    for k in (if eight { [0u64, 1, 8, 9] } else { [0u64, 0, 0, 0] }) { g.cells[cell + k] = mode.to_i8() }
+}

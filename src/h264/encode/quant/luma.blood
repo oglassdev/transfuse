@@ -1,0 +1,164 @@
+namespace transfuse.h264.encode
+
+/// The levels of all blocks in the planes coded like luma, while it is open which of them to keep.
+struct LumaChoice {
+    maps: [[u64; 16]; 3]
+    /// By 8x8 block, over all planes. The error is that with levels, the energy that without.
+    bits: [f32; 4]
+    error: [f32; 4]
+    energy: [f32; 4]
+    residual: Residual
+}
+
+@inline(always)
+priv fn LumaChoice.new() -> LumaChoice {
+    LumaChoice { maps: [[0; 16]; 3], bits: [0.0; 4], error: [0.0; 4], energy: [0.0; 4], residual: Residual { coded: 0, cbp: 0, error: 0.0, bits: 0.0 } }
+}
+
+@inline(always)
+priv fn LumaChoice.add(mut l: LumaChoice, plane: u64, n: u64, p: Picked) {
+    l.maps[plane][n] = p.map
+    l.bits[n >> 2] += p.bits
+    l.error[n >> 2] += p.error
+    l.energy[n >> 2] += p.energy
+}
+
+/// Chooses which of the 8x8 blocks that have levels to keep, given what each costs with and without them.
+@overflow(wrap)
+priv fn Quantizer.choose_pattern(c: Quantizer, present: u32, with: [f32; 4], without: [f32; 4]) -> u32 {
+    if present == 0 { return 0 }
+    let left = pattern_of(c.left)
+    let top = pattern_of(c.top)
+    let best = 0u32
+    let least = std.f32.INFINITY
+    let s = present
+    loop {
+        let cost = c.costs.luma_pattern(left, top, s)
+        for i in 0..4u32 { cost += if ((s >> i) & 1) != 0 { with[i.to_u64()] } else { without[i.to_u64()] } }
+        if cost < least { least = cost; best = s }
+        if s == 0 { return best }
+        s = (s - 1) & present
+    }
+}
+
+/// Drops the 8x8 blocks that `choose_pattern` doesn't keep, and adds up the rest.
+@overflow(wrap)
+priv fn Quantizer.keep_best(c: Quantizer, planes: u64, mut l: LumaChoice) {
+    let present = 0u32
+    let with = [0.0f32; 4]
+    for i in 0..4u64 {
+        for p in 0..planes {
+            let m = l.maps[p]
+            if (m[4 * i] | m[4 * i + 1] | m[4 * i + 2] | m[4 * i + 3]) != 0 { present |= 1u32 << i.to_u32() }
+        }
+        with[i] = l.bits[i] + l.error[i]
+    }
+    let cbp = c.choose_pattern(present, with, l.energy)
+    let total = 0.0f32
+    let r = Residual { coded: 0, cbp: cbp.to_u8(), error: 0.0, bits: c.costs.luma_pattern(pattern_of(c.left), pattern_of(c.top), cbp) }
+    for i in 0..4u64 {
+        if ((cbp >> i.to_u32()) & 1) != 0 {
+            r.bits += l.bits[i]
+            total += l.error[i]
+        } else {
+            for p in 0..planes { for n in 4 * i..4 * i + 4 { l.maps[p][n] = 0 } }
+            total += l.energy[i]
+        }
+    }
+    r.error = c.error_of(total)
+    l.residual = r
+}
+
+// Lossy 4:2:0, by far the most common, gets code of its own from constants in the functions here that are always
+// inlined.
+
+@overflow(wrap)
+priv fn Quantizer.choose4(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16]) -> LumaChoice {
+    let l = LumaChoice.new()
+    let planes = planes_like_luma(c.chroma)
+    if c.plain || planes > 1 { for p in 0..planes { c.add4_any(mut t, source, s, p, mut l) } } else { c.add4(mut t, source, s, 0, false, mut l) }
+    c.keep_best(planes, mut l)
+    for n in 0..16u64 { if l.maps[0][n] != 0 { l.residual.coded |= 1u16 << transfuse.h264.Z_TO_RASTER[n].to_u16() } }
+    l
+}
+
+@inline(never)
+priv fn Quantizer.add4_any(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], plane: u64, mut l: LumaChoice) { c.add4(mut t, source, s, plane, c.plain, mut l) }
+
+/// Quantises the 4x4 blocks of a plane.
+@inline(always) @overflow(wrap)
+priv fn Quantizer.add4(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], plane: u64, plain: bool, mut l: LumaChoice) {
+    let q = c.steps4(plane)
+    let rule = c.rule_of(plane)
+    let grid = FlagGrid.of(c.left, c.top, c.inter, plane, false)
+    for pair in 0..8u64 {
+        forward4x2(source, s, block_at(plane, 2 * pair), plain, mut t.x, 256 * plane + 32 * pair)
+        for n in 2 * pair..2 * pair + 2 {
+            let p = c.pick4(mut t, rule, q, CATS[plane][2].to_u64(), 256 * plane + 16 * n, 0, grid.inc(n))
+            grid.set(n, p.map != 0)
+            l.add(plane, n, p)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn Quantizer.choose8(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16]) -> LumaChoice {
+    let l = LumaChoice.new()
+    let planes = planes_like_luma(c.chroma)
+    if c.plain || planes > 1 { for p in 0..planes { c.add8_any(mut t, source, s, p, mut l) } } else { c.add8(mut t, source, s, 0, false, false, mut l) }
+    c.keep_best(planes, mut l)
+    for i in 0..4u64 { if l.maps[0][4 * i] != 0 { l.residual.coded |= coded_of(1u8 << i.to_u8()) } }
+    l
+}
+
+@inline(never)
+priv fn Quantizer.add8_any(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], plane: u64, mut l: LumaChoice) {
+    c.add8(mut t, source, s, plane, c.plain, c.chroma is .C444, mut l)
+}
+
+/// Quantises the 8x8 blocks of a plane, which are `flagged` in 4:4:4 video: only there do they have a `coded_block_flag`.
+@inline(always) @overflow(wrap)
+priv fn Quantizer.add8(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], plane: u64, plain: bool, flagged: bool, mut l: LumaChoice) {
+    let q = c.steps8(plane)
+    let grid = FlagGrid.of(c.left, c.top, c.inter, plane, true)
+    for i in 0..4u64 {
+        let at = 256 * plane + 64 * i
+        forward8(source, s, block_at(plane, 4 * i), plain, mut t.x, at)
+        let p = if flagged { c.pick_flagged(mut t, c.rule_of(plane), q, CATS[plane][3].to_u64(), at, 64, CELL_INDEX_8, CELLS_8, 0, grid.inc(4 * i)) }
+            else { t.pick(c.rule, c.costs.blocks[5], q, at, 64, CELL_INDEX_8, CELLS_8, 0, std.f32.INFINITY) }
+        if flagged { grid.set8(i, p.map != 0) }
+        l.add(plane, 4 * i, p)
+    }
+}
+
+/// `Mb.coded` when all four 4x4 blocks of each coded 8x8 block count.
+@inline(always) @overflow(wrap)
+priv fn coded_of(cbp: u8) -> u16 {
+    let v = cbp.to_u16()
+    ((v & 1) | ((v & 2) << 1) | ((v & 4) << 6) | ((v & 8) << 7)) * 0x33
+}
+
+/// Codes the residual of an inter macroblock with 4x4 transforms, as far as it is coded like luma. Leaves out
+/// 8x8 blocks and whole macroblocks whose levels aren't worth their bits.
+@overflow(wrap)
+pub fn Quantizer.luma4(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], mut out: Vec<i32>) -> Residual {
+    let l = c.choose4(mut t, source, s)
+    for p in 0..planes_like_luma(c.chroma) {
+        for n in 0..16u64 { if l.maps[p][n] != 0 { t.put(mut out, (32 * p + n).to_u32(), 256 * p + 16 * n, 2, CELLS_4, 0, l.maps[p][n]) } }
+    }
+    l.residual
+}
+
+/// The same with 8x8 transforms.
+@overflow(wrap)
+pub fn Quantizer.luma8(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], mut out: Vec<i32>) -> Residual {
+    let l = c.choose8(mut t, source, s)
+    for p in 0..planes_like_luma(c.chroma) {
+        for i in 0..4u64 { if l.maps[p][4 * i] != 0 { t.put(mut out, (32 * p + 4 * i).to_u32(), 256 * p + 64 * i, 3, CELLS_8, 0, l.maps[p][4 * i]) } }
+    }
+    l.residual
+}
+
+/// What `luma4` or `luma8` would return, without keeping any levels: for choosing a mode or transform.
+pub fn Quantizer.estimate4(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16]) -> Residual { c.choose4(mut t, source, s).residual }
+pub fn Quantizer.estimate8(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16]) -> Residual { c.choose8(mut t, source, s).residual }

@@ -1,0 +1,44 @@
+namespace transfuse.h264.encode
+
+/// `coded_block_flag` of a macroblock's 4x4 blocks in a plane coded like luma, and of those next to it (9.3.3.1.1.9).
+@derive(Copy)
+pub struct FlagGrid { priv cells: [u8; 40] }
+
+/// For plane `p`. `only8` is for the 8x8 blocks of 4:4:4 video.
+@overflow(wrap)
+pub fn FlagGrid.of(left: MbBorder, top: MbBorder, inter: bool, p: u64, only8: bool) -> FlagGrid {
+    let absent = if inter { 0u8 } else { 1u8 }
+    let g = FlagGrid { cells: [0; 40] }
+    let l = left.near_flags(p, absent, only8)
+    let t = top.near_flags(p, absent, only8)
+    for k in 0..4u64 {
+        g.cells[8 + 8 * k] = l[k]
+        g.cells[1 + k] = t[k]
+    }
+    g
+}
+
+/// ctxIdxInc of the flag of block `n` in decoding order.
+@inline(always) @overflow(wrap)
+pub fn FlagGrid.inc(g: FlagGrid, n: u64) -> u64 {
+    let cell = CELL[n & 15].to_u64()
+    (g.cells[cell - 1] + 2 * g.cells[cell - 8]).to_u64() & 3
+}
+
+@inline(always)
+pub fn FlagGrid.set(mut g: FlagGrid, n: u64, coded: bool) { g.cells[CELL[n & 15].to_u64()] = one_if(coded).to_u8() }
+
+/// Flags of an 8x8 block, which has none in the stream but counts as coded for its neighbours.
+@inline(always)
+pub fn FlagGrid.set8(mut g: FlagGrid, i: u64, coded: bool) { for n in i * 4..i * 4 + 4 { g.set(n, coded) } }
+
+/// `coded_block_pattern` as neighbours see it.
+@inline(always)
+priv fn pattern_of(b: MbBorder) -> u32 { if b.available { b.cbp.to_u32() } else { 15 } }
+
+/// ctxIdxInc of the flag of plane `p`'s DC block. Blocks outside the slice count as `absent`.
+@inline(always) @overflow(wrap)
+fn dc_flag_inc(left: MbBorder, top: MbBorder, p: u64, absent: u8) -> u32 { near_dc(left, p, absent) + 2 * near_dc(top, p, absent) }
+
+@inline(always)
+priv fn near_dc(b: MbBorder, p: u64, absent: u8) -> u32 { if b.available { (b.dc.to_u32() >> p.to_u32()) & 1 } else { absent.to_u32() } }
