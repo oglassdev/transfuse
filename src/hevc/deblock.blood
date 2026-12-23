@@ -201,12 +201,15 @@ priv fn same_prediction(motion: [MotionUnit], at_p: u64, at_q: u64) -> bool {
     if !p_two {
         let i = if pn[0] { 0u64 } else { 1 }
         let j = if qn[0] { 0u64 } else { 1 }
-        return p.pocs[i] == q.pocs[j] && near_vectors(p.mvs[i], q.mvs[j])
+        return same_picture(p.names[i], q.names[j]) && near_vectors(p.mvs[i], q.mvs[j])
     }
-    let straight = p.pocs[0] == q.pocs[0] && p.pocs[1] == q.pocs[1] && near_vectors(p.mvs[0], q.mvs[0]) && near_vectors(p.mvs[1], q.mvs[1])
-    let crossed = p.pocs[0] == q.pocs[1] && p.pocs[1] == q.pocs[0] && near_vectors(p.mvs[0], q.mvs[1]) && near_vectors(p.mvs[1], q.mvs[0])
+    let straight = same_picture(p.names[0], q.names[0]) && same_picture(p.names[1], q.names[1]) && near_vectors(p.mvs[0], q.mvs[0]) && near_vectors(p.mvs[1], q.mvs[1])
+    let crossed = same_picture(p.names[0], q.names[1]) && same_picture(p.names[1], q.names[0]) && near_vectors(p.mvs[0], q.mvs[1]) && near_vectors(p.mvs[1], q.mvs[0])
     straight || crossed
 }
+
+@inline(always)
+priv fn same_picture(a: u8, b: u8) -> bool { ((a ^ b) & ~LONG_TERM) == 0 }
 
 @inline(always) @overflow(wrap)
 priv fn near_vectors(a: Mv, b: Mv) -> bool {

@@ -188,8 +188,8 @@ priv fn Hall.work(h: Hall) {
 priv fn Flight.extend(f: Flight, s: Setup, mut r: RefPlanes, from: u64, to: u64) { f.tail.with { mut t => t.extend(s, mut r, from, to) } }
 
 priv fn Hall.block(h: Hall, f: Flight, planes: [std.sync.Shared<RefPlanes>], x: u64, y: u64) {
-    if f.sheet.col(h.setup) is .Some(at) { planes[at].with { r => h.code_block(f, f.sheet.context(h.setup, planes, r.motion), x, y) } }
-    else { h.code_block(f, f.sheet.context(h.setup, planes, []), x, y) }
+    if f.sheet.col() is .Some(at) { planes[at].with { r => h.code_block(f, f.sheet.context(h.setup, planes, r.motion.stored()), x, y) } }
+    else { h.code_block(f, f.sheet.context(h.setup, planes, transfuse.hevc.StoredMotion { units: [], pocs: [] }), x, y) }
 }
 priv fn Hall.code_block(h: Hall, f: Flight, c: PictureContext, x: u64, y: u64) { f.rows[y].with { mut r => r.code_block(c, x, y, f.edges, h.spare) } }
 

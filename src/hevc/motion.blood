@@ -1,11 +1,12 @@
 namespace transfuse.hevc
 
-pub fn Motion.new() -> Motion { Motion { units: [], units_wide: 0 } }
+pub fn Motion.new() -> Motion { Motion { units: [], units_wide: 0, pocs: [] } }
 
 /// Sizes the field for the next picture and marks every block as not inter predicted.
 /// `derive_motion` relies on this: a block without motion is intra or not decoded yet.
 pub fn Motion.reset(mut m: Motion, sps: Sps) {
     m.units_wide = sps.width / 4
+    m.pocs.clear()
     let n = m.units_wide * (sps.height / 4)
     if m.units.len() != n {
         m.units = Vec.filled(n, NO_MOTION)
@@ -22,6 +23,8 @@ struct PredBlock { x: i32, y: i32, w: i32, h: i32 }
 struct SliceMotion {
     bipred: bool
     refs: [[RefPic; 16]; 2]
+    /// What units of this picture call them.
+    names: [[u8; 16]; 2]
     /// Reference indices that zero merging candidates cycle through.
     zero_refs: u32
     /// `NoBackwardPredFlag`.
@@ -41,6 +44,12 @@ struct SliceMotion {
     two_versions: bool
 }
 const NO_COL: u64 = 0xffff_ffff
+
+/// The motion of `ColPic`, or nothing.
+@derive(Copy)
+struct StoredMotion { units: [MotionUnit], pocs: [i32] }
+@inline
+fn Motion.stored(m: Motion) -> StoredMotion from { m } { StoredMotion { units: m.units, pocs: m.pocs } }
 
 /// The coding tree block being derived and which blocks around it may be read.
 @derive(Copy)
@@ -70,7 +79,7 @@ pub fn derive_motion(p: PictureSyntax, slices: [Slice], sps: Sps, pps: Pps, g: G
         let from = i
         while i < g.ts_to_rs.len() && p.ctbs[g.ts_to_rs[i].to_u64()].slice == slice { i += 1 }
         if slice.to_u64() >= slices.len() { continue }
-        let sm = slice_motion(slices[slice.to_u64()], pps, poc)
+        let sm = slice_motion(slices[slice.to_u64()], pps, poc, mut m.pocs)
         let at = stored.buffers.find_index { b => b == sm.col_slot }
         if at is .Some(k) { std.sync.Shared.with(stored.motions[k]) { x => derive_blocks(p, sps, g.ts_to_rs[from..i], sm, if plane < x.len() { x[plane..] } else { none }, mut m) } }
         else { derive_blocks(p, sps, g.ts_to_rs[from..i], sm, none, mut m) }
@@ -81,7 +90,7 @@ priv fn derive_blocks(p: PictureSyntax, sps: Sps, blocks: [u32], slice: SliceMot
     let wide = m.units_wide
     // A grey substitute or a picture of another size has no usable motion.
     let same = !stored.is_empty() && stored[0].units_wide == m.units_wide && stored[0].units.len() == m.units.len()
-    let col: [MotionUnit] = if same { stored[0].units.view_of() } else { [] }
+    let col = if same { stored[0].stored() } else { StoredMotion { units: [], pocs: [] } }
     let sm = SliceMotion { col_slot: if same { slice.col_slot } else { NO_COL }, ..slice }
     for rs32 in blocks {
         let rs = rs32.to_u64()
@@ -104,7 +113,7 @@ priv fn derive_blocks(p: PictureSyntax, sps: Sps, blocks: [u32], slice: SliceMot
 priv fn no_slice_motion() -> SliceMotion {
     let none = RefPic { slot: 0, poc: 0, long_term: false }
     SliceMotion {
-        bipred: false, refs: [[none; 16]; 2], zero_refs: 0, no_backward: true,
+        bipred: false, refs: [[none; 16]; 2], names: [[0; 16]; 2], zero_refs: 0, no_backward: true,
         col_list: 0, col_poc: 0, col_slot: NO_COL, poc: 0, merge_level: 0, screen: false, whole: false, two_versions: false,
     }
 }
@@ -117,8 +126,9 @@ fn Slice.collocated(s: Slice) -> Option<RefPic> {
     .Some(s.refs.lists[from][at])
 }
 
-/// `col_slot` is what the reference lists call `ColPic`, whose motion may still turn out to be of no use.
-fn slice_motion(s: Slice, pps: Pps, poc: i32) -> SliceMotion {
+/// `col_slot` is what the reference lists call `ColPic`, whose motion may still turn out to be of no use. `pocs` are
+/// those of the picture's motion so far, and get those of the slice's references.
+fn slice_motion(s: Slice, pps: Pps, poc: i32, mut pocs: Vec<i32>) -> SliceMotion {
     let h = s.header
     let out = no_slice_motion()
     out.bipred = h.kind is .B
@@ -132,6 +142,10 @@ fn slice_motion(s: Slice, pps: Pps, poc: i32) -> SliceMotion {
         for i in 0..std.num.min(s.refs.lists[x].len(), 16) {
             let r = s.refs.lists[x][i]
             out.refs[x][i] = r
+            // A reference picture set has at most 66 pictures, so there is always room for the mark.
+            let at = pocs.find_index { p => p == r.poc } ?? pocs.len()
+            if at == pocs.len() { pocs.push(r.poc) }
+            out.names[x][i] = (at.to_u8() & 127) | (if r.long_term { LONG_TERM } else { 0 })
             if r.poc > poc { out.no_backward = false }
         }
     }
@@ -164,8 +178,9 @@ priv fn same_region(a: Ctb, b: Ctb) -> bool { a.slice == b.slice && a.tile == b.
 
 @inline(always) @overflow(wrap)
 fn is_inter(u: MotionUnit) -> bool { (u.refs[0] & u.refs[1]) >= 0 }
-@inline(always) @overflow(wrap)
-priv fn is_long(u: MotionUnit, list: u64) -> bool { (u.long >> list.to_u8()) & 1 != 0 }
+/// What reference of `list` a block of this slice uses.
+@inline(always)
+priv fn SliceMotion.reference(sm: SliceMotion, u: MotionUnit, list: u64) -> RefPic { sm.refs[list][u.refs[list].to_u64() & 15] }
 @inline(always) @overflow(wrap)
 priv fn same_mv(a: Mv, b: Mv) -> bool { a.x == b.x && a.y == b.y }
 /// Within one slice equal indices mean equal references.
@@ -184,13 +199,13 @@ priv fn neighbour(units: [MotionUnit], s: MotionScope, x: i32, y: i32) -> Motion
     units[(y * s.wide + x - s.first).to_u64()]
 }
 
-fn pu_motion(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [MotionUnit], pu: Pu, b: PredBlock) -> MotionUnit {
+fn pu_motion(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: StoredMotion, pu: Pu, b: PredBlock) -> MotionUnit {
     if pu.merge {
         let u = merge(units, s, sm, col, pu, b)
         if sm.screen { for x in 0..2u64 { if u.refs[x] >= 0 && sm.is_whole(x, u.refs[x].to_u64()) { u.mvs[x] = whole_mv(u.mvs[x], Mv { x: 0, y: 0 }) } } }
         // 8x4 and 4x8 blocks are never bi-predicted.
         if b.w + b.h == 3 && u.refs[0] >= 0 && u.refs[1] >= 0 { set_list(mut u, 1, NO_MOTION) }
-        if sm.two_versions { limit_small(mut u, b) }
+        if sm.two_versions { limit_small(mut u, sm, b) }
         return u
     }
     let u = NO_MOTION
@@ -201,10 +216,9 @@ fn pu_motion(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [MotionU
         let base = predict_mv(units, s, sm, col, b, x, target, pu.mvp[x].to_u64())
         u.mvs[x] = if sm.screen && sm.is_whole(x, i) { whole_mv(base, pu.mvds[x]) } else { add_mv(base, pu.mvds[x]) }
         u.refs[x] = pu.refs[x]
-        u.pocs[x] = target.poc
-        if target.long_term { u.long |= 1u8 << x.to_u8() }
+        u.names[x] = sm.names[x][i]
     }
-    if sm.two_versions { limit_small(mut u, b) }
+    if sm.two_versions { limit_small(mut u, sm, b) }
     u
 }
 
@@ -218,12 +232,12 @@ priv fn whole_mv(base: Mv, d: Mv) -> Mv { Mv { x: ((base.x >> 2) + d.x) << 2, y:
 /// With two versions of the current picture to keep in memory, 8x8 blocks have two predictions only if one is at
 /// whole samples or both are the same (8-102, 8-103).
 @overflow(wrap)
-priv fn limit_small(mut u: MotionUnit, b: PredBlock) {
+priv fn limit_small(mut u: MotionUnit, sm: SliceMotion, b: PredBlock) {
     if b.w != 2 || b.h != 2 || u.refs[0] < 0 || u.refs[1] < 0 { return }
     let a = u.mvs[0]
     let c = u.mvs[1]
     let whole = ((a.x | a.y) & 3) == 0 || ((c.x | c.y) & 3) == 0
-    if !whole && !(same_mv(a, c) && u.pocs[0] == u.pocs[1]) { set_list(mut u, 1, NO_MOTION) }
+    if !whole && !(same_mv(a, c) && sm.reference(u, 0).poc == sm.reference(u, 1).poc) { set_list(mut u, 1, NO_MOTION) }
 }
 
 @inline(always) @overflow(wrap)
@@ -233,17 +247,14 @@ priv fn add_mv(a: Mv, b: Mv) -> Mv { Mv { x: a.x + b.x, y: a.y + b.y } }
 @inline(always)
 priv fn set_list(mut u: MotionUnit, list: u64, from: MotionUnit) {
     u.mvs[list] = from.mvs[list]
-    u.pocs[list] = from.pocs[list]
     u.refs[list] = from.refs[list]
-    let bit = 1u8 << list.to_u8()
-    u.long = (u.long & ~bit) | (from.long & bit)
+    u.names[list] = from.names[list]
 }
 @inline(always)
-priv fn set_ref(mut u: MotionUnit, list: u64, index: u64, r: RefPic, mv: Mv) {
+priv fn SliceMotion.set_ref(sm: SliceMotion, mut u: MotionUnit, list: u64, index: u64, mv: Mv) {
     u.mvs[list] = mv
-    u.pocs[list] = r.poc
     u.refs[list] = index.to_i8()
-    if r.long_term { u.long |= 1u8 << list.to_u8() }
+    u.names[list] = sm.names[list][index & 15]
 }
 
 /// Table 8-7.
@@ -251,7 +262,7 @@ priv const COMBINED_L0: [u8; 12] = [0, 1, 0, 2, 1, 2, 0, 3, 1, 3, 2, 3]
 priv const COMBINED_L1: [u8; 12] = [1, 0, 2, 0, 2, 1, 3, 0, 3, 1, 3, 2]
 
 /// Merge mode (8.5.3.2.2). Builds the candidate list only up to `merge_idx`.
-priv fn merge(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [MotionUnit], pu: Pu, block: PredBlock) -> MotionUnit {
+priv fn merge(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: StoredMotion, pu: Pu, block: PredBlock) -> MotionUnit {
     let level = sm.merge_level
     let b = block
     let second = pu.part == 1
@@ -298,10 +309,10 @@ priv fn merge(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [Motion
         }
     }
 
-    if col.len() != 0 {
+    if col.units.len() != 0 {
         let u = NO_MOTION
         for x in 0..(if sm.bipred { 2u64 } else { 1 }) {
-            if temporal(s, sm, col, b, x, sm.refs[x][0]) is .Some(mv) { set_ref(mut u, x, 0, sm.refs[x][0], mv) }
+            if temporal(s, sm, col, b, x, sm.refs[x][0]) is .Some(mv) { sm.set_ref(mut u, x, 0, mv) }
         }
         if is_inter(u) {
             if want == n { return u }
@@ -317,7 +328,7 @@ priv fn merge(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [Motion
             let l0 = list[COMBINED_L0[i].to_u64()]
             let l1 = list[COMBINED_L1[i].to_u64()]
             if l0.refs[0] < 0 || l1.refs[1] < 0 { continue }
-            if l0.pocs[0] == l1.pocs[1] && same_mv(l0.mvs[0], l1.mvs[1]) { continue }
+            if sm.reference(l0, 0).poc == sm.reference(l1, 1).poc && same_mv(l0.mvs[0], l1.mvs[1]) { continue }
             let u = l0
             set_list(mut u, 1, l1)
             if want == n { return u }
@@ -329,8 +340,8 @@ priv fn merge(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [Motion
     // Zero candidates (8.5.3.2.5).
     let i = if want - n < sm.zero_refs.to_u64() { want - n } else { 0 }
     let u = NO_MOTION
-    set_ref(mut u, 0, i, sm.refs[0][i], Mv { x: 0, y: 0 })
-    if sm.bipred { set_ref(mut u, 1, i, sm.refs[1][i], Mv { x: 0, y: 0 }) }
+    sm.set_ref(mut u, 0, i, Mv { x: 0, y: 0 })
+    if sm.bipred { sm.set_ref(mut u, 1, i, Mv { x: 0, y: 0 }) }
     u
 }
 
@@ -342,16 +353,16 @@ priv fn merge_neighbour(units: [MotionUnit], s: MotionScope, level: i32, b: Pred
 }
 
 /// Motion vector prediction (8.5.3.2.6 and 8.5.3.2.7) for `list` and its reference `target`.
-fn predict_mv(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [MotionUnit], b: PredBlock, list: u64, target: RefPic, want: u64) -> Mv {
+fn predict_mv(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: StoredMotion, b: PredBlock, list: u64, target: RefPic, want: u64) -> Mv {
     let a0 = neighbour(units, s, b.x - 1, b.y + b.h)
     let a1 = neighbour(units, s, b.x - 1, b.y + b.h - 1)
     let left = is_inter(a0) || is_inter(a1)
     let a: Option<Mv> = .None
     if left {
-        a = exact(a0, list, target)
-        if a is .None { a = exact(a1, list, target) }
-        if a is .None { a = scaled(a0, list, target, sm.poc) }
-        if a is .None { a = scaled(a1, list, target, sm.poc) }
+        a = exact(a0, sm, list, target)
+        if a is .None { a = exact(a1, sm, list, target) }
+        if a is .None { a = scaled(a0, sm, list, target) }
+        if a is .None { a = scaled(a1, sm, list, target) }
         if want == 0 {
             if a is .Some(mv) { return mv }
         }
@@ -359,17 +370,17 @@ fn predict_mv(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [Motion
     let b0 = neighbour(units, s, b.x + b.w, b.y - 1)
     let b1 = neighbour(units, s, b.x + b.w - 1, b.y - 1)
     let b2 = neighbour(units, s, b.x - 1, b.y - 1)
-    let above = exact(b0, list, target)
-    if above is .None { above = exact(b1, list, target) }
-    if above is .None { above = exact(b2, list, target) }
+    let above = exact(b0, sm, list, target)
+    if above is .None { above = exact(b1, sm, list, target) }
+    if above is .None { above = exact(b2, sm, list, target) }
     if !left {
         a = above
         if want == 0 {
             if a is .Some(mv) { return mv }
         }
-        above = scaled(b0, list, target, sm.poc)
-        if above is .None { above = scaled(b1, list, target, sm.poc) }
-        if above is .None { above = scaled(b2, list, target, sm.poc) }
+        above = scaled(b0, sm, list, target)
+        if above is .None { above = scaled(b1, sm, list, target) }
+        if above is .None { above = scaled(b2, sm, list, target) }
     }
 
     // The candidate list of (8-170), one entry at a time.
@@ -386,7 +397,7 @@ fn predict_mv(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [Motion
             n = 1
         }
     }
-    if want == n && col.len() != 0 {
+    if want == n && col.units.len() != 0 {
         if temporal(s, sm, col, b, list, target) is .Some(mv) { return mv }
     }
     Mv { x: 0, y: 0 }
@@ -394,28 +405,28 @@ fn predict_mv(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [Motion
 
 /// The neighbour's vector to the same picture as `target`, preferring the same list.
 @inline(always)
-priv fn exact(u: MotionUnit, list: u64, target: RefPic) -> Option<Mv> {
-    if u.refs[list] >= 0 && u.pocs[list] == target.poc { return .Some(u.mvs[list]) }
-    if u.refs[1 - list] >= 0 && u.pocs[1 - list] == target.poc { return .Some(u.mvs[1 - list]) }
+priv fn exact(u: MotionUnit, sm: SliceMotion, list: u64, target: RefPic) -> Option<Mv> {
+    if u.refs[list] >= 0 && sm.reference(u, list).poc == target.poc { return .Some(u.mvs[list]) }
+    if u.refs[1 - list] >= 0 && sm.reference(u, 1 - list).poc == target.poc { return .Some(u.mvs[1 - list]) }
     .None
 }
 
 /// The neighbour's vector to any picture of the same kind, scaled by distance if it is short-term.
-priv fn scaled(u: MotionUnit, list: u64, target: RefPic, poc: i32) -> Option<Mv> {
-    let x = if u.refs[list] >= 0 && is_long(u, list) == target.long_term {
+priv fn scaled(u: MotionUnit, sm: SliceMotion, list: u64, target: RefPic) -> Option<Mv> {
+    let x = if u.refs[list] >= 0 && sm.reference(u, list).long_term == target.long_term {
         list
-    } else if u.refs[1 - list] >= 0 && is_long(u, 1 - list) == target.long_term {
+    } else if u.refs[1 - list] >= 0 && sm.reference(u, 1 - list).long_term == target.long_term {
         1 - list
     } else {
         return .None
     }
     if target.long_term { return .Some(u.mvs[x]) }
-    .Some(scale_mv(u.mvs[x], distance(poc, u.pocs[x]), distance(poc, target.poc)))
+    .Some(scale_mv(u.mvs[x], distance(sm.poc, sm.reference(u, x).poc), distance(sm.poc, target.poc)))
 }
 
 /// Temporal prediction (8.5.3.2.8): the bottom right collocated block, then the centre.
 @overflow(wrap)
-priv fn temporal(s: MotionScope, sm: SliceMotion, col: [MotionUnit], b: PredBlock, list: u64, target: RefPic) -> Option<Mv> {
+priv fn temporal(s: MotionScope, sm: SliceMotion, col: StoredMotion, b: PredBlock, list: u64, target: RefPic) -> Option<Mv> {
     let x = b.x + b.w
     let y = b.y + b.h
     if (b.y >> s.shift) == (y >> s.shift) && x < s.wide && y < s.high {
@@ -427,13 +438,13 @@ priv fn temporal(s: MotionScope, sm: SliceMotion, col: [MotionUnit], b: PredBloc
 
 /// 8.5.3.2.9. Collocated motion is read at the corner of each 16x16 block.
 @overflow(wrap)
-priv fn collocated(s: MotionScope, sm: SliceMotion, col: [MotionUnit], x: i32, y: i32, list: u64, target: RefPic) -> Option<Mv> {
-    let u = col[((y & -4) * s.wide + (x & -4)).to_u64()]
+priv fn collocated(s: MotionScope, sm: SliceMotion, col: StoredMotion, x: i32, y: i32, list: u64, target: RefPic) -> Option<Mv> {
+    let u = col.units[((y & -4) * s.wide + (x & -4)).to_u64()]
     if !is_inter(u) { return .None }
     let from = if u.refs[0] < 0 { 1u64 } else if u.refs[1] < 0 { 0 } else if sm.no_backward { list } else { sm.col_list }
-    if is_long(u, from) != target.long_term { return .None }
+    if (u.names[from] & LONG_TERM != 0) != target.long_term { return .None }
     if target.long_term { return .Some(u.mvs[from]) }
-    .Some(scale_mv(u.mvs[from], distance(sm.col_poc, u.pocs[from]), distance(sm.poc, target.poc)))
+    .Some(scale_mv(u.mvs[from], distance(sm.col_poc, col.pocs[(u.names[from] & 127).to_u64()]), distance(sm.poc, target.poc)))
 }
 
 /// `DiffPicOrderCnt(a, b)`. Wrapping only matters for order counts no valid stream has.

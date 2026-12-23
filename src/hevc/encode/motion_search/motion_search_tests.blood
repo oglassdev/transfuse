@@ -104,7 +104,7 @@ fn defined_errors(src: CtuSource, b: SearchBlock, pred: [i16]) -> [u32; 2] {
     out
 }
 
-fn one_vector(mv: transfuse.hevc.Mv) -> transfuse.hevc.MotionUnit { transfuse.hevc.MotionUnit { mvs: [mv, mv], pocs: [0; 2], refs: [0, -1], long: 0 } }
+fn one_vector(mv: transfuse.hevc.Mv) -> transfuse.hevc.MotionUnit { transfuse.hevc.MotionUnit { mvs: [mv, mv], refs: [0, -1], names: [0; 2] } }
 
 fn planes_from(p: transfuse.media.Picture) -> RefPlanes {
     let out = RefPlanes.new(p.layout.format)
@@ -240,7 +240,7 @@ test "a pair search reports the true cost of the mean and never loses to its sta
             let size = transfuse.hevc.MC_SIZES[(i * 5 + seed) % 24]
             let b = block_anywhere(mut r, size[0], size[1])
             let truth = [short_vector(mut r), short_vector(mut r)]
-            let u = transfuse.hevc.MotionUnit { mvs: truth, pocs: [0; 2], refs: [0, 0], long: 0 }
+            let u = transfuse.hevc.MotionUnit { mvs: truth, refs: [0, 0], names: [0; 2] }
             let shown = decoded_block(mut c, b, u)
             src.y = b.y / 64 * 64
             for y in 0..b.h { for x in 0..b.w { src.luma[(b.y - src.y + y) * 64 + b.x + x] = shown[y * 64 + x] } }

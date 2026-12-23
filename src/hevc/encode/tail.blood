@@ -23,13 +23,16 @@ fn Tail.new(f: transfuse.media.Format, crop: transfuse.media.Crop) -> Tail {
 /// Adds row `y` to the picture, and filters it.
 fn Tail.take_row(mut t: Tail, s: Setup, j: Sheet, row: RowJob, y: u64) {
     let h = j.slices[0].header
-    if y == 0 { t.start(s, h) }
+    if y == 0 { t.start(s, j) }
     t.gather(s, h, row, y)
     t.filter.take_row(s.sps, s.pps_of(h), j.slices, mut t.syntax, t.motion, j.source, y, mut t.picture)
 }
 
-priv fn Tail.start(mut t: Tail, s: Setup, h: transfuse.hevc.SliceHeader) {
+priv fn Tail.start(mut t: Tail, s: Setup, j: Sheet) {
+    let h = j.slices[0].header
     t.motion.reset(s.sps)
+    // Names the references as the rows did.
+    let _ = transfuse.hevc.slice_motion(j.slices[0], s.pps_of(h), j.target.poc, mut t.motion.pocs)
     t.syntax.reset(s.sps, s.geometry)
     t.syntax.levels.clear()
     t.cus.clear()
@@ -81,7 +84,9 @@ fn Tail.extend(t: Tail, s: Setup, mut r: RefPlanes, from: u64, to: u64) {
     r.extend(t.picture, s.final_lines(from), s.final_lines(to))
     let units = std.num.min(to << (s.sps.log2_ctb - 2).to_u64(), s.sps.height / 4) * t.motion.units_wide
     let first = (from << (s.sps.log2_ctb - 2).to_u64()) * t.motion.units_wide
-    transfuse.encode.copy_into(mut r.motion, first, t.motion.units.view_of()[first..units])
+    r.motion.pocs.clear()
+    r.motion.pocs.append_copy(t.motion.pocs)
+    transfuse.encode.copy_into(mut r.motion.units, first, t.motion.units.view_of()[first..units])
 }
 
 /// How many luma lines are final after `rows` filtered rows of coding tree blocks.

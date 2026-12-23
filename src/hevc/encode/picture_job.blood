@@ -103,19 +103,20 @@ fn Setup.pps_of(s: Setup, h: transfuse.hevc.SliceHeader) -> view transfuse.hevc.
 
 /// What coding a block needs to know. `planes` are the references, then their weighted copies. `col` is the
 /// motion of the picture at `Sheet.col`, or empty.
-fn Sheet.context(j: Sheet, s: Setup, planes: [std.sync.Shared<RefPlanes>], col: [transfuse.hevc.MotionUnit]) -> PictureContext {
+fn Sheet.context(j: Sheet, s: Setup, planes: [std.sync.Shared<RefPlanes>], col: transfuse.hevc.StoredMotion) -> PictureContext {
+    let pocs: Vec<i32> = []
     let h: view transfuse.hevc.SliceHeader = j.slices[0].header
     let pps = s.pps_of(h)
     let lists: view [Vec<transfuse.hevc.RefPic>; 2] = j.slices[0].refs.lists
     PictureContext {
-        sps: s.sps, pps, slice: j.slices[0], planes, col, motion: transfuse.hevc.slice_motion(j.slices[0], pps, j.target.poc), source: j.source, params: CodeParams.of(s.sps, pps, h),
+        sps: s.sps, pps, slice: j.slices[0], planes, col, motion: transfuse.hevc.slice_motion(j.slices[0], pps, j.target.poc, mut pocs), source: j.source, params: CodeParams.of(s.sps, pps, h),
         shape: PlaneShape.of(s.sps.chroma), frame_of: j.frame_of, plane_of: j.plane_of, prices: s.prices, qp: h.qp, qp_offsets: j.qp_offsets, hints: [j.hints[0], j.hints[1]],
         contexts: initial_states(h), ahead: j.ahead, mirrored: h.kind is .B && !lists[1].is_empty() && lists[1][0].slot == lists[0][0].slot, effort: s.effort,
     }
 }
 
 /// Which of the references has the motion that vectors are predicted from.
-fn Sheet.col(j: Sheet, s: Setup) -> Option<u64> {
-    let slot = transfuse.hevc.slice_motion(j.slices[0], s.pps_of(j.slices[0].header), j.target.poc).col_slot
-    j.refs.find_index { x => x == slot }
+fn Sheet.col(j: Sheet) -> Option<u64> {
+    let r = j.slices[0].collocated() ?? return .None
+    j.refs.find_index { x => x == r.slot.to_u64() }
 }

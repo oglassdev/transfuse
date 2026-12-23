@@ -31,6 +31,9 @@ pub fn Canvas.new(f: Format) -> Canvas {
     Canvas { layout, planes, words, deep, lines: std.Vec.zeroed_atomic_u64(2 * FIELD_STEP) }
 }
 
+/// How much memory the samples of a canvas take.
+pub fn Canvas.bytes(f: Format) -> u64 { Layout.of(f).len * (if f.luma_bits > 8 || f.chroma_bits > 8 { 2 } else { 1 }) }
+
 /// Where line `l` of plane `p` starts.
 @inline(always) @overflow(wrap)
 pub fn Canvas.line(c: Canvas, p: u64, l: u64) -> u64 { c.planes[p].at + l * c.planes[p].stride }

@@ -86,8 +86,8 @@ priv fn random_filter_scene(mut d: FilterDice, f: transfuse.media.Format, log2_c
             let lists = d.below(4)
             motion[at] = MotionUnit {
                 mvs: [Mv { x: d.between(-3, 3).to_i16(), y: d.between(-3, 3).to_i16() }, Mv { x: d.between(-3, 3).to_i16(), y: d.between(-3, 3).to_i16() }],
-                pocs: [d.between(1, 2), d.between(1, 2)],
-                refs: [if lists == 1 { -1 } else { d.between(0, 3).to_i8() }, if lists == 0 { -1 } else { d.between(0, 3).to_i8() }], long: 0,
+                refs: [if lists == 1 { -1 } else { d.between(0, 3).to_i8() }, if lists == 0 { -1 } else { d.between(0, 3).to_i8() }],
+                names: [d.between(1, 2).to_u8(), d.between(1, 2).to_u8()],
             }
             if x > 0 && d.one_in(2) { motion[at] = motion[at - 1] } else if y > 0 && d.one_in(2) { motion[at] = motion[at - wide] }
             // Motion only changes at prediction block edges.
@@ -127,7 +127,7 @@ priv fn random_filter_scene(mut d: FilterDice, f: transfuse.media.Format, log2_c
         }
     }
     let syntax = PictureSyntax { ctbs: move ctbs, pus: [], tbs: [], levels: [], units: move units, qps: move qps, units_wide: wide, units_high: high }
-    FilterScene { sps: move sps, pps: move pps, slices: move slices, syntax: move syntax, motion: Motion { units: move motion, units_wide: wide }, layout, samples: move samples }
+    FilterScene { sps: move sps, pps: move pps, slices: move slices, syntax: move syntax, motion: Motion { units: move motion, units_wide: wide, pocs: [] }, layout, samples: move samples }
 }
 
 /// Table 8-12 as its rows are printed: `Q`, `β′`, `tC′` change points.
@@ -151,8 +151,8 @@ priv fn reference_strength(s: FilterScene, p: u64, q: u64, tb: u8, pb: u8) -> u3
     if uq & tb != 0 && (up | uq) & UNIT_CODED != 0 { return 1 }
     let a = s.motion.units[p]
     let b = s.motion.units[q]
-    let used_a = [(a.pocs[i], a.mvs[i]) for i in 0..2u64 if a.refs[i] >= 0]
-    let used_b = [(b.pocs[i], b.mvs[i]) for i in 0..2u64 if b.refs[i] >= 0]
+    let used_a = [(a.names[i], a.mvs[i]) for i in 0..2u64 if a.refs[i] >= 0]
+    let used_b = [(b.names[i], b.mvs[i]) for i in 0..2u64 if b.refs[i] >= 0]
     if used_a.len() != used_b.len() { return 1 }
     if used_a.len() == 1 { return if used_a[0].0 != used_b[0].0 || far_vectors(used_a[0].1, used_b[0].1) { 1 } else { 0 } }
     let straight = used_a[0].0 == used_b[0].0 && used_a[1].0 == used_b[1].0

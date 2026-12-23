@@ -68,8 +68,8 @@ priv fn scene(kind: SliceKind, move l0: Vec<RefPic>, move l1: Vec<RefPic>) -> Sc
     }
 }
 
-/// The motion of a stored picture whose blocks are all `unit`.
-priv fn stored(units: u64, unit: MotionUnit) -> Motion { Motion { units: Vec.filled(units * units, unit), units_wide: units } }
+/// The motion of a stored picture whose blocks are all `unit`. Pictures are named after their POC.
+priv fn stored(units: u64, unit: MotionUnit) -> Motion { Motion { units: Vec.filled(units * units, unit), units_wide: units, pocs: [i for i in 0..13i32] } }
 
 /// Appends a block to the coding tree block that holds it. Blocks come in decoding order.
 priv fn Scene.add(mut s: Scene, pu: Pu) {
@@ -88,16 +88,18 @@ priv fn square(x: u16, y: u16, log2: u8, ref_idx: i8, mvd: Mv) -> Pu {
 }
 priv fn merged(x: u16, y: u16, log2: u8, merge_idx: u8) -> Pu { Pu { merge: true, merge_idx, ..square(x, y, log2, -1, mv(0, 0)) } }
 
-/// Derives the picture and returns the motion at a luma position.
+/// Derives the picture and returns the motion at a luma position, with pictures named after their POC.
 priv fn Scene.at(mut s: Scene, x: u64, y: u64) -> MotionUnit {
     s.m.reset(s.sps)
     let g = Geometry.of(s.sps, s.pps)
     let buffers = [i for i in 0..s.stored.len()]
     let motions: Vec<std.sync.Shared<Vec<Motion>>> = Vec.new_linear()
-    for m in s.stored { motions.push_linear(std.sync.Shared.new<Vec<Motion>>([Motion { units: m.units.clone(), units_wide: m.units_wide }])) }
+    for m in s.stored { motions.push_linear(std.sync.Shared.new<Vec<Motion>>([Motion { units: m.units.clone(), units_wide: m.units_wide, pocs: m.pocs.clone() }])) }
     derive_motion(s.p, s.slices.view_of(), s.sps, s.pps, g, 8, transfuse.pipeline.MotionStore { buffers, motions }, 0, mut s.m)
     motions.drain_with { move m => std.sync.Shared.release(move m) }
-    s.m.units[(y / 4) * 16 + x / 4]
+    let u = s.m.units[(y / 4) * 16 + x / 4]
+    for i in 0..2u64 { if u.refs[i] >= 0 { u.names[i] = s.m.pocs[(u.names[i] & 127).to_u64()].to_u8() | (u.names[i] & LONG_TERM) } }
+    u
 }
 
 
@@ -113,10 +115,10 @@ priv fn Scene.place(mut s: Scene, pu: Pu, want: [Mv; 2]) {
 priv fn Scene.put(mut s: Scene, x: u16, y: u16, ref_idx: i8, v: Mv) { s.place(square(x, y, 3, ref_idx, mv(0, 0)), [v, mv(0, 0)]) }
 
 priv fn uni(ref_idx: i8, poc: i32, v: Mv) -> MotionUnit {
-    MotionUnit { mvs: [v, mv(0, 0)], pocs: [poc, 0], refs: [ref_idx, -1], long: 0 }
+    MotionUnit { mvs: [v, mv(0, 0)], refs: [ref_idx, -1], names: [poc.to_u8(), 0] }
 }
 priv fn bi(poc0: i32, v0: Mv, poc1: i32, v1: Mv) -> MotionUnit {
-    MotionUnit { mvs: [v0, v1], pocs: [poc0, poc1], refs: [0, 0], long: 0 }
+    MotionUnit { mvs: [v0, v1], refs: [0, 0], names: [poc0.to_u8(), poc1.to_u8()] }
 }
 
 /// The five spatial neighbours of the 8x8 block at (16, 32).
@@ -241,7 +243,7 @@ test "long-term vectors are neither scaled nor mixed with short-term ones" {
     assert predicted(mut s, 1, 0) == mv(60, -61)
     assert predicted(mut s, 2, 0) == mv(0, 0)
     s.add(merged(16, 32, 3, 0))
-    assert s.at(16, 32).long == 1
+    assert s.at(16, 32).names[0] & LONG_TERM != 0
 }
 
 test "a predicted vector wraps at 16 bits" {

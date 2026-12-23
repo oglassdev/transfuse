@@ -239,3 +239,12 @@ test "the first failure in decoding order counts, after everything before it was
         }
     }
 }
+
+test "large pictures share a budget, but one is always on its way" {
+    let hd = transfuse.media.Format { width: 1920, height: 1088, chroma: .C420, luma_bits: 8, chroma_bits: 8 }
+    let uhd = transfuse.media.Format { width: 3840, height: 2160, ..hd }
+    assert [window_of(hd, w) for w in [1u64, 2, 4, 16, 64]] == [1, 4, 6, 18, 18]
+    assert window_of(uhd, 16) == 18
+    assert window_of(transfuse.media.Format { luma_bits: 10, chroma_bits: 10, ..uhd }, 16) == 10
+    assert window_of(transfuse.media.Format { width: 16384, height: 8640, chroma: .C444, luma_bits: 16, ..hd }, 16) == 1
+}

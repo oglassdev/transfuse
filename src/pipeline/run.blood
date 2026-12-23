@@ -3,6 +3,15 @@ namespace transfuse.pipeline
 /// Pictures on their way at once, at most. Fewer threads get two more pictures than threads. With 16 threads 18 are 16%
 /// faster than 10 in H.264, where a large picture holds up those that depend on it while it is parsed, and 7% in HEVC.
 priv const MOST_PICTURES: u64 = 18
+/// How many bytes of samples they may have together, or a small file could take gigabytes. 3840x2160 with 8 bits still has
+/// room for `MOST_PICTURES`, and with 10 bits for ten, which are faster there: more don't fit in the cache.
+priv const MOST_BYTES: u64 = 256 << 20
+
+/// How many pictures of a format may be on their way on `width` threads.
+priv fn window_of(format: transfuse.media.Format, width: u64) -> u64 {
+    let most = if width < 2 { 1u64 } else { std.num.min(width + 2, MOST_PICTURES) }
+    std.num.clamp(MOST_BYTES / transfuse.media.Canvas.bytes(format), 1, most)
+}
 
 /// How threads that ran out of work sleep.
 struct Gate<J, S, M> { reports: std.sync.Channel<Report<J, S, M>>, workers: std.sync.Semaphore, control: std.sync.Semaphore }
@@ -50,7 +59,8 @@ fn run_on<P: Source<J, S>, J: Body<S, M> + std.Portable + std.Shareable, S: std.
     defer drop_motions<M>(move motions)
     let sets: Option<std.sync.Shared<S>> = .None
     defer drop_option<S>(move sets)
-    let window = if width < 2 { 1u64 } else { std.num.min(width + 2, MOST_PICTURES) }
+    // The first session only finds out the format.
+    let window = 1u64
     loop {
         let ended = run_session<P, J, S, M, E>(mut d, data, mut buffers, pool, mut motions, mut sets, window, width, emit)?
         if ended is .Some(end) {
@@ -58,6 +68,7 @@ fn run_on<P: Source<J, S>, J: Body<S, M> + std.Portable + std.Shareable, S: std.
             if end.failure is .Some(e) { fail e.clone() }
             return
         }
+        if buffers.format is .Some(f) { window = window_of(f, width) }
         buffers.refill(mut pool, window)
     }
 }

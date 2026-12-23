@@ -350,7 +350,7 @@ priv fn rebuild(k: Case, parallel: bool) -> Vec<i16> needs { std.tasks.Tasks } {
     let out = k.picture.samples.clone()
     let lines = RowLines.new()
     lines.reset(k.picture.layout, k.sps)
-    let motion = Motion { units: [], units_wide: 0 }
+    let motion = Motion { units: [], units_wide: 0, pocs: [] }
     let ctx = ReconContext {
         sps: k.sps, pps: k.pps, slices: k.slices, syntax: k.syntax, motion: motion, frames: [],
         layout: k.picture.layout.clone(), lines: lines,

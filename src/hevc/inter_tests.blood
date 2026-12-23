@@ -91,7 +91,7 @@ fn mc_scene(chroma: transfuse.media.Chroma, bits: u32, kind: SliceKind, seed: u6
         sps: move sps, pps: scene_pps(),
         slice: Slice { header: scene_header(kind, [2, 2]), refs: SliceRefs { lists: [[short(0, 1), short(1, 2)], [short(1, 2), short(0, 1)]] } },
         frames: move frames, canvases: move canvases, pads: [[], []],
-        motion: Motion { units: Vec.filled(MC_WIDTH * MC_HEIGHT / 16, NO_MOTION), units_wide: MC_WIDTH / 4 },
+        motion: Motion { units: Vec.filled(MC_WIDTH * MC_HEIGHT / 16, NO_MOTION), units_wide: MC_WIDTH / 4, pocs: [] },
         layout: transfuse.media.Layout.of(f),
     }
 }
@@ -189,7 +189,7 @@ test "every fractional position and block size matches the specification" {
                 let x = (n % ((MC_WIDTH - size[0]) / 4 + 1)) * 4
                 let y = (n % 2) * 64 + (n * 3 % ((64 - size[1]) / 4 + 1)) * 4
                 let v = mv(((pos % 8).to_i32() + (n % 23).to_i32() * 8 - 88).to_i16(), ((pos / 8).to_i32() + (n % 19).to_i32() * 8 - 72).to_i16())
-                let u = MotionUnit { mvs: [v, mv(0, 0)], pocs: [0; 2], refs: [(n % 2).to_i8(), -1], long: 0 }
+                let u = MotionUnit { mvs: [v, mv(0, 0)], refs: [(n % 2).to_i8(), -1], names: [0; 2] }
                 assert mc_matches(mut c, mc_pu(x, y, size[0], size[1]), u)
             }
         }
@@ -227,7 +227,7 @@ test "random units, lists and weights match the specification" (seed: u64) {
             let lists = if kind is .P { 0 } else { r.below(4) }
             let refs = [if lists == 1 { -1i8 } else { r.below(2).to_i8() }, if lists == 0 { -1i8 } else { r.below(2).to_i8() }]
             if r.below(8) == 0 { mvs[1] = mvs[0] }
-            assert mc_matches(mut c, mc_pu(x, y, size[0], size[1]), MotionUnit { mvs, pocs: [0; 2], refs, long: 0 })
+            assert mc_matches(mut c, mc_pu(x, y, size[0], size[1]), MotionUnit { mvs, refs, names: [0; 2] })
         }
     }
 }

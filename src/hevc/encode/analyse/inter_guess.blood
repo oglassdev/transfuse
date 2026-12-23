@@ -135,7 +135,7 @@ priv fn Workbench.search_ref(mut w: Workbench, c: PictureContext, p: Prospect, i
     if cost >= one.sides[l].cost { return }
     one.sides[l].cost = cost
     one.sides[l].unit = transfuse.hevc.NO_MOTION
-    one.sides[l].set(l, r, target, f.mv, f.mvp, preds)
+    one.sides[l].set(l, r, c.motion.names[l][r & 15], f.mv, f.mvp, preds)
     one.goals[l] = goal
 }
 
@@ -151,7 +151,7 @@ priv fn Workbench.search_both(mut w: Workbench, c: PictureContext, p: Prospect, 
     let cost = f.cost + p.bits(4 + ref_bits(lists[0].len(), refs[0]) + ref_bits(lists[1].len(), refs[1]))
     if cost >= best.cost { return }
     best.cost = cost
-    for l in 0..2u64 { best.set(l, refs[l], lists[l][refs[l]], f.mvs[l], f.mvps[l], one.goals[l].preds) }
+    for l in 0..2u64 { best.set(l, refs[l], c.motion.names[l][refs[l] & 15], f.mvs[l], f.mvps[l], one.goals[l].preds) }
 }
 
 /// Bits of `ref_idx` `r` of `count`.
@@ -160,12 +160,12 @@ priv fn ref_bits(count: u64, r: u64) -> u32 { if count == 1 { 0 } else if r + 1 
 
 /// Gives a unit that isn't merged a vector in list `l`.
 @overflow(wrap)
-priv fn Guess.set(mut g: Guess, l: u64, r: u64, target: transfuse.hevc.RefPic, mv: transfuse.hevc.Mv, mvp: u8, preds: [transfuse.hevc.Mv; 2]) {
+priv fn Guess.set(mut g: Guess, l: u64, r: u64, name: u8, mv: transfuse.hevc.Mv, mvp: u8, preds: [transfuse.hevc.Mv; 2]) {
     let p = preds[(mvp & 1).to_u64()]
     g.pu.refs[l] = r.to_i8()
     g.pu.mvds[l] = transfuse.hevc.Mv { x: mv.x - p.x, y: mv.y - p.y }
     g.pu.mvp[l] = mvp
     g.unit.refs[l] = r.to_i8()
     g.unit.mvs[l] = mv
-    g.unit.pocs[l] = target.poc
+    g.unit.names[l] = name
 }

@@ -197,17 +197,18 @@ pub struct RefPic {
     pub missing: bool = false
 }
 
-/// Motion of one 4x4 luma block. Both `refs` are -1 when it isn't inter predicted. `pocs` and
-/// `long` (bit per list) identify the references, so deblocking and temporal prediction need no
-/// slice lookup.
+/// Motion of one 4x4 luma block. Both `refs` are -1 when it isn't inter predicted. Its slice says what they are. `names`
+/// say the same for the whole picture, so deblocking and temporal prediction need no slice lookup: the lower bits are an
+/// index into `Motion.pocs`, and `LONG_TERM` marks long-term references.
 @derive(Copy, Eq)
 pub struct MotionUnit {
     pub mvs: [Mv; 2]
-    pub pocs: [i32; 2]
     pub refs: [i8; 2]
-    pub long: u8
+    pub names: [u8; 2]
 }
-pub const NO_MOTION: MotionUnit = MotionUnit { mvs: [Mv { x: 0, y: 0 }; 2], pocs: [0; 2], refs: [-1; 2], long: 0 }
+pub const NO_MOTION: MotionUnit = MotionUnit { mvs: [Mv { x: 0, y: 0 }; 2], refs: [-1; 2], names: [0; 2] }
+const LONG_TERM: u8 = 128
 
 /// Raster 4x4 units, `units_wide` per row as in `PictureSyntax`.
-pub struct Motion { pub units: Vec<MotionUnit>, pub units_wide: u64 }
+/// `pocs` are those of the pictures it refers to.
+pub struct Motion { pub units: Vec<MotionUnit>, pub units_wide: u64, pub pocs: Vec<i32> }

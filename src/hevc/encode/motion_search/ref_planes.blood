@@ -32,8 +32,8 @@ struct RefPlanes {
     /// Empty without chroma.
     cb: Vec<i16>
     cr: Vec<i16>
-    /// The picture's motion by 4x4 units, for vectors that are predicted from it.
-    motion: Vec<transfuse.hevc.MotionUnit>
+    /// The picture's motion, for vectors that are predicted from it.
+    motion: transfuse.hevc.Motion
 }
 
 fn RefPlanes.new(f: transfuse.media.Format) -> RefPlanes {
@@ -49,7 +49,7 @@ fn RefPlanes.new(f: transfuse.media.Format) -> RefPlanes {
         width: f.width, height: f.height, bits: f.luma_bits, stride, chroma_bits: f.chroma_bits, chroma_stride, sx, sy,
         cb: Vec.filled(chroma_len, 0i16), cr: Vec.filled(chroma_len, 0i16),
         full: Vec.filled(len, 0i16), across: Vec.filled(len, 0i16), down: Vec.filled(len, 0i16), centre: Vec.filled(len, 0i16),
-        motion: Vec.filled(f.width / 4 * (f.height / 4), transfuse.hevc.NO_MOTION),
+        motion: transfuse.hevc.Motion { units: Vec.filled(f.width / 4 * (f.height / 4), transfuse.hevc.NO_MOTION), units_wide: f.width / 4, pocs: [] },
     }
 }
 

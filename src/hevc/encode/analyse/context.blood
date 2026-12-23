@@ -12,7 +12,7 @@ struct PictureContext {
     plane_of: [[u8; 16]; 2]
     motion: transfuse.hevc.SliceMotion
     /// Motion of `ColPic`, or empty.
-    col: [transfuse.hevc.MotionUnit]
+    col: transfuse.hevc.StoredMotion
     source: view transfuse.media.Picture
     params: CodeParams
     shape: PlaneShape
