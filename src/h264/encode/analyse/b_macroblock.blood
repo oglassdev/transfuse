@@ -102,7 +102,7 @@ fn Current.try_b(cur: Current, c: PictureContext, mut w: Workbench, mut m: trans
 
     let grids = [transfuse.h264.Grid.around(m, cur.near, 0), transfuse.h264.Grid.around(m, cur.near, 1)]
     let masks = [0xffffu32; 2]
-    if !c.effort.all_refs { for l in 0..2u64 { masks[l] = 1u32 | (1u32 << std.num.max(one[l].ref[l], 0).to_u32()) } }
+    if c.effort.part_gap == 0 { for l in 0..2u64 { masks[l] = 1u32 | (1u32 << std.num.max(one[l].ref[l], 0).to_u32()) } }
     let quads = cur.division(.P8x8)
     if s.quads_promise(c.effort.promise_b) {
         quads = cur.search_b_quads(c, mut w, s, grids, d, errors, masks)

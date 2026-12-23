@@ -64,7 +64,7 @@ fn Quantizer.pick_flagged(
     c: Quantizer, mut t: QuantScratch, rule: QuantRule, q: Steps, cat: u64, at: u64, size: u64, index: [u8], cells: [u8], first: u64, inc: u64
 ) -> Picked {
     let flag = c.costs.blocks[cat].flag[inc & 3]
-    let p = t.pick(rule, c.costs.blocks[cat], q, at, size, index, cells, first, flag[0] - flag[1])
+    let p = t.pick(rule, c.costs.blocks[cat], q, at, size, index, cells, first)
     if p.map == 0 || p.error + p.bits + flag[1] >= p.energy + flag[0] {
         return Picked { map: 0, bits: flag[0], error: p.energy, energy: p.energy }
     }

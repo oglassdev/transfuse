@@ -149,7 +149,7 @@ priv fn Quantizer.add8(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16
         }
         forward8(source, s, block_at(plane, 4 * i), plain, mut t.x, at)
         let p = if flagged { c.pick_flagged(mut t, c.rule_of(plane), q, CATS[plane][3].to_u64(), at, 64, CELL_INDEX_8, CELLS_8, 0, grid.inc(4 * i)) }
-            else { t.pick(c.rule, c.costs.blocks[5], q, at, 64, CELL_INDEX_8, CELLS_8, 0, std.f32.INFINITY) }
+            else { t.pick(c.rule, c.costs.blocks[5], q, at, 64, CELL_INDEX_8, CELLS_8, 0) }
         if flagged { grid.set8(i, p.map != 0) }
         l.add(plane, 4 * i, p)
     }

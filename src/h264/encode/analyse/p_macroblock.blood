@@ -130,7 +130,7 @@ fn Current.try_p(cur: Current, c: PictureContext, mut w: Workbench, mut m: trans
 
     // Parts look at the best references of the whole macroblock's search.
     let grids = [transfuse.h264.Grid.around(m, cur.near, 0), transfuse.h264.Grid.around(m, cur.near, 1)]
-    let mask = if c.effort.all_refs { 0xffffu32 } else { 1u32 | (1u32 << found[0].ref[0].to_u32()) }
+    let mask = if c.effort.part_gap > 0 { 0xffffu32 } else { 1u32 | (1u32 << found[0].ref[0].to_u32()) }
     let quads = cur.division(.P8x8)
     if s.quads_promise(c.effort.promise_p) {
         quads = cur.search_quads(c, mut w, s, grids, mask)

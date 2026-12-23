@@ -84,7 +84,7 @@ pub fn Quantizer.choose_block8(c: Quantizer, mut t: QuantScratch, source: [i16],
         forward8(source, s, block_at(plane, 4 * i), c.plain, mut t.x, at)
         // Only in 4:4:4 does an 8x8 block have a `coded_block_flag`.
         let p = if c.chroma is .C444 { c.pick_flagged(mut t, c.rule_of(plane), c.steps8(plane), CATS[plane][3].to_u64(), at, 64, CELL_INDEX_8, CELLS_8, 0, incs[plane]) }
-            else { t.pick(c.rule, c.costs.blocks[5], c.steps8(0), at, 64, CELL_INDEX_8, CELLS_8, 0, flag[0] - flag[1]) }
+            else { t.pick(c.rule, c.costs.blocks[5], c.steps8(0), at, 64, CELL_INDEX_8, CELLS_8, 0) }
         maps[plane] = p.map
         all.add(p)
     }

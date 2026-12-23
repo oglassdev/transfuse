@@ -35,14 +35,14 @@ struct Search {
     refs: [u64; 2]
     /// The least absolute differences and bits of a whole macroblock.
     rough: u32
-    /// The same for its quadrants in each list.
-    quad_rough: [[u32; 4]; 2]
+    /// The same for its larger parts in each list, in the order of `PartSeeds.costs`.
+    part_rough: [[u32; 8]; 2]
 }
 
 fn Search.none() -> Search {
     Search {
         range: MvRange { min_x: 0, max_x: 0, min_y: 0, max_y: 0 }, seeds: [[PartSeeds.new(); 16]; 2], whole: [[STILL; 16]; 2], ref_cost: [[0; 16]; 2], refs: [0; 2],
-        rough: 0xffff_ffff, quad_rough: [[0xffff_ffff; 4]; 2],
+        rough: 0xffff_ffff, part_rough: [[0xffff_ffff; 8]; 2],
     }
 }
 
@@ -51,8 +51,14 @@ fn Search.none() -> Search {
 @overflow(wrap)
 fn Search.quads_promise(s: Search, limit: u64) -> bool {
     let sum = 0u64
-    for q in 0..4u64 { sum += std.num.min(s.quad_rough[0][q], s.quad_rough[1][q]).to_u64() }
+    for q in 0..4u64 { sum += std.num.min(s.part_rough[0][q], s.part_rough[1][q]).to_u64() }
     sum * 16 <= s.rough.to_u64() * limit
+}
+
+/// Whether the best place for a larger part in reference `r` costs over `limit` 16ths of that in the best one.
+@inline(always) @overflow(wrap)
+priv fn Search.falls_behind(s: Search, l: u64, r: u64, part: u64, limit: u64) -> bool {
+    (s.seeds[l][r].costs()[part & 7].to_u32() + s.ref_cost[l][r]).to_u64() * 16 > s.part_rough[l][part & 7].to_u64() * limit
 }
 
 /// Both lists' vectors for the prediction of later parts.
@@ -67,8 +73,10 @@ fn Current.search_list(
     cur: Current, c: PictureContext, s: Search, grids: [transfuse.h264.Grid; 2], l: u64, part: SearchPart, mask: u32, near: transfuse.h264.Mv
 ) -> PartFound {
     let best = NOT_FOUND
+    let small = part.w * part.h < 64
+    let i = part.index()
     for r in 0..s.refs[l] {
-        if ((mask >> r.to_u32()) & 1) == 0 { continue }
+        if ((mask >> r.to_u32()) & 1) == 0 || (!small && c.effort.part_gap > 0 && s.falls_behind(l, r, i, c.effort.part_gap)) { continue }
         let pred = grids[l].predicted(part.x >> 2, part.y >> 2, part.w >> 2, part.h >> 2, r.to_i32())
         let goal = SearchGoal { pred, lambda: cur.lambda.sad, range: s.range }
         let f = search(cur.search_source(), c.planes[c.plane_of[l][r]], part, goal, c.effort.part_search, [s.seeds[l][r].of(part), s.whole[l][r], near])
@@ -113,7 +121,7 @@ fn Current.search_lists(
             rough = std.num.min(rough, f.rough)
             s.rough = std.num.min(s.rough, f.rough + s.ref_cost[l][r])
             let costs = s.seeds[l][r].costs()
-            for q in 0..4u64 { s.quad_rough[l][q] = std.num.min(s.quad_rough[l][q], costs[q].to_u32() + s.ref_cost[l][r]) }
+            for i in 0..8u64 { s.part_rough[l][i] = std.num.min(s.part_rough[l][i], costs[i].to_u32() + s.ref_cost[l][r]) }
             found[l].offer(l, r, f.mv, pred, f.cost + s.ref_cost[l][r])
         }
     }

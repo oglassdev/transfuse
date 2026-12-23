@@ -1,9 +1,9 @@
 namespace transfuse.h264.encode
 
 /// Ways to choose levels: rounding, or a search for the least `squared error + lambda * bits` that follows the most
-/// promising path or all of them.
+/// promising path.
 @derive(Copy, Eq)
-pub enum LevelChoice { Round, Follow, Search }
+pub enum LevelChoice { Round, Follow }
 
 @derive(Copy)
 pub struct QuantRule {
@@ -21,13 +21,9 @@ pub struct QuantScratch {
     priv x: [f32; 1024]
     /// Magnitudes of the levels, by cell: whole numbers.
     priv l: [f32; 1024]
-    /// Costs along the way of `LevelCosts.search`: four vectors for each step.
-    priv trace: [f32; 2048]
-    /// What `LevelCosts.search_ones` chose in each step, by state.
-    priv steps: [u8; 64]
 }
 
-pub fn QuantScratch.new() -> QuantScratch { QuantScratch { x: [0.0; 1024], l: [0.0; 1024], trace: [0.0; 2048], steps: [0; 64] } }
+pub fn QuantScratch.new() -> QuantScratch { QuantScratch { x: [0.0; 1024], l: [0.0; 1024] } }
 
 /// The levels chosen for one block. Errors are in 1/256 bit too, at the rate of `lambda`.
 @derive(Copy)
@@ -52,10 +48,9 @@ fn Picked.add(mut p: Picked, b: Picked) {
     p.energy += b.energy
 }
 
-/// Quantises the `size` cells from `at`. `index` maps cells to list indices, and `cells` back. May leave
-/// out levels that cost over `limit` more than none.
+/// Quantises the `size` cells from `at`. `index` maps cells to list indices, and `cells` back.
 @inline(always) @overflow(wrap)
-fn QuantScratch.pick(mut t: QuantScratch, rule: QuantRule, costs: LevelCosts, q: Steps, at: u64, size: u64, index: [u8], cells: [u8], first: u64, limit: f32) -> Picked {
+fn QuantScratch.pick(mut t: QuantScratch, rule: QuantRule, costs: LevelCosts, q: Steps, at: u64, size: u64, index: [u8], cells: [u8], first: u64) -> Picked {
     let scale = q.up * 256.0 / std.num.max(rule.lambda, 0.001)
     let down = std.simd.f32x8.splat(q.down)
     // Adding and subtracting this rounds to nearest, which with half a step less rounds down.
@@ -63,7 +58,6 @@ fn QuantScratch.pick(mut t: QuantScratch, rule: QuantRule, costs: LevelCosts, q:
     let keep = std.simd.f32x8.splat(if rule.choice is .Round { rule.keep - 0.5 } else { 0.0 })
     let none = std.simd.f32x8.splat(0.0)
     let rest = none
-    let most = none
     let map = 0u64
     let i = 0u64
     while i < size {
@@ -72,7 +66,6 @@ fn QuantScratch.pick(mut t: QuantScratch, rule: QuantRule, costs: LevelCosts, q:
         let l = std.simd.f32x8.abs((u + keep + whole) - whole)
         std.simd.f32x8.store_slice(x, mut t.x, at + i)
         std.simd.f32x8.store_slice(l, mut t.l, at + i)
-        most = std.simd.f32x8.max(most, l)
         let zero = l == none
         rest = rest + std.simd.f32x8.select(zero, u * u * std.simd.f32x8.load_slice(q.square, i), none)
         let found = std.simd.boolx8.bitmask(zero) ^ 255
@@ -87,10 +80,6 @@ fn QuantScratch.pick(mut t: QuantScratch, rule: QuantRule, costs: LevelCosts, q:
     let p = match rule.choice {
         .Round => costs.measure(t, at, cells, first, q.square, scale, map >> first),
         .Follow => costs.follow(mut t, at, cells, first, q.square, scale, map >> first),
-        .Search => {
-            let ones = (map & (map - 1)) != 0 && !std.simd.boolx8.any(most > std.simd.f32x8.splat(1.0))
-            if ones { costs.search_ones(mut t, at, cells, first, q.square, scale, map >> first, limit) } else { costs.search(mut t, at, cells, first, q.square, scale, map >> first) }
-        },
     }
     Picked { map: p.map, bits: p.bits, error: p.error + left, energy: p.energy + left }
 }

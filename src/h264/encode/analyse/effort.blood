@@ -12,8 +12,9 @@ struct Effort {
     enough: u64
     /// Refine a reference's vector only if its full-sample cost is at most this many 16ths of the best before.
     ref_gap: u64
-    /// Search all of them for every part, not only the nearest and the whole macroblock's best.
-    all_refs: bool
+    /// Search parts in all references where the whole macroblock's search came past a place for them that costs at most
+    /// this many 16ths of the best. If 0, only in the nearest one and the whole macroblock's best.
+    part_gap: u64
     /// Divide inter macroblocks down to less than 8x8.
     small_parts: bool
     /// Settle for a skipped macroblock when its whole error is worth fewer than this many bits and no
@@ -25,7 +26,6 @@ struct Effort {
     /// together cost at most this many 16ths of the best place for the whole.
     promise_p: u64
     promise_b: u64
-    levels: LevelChoice
     /// Search halves only if quadrants, where searched, cost at most this many 16ths of the whole macroblock.
     halves: u64
     /// Predict from both lists only if neither costs more than this many 16ths of the other.
@@ -50,8 +50,8 @@ priv const ANY: u64 = 0xffff
 /// The settings of a level from 0, the fastest, to 5, the smallest output. The others differ from level 3 as listed.
 fn Effort.of(level: u32) -> Effort {
     let e = Effort {
-        search: SearchEffort.of(4), part_search: SearchEffort.of(2), ref_frames: 8, pair_refs: 1, enough: 64, ref_gap: 20, all_refs: true, small_parts: true,
-        skip_worth: 64, settle: true, promise_p: 16, promise_b: 15, levels: if level < 3 { .Follow } else { .Search }, halves: 18, pair_gap: 24, pair_lead: 16, margin: 4, still_tries: 4, intra_tries: 3, doubt_inter: false,
+        search: SearchEffort.of(4), part_search: SearchEffort.of(2), ref_frames: 8, pair_refs: 1, enough: 64, ref_gap: 20, part_gap: 20, small_parts: true,
+        skip_worth: 64, settle: true, promise_p: 16, promise_b: 15, halves: 18, pair_gap: 24, pair_lead: 16, margin: 4, still_tries: 4, intra_tries: 3, doubt_inter: false,
         intra_lead: 22,
     }
     e.part_search.plain_halves = true
@@ -62,7 +62,7 @@ fn Effort.of(level: u32) -> Effort {
         e.search.plain_halves = true
         e.ref_frames = 5
         e.ref_gap = 16
-        e.all_refs = level == 2
+        e.part_gap = if level == 2 { 20 } else { 0 }
         e.small_parts = false
     }
     match level {
@@ -102,6 +102,7 @@ fn Effort.of(level: u32) -> Effort {
         4 => {
             e.promise_p = ANY
             e.promise_b = ANY
+            e.part_gap = 22
             e.enough = 32
             e.skip_worth = 32
             e.settle = false
@@ -111,6 +112,7 @@ fn Effort.of(level: u32) -> Effort {
         _ => {
             e.part_search = SearchEffort.of(3)
             e.part_search.plain_halves = true
+            e.part_gap = 22
             e.pair_refs = 2
             e.promise_p = ANY
             e.promise_b = ANY

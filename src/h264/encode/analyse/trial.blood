@@ -90,7 +90,7 @@ priv const KEEP_ALL: QuantRule = QuantRule { lambda: 0.001, choice: .Round, keep
 
 fn Current.quantizer(cur: Current, c: PictureContext, costs: ResidualCosts, inter: bool) -> Quantizer from { cur, c, costs } {
     let lambda = cur.lambda.ssd.to_f32() / 256.0
-    let rule = if c.sps.lossless { KEEP_ALL } else { QuantRule { lambda, choice: c.effort.levels, keep: if inter { KEEP_INTER } else { KEEP_INTRA } } }
+    let rule = if c.sps.lossless { KEEP_ALL } else { QuantRule { lambda, choice: .Follow, keep: if inter { KEEP_INTER } else { KEEP_INTRA } } }
     Quantizer {
         quants: c.quants, costs, rule, chroma_lambda: if c.sps.lossless { KEEP_ALL.lambda } else { cur.chroma_lambda }, chroma: c.sps.chroma,
         qp: cur.plane_qp, plain: c.sps.lossless, inter, left: cur.left, top: cur.top,

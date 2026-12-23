@@ -142,10 +142,7 @@ test "dead-zone levels reconstruct and cost what the quantiser says" {
 }
 
 test "searched levels reconstruct and cost what the quantiser says" {
-    for i in 0..4u64 {
-        check_macroblocks(5 + i, .Search, i % 2 != 0, FORMATS[i])
-        check_macroblocks(9 + i, .Follow, i % 2 != 0, FORMATS[i])
-    }
+    for i in 0..4u64 { check_macroblocks(9 + i, .Follow, i % 2 != 0, FORMATS[i]) }
 }
 
 test "a fine quantiser keeps every sample, and a plain one keeps it exactly" {
@@ -209,9 +206,12 @@ fn least_cost(costs: LevelCosts, mut t: QuantScratch, square: [f32], scale: f32,
     least
 }
 
-test "the trellis finds the cheapest levels and never loses to a dead zone" {
+test "searched levels cost little more than the cheapest there are, and less than a dead zone's" {
     let r = std.rand.seeded(9)
     let quants = Quants.build(transfuse.h264.Scales.build(some_lists(mut r, false)))
+    let total = 0.0f32
+    let possible = 0.0f32
+    let rounded = [0.0f32; 3]
     for round in 0..400u64 {
         let qp = r.below(52)
         let cat = if round % 4 == 0 { 0u32 } else { 2 }
@@ -225,10 +225,10 @@ test "the trellis finds the cheapest levels and never loses to a dead zone" {
             let size = if round % 8 == 0 { 2400 } else if round % 4 == 1 { 149 } else { 260 }
             x[r.below(16)] = around(mut r, size).to_f32() / 101.0
         }
-        let rule = QuantRule { lambda: 0.85 * std.f32.exp2((qp.to_f32() - 12.0) / 3.0), choice: .Search, keep: 0.0 }
+        let rule = QuantRule { lambda: 0.85 * std.f32.exp2((qp.to_f32() - 12.0) / 3.0), choice: .Follow, keep: 0.0 }
         for i in 0..16u64 { t.x[i] = x[i] / (q.per[i] * q.down) }
         let raw = t.x
-        let p = t.pick(rule, costs, q, 0, 16, CELL_INDEX_4, CELLS_4, 0, std.f32.INFINITY)
+        let p = t.pick(rule, costs, q, 0, 16, CELL_INDEX_4, CELLS_4, 0)
 
         let scale = q.up * 256.0 / rule.lambda
         let map = 0u64
@@ -238,11 +238,16 @@ test "the trellis finds the cheapest levels and never loses to a dead zone" {
             if std.f32.abs(t.x[cell]) >= 0.5 { map |= 1u64 << k } else { rest += q.square[cell] * scale * t.x[cell] * t.x[cell] }
         }
         let least = rest + (if map != 0 { least_cost(costs, mut t, q.square, scale, map, map) } else { 0.0 })
-        assert (p.map == 0 && least == std.f32.INFINITY) || close(p.bits + p.error, least, 0.01 + 0.0001 * least)
-        for keep in [0.16f32, 0.33, 0.5] {
+        if p.map == 0 { continue }
+        assert p.bits + p.error > least * 0.9999 - 0.01
+        total += p.bits + p.error
+        possible += least
+        for i in 0..3u64 {
             t.x = raw
-            let d = t.pick(QuantRule { choice: .Round, keep, ..rule }, costs, q, 0, 16, CELL_INDEX_4, CELLS_4, 0, std.f32.INFINITY)
-            if d.map != 0 { assert p.bits + p.error <= (d.bits + d.error) * 1.0001 + 0.01 }
+            let d = t.pick(QuantRule { choice: .Round, keep: [0.16f32, 0.33, 0.5][i], ..rule }, costs, q, 0, 16, CELL_INDEX_4, CELLS_4, 0)
+            rounded[i] += if d.map != 0 { d.bits + d.error } else { p.bits + p.error }
         }
     }
+    assert total < possible * 1.01
+    for i in 0..3u64 { assert total < rounded[i] }
 }
