@@ -28,12 +28,23 @@ fn Current.trial(cur: Current, kind: transfuse.h264.MbKind) -> Trial {
     }
 }
 
+/// Makes `t` a trial of nothing yet, in place.
+fn Current.restart(cur: Current, kind: transfuse.h264.MbKind, mut t: Trial) {
+    t.mb = transfuse.h264.Mb { kind, qp: cur.qp.to_i8() }
+    t.mvds = [STILL; 32]
+    t.mvd_count = 0
+    t.motion = NO_MOTION
+    t.levels.len = 0
+    t.s = cur.around
+    t.cost = 0xffff_ffff_ffff_ffff
+}
+
 /// Rounding when levels aren't searched for.
 priv const KEEP_INTRA: f32 = 0.33
 priv const KEEP_INTER: f32 = 0.17
 
 fn Current.quantizer(cur: Current, c: PictureContext, costs: ResidualCosts, inter: bool) -> Quantizer from { cur, c, costs } {
-    let rule = QuantRule { lambda: cur.lambda.ssd.to_f32() / 256.0, trellis: c.effort.trellis, keep: if inter { KEEP_INTER } else { KEEP_INTRA } }
+    let rule = QuantRule { lambda: cur.lambda.ssd.to_f32() / 256.0, trellis: true, keep: if inter { KEEP_INTER } else { KEEP_INTRA } }
     Quantizer { quants: c.quants, costs, rule, inter, left: cur.left, top: cur.top }
 }
 

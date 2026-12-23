@@ -42,7 +42,7 @@ struct RateControl {
 /// Typical yield of each kind, worth as much as one picture until real ones arrive.
 priv const FIRST_YIELD: [f64; 3] = [5.0, 4.2, 2.0]
 /// QP lost to macroblock-tree offsets on average video, per unit of their strength.
-priv const TREE_SHIFT: f64 = 4.0
+priv const TREE_SHIFT: f64 = 3.5
 
 fn RateControl.new(mode: RateMode, frame_rate: f64, tree: f64) -> RateControl {
     RateControl {

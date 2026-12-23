@@ -21,10 +21,12 @@ pub struct LookaheadOptions {
     pub max_key: u64 = 250
     pub scene_cuts: bool = true
     pub weighted: bool = true
+    /// The error, summed over the 64 samples of a block, up to which its motion isn't searched further.
+    pub settled: i32 = 64
     /// Strength of QP offsets by texture: 3 follows SSIM fully, 0 is best for PSNR.
-    pub texture: f64 = 1.7
+    pub texture: f64 = 2.0
     /// QP decrease per doubling of a macroblock's value to later pictures.
-    pub tree: f64 = 1.4
+    pub tree: f64 = 2.0
     /// Quantiser step ratios of P to I and of the last level of B to P pictures.
     pub ip_ratio: f64 = 1.4
     pub pb_ratio: f64 = 1.3
@@ -201,13 +203,14 @@ priv fn Lookahead.analyse(mut la: Lookahead) needs { std.tasks.Tasks } {
 
     // Each task follows one picture outwards in one direction, so motion can start from the nearer reference.
     let weighted = la.o.weighted
+    let settled = la.o.settled
     let jobs: Vec<u64> = [2 * i for i in from..n]
     for i in from - std.num.min(from, la.o.max_b)..n { jobs.push(2 * i + 1) }
     let views = la.frames.view_of()
     let before = la.before.view_of()
     let after = la.after.view_of()
     let found = std.tasks.par_map_dynamic(jobs.view_of(), 1) { j =>
-        if j & 1 == 0 { search_before(views, j / 2, before, weighted, size) } else { search_after(views, j / 2, after, size) }
+        if j & 1 == 0 { search_before(views, j / 2, before, weighted, size, settled) } else { search_after(views, j / 2, after, size, settled) }
     }
     let i = 0u64
     for result in move found {
@@ -224,7 +227,7 @@ priv fn Lookahead.analyse(mut la: Lookahead) needs { std.tasks.Tasks } {
     la.analysed = n
 }
 
-priv fn search_before(frames: [LowFrame], i: u64, distances: [u64], weighted: bool, size: LowSize) -> (Vec<Inter>, Vec<Faded>) {
+priv fn search_before(frames: [LowFrame], i: u64, distances: [u64], weighted: bool, size: LowSize, settled: i32) -> (Vec<Inter>, Vec<Faded>) {
     let f = frames[i]
     let inters: Vec<Inter> = []
     let faded: Vec<Faded> = []
@@ -232,23 +235,23 @@ priv fn search_before(frames: [LowFrame], i: u64, distances: [u64], weighted: bo
         if d > i { break }
         let ref = frames[i - d]
         let pan = find_pan(f.profile, ref.profile)
-        let inter = inter_costs(f.luma.view_of(), ref.luma.view_of(), f.intra.view_of(), size, inters.view_of(), d, pan)
+        let inter = inter_costs(f.luma.view_of(), ref.luma.view_of(), f.intra.view_of(), size, inters.view_of(), d, pan, settled)
         if weighted {
-            if faded_costs(f, ref, size, inter, inters.view_of(), pan) is .Some(w) { faded.push(move w) }
+            if faded_costs(f, ref, size, inter, inters.view_of(), pan, settled) is .Some(w) { faded.push(move w) }
         }
         inters.push(move inter)
     }
     (move inters, move faded)
 }
 /// Only for pictures that weren't there yet the last time.
-priv fn search_after(frames: [LowFrame], i: u64, distances: [u64], size: LowSize) -> (Vec<Inter>, Vec<Faded>) {
+priv fn search_after(frames: [LowFrame], i: u64, distances: [u64], size: LowSize, settled: i32) -> (Vec<Inter>, Vec<Faded>) {
     let f = frames[i]
     let inters: Vec<Inter> = []
     for d in distances[f.after.len()..] {
         if i + d >= frames.len() { break }
         let ref = frames[i + d]
         let closer = if inters.is_empty() { f.after.view_of() } else { inters.view_of() }
-        inters.push(inter_costs(f.luma.view_of(), ref.luma.view_of(), f.intra.view_of(), size, closer, d, find_pan(f.profile, ref.profile)))
+        inters.push(inter_costs(f.luma.view_of(), ref.luma.view_of(), f.intra.view_of(), size, closer, d, find_pan(f.profile, ref.profile), settled))
     }
     (move inters, [])
 }

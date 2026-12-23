@@ -107,21 +107,21 @@ priv fn quad_errors(cur: Current, s: [i16], chroma: bool) -> [u32; 4] {
     out
 }
 
-/// The best macroblock of a B slice that isn't intra.
+/// Makes `best`, an empty trial, the best macroblock of a B slice that isn't intra.
 @overflow(wrap)
-fn Current.try_b(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion) -> Trial {
+fn Current.try_b(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, mut best: Trial) {
     let direct = cur.division(.P8x8)
     direct.mb.sub = [.S4x4; 4]
     direct.mb.direct = 15
     transfuse.h264.direct_motion(m, cur.near, c.motion, c.sps, c.frames, cur.y * c.sps.mbs_wide + cur.x, 15, mut direct.motion)
-    let skip = cur.trial(.Inter)
-    skip.mb = direct.mb
-    skip.mb.skip = true
-    skip.motion = direct.motion
-    cur.predict(c, mut m, mut skip)
-    let errors = quad_errors(cur, skip.s, c.effort.search.chroma)
-    cur.finish(c, mut w, mut skip)
-    if cur.settles(c, mut w, skip, errors) { return skip }
+    best.mb = direct.mb
+    best.mb.skip = true
+    best.motion = direct.motion
+    cur.predict(c, mut m, mut best)
+    let errors = quad_errors(cur, best.s, c.effort.search.chroma)
+    cur.finish(c, mut w, mut best)
+    if cur.settles(c, mut w, best, errors) { return }
+    let skip = best
     let inc = direct_inc(cur.left, cur.top)
     direct.cost = errors[0] + errors[1] + errors[2] + errors[3] + cur.bins_cost(mut w) { mut b => put_mb_type_b(mut b, inc, 0) }
 
@@ -133,9 +133,8 @@ fn Current.try_b(cur: Current, c: PictureContext, mut w: Workbench, mut m: trans
     let whole = cur.division(.P16x16)
     whole.add(WHOLE_PART, f)
     whole.cost = f.cost
-    let best = skip
     cur.try_divisions(c, mut w, mut m, [direct, whole], skip, whole.cost, mut best)
-    if !c.effort.parts || (c.effort.settle && best.mb.cbp == 0) { return best }
+    if c.effort.settle && best.mb.cbp == 0 { return }
 
     let grids = [transfuse.h264.Grid.around(m, cur.near, 0), transfuse.h264.Grid.around(m, cur.near, 1)]
     let masks = [0xffffu32; 2]
@@ -144,10 +143,9 @@ fn Current.try_b(cur: Current, c: PictureContext, mut w: Workbench, mut m: trans
     let least = std.num.min(whole.cost, direct.cost)
     if quads.cost.to_u64() * 16 > least.to_u64() * c.effort.halves {
         cur.try_divisions(c, mut w, mut m, [quads], skip, least, mut best)
-        return best
+        return
     }
     let across = cur.search_b_halves(c, mut w, s, grids, true, masks)
     let down = cur.search_b_halves(c, mut w, s, grids, false, masks)
     cur.try_divisions(c, mut w, mut m, [across, down, quads], skip, least, mut best)
-    best
 }

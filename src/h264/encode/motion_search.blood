@@ -74,6 +74,8 @@ pub struct SearchEffort {
     pub chroma: bool
     /// How many candidates compete at their exact sub-sample position too, the predicted vector first.
     pub exact: u64 = 16
+    /// Down to half samples, compare by absolute differences of luma alone.
+    pub plain_halves: bool = false
 }
 
 /// `level` from 0, the fastest, to 5, exhaustive.
@@ -296,6 +298,7 @@ priv fn Hunt.multi_hexagon(mut t: Hunt, src: [i16], r: RefPlanes, reach: i32) {
     // A smaller part starts from the best place for it that the whole macroblock's search tried, so only
     // one that moves differently needs a wide search of its own.
     if !t.track && t.x == start.0 && t.y == start.1 { return }
+    if t.cost >= t.goal.refine_below { return }
     // An error worth a bit per two samples leaves little to gain.
     if (t.cost << 9) < (t.w * t.h).to_u32() * t.goal.lambda { return }
     let (x, y) = (t.x, t.y)
@@ -341,8 +344,9 @@ priv fn Hunt.exhaustive(mut t: Hunt, src: [i16], r: RefPlanes, reach: i32) {
     }
 }
 
-/// Finds a vector for one partition. The result costs no more than any of the `candidates`, the predicted
-/// vector or the zero vector, each moved into the goal's range. At most 14 candidates count.
+/// Finds a vector for one partition. Unless the effort has `plain_halves`, the result costs no more than any
+/// of the `candidates`, the predicted vector or the zero vector, each moved into the goal's range. At most 14
+/// candidates count.
 pub fn search(src: SearchSource, r: RefPlanes, part: SearchPart, goal: SearchGoal, effort: SearchEffort, candidates: [transfuse.h264.Mv]) -> Found {
     let seeds = PartSeeds.new()
     run_search(src, r, part, goal, effort, candidates, false, mut seeds)
@@ -400,6 +404,13 @@ priv fn run_search(
     }
     seeds = t.seeds
     let f = Fine { src, part, goal, chroma: effort.chroma && part.w >= 8 && part.h >= 8, x: 0, y: 0, cost: 4294967295, error: 0 }
+    if effort.plain_halves && t.cost < goal.refine_below {
+        let rough = t.cost
+        let v = t.halves(src, part, r, starts[0..std.num.min(n, effort.exact)], effort.half_steps)
+        f.offer(r, v.x.to_i32(), v.y.to_i32())
+        f.refine(r, 1, effort.quarter_steps, effort.square)
+        return Found { mv: vector(f.x, f.y), cost: f.cost, error: f.error, rough }
+    }
     f.offer(r, t.x * 4, t.y * 4)
     if t.cost >= goal.refine_below { return Found { mv: vector(f.x, f.y), cost: f.cost, error: f.error, rough: t.cost } }
     for k in 0..std.num.min(n, effort.exact) {
@@ -409,6 +420,39 @@ priv fn run_search(
     f.refine(r, 2, effort.half_steps, effort.square)
     f.refine(r, 1, effort.quarter_steps, effort.square)
     Found { mv: vector(f.x, f.y), cost: f.cost, error: f.error, rough: t.cost }
+}
+
+/// The best by absolute differences of the search so far, the `starts` and up to `steps` rounds of half
+/// samples around whichever of these is best.
+@overflow(wrap)
+priv fn Hunt.halves(mut t: Hunt, src: SearchSource, part: SearchPart, r: RefPlanes, starts: [transfuse.h264.Mv], steps: u32) -> transfuse.h264.Mv {
+    let best = vector(t.x * 4, t.y * 4)
+    let px = ((src.x + part.x) * 4).to_i32()
+    let py = ((src.y + part.y) * 4).to_i32()
+    for v in starts {
+        if (v.x | v.y) & 3 == 0 { continue }
+        let s = r.spot(px + v.x.to_i32(), py + v.y.to_i32())
+        let cost = block_sad(src.samples, t.from, r.samples, s, r.row, t.w, t.h) + t.goal.vector_cost(v.x.to_i32(), v.y.to_i32())
+        if cost < t.cost { t.cost = cost; best = v }
+    }
+    if (best.x | best.y) & 1 != 0 { return best }
+    for _ in 0..steps {
+        let from = best
+        let at = [0u64; 4]
+        let near = [from; 4]
+        for i in 0..4u64 {
+            let (x, y) = (from.x.to_i32() + 2 * NEAR_X[i], from.y.to_i32() + 2 * NEAR_Y[i])
+            if t.goal.range.has(x, y) { near[i] = vector(x, y) }
+            at[i] = r.spot(px + near[i].x.to_i32(), py + near[i].y.to_i32()).a
+        }
+        let sads = block_sad4(src.samples, t.from, r.samples, at, r.row, t.w, t.h)
+        for i in 0..4u64 {
+            let cost = sads[i] + t.goal.vector_cost(near[i].x.to_i32(), near[i].y.to_i32())
+            if cost < t.cost { t.cost = cost; best = near[i] }
+        }
+        if best == from { break }
+    }
+    best
 }
 
 /// The state of a sub-sample search.

@@ -35,7 +35,10 @@ fn EncodeOptions.planning(o: EncodeOptions) -> LookaheadOptions {
     LookaheadOptions {
         mbs_wide: coded.width / 16, mbs_high: coded.height / 16, frame_rate: f.rate[0].to_f64() / f.rate[1].to_f64(), rate: o.rate,
         max_b: o.longest_run(), pyramid: PYRAMID, refs: o.refs.to_u64(), max_key: o.max_key, min_key: std.num.max(o.max_key / 10, 1),
-        texture: match o.tune { .Psnr => 0.0, .Ssim => 1.7 },
+        settled: if o.effort <= 1 { 128 } else { 64 },
+        texture: match o.tune { .Psnr => 0.0, .Ssim => 2.0 },
+        // PSNR gains nothing from more than this, while SSIM keeps improving.
+        tree: match o.tune { .Psnr => 1.4, .Ssim => 2.0 },
     }
 }
 
