@@ -124,6 +124,9 @@ struct Workbench {
     /// The size of the transform chosen for each 8x8 block, as a power of 2.
     leaves: [u8; 64]
     order: Vec<transfuse.hevc.Tb>
+    /// The luma residual that cross-component prediction starts from, and the prediction without it.
+    crossing: [i16; 1024]
+    plain: [i16; 1024]
     search: CtuSource
     /// By place in `PictureContext.planes`.
     seeds: Vec<SearchSeeds>
@@ -176,7 +179,7 @@ fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
 
     let start = if y > 0 { front.contexts_of(y - 1) } else { c.contexts }
     let w = Workbench {
-        s: [0; 28128], source: [0; 28128], probe: [0; 4096], held: [[0; 1024]; 4], leaves: [0; 64], order: [], search: CtuSource.new(), seeds: [], pairs: PairErrors.new(),
+        s: [0; 28128], source: [0; 28128], probe: [0; 4096], held: [[0; 1024]; 4], leaves: [0; 64], order: [], crossing: [0; 1024], plain: [0; 1024], search: CtuSource.new(), seeds: [], pairs: PairErrors.new(),
         work: SearchWork.new(), scratch: QuantScratch.new(), running: AdaptiveCost { ctx: start }, frozen: FrozenCost { ctx: start }, costs: ResidualCosts.of(c.params, start),
         near: Neighbours.start(), run: QpState.start(c.qp),
     }

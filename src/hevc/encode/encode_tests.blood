@@ -126,6 +126,24 @@ test "lossless HEVC coding shows the source, in every sample format" {
     }
 }
 
+test "chroma that follows luma costs little in 4:4:4" {
+    provide { std.tasks.PoolTasks } {
+        let format = transfuse.h264.encode.VideoFormat { chroma: .C444, ..FORMAT }
+        let grey = moving_scenes(format, 4)
+        let same = moving_scenes(format, 4)
+        for t in 0..4u64 {
+            let f = grey[t].layout.planes
+            for i in 1..3u64 { for y in 0..f[i].height { for x in 0..f[i].width {
+                let at = f[i].at + y * f[i].stride + x
+                grey[t].samples[at] = 128
+                same[t].samples[at] = same[t].samples[f[0].at + y * f[0].stride + x]
+            } } }
+        }
+        let o = transfuse.h264.encode.EncodeOptions { format, rate: .Constant { qp: 20 } }
+        assert encode_and_check(o, same).len() < 2 * encode_and_check(o, grey).len()
+    }
+}
+
 test "later pictures cost less than the first when the scene only moves" {
     provide { std.tasks.PoolTasks } {
         let o = transfuse.h264.encode.EncodeOptions { format: FORMAT, rate: .Constant { qp: 30 } }

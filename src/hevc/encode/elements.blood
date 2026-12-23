@@ -34,6 +34,7 @@ pub struct CodeParams {
     explicit_rdpcm: bool
     skip_context: bool
     persistent_rice: bool
+    cross_component: bool
 }
 
 @overflow(wrap)
@@ -46,7 +47,7 @@ pub fn CodeParams.of(sps: transfuse.hevc.Sps, pps: transfuse.hevc.Pps, h: transf
         qp_delta: pps.cu_qp_delta, log2_qp_group: sps.log2_ctb - pps.qg_depth, qp_bd: 6 * (sps.luma_bits.to_i32() - 8),
         sao: [h.sao_luma, h.sao_chroma], chroma: sps.chroma,
         sao_max: [(1 << (std.num.min(sps.luma_bits, 10) - 5)) - 1, (1 << (std.num.min(sps.chroma_bits, 10) - 5)) - 1],
-        lossless: pps.transquant_bypass, explicit_rdpcm: sps.explicit_rdpcm, skip_context: sps.transform_skip_context, persistent_rice: sps.persistent_rice,
+        lossless: pps.transquant_bypass, explicit_rdpcm: sps.explicit_rdpcm, skip_context: sps.transform_skip_context, persistent_rice: sps.persistent_rice, cross_component: pps.cross_component,
     }
 }
 
@@ -153,6 +154,15 @@ pub fn chroma_mode_code(mode: u8, luma: u8) -> Option<u8> {
     if mode == luma { return .Some(4) }
     let m = if mode == 34 { luma } else { mode }
     match m { 0 => .Some(0), 26 => .Some(1), 10 => .Some(2), 1 => .Some(3), _ => .None }
+}
+
+/// `cross_comp_pred()` (7.3.8.12) of plane `c + 1`: `ResScaleVal`, which is 0 or a power of 2 up to 8 with a sign.
+@overflow(wrap)
+pub fn put_res_scale<S: transfuse.h264.encode.BinSink>(mut s: S, c: u64, scale: i8) {
+    let ctx = (transfuse.hevc.CTX_RES_SCALE + 4 * c).to_u32()
+    let size = if scale == 0 { 0u32 } else { 1 + scale.abs().to_u32().trailing_zeros() }
+    for i in 0..std.num.min(size + 1, 4) { s.bin(ctx + i, bit(i < size)) }
+    if size > 0 { s.bin((transfuse.hevc.CTX_RES_SCALE_SIGN + c).to_u32(), bit(scale < 0)) }
 }
 
 /// `merge_idx`, less than `max`.

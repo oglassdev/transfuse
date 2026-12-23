@@ -40,6 +40,9 @@ fn parameter_sets(o: transfuse.h264.encode.EncodeOptions) -> (transfuse.hevc.Sps
     let exact = lossless && chroma is .C444
     // RGB is only allowed at 4:4:4.
     let signal = transfuse.media.Signal { matrix: if o.format.signal.matrix == 0 && !(chroma is .C444) { transfuse.media.UNSPECIFIED } else { o.format.signal.matrix }, ..o.format.signal }
+    // Chroma has QPs below luma's in 4:2:0 only, by a table. This brings its quality closer to luma's in other formats. The
+    // planes of RGB are as good as each other already.
+    let offset = if lossless || signal.matrix == 0 { 0i32 } else { match chroma { .C422 => -2, .C444 => -1, _ => 0 } }
     let sps = transfuse.hevc.Sps {
         id: 0, profile: if !(chroma is .C420) { 4 } else if o.format.bits > 8 { 2 } else { 1 }, level: level.idc, high_tier: level.high_tier, chroma, separate_planes: false,
         width: coded.width, height: coded.height, crop: transfuse.media.Crop { left: 0, top: 0, width: o.format.width, height: o.format.height },
@@ -56,12 +59,12 @@ fn parameter_sets(o: transfuse.h264.encode.EncodeOptions) -> (transfuse.hevc.Sps
         id: 0, sps_id: 0, dependent_slices: false, output_flag_present: false, extra_slice_header_bits: 0, sign_hiding: !lossless, cabac_init_present: false,
         num_ref: [refs.to_u32(), 1], qp: 26, constrained_intra: false, transform_skip: !lossless, cu_qp_delta: !lossless,
         // Squared error gains less from QPs of their own for 16x16 blocks than they cost.
-        qg_depth: if lossless { 0 } else { match o.tune { .Psnr => 1, .Ssim => 2 } }, cb_qp_offset: 0, cr_qp_offset: 0,
+        qg_depth: if lossless { 0 } else { match o.tune { .Psnr => 1, .Ssim => 2 } }, cb_qp_offset: offset, cr_qp_offset: offset,
         slice_chroma_qp_offsets: false, weighted_pred: false, weighted_bipred: false, transquant_bypass: lossless, tiles: false, wavefront: false,
         tile_columns: 1, tile_rows: 1, column_bounds: [0, sps.ctbs_wide.to_u32()], row_bounds: [0, sps.ctbs_high.to_u32()], loop_filter_across_tiles: true,
         loop_filter_across_slices: true, deblocking_override: false, deblocking_disabled: lossless, beta_offset: 0, tc_offset: 0, scaling: .None,
         lists_modification: false, log2_parallel_merge: 2, slice_header_extension: false, extension: .Readable, log2_max_transform_skip: 2,
-        cross_component: false, chroma_qp_offsets: [], chroma_qp_offset_depth: 0, log2_sao_scale_luma: 0, log2_sao_scale_chroma: 0,
+        cross_component: chroma is .C444, chroma_qp_offsets: [], chroma_qp_offset_depth: 0, log2_sao_scale_luma: 0, log2_sao_scale_chroma: 0,
     }
     (move sps, move pps)
 }

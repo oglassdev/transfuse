@@ -136,6 +136,7 @@ test "HEVC picture parameter sets survive a round trip" {
         cb_qp_offset: -4, cr_qp_offset: 6, slice_chroma_qp_offsets: true, weighted_pred: true, wavefront: true, deblocking_override: true,
         beta_offset: -4, tc_offset: 2, lists_modification: true, log2_parallel_merge: 4, slice_header_extension: true, ..p.clone()
     })?
+    check_pps(transfuse.hevc.Pps { cross_component: true, log2_max_transform_skip: 4, log2_sao_scale_chroma: 1, ..p.clone() })?
     check_pps(transfuse.hevc.Pps { deblocking_disabled: true, transquant_bypass: true, weighted_bipred: true, loop_filter_across_slices: false, ..p })?
 }
 

@@ -29,7 +29,7 @@ fn code_block(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench
 
 /// Codes one block without reconstructing it.
 @overflow(wrap)
-priv fn code_levels(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, price: Price, b: PlaneSpot, intra: u8) -> Coded {
+fn code_levels(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, price: Price, b: PlaneSpot, intra: u8) -> Coded {
     let at = canvas_at(b.plane, b.x, b.y)
     let stride = CANVAS_ROW
     let first = job.levels.len()
@@ -39,17 +39,25 @@ priv fn code_levels(c: PictureContext, cur: Current, mut job: RowJob, mut w: Wor
         q.code_exact(mut w.scratch, spec, Samples { data: w.source, at, stride }, Samples { data: w.s, at, stride }, c.sps.explicit_rdpcm, mut job.levels)
     }
     if coded.residual is .None && intra == transfuse.hevc.INTER { return coded }
-    let f = c.shape
     job.tbs.push(transfuse.hevc.Tb {
-        x: ((cur.x >> f.x[b.plane]) + b.x).to_u16(), y: ((cur.y >> f.y[b.plane]) + b.y).to_u16(), plane: b.plane.to_u8(), log2: b.log2.to_u8(), intra,
-        residual: coded.residual, rdpcm: coded.rdpcm, qp: price.qps[b.plane].to_i8(), levels_at: first.to_u32(), levels_len: (job.levels.len() - first).to_u32(),
+        residual: coded.residual, rdpcm: coded.rdpcm, levels_at: first.to_u32(), levels_len: (job.levels.len() - first).to_u32(), ..c.record_of(cur, price, b, intra)
     })
     coded
 }
 
+/// The record of a block without a residual.
+@inline @overflow(wrap)
+fn PictureContext.record_of(c: PictureContext, cur: Current, price: Price, b: PlaneSpot, intra: u8) -> transfuse.hevc.Tb {
+    let f = c.shape
+    transfuse.hevc.Tb {
+        x: ((cur.x >> f.x[b.plane]) + b.x).to_u16(), y: ((cur.y >> f.y[b.plane]) + b.y).to_u16(), plane: b.plane.to_u8(), log2: b.log2.to_u8(), intra,
+        residual: .None, qp: price.qps[b.plane].to_i8(),
+    }
+}
+
 /// Adds the residual of a coded block to its prediction.
 @overflow(wrap)
-priv fn reconstruct(c: PictureContext, cur: Current, mut w: Workbench, t: transfuse.hevc.Tb, levels: [i32]) {
+fn reconstruct(c: PictureContext, cur: Current, mut w: Workbench, t: transfuse.hevc.Tb, levels: [i32]) {
     let plane = t.plane.to_u64()
     let f = c.shape
     let spec = TbSpec {
@@ -122,19 +130,23 @@ priv fn finish_transforms(c: PictureContext, cur: Current, mut job: RowJob, mut 
         for i in 0..4u64 { finish_transforms(c, cur, mut job, mut w, price, PlaneSpot { x: b.x + (i & 1) * half, y: b.y + (i >> 1) * half, log2: b.log2 - 1, depth: b.depth + 1, ..b }, end, mut next) }
         return
     }
+    let luma: Option<transfuse.hevc.Tb> = .None
     while next < end {
         let t = job.tbs[next]
         if ((t.x.to_u64() - cur.x) ^ b.x) >> b.log2.to_u64() != 0 || ((t.y.to_u64() - cur.y) ^ b.y) >> b.log2.to_u64() != 0 { break }
         reconstruct(c, cur, mut w, t, job.levels)
         w.order.push(t)
+        if c.pps.cross_component { luma = .Some(t) }
         next += 1
     }
     let f = c.shape
     for p in 1..f.count {
         let spot = PlaneSpot { plane: p, x: b.x >> f.x[p], y: b.y >> f.y[p], log2: b.log2 - f.x[p].to_u32(), depth: b.depth }
         for i in 0..f.stacked {
-            let coded = code_block(c, cur, mut job, mut w, price, PlaneSpot { y: spot.y + (i << spot.log2.to_u64()), ..spot }, transfuse.hevc.INTER)
-            if !(coded.residual is .None) { w.order.push(job.tbs[job.tbs.len() - 1]) }
+            let part = PlaneSpot { y: spot.y + (i << spot.log2.to_u64()), ..spot }
+            let had = job.tbs.len()
+            let _ = if luma is .Some(t) { code_crossed(c, cur, mut job, mut w, price, part, transfuse.hevc.INTER, t) } else { code_block(c, cur, mut job, mut w, price, part, transfuse.hevc.INTER) }
+            if job.tbs.len() > had { w.order.push(job.tbs[job.tbs.len() - 1]) }
         }
     }
 }

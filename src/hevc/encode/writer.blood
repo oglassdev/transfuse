@@ -220,10 +220,9 @@ priv fn put_short_term_set(mut w: transfuse.h264.encode.BitWriter, set: transfus
     }
 }
 
-/// A picture parameter set NAL unit (7.3.2.3) without tiles, scaling lists or extensions.
+/// A picture parameter set NAL unit (7.3.2.3) without tiles, scaling lists or `chroma_qp_offset_lists`.
 pub fn write_pps(pps: transfuse.hevc.Pps) -> Vec<u8> {
-    assert !pps.tiles && pps.scaling is .None && !pps.cross_component && pps.chroma_qp_offsets.is_empty()
-    assert pps.log2_max_transform_skip == 2 && pps.log2_sao_scale_luma == 0 && pps.log2_sao_scale_chroma == 0
+    assert !pps.tiles && pps.scaling is .None && pps.chroma_qp_offsets.is_empty()
     let w = transfuse.h264.encode.BitWriter.new()
     w.ue(pps.id)
     w.ue(pps.sps_id)
@@ -262,7 +261,17 @@ pub fn write_pps(pps: transfuse.hevc.Pps) -> Vec<u8> {
     w.flag(pps.lists_modification)
     w.ue(pps.log2_parallel_merge - 2)
     w.flag(pps.slice_header_extension)
-    w.flag(false)
+    let extended = pps.cross_component || pps.log2_max_transform_skip > 2 || pps.log2_sao_scale_luma > 0 || pps.log2_sao_scale_chroma > 0
+    w.flag(extended)
+    if extended {
+        // pps_range_extension() (7.3.2.3.2).
+        w.u(8, 0x80)
+        if pps.transform_skip { w.ue(pps.log2_max_transform_skip - 2) }
+        w.flag(pps.cross_component)
+        w.flag(false)
+        w.ue(pps.log2_sao_scale_luma)
+        w.ue(pps.log2_sao_scale_chroma)
+    }
     parameter_nal(NAL_PPS, move w)
 }
 

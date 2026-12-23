@@ -27,13 +27,13 @@ struct Price {
     qps: [i32; 3]
 }
 
-/// By `Qp'Y`.
-fn prices(bits: u32, chroma: transfuse.media.Chroma) -> [Price; 64] {
+/// By `Qp'Y`, with `pps_cb_qp_offset` and `pps_cr_qp_offset` as `offset`.
+fn prices(bits: u32, chroma: transfuse.media.Chroma, offset: i32) -> [Price; 64] {
     let lead = 6 * (bits.to_i32() - 8)
     let out = [Price { lambda: Lambda { ssd: 0.0, sad: 0, chroma: 0.0 }, qps: [0; 3] }; 64]
     for i in 0..64u64 {
         let qp = i.to_i32() - lead
-        let other = if chroma is .C420 { transfuse.hevc.chroma_qp(qp) } else { std.num.min(qp, 51) }
+        let other = if chroma is .C420 { transfuse.hevc.chroma_qp(qp) } else { std.num.clamp(qp + offset, -lead, 51) }
         out[i] = Price { lambda: Lambda.of(qp, other, bits), qps: [qp + lead, other + lead, other + lead] }
     }
     out

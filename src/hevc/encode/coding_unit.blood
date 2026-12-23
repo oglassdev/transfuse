@@ -270,6 +270,19 @@ priv fn put_transform_node<S: transfuse.h264.encode.BinSink>(
     let cy = (if shared { n.parent_y } else { n.y }) >> p.chroma.shift_y()
     // Any but the first blocks of a plane are further down.
     let lower = if p.chroma is .C422 { cy + (if shared { 4 } else { 1u64 << (n.log2 - 1).to_u64() }) } else { cy }
+    if p.cross_component {
+        let half = 1u64 << (cu.log2 - 1).to_u64()
+        let quarter = (if n.x - cu.x.to_u64() >= half { 1u64 } else { 0 }) + (if n.y - cu.y.to_u64() >= half { 2 } else { 0 })
+        let crossed = luma && (!cu.intra || cu.chroma_modes[quarter] == 4)
+        for plane in 1..3u64 {
+            let own = at < tbs.len() && tbs[at].plane.to_u64() == plane && tbs[at].x.to_u64() == cx && tbs[at].y.to_u64() == cy
+            if crossed { put_res_scale(mut s, plane - 1, if own { tbs[at].cross } else { 0 }) }
+            if !own { continue }
+            if !(tbs[at].residual is .None) { put_transform_block(mut s, p, tbs[at], levels) }
+            at += 1
+        }
+        return
+    }
     while at < tbs.len() && tbs[at].plane > 0 && tbs[at].x.to_u64() == cx && (tbs[at].y.to_u64() == cy || tbs[at].y.to_u64() == lower) {
         if !(tbs[at].residual is .None) { put_transform_block(mut s, p, tbs[at], levels) }
         at += 1

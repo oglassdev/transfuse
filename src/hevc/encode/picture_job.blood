@@ -43,7 +43,7 @@ fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.media.Picture],
     let motion = transfuse.hevc.slice_motion(j.slices[0], pps, j.target.poc, stored, j.motion)
     let none: [transfuse.hevc.MotionUnit] = []
     let contexts = transfuse.hevc.Contexts.new(transfuse.hevc.init_type(h.kind, h.cabac_init), h.qp).states
-    let table = prices(s.sps.luma_bits, s.sps.chroma)
+    let table = prices(s.sps.luma_bits, s.sps.chroma, pps.cb_qp_offset)
     // Without loss the error is all that costs bits, whatever the QP.
     if pps.transquant_bypass { for p in mut table { p.lambda.sad = LOSSLESS_LAMBDA << (s.sps.luma_bits - 8) } }
     let c = PictureContext {

@@ -204,15 +204,23 @@ fn Grower.transforms(mut g: Grower, cu: CodingUnit, x: u64, y: u64, log2: u32, d
         let by = y + (i >> 1) * 4
         let half = 1u64 << (cu.log2 - 1).to_u64()
         let quadrant = (if bx >= cu.x.to_u64() + half { 1u64 } else { 0 }) + (if by >= cu.y.to_u64() + half { 2 } else { 0 })
-        g.block(cu, bx, by, 0, size, cu.luma_modes[quadrant], coded[0] && (i == 0 || g.roll(2) == 0), target)
+        let luma = coded[0] && (i == 0 || g.roll(2) == 0)
+        g.block(cu, bx, by, 0, size, cu.luma_modes[quadrant], luma, target)
         if !apart && i + 1 < blocks { continue }
         let q = if apart { quadrant } else { 0 }
         let mode = chroma_mode_of(cu.chroma_modes[q], cu.luma_modes[q], g.p.chroma)
         let (cx, cy) = if apart { (bx, by) } else { (x, y) }
         let chroma_size = if apart { size } else { log2 - 1 }
+        let crossed = g.p.cross_component && luma && (!cu.intra || cu.chroma_modes[q] == 4)
         for plane in 1..f.count { for k in 0..f.stacked {
             let some = coded[plane] && (i == 0 || g.roll(2) == 0) && (k == 0 || g.roll(2) == 0)
-            g.block(cu, cx >> f.x[plane], (cy >> f.y[plane]) + (k << chroma_size.to_u64()), plane.to_u8(), chroma_size, mode, some, target)
+            let had = g.syn.tbs.len()
+            let (px, py) = (cx >> f.x[plane], (cy >> f.y[plane]) + (k << chroma_size.to_u64()))
+            g.block(cu, px, py, plane.to_u8(), chroma_size, mode, some, target)
+            let scale = [0i8, 1, 2, 4, 8, -1, -2, -4, -8][g.roll(9).to_u64()]
+            if !crossed || scale == 0 { continue }
+            if g.syn.tbs.len() == had { g.push_block(px, py, plane.to_u8(), chroma_size, transfuse.hevc.INTER, .None, []) }
+            g.syn.tbs[g.syn.tbs.len() - 1].cross = scale
         } }
     }
 }
@@ -336,6 +344,7 @@ fn a_setup(round: u32) -> (transfuse.hevc.Sps, transfuse.hevc.Pps, transfuse.hev
         sps.persistent_rice = tools
         sps.transform_skip_context = tools
     }
+    pps.cross_component = sps.chroma is .C444 && round % 2 == 0
     let inter = !(kind is .I)
     let h = transfuse.hevc.SliceHeader {
         kind, num_ref: match round % 3 { 0 => [0, 0], 1 => [4, 0], _ => [2, 1 + round / 3 % 3] }, temporal_mvp: false, collocated_ref: 0,

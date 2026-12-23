@@ -148,7 +148,8 @@ priv fn code_chroma(c: PictureContext, cur: Current, mut job: RowJob, mut w: Wor
                 let b = PlaneSpot { y: spot.y + k * size, ..spot }
                 let line = neighbour_line(w.s, cur.sides, f, cur.size, p, b.x, b.y, size, c.sps.chroma_bits)
                 transfuse.hevc.predict_intra(intra_block(c, p, b.log2, mode), line, mut w.s, canvas_at(p, b.x, b.y), CANVAS_ROW)
-                let _ = code_block(c, cur, mut job, mut w, price, b, mode)
+                let crossing = c.pps.cross_component && !(luma.residual is .None) && cu.chroma_modes[q & 3] == 4
+                let _ = if crossing { code_crossed(c, cur, mut job, mut w, price, b, mode, luma) } else { code_block(c, cur, mut job, mut w, price, b, mode) }
                 w.order.push(job.tbs[job.tbs.len() - 1])
             }
         }
