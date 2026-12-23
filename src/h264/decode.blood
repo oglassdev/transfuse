@@ -194,6 +194,7 @@ impl transfuse.pipeline.Body<ParameterSets, Vec<Motion>> for Drawing {
     }
     fn draw_row(b: Drawing, t: transfuse.pipeline.Ticket, sets: ParameterSets, m: Vec<Motion>, y: u64, pool: [transfuse.media.Canvas], mut scratch: transfuse.pipeline.Scratch) {
         let .Some(sps) = sets.sps[b.plan.sps] else { return }
+        if scratch.span.is_empty() { scratch.span.push(SpanBuffer.new()) }
         let canvas = pool[t.to]
         let layout = transfuse.media.Layout.of(sps.format())
         let target = b.plan.target.pic
@@ -201,7 +202,7 @@ impl transfuse.pipeline.Body<ParameterSets, Vec<Motion>> for Drawing {
         for c in 0..plane_count(sps) {
             let p = b.planes[c]
             let ctx = ReconContext { layout: layout.clone(), pps: sets.pps, scales: sets.scales[c], slices: b.plan.slices, syntax: p.syntax, motion: m[c], frames: pool, target, lines: p.flight.lines }
-            final = std.num.min(final, p.flight.draw_row(ctx, y, canvas, c))
+            final = std.num.min(final, p.flight.draw_row(ctx, y, canvas, c, mut scratch.span[0]))
         }
         let done: [std.sync.Atomic<u64>] = b.done
         transfuse.pipeline.wait_for(done, 0, y)

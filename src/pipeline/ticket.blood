@@ -66,8 +66,8 @@ pub enum Step<J, S> {
 pub struct Fresh<J, S> { pub job: Job<J>, pub sets: Option<S> }
 
 /// Memory of one worker, for a codec to use as it likes.
-pub struct Scratch { pub part: Vec<i16>, pub line: Vec<i16>, pub kept: Vec<i16>, pub pads: [Vec<i16>; 2] }
-pub fn Scratch.new() -> Scratch { Scratch { part: [], line: [], kept: [], pads: [[], []] } }
+pub struct Scratch { pub part: Vec<i16>, pub line: Vec<i16>, pub kept: Vec<i16>, pub pads: [Vec<i16>; 2], pub span: Vec<transfuse.h264.SpanBuffer> }
+pub fn Scratch.new() -> Scratch { Scratch { part: [], line: [], kept: [], pads: [[], []], span: [] } }
 
 /// Motion of earlier pictures by buffer.
 @derive(Copy)

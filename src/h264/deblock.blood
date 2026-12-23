@@ -430,7 +430,7 @@ priv fn far_blocks(a: MvRows, b: MvRows, c: MvRows, d: MvRows, most: simd<i16, 1
 
 /// `mask` where the reference pictures `a` differ from `b`.
 @inline(always)
-priv fn unlike(a: [i32; 2], b: [i32; 2], mask: u32) -> u32 { if a[0] != b[0] || a[1] != b[1] { mask } else { 0 } }
+priv fn unlike(a: [i32; 2], b: [i32; 2], mask: u32) -> u32 { if ((a[0] ^ b[0]) | (a[1] ^ b[1])) != 0 { mask } else { 0 } }
 
 @inline(always)
 priv fn swapped(a: [i32; 2]) -> [i32; 2] { [a[1], a[0]] }

@@ -11,8 +11,8 @@ const HELD: u64 = 8
 /// Where the span's first macroblock is in each plane, which has 32 lines.
 const SPAN_AT: [u64; 3] = [8, 5128, 10248]
 
-/// What drawing a row works with.
-struct SpanBuffer {
+/// What drawing a row works with. Nothing in it has to be cleared between rows.
+pub struct SpanBuffer {
     samples: [i16; 15360]
     /// The last column of the span before, unfiltered: 32 samples to a plane.
     edge: [i16; 96]

@@ -84,7 +84,7 @@ priv fn reconstruct(p: PictureSyntax, f: transfuse.media.Format, structure: Stru
     let progress = std.Vec.zeroed_atomic_u64(p.mbs_high * PROGRESS_STEP)
     let done = Finished { canvas, planes: of_structure(canvas.planes, structure), progress }
     let rows = Vec.filled(if ctx.is_mbaff() { p.mbs_high / 2 } else { p.mbs_high }, 0u8)
-    std.tasks.par_for_chunks_mut(mut rows, 1) { y, mut _ => draw_spans(ctx, y, .None, done) }
+    std.tasks.par_for_chunks_mut(mut rows, 1) { y, mut _ => draw_spans(ctx, y, .None, done, mut SpanBuffer.new()) }
     transfuse.media.Decoded { canvas, crop: blank.crop }.to_picture().samples
 }
 
