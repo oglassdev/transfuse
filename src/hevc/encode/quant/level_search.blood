@@ -48,7 +48,7 @@ fn ResidualCosts.search(c: ResidualCosts, mut t: QuantScratch, b: BlockKind, wei
             cost = best + s.lost + without
             c.choose(s, LevelContexts { greater1: first.greater1 + 4 * after_greater1, greater2: first.greater2 + after_greater1 }, row, mut k)
             let levels = NO_LEVELS
-            let whole = best + flags[1] + k.take_all(s, row, b.sign_hiding, i > 0, mut levels)
+            let whole = best + flags[1] + k.take_all(b, s, row, i > 0, mut levels)
             if whole < cost { cost = whole; path = levels }
         }
         // Starting here instead. Costs only grow from `none`.

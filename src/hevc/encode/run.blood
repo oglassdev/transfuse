@@ -35,7 +35,6 @@ linear struct Flight {
 linear struct Lent { planes: std.sync.Mutex<Option<std.sync.Shared<RefPlanes>>> }
 
 /// What workers share. Those without work sleep at `gate`.
-@derive(Copy)
 struct Hall {
     setup: view Setup
     flights: [Flight]

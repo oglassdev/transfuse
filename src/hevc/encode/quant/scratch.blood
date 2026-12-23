@@ -12,11 +12,12 @@ struct QuantScratch {
     sig: [u16; 64]
     /// The levels chosen for each sub-block, as in `LevelPath.codes`.
     paths: [u32; 64]
-    t: transfuse.hevc.TransformScratch
+    /// For turning levels back into a residual.
+    decoder: transfuse.hevc.TransformScratch
 }
 
 fn QuantScratch.new() -> QuantScratch {
-    QuantScratch { residual: [0; 1024], mid: [0; 1024], x: [0.0; 1024], l: [0.0; 1024], sig: [0; 64], paths: [0; 64], t: transfuse.hevc.TransformScratch.new() }
+    QuantScratch { residual: [0; 1024], mid: [0; 1024], x: [0.0; 1024], l: [0.0; 1024], sig: [0; 64], paths: [0; 64], decoder: transfuse.hevc.TransformScratch.new() }
 }
 
 /// By `log2 - 2` and cell, 1024 apart: what undoes the norms of the transform's rows. The last are for the DST.

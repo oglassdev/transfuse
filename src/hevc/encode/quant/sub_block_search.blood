@@ -120,7 +120,7 @@ fn ResidualCosts.choose(c: ResidualCosts, s: SubBlock, set: LevelContexts, row: 
 /// Takes the best levels and returns what they cost where flags are coded for all positions. `implied` says that a single
 /// level at position 0 needs no flag.
 @inline(always) @overflow(wrap)
-fn LevelOptions.take_all(k: LevelOptions, s: SubBlock, row: FlagRow, hiding: bool, implied: bool, mut p: LevelPath) -> f32 {
+fn LevelOptions.take_all(k: LevelOptions, b: BlockKind, s: SubBlock, row: FlagRow, implied: bool, mut p: LevelPath) -> f32 {
     p = k.best
     let sum = row.below[16]
     let left = s.sig
@@ -129,7 +129,7 @@ fn LevelOptions.take_all(k: LevelOptions, s: SubBlock, row: FlagRow, hiding: boo
         left &= left - 1
         sum += k.cost[n]
     }
-    if hiding { sum += k.hide_sign(s, s.sig, mut p) }
+    if b.sign_hiding { sum += k.hide_sign(s, s.sig, mut p) }
     if p.kept == 1 && implied { sum -= row.below[1] + row.more[0] }
     sum
 }

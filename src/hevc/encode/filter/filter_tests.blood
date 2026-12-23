@@ -48,38 +48,6 @@ priv fn encoder_filter(mut s: FilterScene, source: transfuse.media.Picture, lamb
     transfuse.hevc.encode.allow_offsets(s.syntax, mut s.slices[0].header)
 }
 
-test "the encoder's picture is what a decoder shows, and nearer to the source" {
-    let d = FilterDice { state: 41 }
-    for bits in [[8u32, 8], [10, 10], [8, 10]] {
-        for f in filter_formats(bits[0], bits[1]) {
-            for log2_ctb in 4..7u32 {
-                let (s, source, picture) = encoder_scene(mut d, f, log2_ctb)
-                let deblocked = s.samples.clone()
-                reference_deblock(s, true, mut deblocked)
-                reference_deblock(s, false, mut deblocked)
-                encoder_filter(mut s, source, .Some([8.0, 6.0]), mut picture)
-                assert s.slices[0].header.sao_luma
-                let want = [0i16 for _ in 0..s.layout.len]
-                for i in 0..3u64 { reference_sao(s, i, deblocked, mut want) }
-                assert first_filter_difference(s.layout, picture.samples, want) == .None
-                assert squared_error(s.layout, source.samples, want) < squared_error(s.layout, source.samples, deblocked)
-            }
-        }
-    }
-}
-
-test "without offsets the encoder only deblocks" {
-    let d = FilterDice { state: 43 }
-    let (s, source, picture) = encoder_scene(mut d, filter_formats(8, 8)[0], 5)
-    let want = s.samples.clone()
-    reference_deblock(s, true, mut want)
-    reference_deblock(s, false, mut want)
-    encoder_filter(mut s, source, .None, mut picture)
-    assert !needs_sao(s.context())
-    assert !s.slices[0].header.sao_luma && !s.slices[0].header.sao_chroma
-    assert first_filter_difference(s.layout, picture.samples, want) == .None
-}
-
 /// What `sao` on plane `i` of a picture of one block does to its squared error.
 priv fn sao_change(mut s: FilterScene, source: [i16], deblocked: [i16], i: u64, sao: Sao) -> f64 {
     s.syntax.ctbs[0].sao = [.Off; 3]

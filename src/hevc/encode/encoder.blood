@@ -25,9 +25,16 @@ pub struct Encoder {
     clock: transfuse.encode.PictureClock
 }
 
-/// How far plans can be ahead of what is written. That must not depend on the number of threads if plans depend on sizes.
+/// How far plans can be ahead of what is written.
 @derive(Copy, Eq)
-priv enum Pace { Free, Steered, Limited }
+priv enum Pace {
+    /// Plans don't depend on the sizes of earlier pictures, so more threads can have more pictures.
+    Free,
+    /// They do, so there are always `AHEAD_STEERED` pictures, or the stream would depend on the number of threads.
+    Steered,
+    /// A picture may also have to be coded again to fit the buffer, so nothing can refer to it before it is written.
+    Limited,
+}
 
 /// What all pictures share.
 struct Setup {
@@ -41,14 +48,14 @@ struct Setup {
 
 priv struct Source { frame: u64, picture: transfuse.media.Picture }
 
-/// Most planned pictures: with several threads this many and one more for each, up to `AHEAD`.
+/// Planned pictures at `Pace.Free`: with several threads this many and one more for each, up to `AHEAD`.
 priv const AHEAD_LEAST: u64 = 8
 priv const AHEAD: u64 = 24
-/// How many of them are finished before others are planned.
-priv const AT_LEAST: u64 = 4
-/// How many pictures the lookahead takes while others are coded.
+/// How many pictures the lookahead takes at once, and how many are finished meanwhile if no more can be planned before.
 priv const AT_ONCE: u64 = 8
-/// The most if plans depend on the sizes of earlier pictures.
+/// How many to finish if there is no room for the plans that the lookahead made.
+priv const AT_LEAST: u64 = 4
+/// Planned pictures otherwise.
 priv const AHEAD_STEERED: u64 = 8
 
 /// The effort of coding a first pass.
@@ -117,7 +124,7 @@ priv fn Encoder.act<E>(e: Encoder, actions: [transfuse.hevc.Action], emit: |tran
 
 priv fn free_window(threads: u64) -> u64 { if threads < 2 { 1 } else { std.num.min(AHEAD_LEAST + threads, AHEAD) } }
 
-/// As `advance` where plans don't depend on sizes: pictures are planned while earlier ones are coded.
+/// `advance` for `Pace.Free`: pictures are planned while earlier ones are coded.
 priv fn Encoder.advance_freely<E>(mut e: Encoder, last: bool, mut out: Vec<u8>, emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails E {
     let most = free_window(std.tasks.Tasks.width())
     let goal = if e.jobs.len() == most { std.num.min(AT_ONCE, most) } else { 0 }
@@ -166,7 +173,6 @@ priv fn Encoder.advance<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse.me
     loop {
         if e.jobs.len() == AHEAD_STEERED { e.finish_jobs<E>(if e.pace is .Limited { AHEAD_STEERED } else { 1 }, mut out, emit)? }
         let .Some(plan) = e.lookahead.next() else { return }
-        // A picture may have to be coded again to fit the buffer, so nothing can refer to it before.
         if e.pace is .Limited {
             let depends = false
             for list in plan.refs { for j in e.jobs { depends = depends || list.contains(j.sheet.frame) } }

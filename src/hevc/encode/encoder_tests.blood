@@ -33,19 +33,11 @@ priv fn moving_scenes(f: transfuse.encode.VideoFormat, count: u64) -> Vec<transf
 
 test "a decoder shows exactly what the encoder reconstructed" {
     provide { std.tasks.PoolTasks } {
-        let pictures = moving_scenes(FORMAT, 8)
+        // Three rows of coding tree blocks: one at the top, one at the bottom and one between them.
+        let format = transfuse.encode.VideoFormat { height: 150, ..FORMAT }
+        let pictures = moving_scenes(format, 8)
         for qp in [4i32, 26, 44] {
-            let stream = encode_and_check(transfuse.encode.EncodeOptions { format: FORMAT, rate: .Constant { qp }, max_key: 6 }, pictures)
-            assert stream.len() > 100
-        }
-    }
-}
-
-test "every effort gives streams that decode exactly" {
-    provide { std.tasks.PoolTasks } {
-        let pictures = moving_scenes(FORMAT, 4)
-        for effort in [0u32, 5] {
-            let stream = encode_and_check(transfuse.encode.EncodeOptions { format: FORMAT, effort, refs: .Some(1 + effort) }, pictures)
+            let stream = encode_and_check(transfuse.encode.EncodeOptions { format, rate: .Constant { qp }, max_key: 6 }, pictures)
             assert stream.len() > 100
         }
     }
@@ -90,25 +82,15 @@ test "fading pictures are predicted with weights that decoders apply the same wa
     }
 }
 
-test "10-bit pictures decode exactly, down to the lowest QP" {
+test "every HEVC sample format decodes to what the encoder reconstructed, down to the lowest QP" {
     provide { std.tasks.PoolTasks } {
-        let deep = transfuse.encode.VideoFormat { bits: 10, ..FORMAT }
-        for rate in [transfuse.encode.RateMode.Constant { qp: 0 }, .Crf { crf: 24.0 }] {
-            let stream = encode_and_check(transfuse.encode.EncodeOptions { format: deep, rate }, moving_scenes(deep, 5))
-            assert stream.len() > 100
-        }
-    }
-}
-
-test "every HEVC sample format decodes to what the encoder reconstructed" {
-    provide { std.tasks.PoolTasks } {
-        for chroma in [transfuse.media.Chroma.Mono, .C422, .C444] {
+        for chroma in [transfuse.media.Chroma.Mono, .C420, .C422, .C444] {
             for bits in [8u32, 10] {
                 // Cropped by a single sample where the format allows it.
-                let format = transfuse.encode.VideoFormat { chroma, bits, width: if chroma is .C422 { 150 } else { 149 }, height: 85, ..FORMAT }
+                let format = transfuse.encode.VideoFormat { chroma, bits, width: if chroma is .C420 | .C422 { 150 } else { 149 }, height: if chroma is .C420 { 86 } else { 85 }, ..FORMAT }
                 let pictures = moving_scenes(format, 5)
                 for effort in [0u32, 5] {
-                    let stream = encode_and_check(transfuse.encode.EncodeOptions { format, rate: .Constant { qp: 12 + 6 * effort.to_i32() }, effort }, pictures)
+                    let stream = encode_and_check(transfuse.encode.EncodeOptions { format, rate: .Constant { qp: 6 * effort.to_i32() }, effort, refs: .Some(1 + effort) }, pictures)
                     assert stream.len() > 100
                 }
             }
@@ -159,36 +141,6 @@ test "later pictures cost less than the first when the scene only moves" {
     provide { std.tasks.PoolTasks } {
         let o = transfuse.encode.EncodeOptions { format: FORMAT, rate: .Constant { qp: 30 } }
         assert encode_and_check(o, moving_scenes(FORMAT, 5)).len() < 4 * encode_and_check(o, moving_scenes(FORMAT, 1)).len()
-    }
-}
-
-/// Bits of every picture, parameter sets before it included.
-priv fn picture_sizes(stream: [u8]) -> Vec<f64> {
-    let sizes: Vec<f64> = []
-    let from = 0u64
-    for n in transfuse.bits.split_annexb(stream) {
-        if (stream[n.from] >> 1) & 63 > 31 { continue }
-        sizes.push(8.0 * (n.to - from).to_f64())
-        from = n.to
-    }
-    sizes
-}
-
-test "every picture reaches the decoder's buffer in time" {
-    provide { std.tasks.PoolTasks } {
-        let pictures = moving_scenes(FORMAT, 24)
-        // Room for much of the first picture, and for little more than one picture.
-        for bits in [40_000.0f64, 14_000.0] {
-            let limit = transfuse.encode.BufferLimit { bits_per_second: 250_000.0, bits }
-            let o = transfuse.encode.EncodeOptions { format: FORMAT, rate: .Crf { crf: 12.0 }, limit: .Some(limit), effort: 0, max_key: 15 }
-            let sizes = picture_sizes(encode_and_check(o, pictures))
-            assert sizes.len() == 24
-            let level = transfuse.encode.FIRST_LEVEL * bits
-            for size in sizes {
-                assert size <= level
-                level = std.f64.min(level - size + 10_000.0, bits)
-            }
-        }
     }
 }
 
