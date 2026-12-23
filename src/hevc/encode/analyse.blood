@@ -5,11 +5,10 @@ struct PictureContext {
     sps: view transfuse.hevc.Sps
     pps: view transfuse.hevc.Pps
     slice: view transfuse.hevc.Slice
-    /// Decoded pictures and their planes for searching, by slot.
+    /// Decoded pictures by slot, and planes for searching. `plane_of` says which are whose, by list and `ref_idx`.
     frames: [transfuse.media.Picture]
     planes: [RefPlanes]
-    /// By list and `ref_idx`.
-    slots: [[u8; 16]; 2]
+    plane_of: [[u8; 16]; 2]
     motion: transfuse.hevc.SliceMotion
     /// Motion of `ColPic`, or empty.
     col: [transfuse.hevc.MotionUnit]
@@ -128,7 +127,7 @@ struct Workbench {
     pairs: PairErrors
     work: SearchWork
     scratch: QuantScratch
-    /// The contexts as if the row were coded so far, and prices with those before the current block.
+    /// The contexts as if the row were coded so far, and prices with those before the current unit.
     running: AdaptiveCost
     frozen: FrozenCost
     costs: ResidualCosts
@@ -155,7 +154,7 @@ struct Quad { x: u64, y: u64, size: u64, log2: u32, depth: u32, qp: i32 }
 fn Quad.child(n: Quad, i: u64, c: PictureContext, cur: Current) -> Quad {
     let half = n.size / 2
     let (x, y) = (n.x + (i & 1) * half, n.y + (i >> 1) * half)
-    Quad { x, y, size: half, log2: n.log2 - 1, depth: n.depth + 1, qp: if half < 16 { n.qp } else { c.qp_at(cur.x + x, cur.y + y, half) } }
+    Quad { x, y, size: half, log2: n.log2 - 1, depth: n.depth + 1, qp: if n.log2 <= c.group_log2() { n.qp } else { c.qp_at(cur.x + x, cur.y + y, half) } }
 }
 
 /// Chooses modes for row `y` of coding tree blocks, codes and reconstructs it.
@@ -197,17 +196,11 @@ fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
         put_motion(mut job.motion, x * size / 4, units_wide, above)
         put_motion(mut job.motion, (x + 1) * size / 4, units_wide, above_right)
         w.near.next_ctb(if y > 0 { .Some(above.near) } else { .None })
-        let near = w.near
-        let run = w.run
-
         let from = job.marks()
         let _ = choose_tree(c, cur, mut job, mut w, Quad { x: 0, y: 0, size, log2: c.sps.log2_ctb, depth: 0, qp: c.qp_at(cur.x, cur.y, size) })
         job.ctbs.push(transfuse.hevc.Ctb {
             slice: 0, pus_at: from.pus.to_u32(), pus_len: (job.pus.len() - from.pus).to_u32(), tbs_at: from.tbs.to_u32(), tbs_len: (job.tbs.len() - from.tbs).to_u32(),
         })
-        put_tree(mut w.running, c, cur, near, run, job, from)
-        w.frozen.ctx = w.running.ctx
-        w.costs = ResidualCosts.build(w.running.ctx)
         if x == std.num.min(1, wide - 1) { front.leave_contexts(y, w.running.ctx) }
         w.leave(c, cur, mut job)
         front.put(x, y, w.edge(job.motion, cur, units_wide))
@@ -249,7 +242,7 @@ priv fn Workbench.enter(mut w: Workbench, c: PictureContext, cur: Current, above
     if c.slice.header.kind is .I { return }
     w.search.load(c.source, cur.x, cur.y)
     while w.seeds.len() < c.planes.len() { w.seeds.push(SearchSeeds.new()) }
-    for l in 0..2u64 { for r in c.slice.refs.lists[l] { w.seeds[r.slot.to_u64()].clear() } }
+    for l in 0..2u64 { for r in 0..std.num.min(c.slice.refs.lists[l].len(), 16) { w.seeds[c.plane_of[l][r].to_u64()].clear() } }
     w.pairs.clear()
 }
 
@@ -294,12 +287,12 @@ struct Best {
     /// In bits: its own, and those the squared error is worth by `Lambda.ssd`. So costs of blocks with different
     /// QPs add up.
     cost: f32
+    /// The lowest estimate of inter prediction by `Lambda.sad`.
+    estimate: u32
     skip: bool
     part: transfuse.hevc.PartMode
     /// By prediction unit.
     motion: [transfuse.hevc.MotionUnit; 2]
-    near: Neighbours
-    run: QpState
 }
 
 /// Codes a node as one unit or as four smaller nodes, whichever costs less, and returns that cost. Leaves
@@ -314,8 +307,9 @@ fn choose_tree(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbenc
     let best = choose_unit(c, cur, mut job, mut w, n)
     let can_split = n.log2 > c.sps.log2_min_cb
     if can_split { best.cost += w.split_cost(c, cur, near, n, false) }
+    let contexts = w.running.ctx
     if best.cost < HUGE && (!can_split || best.skip) {
-        w.settle_on(cur, mut job, n, best)
+        w.settle_on(c, cur, mut job, n, best, near, run)
         return best.cost
     }
 
@@ -324,13 +318,15 @@ fn choose_tree(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbenc
     w.run = run
     fill_motion(mut job.motion, cur, whole_of(cur, n), transfuse.hevc.NO_MOTION)
     let flag = w.split_cost(c, cur, near, n, true)
+    put_split(mut w.running, c.params, near, cur.x + n.x, cur.y + n.y, n.log2, true)
     let split = flag + code_children(c, cur, mut job, mut w, n, best.cost - flag)
     if split < best.cost {
         job.splice(before, single)
         return split
     }
     job.cut(single)
-    w.settle_on(cur, mut job, n, best)
+    w.running.ctx = contexts
+    w.settle_on(c, cur, mut job, n, best, near, run)
     best.cost
 }
 
@@ -350,13 +346,19 @@ priv fn code_children(c: PictureContext, cur: Current, mut job: RowJob, mut w: W
     cost
 }
 
-/// Makes the best way to code a unit the current state.
-priv fn Workbench.settle_on(mut w: Workbench, cur: Current, mut job: RowJob, n: Quad, best: Best) {
+/// Makes the best way to code a unit the current state. `near` and `run` are those before it.
+@overflow(wrap)
+priv fn Workbench.settle_on(mut w: Workbench, c: PictureContext, cur: Current, mut job: RowJob, n: Quad, best: Best, near: Neighbours, run: QpState) {
     copy_square(job.saved[n.depth.to_u64()], mut w.s, n.x, n.y, n.size)
     let (count, blocks) = blocks_of(cur, n, best.part)
     for i in 0..count { fill_motion(mut job.motion, cur, blocks[i], best.motion[i]) }
-    w.near = best.near
-    w.run = best.run
+    w.near = near
+    w.run = run
+    if n.log2 > c.sps.log2_min_cb { put_split(mut w.running, c.params, near, cur.x + n.x, cur.y + n.y, n.log2, false) }
+    let cu = job.cus[job.cus.len() - 1]
+    put_coding_unit(mut w.running, c.params, mut w.near, mut w.run, cu, job.pus.view_of()[cu.pus_at.to_u64()..], job.tbs.view_of()[cu.tbs_at.to_u64()..], job.levels)
+    w.frozen.ctx = w.running.ctx
+    w.costs = ResidualCosts.build(w.running.ctx)
 }
 
 fn fill_motion(mut m: Vec<transfuse.hevc.MotionUnit>, cur: Current, b: SearchBlock, unit: transfuse.hevc.MotionUnit) {
@@ -393,7 +395,7 @@ priv fn Workbench.split_cost(mut w: Workbench, c: PictureContext, cur: Current, 
 
 /// Tries ways to code a node as one unit. `Best.cost` is `HUGE` if it can't be one.
 priv fn choose_unit(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad) -> Best {
-    let best = Best { cost: HUGE, skip: false, part: .P2Nx2N, motion: [transfuse.hevc.NO_MOTION; 2], near: w.near, run: w.run }
+    let best = Best { cost: HUGE, estimate: 0xffff_ffff, skip: false, part: .P2Nx2N, motion: [transfuse.hevc.NO_MOTION; 2] }
     let base = job.marks()
     if !(c.slice.header.kind is .I) { try_inter(c, cur, mut job, mut w, n, base, mut best) }
     if n.log2 <= 5 && !best.skip { try_intra(c, cur, mut job, mut w, n, base, mut best) }
@@ -418,7 +420,7 @@ fn consider(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, 
     job.cus.push(unit)
     job.splice(base, from)
     copy_square(w.s, mut job.saved[n.depth.to_u64()], n.x, n.y, n.size)
-    best = Best { cost, skip: cu.skip, part: cu.part, motion, near, run }
+    best = Best { cost, skip: cu.skip, part: cu.part, motion, ..best }
 }
 
 /// Squared error of the reconstruction, with chroma weighted.
@@ -433,31 +435,3 @@ priv fn Workbench.error_of(w: Workbench, price: Price, n: Quad) -> f32 {
     }
     out
 }
-
-/// Runs the syntax of a coding tree block, from `from` on, through `s`.
-fn put_tree<S: transfuse.h264.encode.BinSink>(mut s: S, c: PictureContext, cur: Current, start: Neighbours, run: QpState, job: RowJob, from: Marks) {
-    let near = start
-    let qp = run
-    let at = from.cus
-    put_node(mut s, c, cur, mut near, mut qp, job, mut at, Quad { x: 0, y: 0, size: cur.size, log2: c.sps.log2_ctb, depth: 0, qp: 0 })
-}
-
-/// Units come in decoding order, so a node is split if the next unit is smaller.
-@overflow(wrap)
-priv fn put_node<S: transfuse.h264.encode.BinSink>(mut s: S, c: PictureContext, cur: Current, mut near: Neighbours, mut run: QpState, job: RowJob, mut at: u64, n: Quad) {
-    if n.x >= cur.sides.wide || n.y >= cur.sides.high { return }
-    if n.log2 >= c.group_log2() { run.start_group(c.params, cur.x + n.x, cur.y + n.y) }
-    let cu = job.cus[at]
-    let split = cu.log2.to_u32() < n.log2
-    let whole = n.x + n.size <= cur.sides.wide && n.y + n.size <= cur.sides.high
-    if whole && n.log2 > 3 { put_split(mut s, c.params, near, cur.x + n.x, cur.y + n.y, n.log2, split) }
-    if split {
-        for i in 0..4u64 { put_node(mut s, c, cur, mut near, mut run, job, mut at, n.child(i, c, cur)) }
-        return
-    }
-    put_coding_unit(mut s, c.params, mut near, mut run, cu, cu_pus(job.pus, cu), cu_tbs(job.tbs, cu), job.levels)
-    at += 1
-}
-
-fn cu_pus(pus: [transfuse.hevc.Pu], cu: CodingUnit) -> [transfuse.hevc.Pu] from { pus } { pus[cu.pus_at.to_u64()..(cu.pus_at + cu.pus_len).to_u64()] }
-fn cu_tbs(tbs: [transfuse.hevc.Tb], cu: CodingUnit) -> [transfuse.hevc.Tb] from { tbs } { tbs[cu.tbs_at.to_u64()..(cu.tbs_at + cu.tbs_len).to_u64()] }

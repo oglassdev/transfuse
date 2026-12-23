@@ -10,6 +10,8 @@ struct PictureJob {
     /// The only slice.
     slices: Vec<transfuse.hevc.Slice>
     target: transfuse.hevc.Target
+    /// Where the encoder keeps the planes of each reference, by list and `ref_idx`.
+    plane_of: [[u8; 16]; 2]
     /// What the decoder's picture buffer does before and after this picture.
     before: Vec<transfuse.hevc.Action>
     after: Vec<transfuse.hevc.Action>
@@ -25,27 +27,26 @@ struct PictureJob {
 
 fn PictureJob.new(s: Setup, move source: transfuse.media.Picture, target: transfuse.hevc.Target) -> PictureJob {
     PictureJob {
-        frame: 0, picture: transfuse.media.Picture.new(source.layout.format, source.crop), source: move source, qp_offsets: [], hints: [[], []], slices: [], target, before: [], after: [],
+        frame: 0, picture: transfuse.media.Picture.new(source.layout.format, source.crop), source: move source, qp_offsets: [], hints: [[], []], slices: [], target, plane_of: [[0; 16]; 2], before: [], after: [],
         motion: transfuse.hevc.Motion.new(), rows: [RowJob.new() for _ in 0..s.sps.ctbs_high], syntax: transfuse.hevc.PictureSyntax.new(), cus: [], stream: [],
     }
 }
 
 /// Analyses, reconstructs and filters the picture and writes its slice to `stream`. `pool` and `motions` hold the
-/// decoded pictures and their motion by slot, `planes` what the search needs of them.
+/// decoded pictures and their motion by slot, `planes` what the search needs of them by `plane_of`.
 fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.media.Picture], motions: [transfuse.hevc.Motion], planes: [RefPlanes]) needs { std.tasks.Tasks } {
     j.motion.reset(s.sps)
     let h = j.slices[0].header
+    let pps = s.pps[(h.pps_id & 1).to_u64()]
     let stored: Vec<transfuse.hevc.StoredMotion> = []
     for i in 0..motions.len() { stored.push(transfuse.hevc.StoredMotion { field: motions[i] }) }
-    let motion = transfuse.hevc.slice_motion(j.slices[0], s.pps, j.target.poc, stored, j.motion)
+    let motion = transfuse.hevc.slice_motion(j.slices[0], pps, j.target.poc, stored, j.motion)
     let none: [transfuse.hevc.MotionUnit] = []
     let contexts = transfuse.hevc.Contexts.new(transfuse.hevc.init_type(h.kind, h.cabac_init), h.qp).states
-    let slots = [[0u8; 16]; 2]
-    for l in 0..2u64 { for r in 0..std.num.min(j.slices[0].refs.lists[l].len(), 16) { slots[l][r] = j.slices[0].refs.lists[l][r].slot.to_u8() } }
     let table = prices(s.sps.luma_bits)
     let c = PictureContext {
-        sps: s.sps, pps: s.pps, slice: j.slices[0], frames: pool, planes, col: if motion.col_slot == transfuse.hevc.NO_COL { none } else { motions[motion.col_slot].units.view_of() },
-        motion, source: j.source, params: CodeParams.of(s.sps, s.pps, h), slots, prices: table, qp: h.qp, qp_offsets: j.qp_offsets,
+        sps: s.sps, pps, slice: j.slices[0], frames: pool, planes, col: if motion.col_slot == transfuse.hevc.NO_COL { none } else { motions[motion.col_slot].units.view_of() },
+        motion, source: j.source, params: CodeParams.of(s.sps, pps, h), plane_of: j.plane_of, prices: table, qp: h.qp, qp_offsets: j.qp_offsets,
         hints: [j.hints[0], j.hints[1]],
         contexts, effort: s.effort,
     }
@@ -62,8 +63,8 @@ fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.media.Picture],
     let lambda = c.price(h.qp).lambda
     j.gather(s)
     let rule = SaoRule { lambda: [lambda.ssd, lambda.ssd / lambda.chroma], effort: if s.sps.sao { .Full } else { .Off } }
-    let _ = filter_picture(s.sps, s.pps, mut j.slices, mut j.syntax, j.motion, j.source, rule, mut j.picture)
-    j.stream = write_slice(j.syntax, j.cus, s.sps, s.pps, j.slices[0].header)
+    let _ = filter_picture(s.sps, pps, mut j.slices, mut j.syntax, j.motion, j.source, rule, mut j.picture)
+    j.stream = write_slice(j.syntax, j.cus, s.sps, pps, j.slices[0].header)
 }
 
 /// Joins the rows into one picture.
@@ -96,5 +97,5 @@ priv fn PictureJob.gather(mut j: PictureJob, s: Setup) {
         transfuse.h264.encode.copy_into(mut j.picture.samples, (transfuse.media.LEAD_ROWS + y * size) * layout.row, row.samples)
     }
     let h = j.slices[0].header
-    settle_qps(CodeParams.of(s.sps, s.pps, h), h.qp, units_wide, mut j.cus, j.syntax.tbs, mut j.syntax.qps)
+    settle_qps(CodeParams.of(s.sps, s.pps[0], h), h.qp, units_wide, mut j.cus, j.syntax.tbs, mut j.syntax.qps)
 }

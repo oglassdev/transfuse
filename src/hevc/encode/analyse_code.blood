@@ -63,7 +63,7 @@ priv fn plan_transforms(c: PictureContext, mut w: Workbench, price: Price, b: Pl
     let whole = HUGE
     if b.log2 <= c.sps.log2_max_tb {
         let at = canvas_at(0, b.x, b.y)
-        let q = Quantizer { costs: w.costs, rule: rule_of(price, b, transfuse.hevc.INTER, false) }
+        let q = Quantizer { costs: w.costs, rule: rule_of(price, b, transfuse.hevc.INTER, true) }
         let coded = q.estimate(mut w.scratch, spec_of(c, price, b, transfuse.hevc.INTER), Samples { data: w.source, at, stride: CANVAS_ROW[0] }, Samples { data: w.s, at, stride: CANVAS_ROW[0] })
         whole = cost_of(coded, price)
         if b.log2 >= 3 {

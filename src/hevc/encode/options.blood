@@ -10,18 +10,20 @@ fn ref_frames(o: transfuse.h264.encode.EncodeOptions) -> u64 {
     std.num.clamp((o.refs ?? Effort.of(o.effort).ref_frames).to_u64(), 1, places - 1)
 }
 
-priv fn longest_run(o: transfuse.h264.encode.EncodeOptions) -> u64 { o.max_b ?? (if o.effort == 0 { 3 } else { 7 }) }
+priv fn longest_run(o: transfuse.h264.encode.EncodeOptions) -> u64 { o.max_b ?? (if o.effort == 0 { 3 } else { 15 }) }
 
 /// Levels of B pictures that others refer to, if there are references enough.
-priv const PYRAMID: u64 = 3
+priv const PYRAMID: u64 = 4
 
 fn planning(o: transfuse.h264.encode.EncodeOptions) -> transfuse.h264.encode.LookaheadOptions {
     let coded = transfuse.h264.encode.coded_format(o.format)
     transfuse.h264.encode.LookaheadOptions {
         mbs_wide: coded.width / 16, mbs_high: coded.height / 16, frame_rate: o.format.rate[0].to_f64() / o.format.rate[1].to_f64(), rate: o.rate,
-        max_b: longest_run(o), pyramid: PYRAMID, refs: ref_frames(o), least_qp: -6 * (coded.luma_bits.to_i32() - 8), max_key: o.max_key, min_key: std.num.clamp(o.min_key ?? o.max_key / 10, 1, o.max_key), scene_cuts: o.scene_cuts, weighted: false,
+        max_b: longest_run(o), pyramid: PYRAMID, refs: ref_frames(o), least_qp: -6 * (coded.luma_bits.to_i32() - 8), max_key: o.max_key, min_key: std.num.clamp(o.min_key ?? o.max_key / 10, 1, o.max_key), scene_cuts: o.scene_cuts,
+        // Larger blocks and longer pyramids than H.264's make it pay to spend more on what others refer to.
+        pb_ratio: 1.5,
         settled: if o.effort <= 1 { 128 } else { 64 },
-        texture: match o.tune { .Psnr => 0.0, .Ssim => 2.0 }, tree: match o.tune { .Psnr => 1.4, .Ssim => 2.0 },
+        texture: match o.tune { .Psnr => 0.0, .Ssim => 2.0 }, tree: match o.tune { .Psnr => 1.8, .Ssim => 2.5 },
     }
 }
 
@@ -31,6 +33,8 @@ fn parameter_sets(o: transfuse.h264.encode.EncodeOptions) -> (transfuse.hevc.Sps
     let refs = ref_frames(o)
     let log2_ctb = 6u32
     let reordered = if longest_run(o) == 0 || refs < 2 { 0 } else { std.num.min(refs - 1, PYRAMID + 1) }
+    // RGB is only allowed at 4:4:4.
+    let signal = transfuse.media.Signal { matrix: if o.format.signal.matrix == 0 { transfuse.media.UNSPECIFIED } else { o.format.signal.matrix }, ..o.format.signal }
     let sps = transfuse.hevc.Sps {
         id: 0, profile: if o.format.bits > 8 { 2 } else { 1 }, level: level_for(coded.width * coded.height, o.format.rate)[0].to_u32(), chroma: .C420, separate_planes: false,
         width: coded.width, height: coded.height, crop: transfuse.media.Crop { left: 0, top: 0, width: o.format.width, height: o.format.height },
@@ -41,7 +45,7 @@ fn parameter_sets(o: transfuse.h264.encode.EncodeOptions) -> (transfuse.hevc.Sps
         transform_skip_rotation: false, transform_skip_context: false, implicit_rdpcm: false, explicit_rdpcm: false, extended_precision: false,
         intra_smoothing_disabled: false, high_precision_offsets: false, persistent_rice: false, bypass_alignment: false,
         ctbs_wide: (coded.width + (1 << log2_ctb.to_u64()) - 1) >> log2_ctb.to_u64(), ctbs_high: (coded.height + (1 << log2_ctb.to_u64()) - 1) >> log2_ctb.to_u64(),
-        frame_rate: .Some(o.format.rate), signal: o.format.signal,
+        frame_rate: .Some(o.format.rate), signal,
     }
     let pps = transfuse.hevc.Pps {
         id: 0, sps_id: 0, dependent_slices: false, output_flag_present: false, extra_slice_header_bits: 0, sign_hiding: true, cabac_init_present: false,

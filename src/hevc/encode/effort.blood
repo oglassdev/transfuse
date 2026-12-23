@@ -26,7 +26,7 @@ struct Effort {
 /// The settings of a level from 0, the fastest, to 5, the smallest output.
 fn Effort.of(level: u32) -> Effort {
     Effort {
-        search: SearchEffort.of(std.num.min(level + 1, 4)), part_search: SearchEffort.of(std.num.min(level, 3)), ref_frames: 4, merge_tries: 3, merge_margin: 20,
+        search: SearchEffort.of(std.num.min(level + 1, 4)), part_search: SearchEffort.of(std.num.min(level, 3)), ref_frames: 5, merge_tries: 5, merge_margin: 20,
         intra_tries: 3, intra_margin: 20, search_margin: 20, division_margin: 16, pair_gap: 32, skip_worth: 4.0, doubt_skip: false, doubt_inter: false,
     }
 }

@@ -61,6 +61,24 @@ test "reordered pictures come out in order" {
     }
 }
 
+test "fading pictures are predicted with weights that decoders apply the same way" {
+    provide { std.tasks.PoolTasks } {
+        for bits in [8u32, 10] {
+            let format = transfuse.h264.encode.VideoFormat { bits, ..FORMAT }
+            let fading: Vec<transfuse.media.Picture> = []
+            for t in 0..6i32 {
+                let p = transfuse.h264.encode.moving_scene(format, 0)
+                for v in mut p.samples { v = (v.to_i32() * (12 - t) / 12 + t).to_i16() }
+                fading.push(p)
+            }
+            let still = [fading[0].clone() for _ in 0..6u64]
+            let o = transfuse.h264.encode.EncodeOptions { format, rate: .Constant { qp: 24 }, refs: .Some(2) }
+            // Without weights, the change in brightness would cost far more than the first picture.
+            assert encode_and_check(o, fading).len() < 2 * encode_and_check(o, still).len()
+        }
+    }
+}
+
 test "10-bit pictures decode exactly, down to the lowest QP" {
     provide { std.tasks.PoolTasks } {
         let deep = transfuse.h264.encode.VideoFormat { bits: 10, ..FORMAT }

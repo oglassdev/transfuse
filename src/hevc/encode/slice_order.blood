@@ -16,6 +16,15 @@ fn SliceOrder.new(max_refs: u64) -> SliceOrder { SliceOrder { max_refs: std.num.
 /// `PicOrderCntVal` of a plan, which counts fields.
 fn poc_of(p: transfuse.h264.encode.Plan) -> i32 { p.poc / 2 }
 
+/// The plan's weights, with offsets in the range of the samples.
+@overflow(wrap)
+priv fn weights_of(p: transfuse.h264.encode.Plan, sps: transfuse.hevc.Sps) -> Option<transfuse.hevc.WeightTable> {
+    let t = p.weights ?? return .None
+    let shift = (sps.luma_bits - 8).to_i32()
+    let entries: Vec<transfuse.hevc.Weight> = [transfuse.hevc.Weight { w: e.w, o: [e.o[0] << shift, e.o[1] << shift, e.o[2] << shift] } for e in t.lists[0]]
+    .Some(transfuse.hevc.WeightTable { luma_denom: t.luma_denom, chroma_denom: t.chroma_denom, lists: [move entries, []] })
+}
+
 /// The header of the only slice of the next picture in coding order.
 fn SliceOrder.header(mut s: SliceOrder, sps: transfuse.hevc.Sps, p: transfuse.h264.encode.Plan) -> transfuse.hevc.SliceHeader {
     let poc = poc_of(p)
@@ -36,10 +45,10 @@ fn SliceOrder.header(mut s: SliceOrder, sps: transfuse.hevc.Sps, p: transfuse.h2
     transfuse.hevc.SliceHeader {
         // IDR_N_LP, TRAIL_R and TRAIL_N.
         nal_type: if p.idr { 20 } else if p.reference { 1 } else { 0 },
-        temporal_id: 0, first_in_picture: true, no_output_of_prior_pics: false, pps_id: 0, dependent: false, segment_addr: 0, slice_addr: 0, kind,
+        temporal_id: 0, first_in_picture: true, no_output_of_prior_pics: false, pps_id: if p.weights is .Some(_) { 1 } else { 0 }, dependent: false, segment_addr: 0, slice_addr: 0, kind,
         pic_output: true, poc_lsb: if p.idr { 0 } else { poc.to_u32() & ((1u32 << sps.poc_lsb_bits) - 1) }, short_term: move set, long_term: [],
         temporal_mvp: sps.temporal_mvp && !p.idr, sao_luma: false, sao_chroma: false, num_ref: [p.refs[0].len().to_u32(), p.refs[1].len().to_u32()],
-        list_entries: [[], []], mvd_l1_zero: false, cabac_init: false, collocated_from_l0: true, collocated_ref: 0, weights: .None, max_merge: 5,
+        list_entries: [[], []], mvd_l1_zero: false, cabac_init: false, collocated_from_l0: true, collocated_ref: 0, weights: weights_of(p, sps), max_merge: 5,
         qp: p.qp, cb_qp_offset: 0, cr_qp_offset: 0, cu_chroma_qp_offset: false, deblocking_disabled: false, beta_offset: 0, tc_offset: 0,
         loop_filter_across: true, entry_points: [], data_at: 0,
     }

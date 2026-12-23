@@ -74,6 +74,7 @@ pub struct Dpb {
     current: Option<Target>
     /// The first field of a frame whose second field may still come.
     first_field: Option<Target>
+    seen_idr: bool = false
     /// The slot holding a grey picture, if one was needed.
     grey: Option<u16>
     /// Frame buffers, from the active sequence parameter set.
@@ -138,6 +139,9 @@ pub fn Dpb.begin(mut d: Dpb, sps: Sps, h: SliceHeader, mut out: Vec<Action>) -> 
 
     if h.idr {
         d.forget_references()
+        // C.4.4. The flag has no effect in the first IDR picture, even if the stream starts before it.
+        if h.no_output_of_prior_pics && d.seen_idr { d.entries.clear() }
+        d.seen_idr = true
         d.output_all(mut out)
         d.drop_unused(-1)
         d.prev_ref_frame_num = .Some(h.frame_num)

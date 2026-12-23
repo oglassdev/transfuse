@@ -10,9 +10,12 @@ pub struct Encoder {
     /// Source pictures without a plan, by display number.
     sources: Vec<Source>
     pushed: u64
-    /// Reconstructed pictures, their motion and what searching needs of them, by slot.
+    /// Reconstructed pictures and their motion, by slot.
     pool: Vec<transfuse.media.Picture>
     motions: Vec<transfuse.hevc.Motion>
+    /// What searching needs of them: `weighted` places for references of the current picture with weights applied,
+    /// then one per slot.
+    weighted: u64
     planes: Vec<RefPlanes>
     /// The first `begun` are planned and don't depend on each other.
     jobs: Vec<PictureJob>
@@ -22,7 +25,8 @@ pub struct Encoder {
 /// What all pictures share.
 struct Setup {
     sps: transfuse.hevc.Sps
-    pps: transfuse.hevc.Pps
+    /// By id: without and with weighted prediction.
+    pps: [transfuse.hevc.Pps; 2]
     geometry: transfuse.hevc.Geometry
     effort: Effort
 }
@@ -35,10 +39,11 @@ priv const AT_ONCE: u64 = 8
 pub fn Encoder.new(options: transfuse.h264.encode.EncodeOptions) -> Encoder {
     let (sps, pps) = parameter_sets(options)
     let geometry = transfuse.hevc.Geometry.of(sps, pps)
+    let weighted = transfuse.hevc.Pps { id: 1, weighted_pred: true, ..pps.clone() }
     Encoder {
         lookahead: transfuse.h264.encode.Lookahead.new(planning(options)), order: SliceOrder.new(ref_frames(options)),
-        setup: Setup { sps: move sps, pps: move pps, geometry: move geometry, effort: Effort.of(options.effort) },
-        dpb: transfuse.hevc.Dpb.new(), sources: [], pushed: 0, pool: [], motions: [], planes: [], jobs: [], begun: 0,
+        setup: Setup { sps: move sps, pps: [move pps, move weighted], geometry: move geometry, effort: Effort.of(options.effort) },
+        dpb: transfuse.hevc.Dpb.new(), sources: [], pushed: 0, pool: [], motions: [], weighted: ref_frames(options), planes: [], jobs: [], begun: 0,
     }
 }
 
@@ -94,6 +99,10 @@ priv fn Encoder.begin(mut e: Encoder, move plan: transfuse.h264.encode.Plan) {
     let j = e.begun
     e.jobs[j].slices.clear()
     e.jobs[j].slices.push(transfuse.hevc.Slice { header: move header, refs: move refs })
+    for l in 0..2u64 {
+        let list = e.jobs[j].slices[0].refs.lists[l]
+        for r in 0..std.num.min(list.len(), 16) { e.jobs[j].plane_of[l][r] = e.weighted.to_u8() + list[r].slot.to_u8() }
+    }
     e.jobs[j].target = target
     e.jobs[j].frame = plan.frame
     e.jobs[j].qp_offsets = move plan.qp_offsets
@@ -107,12 +116,13 @@ priv fn Encoder.begin(mut e: Encoder, move plan: transfuse.h264.encode.Plan) {
 priv fn Encoder.code_begun<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails E {
     let count = e.begun
     e.begun = 0
+    for i in 0..count { e.apply_weights(i) }
     e.code_together(count)
     for i in 0..count {
         if transfuse.hevc.is_idr(e.jobs[i].slices[0].header.nal_type) {
             out.push_bytes(write_vps(e.setup.sps))
             out.push_bytes(write_sps(e.setup.sps))
-            out.push_bytes(write_pps(e.setup.pps))
+            for pps in e.setup.pps { out.push_bytes(write_pps(pps)) }
         }
         out.push_bytes(e.jobs[i].stream)
         e.lookahead.report(8 * e.jobs[i].stream.len())
@@ -138,10 +148,28 @@ priv fn Encoder.keep(mut e: Encoder, i: u64) needs { std.tasks.Tasks } {
     while e.pool.len() <= slot {
         e.pool.push(transfuse.media.Picture.new(format, e.setup.sps.crop))
         e.motions.push(transfuse.hevc.Motion.new())
-        e.planes.push(RefPlanes.new(format))
     }
     std.mem.swap(mut e.pool[slot], mut e.jobs[i].picture)
     std.mem.swap(mut e.motions[slot], mut e.jobs[i].motion)
     if e.jobs[i].slices[0].header.nal_type == 0 { return }
-    e.planes[slot].build(e.pool[slot])
+    // The weighted places stay almost empty until they are needed.
+    while e.planes.len() < e.weighted { e.planes.push(RefPlanes.new(transfuse.media.Format { width: 0, height: 0, ..format })) }
+    while e.planes.len() <= e.weighted + slot { e.planes.push(RefPlanes.new(format)) }
+    e.planes[e.weighted + slot].build(e.pool[slot])
+}
+
+/// Prepares weighted copies of the references of job `i`. No two jobs have weights, because only P
+/// pictures do and each depends on the one before.
+priv fn Encoder.apply_weights(mut e: Encoder, i: u64) needs { std.tasks.Tasks } {
+    let slice = e.jobs[i].slices[0]
+    let .Some(table) = slice.header.weights else { return }
+    let shift = (e.setup.sps.luma_bits - 8).to_i32()
+    for r in 0..std.num.min(slice.refs.lists[0].len(), e.weighted) {
+        let weight = table.lists[0][r]
+        if weight.w == [64, 64, 64] && weight.o == [0, 0, 0] { continue }
+        let picture = e.pool[slice.refs.lists[0][r].slot.to_u64()]
+        if e.planes[r].width == 0 { e.planes[r] = RefPlanes.new(picture.layout.format) }
+        e.planes[r].build(transfuse.h264.encode.weigh(picture, weight.w, [weight.o[0] >> shift, weight.o[1] >> shift, weight.o[2] >> shift]))
+        e.jobs[i].plane_of[0][r] = r.to_u8()
+    }
 }
