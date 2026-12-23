@@ -1,25 +1,23 @@
 namespace transfuse.hevc.encode
 
-/// How hard to look for the best way to code a block. Margins are in 16ths of the best estimate.
+/// How hard to look for the best way to code a block.
 struct Effort {
+    /// The searches for undivided units above 8x8, and for parts and 8x8 units.
     search: SearchEffort
     part_search: SearchEffort
-    ref_frames: u32
-    /// Refer to pictures too that others then have to wait for longer, which takes work from threads.
+    /// Refer to pictures too that others then have to wait for longer.
     late_refs: bool
     /// Count chroma when inter predictions are compared.
     chroma: bool
-    /// Merge candidates tried without a residual, and how far behind the best they may be.
+    /// Merge candidates tried without a residual.
     merge_tries: u64
-    merge_margin: u64
-    /// Code the best merge candidate in full before the search for motion, whatever that finds.
+    /// Code the best merge candidate with its residual, whatever the search for motion finds.
     merge_first: bool
-    /// Intra modes tried in full in pictures with inter prediction, and how far behind the best they may be.
+    /// Intra modes tried in full in pictures with inter prediction, up to 4.
     intra_tries: u64
-    intra_margin: u64
     /// Try four intra modes even where inter is better than one.
     doubt_inter: bool
-    /// Inter predictions tried with a residual, up to 4, and how far behind the best they may be.
+    /// Inter predictions tried with a residual, up to 4, and how many 16ths of the best estimate theirs may be.
     full_tries: u64
     full_margin: u64
     /// Divisions of a unit into two that are estimated, up to 6. Full samples have to save this many 256ths of the undivided
@@ -28,53 +26,61 @@ struct Effort {
     division_gain: i64
     /// Divide 8x8 units even where their 4x4 cells don't agree along a cut.
     divide_unclear: bool
-    /// Divide units into unequal parts up to this size, as a power of 2.
-    amp_to: u32
+    /// Divide units into unequal parts too.
+    unequal: bool
     /// How often the transform tree of an inter unit may split.
     inter_depth: u32
 }
 
-/// The settings of a level from 0, the fastest, to 5, the smallest output. The others differ from level 3 as listed.
+/// The settings of a level from 0, the fastest, to 5, the smallest output. Each level adds to the one before what saves most for
+/// its time.
 fn Effort.of(level: u32) -> Effort {
+    let quick = SearchEffort { wide_from: 64, quarter_steps: 0 }
+    // One likely way to code each block, picked by luma alone.
     let e = Effort {
-        search: SearchEffort.of(2), part_search: SearchEffort.of(2), ref_frames: 5, late_refs: false, chroma: true,
-        merge_tries: 3, merge_margin: 20, merge_first: true, intra_tries: 4, intra_margin: 28, doubt_inter: true, full_tries: 3, full_margin: 18,
-        divisions: 2, division_gain: -8, divide_unclear: true, amp_to: 6, inter_depth: 2,
+        search: quick, part_search: quick, late_refs: false, chroma: false, merge_tries: 2, merge_first: false, intra_tries: 1, doubt_inter: false,
+        full_tries: 1, full_margin: 18, divisions: 1, division_gain: 4, divide_unclear: false, unequal: false, inter_depth: 1,
     }
-    if level < 3 {
-        e.search = SearchEffort.of(1)
-        e.part_search = SearchEffort.of(1)
+    if level > 0 {
+        // Finer vectors, and a second candidate for most choices, since estimates are often wrong about the best.
+        e.search = SearchEffort { wide_from: 32, quarter_steps: 1 }
+        e.merge_tries = 3
+        e.merge_first = true
         e.intra_tries = 2
         e.full_tries = 2
         e.division_gain = 0
-        e.divide_unclear = false
+        // Colours that move apart from luma.
+        e.chroma = true
     }
-    if level < 2 {
-        e.part_search = SearchEffort.of(0)
-        e.doubt_inter = false
-        e.divisions = 1
-        e.amp_to = 0
-        e.inter_depth = 1
+    if level > 1 {
+        // More shapes, which fit the edges of what moves.
+        e.part_search = e.search
+        e.divisions = 2
+        e.unequal = true
+        e.inter_depth = 2
+        e.doubt_inter = true
     }
-    if level == 0 {
-        e.search = SearchEffort.of(0)
-        e.chroma = false
-        e.merge_tries = 2
-        e.merge_first = false
-        e.intra_tries = 1
-        e.full_tries = 1
-        e.division_gain = 4
+    if level > 2 {
+        // Wide searches for every size, for motion that the neighbours don't share, and divisions that look no better at first.
+        e.search = SearchEffort { wide_from: 0, quarter_steps: 2 }
+        e.part_search = e.search
+        e.intra_tries = 4
+        e.full_tries = 3
+        e.division_gain = -8
+        e.divide_unclear = true
     }
     if level > 3 {
+        // Coding in full what estimates put further behind.
         e.full_tries = 4
         e.full_margin = 22
         e.divisions = 4
         e.division_gain = -16
     }
     if level > 4 {
-        e.late_refs = true
+        // Nearly every division, and references that take work from threads.
         e.divisions = 6
         e.division_gain = -64
+        e.late_refs = true
     }
     e
 }

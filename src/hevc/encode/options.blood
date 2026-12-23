@@ -1,5 +1,8 @@
 namespace transfuse.hevc.encode
 
+/// Reference pictures unless asked for otherwise.
+priv const REF_FRAMES: u32 = 5
+
 /// What was asked for, as far as decoders' picture buffers go. The picture being decoded takes a place there too.
 fn ref_frames(o: transfuse.encode.EncodeOptions) -> u64 {
     let coded = transfuse.encode.coded_format(o.format)
@@ -7,7 +10,7 @@ fn ref_frames(o: transfuse.encode.EncodeOptions) -> u64 {
     let most = level_of(o).samples
     // `MaxDpbSize` (A.4.2).
     let places = if samples * 4 <= most { 16u64 } else if samples * 2 <= most { 12 } else if samples * 4 <= most * 3 { 8 } else { 6 }
-    std.num.clamp((o.refs ?? Effort.of(o.effort).ref_frames).to_u64(), 1, places - 1)
+    std.num.clamp((o.refs ?? REF_FRAMES).to_u64(), 1, places - 1)
 }
 
 priv fn longest_run(o: transfuse.encode.EncodeOptions) -> u64 { o.max_b ?? 15 }

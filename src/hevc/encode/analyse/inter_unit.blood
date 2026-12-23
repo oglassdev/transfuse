@@ -2,6 +2,8 @@ namespace transfuse.hevc.encode
 
 /// Below this cost in bits per sample a skipped unit isn't worth a search.
 priv const CALM: f32 = 0.02
+/// How many 16ths of the best estimate that of a merge candidate worth trying may be.
+priv const MERGE_MARGIN: u64 = 20
 
 /// Tries a node as an inter unit. Everything is estimated first; the best few get a residual.
 @overflow(wrap)
@@ -12,7 +14,7 @@ fn Workbench.try_inter(mut w: Workbench, c: PictureContext, n: Quad, mut best: B
     let merges = [none; 5]
     let count = w.merge_guesses(c, whole, 0, mut merges)
     for i in 0..std.num.min(c.effort.merge_tries, count) {
-        if !comes_close(merges[i].cost, merges[0].cost, c.effort.merge_margin) { break }
+        if !comes_close(merges[i].cost, merges[0].cost, MERGE_MARGIN) { break }
         w.try_skip(c, n, merges[i], mut best)
     }
     if best.cost < CALM * (n.size * n.size).to_f32() { return }
@@ -20,7 +22,6 @@ fn Workbench.try_inter(mut w: Workbench, c: PictureContext, n: Quad, mut best: B
     f.offer(.P2Nx2N, [merges[0], merges[0]], merges[0].cost)
     if c.effort.merge_first && count > 0 {
         f.list[0].coded = true
-        best.estimate = merges[0].cost
         w.code_guesses(c, whole, [merges[0], merges[0]], mut best)
     }
     let found = w.search_guess(c, whole, 0, merges[0..count])
@@ -32,7 +33,7 @@ fn Workbench.try_inter(mut w: Workbench, c: PictureContext, n: Quad, mut best: B
     for l in 0..2u64 { if found.refs[l] >= 0 { refs[l] |= 1u32 << found.refs[l].to_u32() } }
     if c.mirrored { refs = [refs[0] | refs[1]; 2] }
     f.divide(c, mut w, Prospect { refs, ..whole }, found)
-    f.finish(c, mut w, whole, c.effort.full_tries, mut best)
+    f.finish(c, mut w, whole, mut best)
 }
 
 /// Codes a unit as guessed, with its residual.

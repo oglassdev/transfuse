@@ -24,14 +24,13 @@ fn Finalists.offer(mut f: Finalists, part: transfuse.hevc.PartMode, units: [Gues
     f.list[i] = Finalist { part, units, cost, coded: false }
 }
 
-/// Codes the best `count` in full if they come close to the best of all.
-fn Finalists.finish(mut f: Finalists, c: PictureContext, mut w: Workbench, whole: Prospect, count: u64, mut best: Best) {
+/// Codes the best in full, if they come close to the best of all.
+fn Finalists.finish(f: Finalists, c: PictureContext, mut w: Workbench, whole: Prospect, mut best: Best) {
     best.estimate = f.list[0].cost
-    for i in 0..std.num.min(count, 4) {
+    for i in 0..std.num.min(c.effort.full_tries, 4) {
         let g = f.list[i]
         if !comes_close(g.cost, f.list[0].cost, c.effort.full_margin) { break }
         if g.coded { continue }
-        f.list[i].coded = true
         let (_, blocks) = blocks_of(w.cur, whole.n, g.part)
         w.code_guesses(c, Prospect { part: g.part, blocks, ..whole }, g.units, mut best)
     }
@@ -49,7 +48,7 @@ fn Finalists.divide(mut f: Finalists, c: PictureContext, mut w: Workbench, p: Pr
     }
     let left = found.divided
     // Unequal parts come last.
-    let count = if p.n.log2 > c.effort.amp_to { 2u64 } else { 6 }
+    let count = if c.effort.unequal { 6u64 } else { 2 }
     for _ in 0..c.effort.divisions {
         let k = 0u64
         for i in 1..count { if left[i] < left[k % 6] { k = i } }

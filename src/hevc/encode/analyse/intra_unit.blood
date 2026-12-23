@@ -9,6 +9,9 @@ priv fn intra_block(c: PictureContext, plane: u64, log2: u32, mode: u8) -> trans
     }
 }
 
+/// How many 16ths of the best estimate that of a mode worth trying may be.
+priv const INTRA_MARGIN: u64 = 28
+
 /// Bits of a luma mode, about: most probable modes take a flag and one or two bins, others a flag and five.
 @inline
 priv fn mode_bits(candidates: [u8; 3], mode: u8) -> u32 {
@@ -24,8 +27,8 @@ priv fn Workbench.choose_luma(mut w: Workbench, c: PictureContext, price: Price,
     let lines = IntraLines.of(intra_block(c, 0, b.log2, 0), neighbour_line(w.s, w.cur.sides, c.shape, w.cur.size, 0, b.x, b.y, n, c.sps.luma_bits))
     let l = lines.rank(Samples { data: w.source, at, stride: CANVAS_ROW }, candidates, price.lambda.sad, limit, mut w.probe) ?? return .None
     let count = 1u64
-    for i in 1..(if c.slice.header.kind is .I { 4 } else { std.num.min(c.effort.intra_tries, 4) }) {
-        if l.costs[i] == NEVER || l.costs[i].to_u64() * 16 > l.costs[0].to_u64() * c.effort.intra_margin { break }
+    for i in 1..(if c.slice.header.kind is .I { 4 } else { c.effort.intra_tries }) {
+        if !comes_close(l.costs[i], l.costs[0], INTRA_MARGIN) { break }
         count += 1
     }
     let base = w.job.marks()

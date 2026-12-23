@@ -30,6 +30,13 @@ fn mark_units(c: PictureContext, mut job: RowJob, top: u64) {
 @derive(Copy)
 priv struct Area { wide: u64, top: u64, x: u64, y: u64 }
 
+/// Where a transform block is in the unit, in luma samples.
+@inline @overflow(wrap)
+priv fn Area.place_of(a: Area, t: transfuse.hevc.Tb, f: PlaneShape) -> (u64, u64) {
+    let p = t.plane.to_u64()
+    ((t.x.to_u64() << f.x[p]) - a.x, (t.y.to_u64() << f.y[p]) - a.y)
+}
+
 @overflow(wrap)
 priv fn Area.mark(a: Area, mut units: Vec<u8>, dx: u64, dy: u64, w: u64, h: u64, flags: u8) {
     for r in 0..h / 4 {
@@ -52,11 +59,9 @@ priv fn mark_transforms(c: PictureContext, a: Area, mut units: Vec<u8>, tbs: [tr
     let split = log2 > c.sps.log2_max_tb
     if at < end && !split {
         let t = tbs[at]
-        let f = c.shape
-        let p = t.plane.to_u64()
-        let (x, y) = ((t.x.to_u64() << f.x[p]) - a.x, (t.y.to_u64() << f.y[p]) - a.y)
+        let (x, y) = a.place_of(t, c.shape)
         // The chroma of an 8x8 node split into 4x4 blocks comes after their luma.
-        split = x >= dx && y >= dy && x < dx + size && y < dy + size && t.log2.to_u32() + f.x[p].to_u32() < log2 && log2 > 2
+        split = x >= dx && y >= dy && x < dx + size && y < dy + size && t.log2.to_u32() + c.shape.x[t.plane.to_u64()].to_u32() < log2 && log2 > 2
     }
     if split {
         let half = size / 2
@@ -67,11 +72,9 @@ priv fn mark_transforms(c: PictureContext, a: Area, mut units: Vec<u8>, tbs: [tr
     if dy > 0 && ((a.y + dy) & 7) == 0 { a.mark(mut units, dx, dy, size, 4, transfuse.hevc.UNIT_TB_TOP) }
     while at < end {
         let t = tbs[at]
-        let f = c.shape
-        let p = t.plane.to_u64()
-        let (x, y) = ((t.x.to_u64() << f.x[p]) - a.x, (t.y.to_u64() << f.y[p]) - a.y)
+        let (x, y) = a.place_of(t, c.shape)
         // Chroma shared by four 4x4 blocks belongs to the last of them.
-        let shared = log2 == 2 && f.x[p] > 0 && x + 4 == dx && (y + 4 == dy || y == dy)
+        let shared = log2 == 2 && c.shape.x[t.plane.to_u64()] > 0 && x + 4 == dx && (y + 4 == dy || y == dy)
         if !shared && !(x >= dx && y >= dy && x < dx + size && y < dy + size) { return }
         if t.plane == 0 && !(t.residual is .None) { a.mark(mut units, dx, dy, size, size, transfuse.hevc.UNIT_CODED) }
         at += 1

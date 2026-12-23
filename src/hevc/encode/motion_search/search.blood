@@ -13,6 +13,17 @@ struct Found {
     divided: [u32; 6]
 }
 
+/// How hard to look for a vector.
+@derive(Copy, Eq)
+struct SearchEffort {
+    /// Blocks with sides of at least this are searched with an unsymmetrical cross and rings between hexagons, others with
+    /// a hexagon alone.
+    wide_from: u64
+    /// Most steps of the quarter sample refinement. Even without any, one quarter position is tried where the
+    /// errors of the half positions suggest it.
+    quarter_steps: u32
+}
+
 /// Finds a vector for a block. Squares of 16, 32 and 64 note in `seeds` what they learn about the smaller
 /// blocks inside, so search larger blocks first. The result costs no more than the predictors. At most 10 candidates count.
 @overflow(wrap)

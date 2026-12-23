@@ -195,6 +195,8 @@ test "errors are those of the decoder's prediction, inside and far outside" {
     }
 }
 
+priv const THOROUGH: SearchEffort = SearchEffort { wide_from: 0, quarter_steps: 2 }
+
 fn short_vector(mut r: std.rand.Rng) -> transfuse.hevc.Mv { vector(r.range_i32(-90, 90), r.range_i32(-90, 90)) }
 
 test "a search reports its true cost and never loses to its predictors" (seed: u64) {
@@ -206,7 +208,7 @@ test "a search reports its true cost and never loses to its predictors" (seed: u
         for i in 0..cur.samples.len() { cur.samples[i] = std.num.clamp(c.frames[0].samples[i].to_i32() + r.range_i32(-9, 9), 0, 255).to_i16() }
         let work = SearchWork.new()
         let src = CtuSource.new()
-        let effort = SearchEffort.of(r.below(3).to_u32())
+        let effort = SearchEffort { wide_from: r.below(3) * 32, quarter_steps: r.below(3).to_u32() }
         for _ in 0..3 {
             let seeds = SearchSeeds.new()
             src.load(cur, 0, r.below(2) * 64)
@@ -282,9 +284,9 @@ test "searches of large blocks tell smaller ones where they moved" {
         let work = SearchWork.new()
         let goal = SearchGoal { preds: [vector(0, 0); 2], lambda: 64 }
         let seeds = SearchSeeds.new()
-        let _ = search(src, planes, SearchBlock { x: 64, y: 64, w: 64, h: 64 }, goal, SearchEffort.of(2), [], mut seeds, mut work)
+        let _ = search(src, planes, SearchBlock { x: 64, y: 64, w: 64, h: 64 }, goal, THOROUGH, [], mut seeds, mut work)
         // Each part finds its motion with little effort of its own.
-        let effort = SearchEffort.of(0)
+        let effort = SearchEffort { wide_from: 64, quarter_steps: 0 }
         for q in 0..4u64 {
             let f = search(src, planes, SearchBlock { x: 64 + q % 2 * 32, y: 64 + q / 2 * 32, w: 32, h: 32 }, goal, effort, [], mut seeds, mut work)
             assert f.mv == moves[q] && f.cost == goal.cost_of(f.mv)
@@ -316,8 +318,8 @@ test "searches see nothing of a reference below the lowest place vectors may lea
     for size in [[64u64, 64], [32, 32], [16, 16], [16, 8], [8, 8]] {
         let b = SearchBlock { x: 64 + r.below(64 / size[0]) * size[0], y: 64 - size[1], w: size[0], h: size[1] }
         let goal = SearchGoal { preds: [short_vector(mut r), vector(0, 180 + r.below(80).to_i32())], lambda: 64, max_y: 4 * (120 - 64) }
-        let a = search(src, part, b, goal, SearchEffort.of(3), [vector(0, 200)], mut SearchSeeds.new(), mut work)
-        let c = search(src, whole, b, goal, SearchEffort.of(3), [vector(0, 200)], mut SearchSeeds.new(), mut work)
+        let a = search(src, part, b, goal, THOROUGH, [vector(0, 200)], mut SearchSeeds.new(), mut work)
+        let c = search(src, whole, b, goal, THOROUGH, [vector(0, 200)], mut SearchSeeds.new(), mut work)
         assert a.mv == c.mv && a.cost == c.cost && a.mv.y.to_i32() <= goal.max_y
     }
     part.extend(p, 124, 256)
