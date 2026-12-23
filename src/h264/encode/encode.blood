@@ -34,6 +34,9 @@ priv struct Source { frame: u64, picture: transfuse.media.Picture }
 
 priv const WEIGHTED: u64 = 16
 
+/// The effort of coding a first pass.
+priv const DRAFT_EFFORT: u32 = 1
+
 /// Most pictures coded at the same time.
 priv const AT_ONCE: u64 = 8
 
@@ -45,7 +48,7 @@ pub fn Encoder.new(options: EncodeOptions) -> Encoder {
     let none = transfuse.media.Format { width: 0, height: 0, ..coded_format(options.format) }
     Encoder {
         options, lookahead: Lookahead.new(options.planning()), order: SliceOrder.new(sps.max_ref_frames),
-        setup: Setup { sps: move sps, pps: [.Some(move pps), .Some(move weighted)], scales: move scales, quants: move quants, effort: Effort.of(options.effort) },
+        setup: Setup { sps: move sps, pps: [.Some(move pps), .Some(move weighted)], scales: move scales, quants: move quants, effort: Effort.of(if options.draft { std.num.min(options.effort, DRAFT_EFFORT) } else { options.effort }) },
         dpb: transfuse.h264.Dpb.new(), sources: [], pushed: 0, pool: [], planes: [RefPlanes.new(none) for _ in 0..WEIGHTED], jobs: [], begun: 0,
     }
 }
@@ -70,6 +73,15 @@ pub fn Encoder.finish<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse.medi
     e.dpb.flush(mut actions)
     e.act<E>(actions, emit)?
 }
+
+/// What a second encoder needs to spread its bits, once this one has finished.
+pub fn Encoder.learned(e: Encoder) -> Vec<RateStep> { e.lookahead.learned() }
+
+/// Spreads bits by what the first encoder learned from the same video with the same options, `draft` aside.
+pub fn Encoder.follow(mut e: Encoder, move learned: Vec<RateStep>) { e.lookahead.follow(move learned) }
+
+/// The number of pictures that arrive too late for the buffer limit, whatever their quality.
+pub fn Encoder.missed(e: Encoder) -> u64 { e.lookahead.missed() }
 
 /// References are never missing, so the only actions are outputs.
 priv fn Encoder.act<E>(e: Encoder, actions: [transfuse.h264.Action], emit: |transfuse.media.Picture| -> () from {} fails E) fails E {
@@ -109,12 +121,20 @@ priv fn Encoder.code_begun<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse
     for i in 0..count { e.apply_weights(i) }
     e.code_together(count)
     for i in 0..count {
+        let before = out.len()
         if e.jobs[i].slices[0].header.idr {
             out.push_bytes(write_sps(e.setup.sps))
             for pps in e.setup.pps { if pps is .Some(p) { out.push_bytes(write_pps(p)) } }
         }
+        let sets = out.len() - before
+        loop {
+            let more = e.lookahead.raise(8 * (sets + e.jobs[i].stream.len()))
+            if more == 0 { break }
+            e.jobs[i].raise_qp(more)
+            e.jobs[i].code(e.setup, e.pool.view_of(), e.planes.view_of())
+        }
         out.push_bytes(e.jobs[i].stream)
-        e.lookahead.report(8 * e.jobs[i].stream.len())
+        e.lookahead.report(8 * (sets + e.jobs[i].stream.len()))
         e.act<E>(e.jobs[i].before, emit)?
         e.keep(i)
         e.act<E>(e.jobs[i].after, emit)?

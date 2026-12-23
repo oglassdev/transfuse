@@ -6,6 +6,7 @@ pub struct LookaheadOptions {
     pub mbs_high: u64
     pub frame_rate: f64
     pub rate: RateMode
+    pub limit: Option<BufferLimit> = .None
     /// Pictures to look at beyond the last coded P or I picture.
     pub window: u64 = 40
     /// Longest run of B pictures.
@@ -137,11 +138,11 @@ pub fn Lookahead.new(o: LookaheadOptions) -> Lookahead {
     }
     before.sort()
     after.sort()
-    let rate = RateControl.new(o.rate, o.frame_rate, options.tree)
+    let rate = RateControl.new(o.rate, o.frame_rate, options.tree, o.limit)
     Lookahead {
         size: LowSize.of(o.mbs_wide, o.mbs_high), o: move options, frames: [], base: 0, analysed: 0, finished: false,
         start: 0, last_idr: 0, frame_num: 0, stored: [], runs: move runs, before: move before, after: move after, queue: [], queue_offsets: [],
-        ahead: RateWindow { costs: [0.0; 3], frames: 0.0 }, complexity: 0.0, rate: move rate,
+        ahead: RateWindow { steps: [], last: false }, complexity: 0.0, rate: move rate,
     }
 }
 
@@ -175,7 +176,7 @@ pub fn Lookahead.finish(mut la: Lookahead) needs { std.tasks.Tasks } {
     la.analyse()
 }
 
-/// The next picture to code, or `None` until more pictures are pushed. With a target bitrate, plans
+/// The next picture to code, or `None` until more pictures are pushed. With a target bitrate or a buffer limit, plans
 /// depend on the sizes reported before: report each picture the same number of plans later every time.
 pub fn Lookahead.next(mut la: Lookahead) -> Option<Plan> needs { std.tasks.Tasks } {
     if la.queue.is_empty() && !la.plan_run() { return .None }
@@ -183,6 +184,19 @@ pub fn Lookahead.next(mut la: Lookahead) -> Option<Plan> needs { std.tasks.Tasks
     let offsets = la.queue_offsets.try_pop() ?? return .None
     .Some(la.emit(step, offsets))
 }
+
+/// What a second pass over the same video needs to spread its bits, once all pictures are reported.
+pub fn Lookahead.learned(la: Lookahead) -> Vec<RateStep> { la.rate.learned.clone() }
+
+/// Uses what the first pass learned. Its lookahead must have had the same options, except for the rate.
+pub fn Lookahead.follow(mut la: Lookahead, move learned: Vec<RateStep>) { la.rate.follow(move learned) }
+
+/// By how much to raise every QP of the oldest picture not reported yet, up to 51, and code it again before
+/// reporting it. More than 0 when its `bits`, parameter sets included, would arrive too late.
+pub fn Lookahead.raise(mut la: Lookahead, bits: u64) -> i32 { la.rate.raise(bits.to_f64()) }
+
+/// The number of pictures that arrive too late even at the highest QP.
+pub fn Lookahead.missed(la: Lookahead) -> u64 { la.rate.missed }
 
 /// The size of a coded picture, in coding order.
 pub fn Lookahead.report(mut la: Lookahead, bits: u64) { la.rate.report(bits.to_f64()) }
@@ -304,8 +318,7 @@ priv fn Lookahead.plan_run(mut la: Lookahead) -> bool needs { std.tasks.Tasks } 
     // The first run ends with the first step that isn't a B picture, in display order.
     let count = 1u64
     while count < steps.len() && steps[count].kind is .B { count += 1 }
-    la.ahead = RateWindow { costs: [0.0; 3], frames: steps.len().to_f64() }
-    for s in steps { la.ahead.costs[rate_kind(s.kind).index()] += la.step_cost(s).to_f64() }
+    la.ahead = RateWindow { steps: [RateStep { kind: rate_kind(s.kind), cost: la.step_cost(s).to_f64() } for s in steps], last: la.finished && end == known }
     let offsets = la.offsets(steps.view_of(), count, end)
     la.complexity = la.window_complexity(end)
     la.start = steps[0].frame + 1
@@ -475,11 +488,9 @@ priv const TYPICAL_COST: f64 = 100.0
 
 priv fn Lookahead.emit(mut la: Lookahead, s: Step, offsets: Vec<f32>) -> Plan {
     let cost = la.step_cost(s)
-    let kind = rate_kind(s.kind)
     let base = la.rate.base_qp(la.ahead, la.complexity)
-    la.ahead.costs[kind.index()] -= cost.to_f64()
-    la.ahead.frames -= 1.0
-    la.rate.planned(kind, cost.to_f64(), base)
+    // Room that the last P picture didn't have is worth more to the next one.
+    if s.kind is .B && !la.rate.buffer.is_none() { base = std.f64.max(base, la.rate.anchor) }
     let precise = base + match s.kind {
         .I => -6.0 * std.f64.log2(la.o.ip_ratio),
         .P => 0.0,
@@ -488,6 +499,9 @@ priv fn Lookahead.emit(mut la: Lookahead, s: Step, offsets: Vec<f32>) -> Plan {
     let qp = std.f64.clamp(std.f64.round(precise), la.o.least_qp.to_f64(), 51.0)
     let rounded: Vec<i8> = [(std.f64.clamp(std.f64.round(precise + x.to_f64()), la.o.least_qp.to_f64(), 51.0) - qp).to_i32().to_i8() for x in offsets]
     if rounded.all({ v => v == 0 }) { rounded.clear() }
+    la.ahead.steps.drop_front(1)
+    let least = rounded.fold(0i32) { a, v => std.num.min(a, v.to_i32()) }
+    la.rate.planned(RateStep { kind: rate_kind(s.kind), cost: cost.to_f64() }, base, 51 - qp.to_i32() - least)
 
     if s.idr {
         la.last_idr = s.frame

@@ -13,6 +13,7 @@ pub enum Tune {
 pub struct EncodeOptions {
     pub format: VideoFormat
     pub rate: RateMode = .Crf { crf: 23.0 }
+    pub limit: Option<BufferLimit> = .None
     pub tune: Tune = .Ssim
     /// Reference frames, 1 to 16. `None` leaves them to the effort and the level the picture size needs.
     pub refs: Option<u32> = .None
@@ -26,6 +27,8 @@ pub struct EncodeOptions {
     pub scene_cuts: bool = true
     /// From 0, the fastest, to 5, the smallest files.
     pub effort: u32 = 3
+    /// Plan pictures as usual but code them fast, for a first pass.
+    pub draft: bool = false
 }
 
 priv fn EncodeOptions.longest_run(o: EncodeOptions) -> u64 { o.max_b ?? (if o.effort == 0 { 3 } else { 7 }) }
@@ -35,9 +38,9 @@ priv fn EncodeOptions.longest_run(o: EncodeOptions) -> u64 { o.max_b ?? (if o.ef
 priv fn EncodeOptions.ref_frames(o: EncodeOptions) -> u32 {
     let coded = coded_format(o.format)
     let (wide, high) = (coded.width / 16, coded.height / 16)
-    if o.refs is .Some(n) { return std.num.min(n, std.num.max(LEVELS[LEVELS.len() - 1][3] / (wide * high), 1).to_u32()) }
+    if o.refs is .Some(n) { return std.num.min(n, std.num.max(LEVELS[LEVELS.len() - 1].decoded_mbs / (wide * high), 1).to_u32()) }
     // Every player in use decodes level 3.1.
-    let room = std.num.max(level_for(wide, high, o.format.rate, 1)[3], 18000)
+    let room = std.num.max(o.level(1).decoded_mbs, 18000)
     std.num.clamp(room / (wide * high), 1, Effort.of(o.effort).ref_frames.to_u64()).to_u32()
 }
 
@@ -48,7 +51,7 @@ fn EncodeOptions.planning(o: EncodeOptions) -> LookaheadOptions {
     let f = o.format
     let coded = coded_format(f)
     LookaheadOptions {
-        mbs_wide: coded.width / 16, mbs_high: coded.height / 16, frame_rate: f.rate[0].to_f64() / f.rate[1].to_f64(), rate: o.rate,
+        mbs_wide: coded.width / 16, mbs_high: coded.height / 16, frame_rate: f.rate[0].to_f64() / f.rate[1].to_f64(), rate: o.rate, limit: o.limit,
         max_b: o.longest_run(), pyramid: PYRAMID, refs: o.ref_frames().to_u64(), least_qp: -qp_lead(f.bits), max_key: o.max_key, min_key: std.num.clamp(o.min_key ?? o.max_key / 10, 1, o.max_key),
         scene_cuts: o.scene_cuts,
         settled: if o.effort <= 1 { 128 } else { 64 },
@@ -69,7 +72,7 @@ fn EncodeOptions.sets(o: EncodeOptions) -> (transfuse.h264.Sps, transfuse.h264.P
     // RGB is only allowed at 4:4:4.
     let signal = transfuse.media.Signal { matrix: if f.signal.matrix == 0 { transfuse.media.UNSPECIFIED } else { f.signal.matrix }, ..f.signal }
     let sps = transfuse.h264.Sps {
-        id: 0, profile: f.profile(), constraints: 0, level: level_for(wide, high, f.rate, refs)[0].to_u32(), chroma: f.chroma, separate_planes: false,
+        id: 0, profile: f.profile(), constraints: 0, level: o.level(refs).idc, chroma: f.chroma, separate_planes: false,
         luma_bits: f.bits, chroma_bits: f.bits, lossless: false, scaling: [], frame_num_bits: 8, poc_type: 0, poc_lsb_bits: 8,
         delta_poc_always_zero: false, offset_non_ref: 0, offset_top_to_bottom: 0, poc_cycle: [], max_ref_frames: refs,
         gaps_allowed: false, mbs_wide: wide, mbs_high: high, frame_mbs_only: true, mbaff: false, direct_8x8_inference: true,
@@ -87,23 +90,52 @@ fn EncodeOptions.sets(o: EncodeOptions) -> (transfuse.h264.Sps, transfuse.h264.P
 /// `profile_idc` of the least demanding profile that has the format: High or High 10 (A.2.4, A.2.5).
 priv fn VideoFormat.profile(f: VideoFormat) -> u32 { if f.bits > 8 { 110 } else { 100 } }
 
-/// `level_idc`, `MaxMBPS`, `MaxFS` and `MaxDpbMbs` (table A-1).
-priv const LEVELS: [[u64; 4]; 17] = [
-    [10, 1485, 99, 396], [11, 3000, 396, 900], [12, 6000, 396, 2376], [13, 11880, 396, 2376], [20, 11880, 396, 2376],
-    [21, 19800, 792, 4752], [22, 20250, 1620, 8100], [30, 40500, 1620, 8100], [31, 108000, 3600, 18000],
-    [32, 216000, 5120, 20480], [40, 245760, 8192, 32768], [42, 522240, 8704, 34816], [50, 589824, 22080, 110400],
-    [51, 983040, 36864, 184320], [52, 2073600, 36864, 184320], [60, 4177920, 139264, 696320], [62, 16711680, 139264, 696320],
+/// A row of table A-1: `level_idc`, `MaxMBPS`, `MaxFS`, `MaxDpbMbs`, `MaxBR` and `MaxCPB`.
+@derive(Copy)
+struct Level { idc: u32, speed: u64, mbs: u64, decoded_mbs: u64, rate: u64, buffer: u64 }
+
+priv const LEVELS: [Level; 19] = [
+    Level { idc: 10, speed: 1485, mbs: 99, decoded_mbs: 396, rate: 64, buffer: 175 },
+    Level { idc: 11, speed: 3000, mbs: 396, decoded_mbs: 900, rate: 192, buffer: 500 },
+    Level { idc: 12, speed: 6000, mbs: 396, decoded_mbs: 2376, rate: 384, buffer: 1000 },
+    Level { idc: 13, speed: 11880, mbs: 396, decoded_mbs: 2376, rate: 768, buffer: 2000 },
+    Level { idc: 20, speed: 11880, mbs: 396, decoded_mbs: 2376, rate: 2000, buffer: 2000 },
+    Level { idc: 21, speed: 19800, mbs: 792, decoded_mbs: 4752, rate: 4000, buffer: 4000 },
+    Level { idc: 22, speed: 20250, mbs: 1620, decoded_mbs: 8100, rate: 4000, buffer: 4000 },
+    Level { idc: 30, speed: 40500, mbs: 1620, decoded_mbs: 8100, rate: 10000, buffer: 10000 },
+    Level { idc: 31, speed: 108000, mbs: 3600, decoded_mbs: 18000, rate: 14000, buffer: 14000 },
+    Level { idc: 32, speed: 216000, mbs: 5120, decoded_mbs: 20480, rate: 20000, buffer: 20000 },
+    Level { idc: 40, speed: 245760, mbs: 8192, decoded_mbs: 32768, rate: 20000, buffer: 25000 },
+    Level { idc: 41, speed: 245760, mbs: 8192, decoded_mbs: 32768, rate: 50000, buffer: 62500 },
+    Level { idc: 42, speed: 522240, mbs: 8704, decoded_mbs: 34816, rate: 50000, buffer: 62500 },
+    Level { idc: 50, speed: 589824, mbs: 22080, decoded_mbs: 110400, rate: 135000, buffer: 135000 },
+    Level { idc: 51, speed: 983040, mbs: 36864, decoded_mbs: 184320, rate: 240000, buffer: 240000 },
+    Level { idc: 52, speed: 2073600, mbs: 36864, decoded_mbs: 184320, rate: 240000, buffer: 240000 },
+    Level { idc: 60, speed: 4177920, mbs: 139264, decoded_mbs: 696320, rate: 240000, buffer: 240000 },
+    Level { idc: 61, speed: 8355840, mbs: 139264, decoded_mbs: 696320, rate: 480000, buffer: 480000 },
+    Level { idc: 62, speed: 16711680, mbs: 139264, decoded_mbs: 696320, rate: 800000, buffer: 800000 },
 ]
 
 /// `MaxFS` of the highest level.
 const MOST_MBS: u64 = 139264
 
-/// The row of the lowest level for the picture size, speed and number of references, or of the highest.
-priv fn level_for(wide: u64, high: u64, rate: [u32; 2], refs: u32) -> [u64; 4] {
+/// The lowest level for the picture size, speed, bitrate and number of references, or the highest.
+fn EncodeOptions.level(o: EncodeOptions, refs: u32) -> Level {
+    let coded = coded_format(o.format)
+    let (wide, high) = (coded.width / 16, coded.height / 16)
     let mbs = wide * high
+    let rate = o.format.rate
     let speed = (mbs * rate[0].to_u64() + rate[1].to_u64() - 1) / rate[1].to_u64()
+    let limit = o.limit ?? BufferLimit { bits_per_second: if o.rate is .Bitrate { bits_per_second } { bits_per_second } else { 0.0 }, bits: 0.0 }
+    let unit = o.format.rate_unit()
     for l in LEVELS {
-        if speed <= l[1] && mbs <= l[2] && mbs * refs.to_u64() <= l[3] && wide * wide <= 8 * l[2] && high * high <= 8 * l[2] { return l }
+        let fast = speed <= l.speed && limit.bits_per_second <= l.rate.to_f64() * unit && limit.bits <= l.buffer.to_f64() * unit
+        if fast && mbs <= l.mbs && mbs * refs.to_u64() <= l.decoded_mbs && wide * wide <= 8 * l.mbs && high * high <= 8 * l.mbs { return l }
     }
     LEVELS[LEVELS.len() - 1]
+}
+
+/// `cpbBrVclFactor` of the profile (table A-2), the smaller of the two factors.
+priv fn VideoFormat.rate_unit(f: VideoFormat) -> f64 {
+    match f.profile() { 100 => 1250.0, 110 => 3000.0, _ => 4000.0 }
 }

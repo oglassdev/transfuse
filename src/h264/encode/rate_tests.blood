@@ -1,41 +1,90 @@
 namespace transfuse.h264.encode
 
-/// Bits spent on `n` pictures by a pretend encoder that needs `scale` times the usual bits, whose
-/// material gets `harder` times harder halfway and whose sizes are reported three pictures late.
-priv fn spend(bits_per_second: f64, n: u64, scale: f64, harder: f64) -> f64 {
-    let r = RateControl.new(.Bitrate { bits_per_second }, 25.0, 0.0)
-    let sizes: Vec<f64> = []
-    let total = 0.0
-    for i in 0..n {
-        let kind = if i == 0 { RateKind.Intra } else if i % 4 == 1 { RateKind.Forward } else { RateKind.Between }
-        let usual = [100000.0f64, 40000.0, 20000.0]
-        let hard = if i < n / 2 { 1.0 } else { harder }
-        let left = std.num.min(n - i, 40).to_f64()
-        let ahead = RateWindow { costs: [if i == 0 { usual[0] } else { 0.0 }, left / 4.0 * usual[1] * hard, left * 0.75 * usual[2] * hard], frames: left }
-        let qp = r.base_qp(ahead, 0.0)
-        let cost = usual[kind.index()] * (if i == 0 { 1.0 } else { hard })
-        r.planned(kind, cost, qp)
-        let bits = cost * [8.0f64, 7.0, 3.0][kind.index()] * scale / std.f64.exp2(qp / 6.0)
-        sizes.push(bits)
-        total += bits
-        if i >= 3 { r.report(sizes[i - 3]) }
-    }
-    total
+priv fn pretend_step(i: u64, n: u64, harder: f64) -> RateStep {
+    let kind = if i % 250 == 0 { RateKind.Intra } else if i % 4 == 1 { RateKind.Forward } else { RateKind.Between }
+    RateStep { kind, cost: [100000.0f64, 40000.0, 20000.0][kind.index()] * (if i < n / 2 { 1.0 } else { harder }) }
 }
+
+/// Bits that every picture of a pretend encoder takes. It needs `scale` times the usual bits, its material
+/// gets `harder` times harder halfway, and sizes are reported three pictures late.
+priv fn pretend_sizes(bits_per_second: f64, n: u64, scale: f64, harder: f64, limit: Option<BufferLimit>) -> Vec<f64> {
+    pretend_pass(mut RateControl.new(.Bitrate { bits_per_second }, 25.0, 0.0, limit), n, scale, harder)
+}
+priv fn pretend_pass(mut r: RateControl, n: u64, scale: f64, harder: f64) -> Vec<f64> {
+    let sizes: Vec<f64> = []
+    let at_zero: Vec<f64> = []
+    for i in 0..n {
+        let end = std.num.min(i + 40, n)
+        let qp = r.base_qp(RateWindow { steps: [pretend_step(j, n, harder) for j in i..end], last: end == n }, 0.0)
+        let now = pretend_step(i, n, harder)
+        r.planned(now, qp, 51 - std.f64.round(qp).to_i32())
+        at_zero.push(now.cost * [8.0f64, 7.0, 3.0][now.kind.index()] * scale)
+        sizes.push(at_zero[i] / std.f64.exp2(qp / 6.0))
+        if i < 3 { continue }
+        report_fitting(mut r, mut sizes[i - 3])
+    }
+    for i in n - 3..n { report_fitting(mut r, mut sizes[i]) }
+    sizes
+}
+
+/// Reports a picture's size after coding it again as often as asked.
+priv fn report_fitting(mut r: RateControl, mut size: f64) {
+    loop {
+        let more = r.raise(size)
+        if more == 0 { break }
+        size = size / std.f64.exp2(more.to_f64() / 6.0)
+    }
+    r.report(size)
+}
+
+priv fn spend(bits_per_second: f64, n: u64, scale: f64, harder: f64) -> f64 { pretend_sizes(bits_per_second, n, scale, harder, .None).fold(0.0) { a, v => a + v } }
 
 test "an average bitrate is met whatever the material costs" {
     for scale in [0.4f64, 1.0, 2.5] {
         // 20 seconds. A harder second half can't be foreseen, and paying for it at once would hurt.
         let even = spend(500000.0, 500, scale, 1.0)
-        assert even > 9800000.0 && even < 10200000.0
+        assert even > 9900000.0 && even < 10100000.0
         let uneven = spend(500000.0, 500, scale, 3.0)
         assert uneven > 9500000.0 && uneven < 11500000.0
+    }
+    // In two seconds there is less time to learn.
+    for scale in [0.7f64, 1.0, 1.4] {
+        let short = spend(500000.0, 50, scale, 1.0)
+        assert short > 950000.0 && short < 1050000.0
+    }
+}
+
+test "a second pass spends the same quality on every picture and meets the bitrate" {
+    let first = RateControl.new(.Bitrate { bits_per_second: 500000.0 }, 25.0, 0.0, .None)
+    let _ = pretend_pass(mut first, 500, 1.4, 3.0)
+    let second = RateControl.new(.Bitrate { bits_per_second: 500000.0 }, 25.0, 0.0, .None)
+    second.follow(first.learned)
+    let sizes = pretend_pass(mut second, 500, 1.4, 3.0)
+    let total = sizes.fold(0.0) { a, v => a + v }
+    assert total > 9900000.0 && total < 10100000.0
+    // The same type of picture before and after the material gets harder.
+    let ratio = sizes[401] / sizes[101]
+    assert ratio > 2.9 && ratio < 3.1
+}
+
+test "a buffer never runs empty" {
+    for scale in [0.4f64, 1.0, 2.5] {
+        for harder in [0.2f64, 1.0, 5.0] {
+            for bits in [100000.0f64, 500000.0, 2000000.0] {
+                let limit = BufferLimit { bits_per_second: 600000.0, bits }
+                let level = FIRST_LEVEL * bits
+                for size in pretend_sizes(500000.0, 500, scale, harder, .Some(limit)) {
+                    assert size <= level
+                    level = std.f64.min(level - size + 24000.0, bits)
+                }
+            }
+        }
     }
 }
 
 test "constant quality adds only what the picture's difficulty asks" {
-    let r = RateControl.new(.Crf { crf: 20.0 }, 25.0, 0.0)
-    let ahead = RateWindow { costs: [1.0; 3], frames: 3.0 }
+    let r = RateControl.new(.Crf { crf: 20.0 }, 25.0, 0.0, .None)
+    let ahead = RateWindow { steps: [], last: true }
     assert r.base_qp(ahead, 0.0) == 20.0
     assert r.base_qp(ahead, 1.5) == 21.5
 }

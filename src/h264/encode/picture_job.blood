@@ -49,6 +49,14 @@ fn PictureJob.plan(
     j.after = move after
 }
 
+/// Raises the QP of every macroblock, up to 51.
+fn PictureJob.raise_qp(mut j: PictureJob, by: i32) {
+    let old = j.slices[0].header.qp
+    let qp = std.num.min(old + by, 51)
+    j.slices[0].header.qp = qp
+    for o in mut j.qp_offsets { o = (std.num.min(old + o.to_i32() + by, 51) - qp).to_i8() }
+}
+
 /// Analyses, reconstructs and deblocks the picture into `work` and writes its slice to `stream`.
 fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.h264.Frame], planes: [RefPlanes]) needs { std.tasks.Tasks } {
     let layout = j.source.layout

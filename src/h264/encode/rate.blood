@@ -12,15 +12,35 @@ pub enum RateMode {
 
 /// How pictures share bits, for rate control. Indexes `RateControl.bits`.
 @derive(Copy, Eq)
-enum RateKind { Intra, Forward, Between }
+pub enum RateKind { Intra, Forward, Between }
 fn RateKind.index(k: RateKind) -> u64 { match k { .Intra => 0, .Forward => 1, .Between => 2 } }
 
-/// Lookahead costs by `RateKind`, and how many pictures they are for.
+/// The decoder's buffer that the stream must never empty (the hypothetical reference decoder of annex C).
+/// It fills at `bits_per_second` while there is room, and every picture is taken out at once.
 @derive(Copy)
-struct RateWindow { costs: [f64; 3], frames: f64 }
+pub struct BufferLimit {
+    pub bits_per_second: f64
+    pub bits: f64
+}
 
+/// A picture to code: what the lookahead expects it to cost or, from an earlier pass, its bits times `2^(qp / 6)`.
 @derive(Copy)
-struct InFlight { kind: RateKind, cost: f64, qp: f64 }
+pub struct RateStep { kind: RateKind, cost: f64 }
+
+/// The pictures without a plan that are known, in coding order.
+struct RateWindow {
+    steps: Vec<RateStep>
+    /// None will follow.
+    last: bool
+}
+
+/// `room` is by how much QP can still grow in some macroblock.
+@derive(Copy)
+struct InFlight { kind: RateKind, cost: f64, qp: f64, room: i32 }
+
+/// `level` is what is in the buffer when the oldest picture that hasn't been reported is taken out.
+@derive(Copy)
+struct Buffer { bits: f64, refill: f64, level: f64 }
 
 struct RateControl {
     mode: RateMode
@@ -35,8 +55,17 @@ struct RateControl {
     /// Bits times `2^(qp / 6)` of all coded pictures: what they would take at QP 0.
     demand: f64
     spent: f64
-    coded: f64
     in_flight: Vec<InFlight>
+    buffer: Option<Buffer>
+    /// Pictures that emptied the buffer although nothing smaller was possible.
+    missed: u64
+    /// The QP of the last picture that isn't `Between`.
+    anchor: f64
+    /// All pictures reported, and those of an earlier pass over the same video.
+    learned: Vec<RateStep>
+    known: Vec<RateStep>
+    /// Costs in `known` of the pictures not planned yet, by kind.
+    rest: [f64; 3]
 }
 
 /// Typical yield of each kind, worth as much as one picture until real ones arrive.
@@ -44,39 +73,98 @@ priv const FIRST_YIELD: [f64; 3] = [5.0, 4.2, 2.0]
 /// QP lost to macroblock-tree offsets on average video, per unit of their strength.
 priv const TREE_SHIFT: f64 = 3.5
 
-fn RateControl.new(mode: RateMode, frame_rate: f64, tree: f64) -> RateControl {
+/// How full the buffer is when the first picture is taken out.
+const FIRST_LEVEL: f64 = 0.9
+/// What plans leave in the buffer for pictures that turn out larger than expected.
+priv const RESERVE: f64 = 0.1
+
+fn RateControl.new(mode: RateMode, frame_rate: f64, tree: f64, limit: Option<BufferLimit>) -> RateControl {
+    let target = if mode is .Bitrate { bits_per_second } { bits_per_second / frame_rate } else { 0.0 }
+    let buffer: Option<Buffer> = .None
+    if limit is .Some(l) {
+        target = std.f64.min(target, l.bits_per_second / frame_rate)
+        buffer = .Some(Buffer { bits: l.bits, refill: l.bits_per_second / frame_rate, level: l.bits * FIRST_LEVEL })
+    }
     RateControl {
-        mode, frame_rate, target: if mode is .Bitrate { bits_per_second } { bits_per_second / frame_rate } else { 0.0 },
-        shift: TREE_SHIFT * tree, bits: [0.0; 3], costs: [0.0; 3],
-        demand: 0.0, spent: 0.0, coded: 0.0, in_flight: [],
+        mode, frame_rate, target, shift: TREE_SHIFT * tree, bits: [0.0; 3], costs: [0.0; 3],
+        demand: 0.0, spent: 0.0, in_flight: [], buffer, missed: 0, anchor: 0.0, learned: [], known: [], rest: [0.0; 3],
     }
 }
 
-/// The QP of a P picture now. `ahead` covers the pictures not planned yet, this one included, and
-/// `complexity` is what their average macroblock's difficulty adds.
+/// Plans with what an earlier pass learned.
+fn RateControl.follow(mut r: RateControl, move known: Vec<RateStep>) {
+    r.rest = [0.0; 3]
+    for s in known { r.rest[s.kind.index()] += s.cost }
+    r.known = move known
+}
+
+/// The number of pictures planned.
+priv fn RateControl.planned_count(r: RateControl) -> u64 { r.learned.len() + r.in_flight.len() }
+
+/// The QP of a P picture now. `complexity` is what the average macroblock's difficulty in the window adds.
 fn RateControl.base_qp(r: RateControl, ahead: RateWindow, complexity: f64) -> f64 {
-    match r.mode {
+    let qp = match r.mode {
         .Constant { qp } => qp.to_f64(),
         .Crf { crf } => crf + r.shift + complexity,
-        .Bitrate { .. } => {
-            // The constant QP that would have spent the budget on everything known so far.
-            let demand = r.demand
-            let spent = r.spent
-            for f in r.in_flight {
-                let at_zero = r.estimate(f.kind) * f.cost
-                demand += at_zero
-                spent += at_zero / std.f64.exp2(f.qp / 6.0)
-            }
-            for k in [RateKind.Intra, RateKind.Forward, RateKind.Between] { demand += r.estimate(k) * ahead.costs[k.index()] }
-            let planned = r.coded + r.in_flight.len().to_f64()
-            let budget = (planned + ahead.frames) * r.target
-            // Pay a deficit back slowly, slower as the stream gets longer.
-            let seconds = std.f64.max(planned / r.frame_rate, 1.0)
-            let tolerance = r.target * r.frame_rate * std.f64.sqrt(seconds)
-            let correction = std.f64.clamp(1.0 + (spent - planned * r.target) / tolerance, 0.5, 2.0)
-            std.f64.clamp(6.0 * std.f64.log2(std.f64.max(demand / budget * correction, 1.0)), 0.0, 51.0)
-        },
+        .Bitrate { .. } => r.average_qp(ahead),
     }
+    if r.buffer is .Some(b) {
+        let at = std.num.min(r.planned_count(), r.known.len())
+        let steps = if r.known.is_empty() { ahead.steps.view_of() } else { r.known[at..std.num.min(at + KNOWN_WINDOW, r.known.len())] }
+        let last = if r.known.is_empty() { ahead.last } else { at + steps.len() == r.known.len() }
+        while qp < 51.0 && !r.lasts(b, steps, last, qp) { qp += 0.25 }
+    }
+    qp
+}
+
+/// Pictures of an earlier pass to plan the buffer for at once.
+priv const KNOWN_WINDOW: u64 = 250
+
+/// The constant QP that would have spent the budget on everything known so far, corrected for what was
+/// spent.
+priv fn RateControl.average_qp(r: RateControl, ahead: RateWindow) -> f64 {
+    let demand = r.demand
+    let spent = r.spent
+    for f in r.in_flight {
+        let at_zero = r.estimate(f.kind) * f.cost
+        demand += at_zero
+        spent += at_zero / std.f64.exp2(f.qp / 6.0)
+    }
+    let costs = r.rest
+    if r.known.is_empty() { for s in ahead.steps { costs[s.kind.index()] += s.cost } }
+    let rest = r.estimate(.Intra) * costs[0] + r.estimate(.Forward) * costs[1] + r.estimate(.Between) * costs[2]
+    let planned = r.planned_count().to_f64()
+    let budget = (if r.known.is_empty() { planned + ahead.steps.len().to_f64() } else { r.known.len().to_f64() }) * r.target
+    // Pay a deficit back slowly, slower as the stream gets longer.
+    let seconds = std.f64.max(planned / r.frame_rate, 1.0)
+    let tolerance = r.target * r.frame_rate * std.f64.sqrt(seconds)
+    let correction = if r.known.is_empty() { std.f64.clamp(1.0 + (spent - planned * r.target) / tolerance, 0.5, 2.0) } else { 1.0 }
+    let qp = 6.0 * std.f64.log2(std.f64.max((demand + rest) / budget * correction, 1.0))
+    if ahead.last || !r.known.is_empty() {
+        // What is left of the budget must be spent on the pictures left.
+        let exact = 6.0 * std.f64.log2(std.f64.max(rest / std.f64.max(budget - spent, 1.0), 1.0))
+        let change = if r.known.is_empty() { LAST_CHANGE } else { LAST_CHANGE + 0.5 * (r.known.len().to_f64() - planned) }
+        qp = std.f64.clamp(exact, qp - change, qp + change)
+    }
+    std.f64.clamp(qp, 0.0, 51.0)
+}
+/// How far the QP may move at the end to meet the budget.
+priv const LAST_CHANGE: f64 = 2.0
+
+/// Whether the buffer keeps its reserve while the pictures `steps` are coded at `qp`, until it is full or,
+/// unless they are the last, has recovered.
+priv fn RateControl.lasts(r: RateControl, b: Buffer, steps: [RateStep], last: bool, qp: f64) -> bool {
+    let level = b.level
+    for f in r.in_flight { level = std.f64.min(level - r.estimate(f.kind) * f.cost / std.f64.exp2(f.qp / 6.0) + b.refill, b.bits) }
+    let recovered = std.f64.min(level, 0.5 * b.bits)
+    let scale = std.f64.exp2(qp / 6.0)
+    for s in steps {
+        level -= r.estimate(s.kind) * s.cost / scale
+        if level < RESERVE * b.bits { return false }
+        level += b.refill
+        if level >= b.bits { return true }
+    }
+    last || level >= recovered
 }
 
 /// Roughly the average QP of P macroblocks now, their offsets included.
@@ -85,11 +173,27 @@ fn RateControl.typical_qp(r: RateControl, ahead: RateWindow) -> f64 { r.base_qp(
 priv fn RateControl.estimate(r: RateControl, kind: RateKind) -> f64 {
     let i = kind.index()
     let typical = std.f64.max(r.costs[i] * 0.05, 1.0)
-    (r.bits[i] + FIRST_YIELD[i] * typical) / (r.costs[i] + typical)
+    (r.bits[i] + (if r.known.is_empty() { FIRST_YIELD[i] } else { 1.0 }) * typical) / (r.costs[i] + typical)
 }
 
-fn RateControl.planned(mut r: RateControl, kind: RateKind, cost: f64, qp: f64) {
-    if r.mode is .Bitrate { .. } { r.in_flight.push(InFlight { kind, cost, qp }) }
+/// `room`: see `InFlight`.
+fn RateControl.planned(mut r: RateControl, step: RateStep, qp: f64, room: i32) {
+    let i = r.planned_count()
+    let cost = if i < r.known.len() { r.known[i].cost } else { step.cost }
+    if i < r.known.len() { r.rest[step.kind.index()] -= cost }
+    if !(step.kind is .Between) { r.anchor = qp }
+    r.in_flight.push(InFlight { kind: step.kind, cost, qp, room })
+}
+
+/// How much to raise the QP of the oldest planned picture that hasn't been reported, because its `bits`
+/// aren't in the buffer in time. 0 if they are or if there is no higher QP.
+fn RateControl.raise(mut r: RateControl, bits: f64) -> i32 {
+    let .Some(b) = r.buffer else { return 0 }
+    if bits <= b.level || r.in_flight.is_empty() { return 0 }
+    let f = r.in_flight[0]
+    let more = std.num.min(std.f64.ceil(6.0 * std.f64.log2(bits / b.level) + 0.5).to_i32(), f.room)
+    r.in_flight[0] = InFlight { qp: f.qp + more.to_f64(), room: f.room - more, ..f }
+    more
 }
 
 /// Learns from the oldest planned picture that hasn't been reported.
@@ -103,5 +207,9 @@ fn RateControl.report(mut r: RateControl, bits: f64) {
     r.costs[i] = r.costs[i] * 0.95 + f.cost
     r.demand += at_zero
     r.spent += bits
-    r.coded += 1.0
+    r.learned.push(RateStep { kind: f.kind, cost: at_zero })
+    if r.buffer is .Some(b) {
+        if bits > b.level { r.missed += 1 }
+        r.buffer = .Some(Buffer { level: std.f64.min(std.f64.max(b.level - bits, 0.0) + b.refill, b.bits), ..b })
+    }
 }

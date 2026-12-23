@@ -19,3 +19,15 @@ test "no number of references goes beyond the highest level" {
     let (sps, _) = EncodeOptions { format: VideoFormat { width: 8192, height: 4320, rate: [24, 1] }, refs: .Some(16) }.sets()
     assert sps.level == 60 && sps.max_ref_frames == 5
 }
+
+priv fn level_of(o: EncodeOptions) -> u32 { let (sps, _) = o.sets(); sps.level }
+
+test "the level allows the bitrate and the buffer" {
+    let o = EncodeOptions { format: VideoFormat { width: 1280, height: 720, rate: [30, 1] } }
+    // Level 3.1 has 14000 units of 1250 bits, or of 3000 above 8 bits.
+    assert level_of(EncodeOptions { rate: .Bitrate { bits_per_second: 17_500_000.0 }, ..o }) == 31
+    assert level_of(EncodeOptions { rate: .Bitrate { bits_per_second: 17_600_000.0 }, ..o }) == 32
+    let limit = BufferLimit { bits_per_second: 17_500_000.0, bits: 30_000_000.0 }
+    assert level_of(EncodeOptions { limit: .Some(limit), ..o }) == 40
+    assert level_of(EncodeOptions { limit: .Some(limit), ..EncodeOptions { format: VideoFormat { bits: 10, ..o.format } } }) == 31
+}

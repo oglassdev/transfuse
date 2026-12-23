@@ -22,6 +22,12 @@ pub struct EncodeRequest {
     crf: Option<f64>,
     @cli.Command(short: "b", value_name: "KBIT/S", help: "Average bitrate, instead of constant quality")
     bitrate: Option<u64>,
+    @cli.Command(default: "1", value_name: "1|2", help: "2 reads the file twice, to spread the bits of --bitrate over all of it")
+    passes: u64,
+    @cli.Command(value_name: "KBIT/S", help: "The most a decoder has to receive at any time, given a buffer of --bufsize")
+    maxrate: Option<u64>,
+    @cli.Command(value_name: "KBIT", help: "The decoder's buffer for --maxrate (default: one second)")
+    bufsize: Option<u64>,
     @cli.Command(short: "q", value_name: "QP", help: "The same quantiser for all P pictures, 0 to 51, instead of constant quality")
     qp: Option<u64>,
     @cli.Command(default: "ssim", help: "The measure of quality to optimise for")
@@ -60,6 +66,10 @@ priv fn encode_file(r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys
     let file = std.sys.Fs.open(r.file, .Read)?
     defer std.sys.Fs.close_quiet(move file)
     let input = Input.open(file, raw_format(r)?, frame_rate(r)?)?
+    let twice = r.passes == 2
+    if !twice && r.passes != 1 { fail .Unsupported { what: "--passes other than 1 or 2" } }
+    if twice && r.bitrate.is_none() { fail .Unsupported { what: "--passes 2 without --bitrate" } }
+    if twice && !(std.sys.Fs.stat_fd(file)?.kind is .File) { fail .Unsupported { what: "--passes 2 on input that isn't a file" } }
     let fd = if r.output == "-" { std.os.from_raw(1) } else { std.sys.Fs.open(r.output, .Truncate)? }
     defer std.sys.Fs.close_quiet(move fd)
     let shown = std.sys.Fs.open(r.recon ?? "/dev/null", .Truncate)?
@@ -70,14 +80,16 @@ priv fn encode_file(r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys
     let format = input.format
     if r.codec is .Hevc && !(format.chroma is .C420) { fail .Unsupported { what: "encoding H.265 other than 4:2:0" } }
     r.override_signal(mut format.signal)?
+    let limit = buffer_limit(r)?
     let options = transfuse.h264.encode.EncodeOptions {
-        format, rate: rate_mode(r)?, tune: r.tune, refs: r.refs.map({ move n => std.num.clamp(n, 1, 16).to_u32() }), max_b: r.b_frames,
+        format, rate: rate_mode(r)?, limit, tune: r.tune, refs: r.refs.map({ move n => std.num.clamp(n, 1, 16).to_u32() }), max_b: r.b_frames,
         effort: std.num.min(r.effort, 5).to_u32(), max_key: std.num.max(r.keyint, 1), min_key: r.min_keyint, scene_cuts: !r.no_scenecut,
     }
     let keep = !r.recon.is_none()
     match r.codec {
         .H264 => {
             let encoder = transfuse.h264.encode.Encoder.new(options)
+            if twice { encoder.follow(first_pass(r, options)?) }
             encode_with(mut input, file, r.output, fd) { move picture, mut out =>
                 if move picture is .Some(p) {
                     encoder.push<std.tasks.NoError>(move p, mut out) { p => if keep { sink.put_or_exit(p, shown) } }
@@ -85,8 +97,11 @@ priv fn encode_file(r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys
                     encoder.finish<std.tasks.NoError>(mut out) { p => if keep { sink.put_or_exit(p, shown) } }
                 }
             }?
+            if encoder.missed() > 0 { complain("${encoder.missed()} pictures are too large for --maxrate and --bufsize even at the lowest quality") }
         },
         .Hevc => {
+            if twice { fail .Unsupported { what: "--passes 2 for H.265" } }
+            if !limit.is_none() { fail .Unsupported { what: "--maxrate or --bufsize for H.265" } }
             let encoder = transfuse.hevc.encode.Encoder.new(options)
             encode_with(mut input, file, r.output, fd) { move picture, mut out =>
                 if move picture is .Some(p) {
@@ -97,6 +112,21 @@ priv fn encode_file(r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys
             }?
         },
     }
+}
+
+/// Encodes the whole file only to learn what its pictures need. What is wrong with it will show again.
+priv fn first_pass(r: EncodeRequest, o: transfuse.h264.encode.EncodeOptions) -> Vec<transfuse.h264.encode.RateStep> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
+    let file = std.sys.Fs.open(r.file, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let input = Input.open(file, raw_format(r)?, frame_rate(r)?)?
+    let encoder = transfuse.h264.encode.Encoder.new(transfuse.h264.encode.EncodeOptions { draft: true, ..o })
+    let out: Vec<u8> = []
+    let _: Option<()> = try input.pictures(file) { move picture =>
+        encoder.push<std.tasks.NoError>(move picture, mut out) { _ => {} }
+        out.clear()
+    }
+    encoder.finish<std.tasks.NoError>(mut out) { _ => {} }
+    encoder.learned()
 }
 
 /// Writes what `encode` makes of every picture, then of the end of the video.
@@ -155,6 +185,19 @@ priv fn rate_mode(r: EncodeRequest) -> transfuse.h264.encode.RateMode fails { tr
     if r.bitrate is .Some(kilobits) { return .Bitrate { bits_per_second: std.num.max(kilobits, 1).to_f64() * 1000.0 } }
     .Crf { crf: std.f64.clamp(r.crf ?? 23.0, 0.0, 51.0) }
 }
+
+/// The limit on rate and buffer, if any. A buffer for an average bitrate makes that the highest one too.
+priv fn buffer_limit(r: EncodeRequest) -> Option<transfuse.h264.encode.BufferLimit> fails { transfuse.media.Error } {
+    if r.maxrate.is_none() && r.bufsize.is_none() { return .None }
+    if !r.qp.is_none() { fail .Unsupported { what: "--maxrate or --bufsize with --qp" } }
+    let rate = r.maxrate ?? r.bitrate ?? fail .Unsupported { what: "--bufsize without --maxrate or --bitrate" }
+    let size = r.bufsize ?? rate
+    if rate == 0 || size == 0 || rate > MOST_KILOBITS || size > MOST_KILOBITS { fail .Unsupported { what: "--maxrate or --bufsize that is 0 or above $MOST_KILOBITS" } }
+    .Some(transfuse.h264.encode.BufferLimit { bits_per_second: 1000.0 * rate.to_f64(), bits: 1000.0 * size.to_f64() })
+}
+/// What the highest level of H.264 allows.
+priv const MOST_KILOBITS: u64 = 1_000_000
+
 priv fn one_if(b: bool) -> u32 { if b { 1 } else { 0 } }
 
 /// The format given for raw video, if any.
