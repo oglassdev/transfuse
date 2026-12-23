@@ -1,0 +1,90 @@
+namespace transfuse.hevc
+
+/// `separate_stream` without some of its NAL units: 0 and 1 are the parameter sets, 2 to 7 the segments of the
+/// intra picture, two for each plane, and 9 to 14 those of its repetition.
+priv fn damaged_stream(lost: [u64]) -> Vec<u8> {
+    let whole = separate_stream([0, 1, 2], separate_hash())
+    let out: Vec<u8> = []
+    let spans = transfuse.bits.split_annexb(whole)
+    for i in 0..spans.len() {
+        if lost.any({ l => l == i }) { continue }
+        out.push_bytes([0, 0, 1])
+        out.push_bytes(whole[spans[i].from..spans[i].to])
+    }
+    out
+}
+
+/// The decoded pictures, what was damaged, and the error.
+priv fn decode_damaged(data: [u8], conceal: bool) -> (Vec<Vec<u8>>, transfuse.media.Damage, str) needs { std.tasks.Tasks } {
+    let shown: Vec<Vec<u8>> = []
+    let result = try decode_with<std.tasks.NoError>(data, conceal) { p =>
+        let raw = std.bytes.Bytes.new()
+        p.write_raw(mut raw)
+        shown.push(raw.into_vec())
+    }
+    match move result {
+        .Ok(damage) => (move shown, move damage, ""),
+        .Err(e) => (move shown, transfuse.media.Damage {}, e.message()),
+    }
+}
+
+test "h265 missing slices are copied from the picture before, or fail in strict decoding" {
+    provide { std.tasks.PoolTasks } {
+        // The first slice of the picture, its last segment, and a slice whose second segment is then of no use.
+        for (lost, blocks, units) in [([9u64, 10], 2u64, 0u64), ([14, 14], 1, 0), ([11, 11], 2, 1)] {
+            let data = damaged_stream(lost)
+            let (shown, damage, error) = decode_damaged(data, true)
+            assert error == "" && shown.len() == 2 && shown[1] == shown[0]
+            assert damage.blocks == blocks && damage.pictures == 1 && damage.units == units && damage.decoded
+            let (strict, _, failure) = decode_damaged(data, false)
+            assert strict.len() == 1 && strict[0] == shown[0] && failure != ""
+        }
+    }
+}
+
+test "h265 a missing slice without another picture continues the samples beside it" {
+    provide { std.tasks.PoolTasks } {
+        let (shown, damage, error) = decode_damaged(damaged_stream([3]), true)
+        assert error == "" && shown.len() == 2 && damage.blocks == 1
+        for y in 0..16u64 {
+            for x in 0..16u64 { assert shown[0][y * 32 + x] == plane_sample(0, y * 32 + x) }
+            // Between the lowest and the highest sample of the left block, unlike mid-grey.
+            for x in 16..32u64 { assert shown[0][y * 32 + x] >= 16 && shown[0][y * 32 + x] < 77 }
+        }
+    }
+}
+
+test "h265 damaged parameter sets are left out, and without any the first error remains" {
+    let data = damaged_stream([])
+    // An SPS that ends after its profile, before the picture that repeats the first.
+    let spans = transfuse.bits.split_annexb(data)
+    let hurt = data[..spans[9].from].to_vec()
+    hurt.push_bytes(data[spans[0].from..spans[0].from + 14])
+    hurt.push_bytes([0, 0, 1])
+    hurt.push_bytes(data[spans[9].from..])
+    provide { std.tasks.PoolTasks } {
+        let (shown, damage, error) = decode_damaged(hurt, true)
+        assert error == "" && shown.len() == 2 && damage.units == 1 && damage.blocks == 0
+        let (none, _, failure) = decode_damaged(damaged_stream([1]), true)
+        assert none.is_empty() && failure == "malformed stream: a slice names a missing PPS"
+    }
+}
+
+test "h265 a missing picture is replaced by the nearest, or fails in strict decoding" {
+    let data = damaged_stream([9, 10, 11, 12, 13, 14, 15])
+    // Its only reference has order count 2.
+    for c in 0..3u32 { push_plane(mut data, c, c == 0, false, 3) }
+    let alone = separate_sets()
+    for c in 0..3u32 { push_plane(mut alone, c, c == 0, false, 3) }
+    provide { std.tasks.PoolTasks } {
+        let (shown, damage, error) = decode_damaged(data, true)
+        assert error == "" && shown.len() == 2 && shown[1] == shown[0]
+        assert damage.pictures == 1 && damage.blocks == 0 && damage.units == 0
+        assert (damage.message() ?? "").ends_with("missing reference picture")
+        let (strict, _, failure) = decode_damaged(data, false)
+        assert strict.len() == 1 && failure == "malformed stream: missing reference picture"
+        // Without any picture the reference is grey.
+        let (grey, noted, _) = decode_damaged(alone, true)
+        assert grey.len() == 1 && grey[0].all({ v => v == 128 }) && noted.pictures == 1
+    }
+}

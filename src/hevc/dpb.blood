@@ -15,6 +15,10 @@ struct Entry {
     /// Counts up in decoding order. Damaged streams can repeat an order count, and slot numbers depend on the
     /// batches, so this decides between equals.
     number: u64 = 0
+    /// Stands in for a missing picture.
+    grey: bool = false
+    /// Can stand in for others: it was a reference or waited for output when the current picture began.
+    intact: bool = false
 }
 
 priv fn Entry.is_free(e: Entry) -> bool { e.marking is .Unused && !e.waiting }
@@ -22,7 +26,7 @@ priv fn Entry.is_free(e: Entry) -> bool { e.marking is .Unused && !e.waiting }
 /// What to do with pool slots around decoding, in order.
 @derive(Copy, Eq)
 pub enum Action {
-    /// Stands in for a missing reference: mid-grey samples, no motion.
+    /// Takes the place of a missing reference that no other picture can stand in for: mid-grey samples, no motion.
     Grey { slot: u16, poc: i32 },
     Output { slot: u16 },
 }
@@ -51,6 +55,10 @@ pub struct Dpb {
     priv format: Option<transfuse.media.Format>
     /// `RefPicSetStCurrBefore`, `RefPicSetStCurrAfter`, `RefPicSetLtCurr`.
     priv sets: [Vec<RefPic>; 3]
+    /// The picture to copy missing parts of the current one from, if there is one.
+    pub stand_in: Option<RefPic>
+    /// A picture that the current one may refer to is missing.
+    pub lacks_reference: bool
 }
 
 @derive(Copy)
@@ -59,7 +67,7 @@ struct OutputLimits { buffering: u32, reorder: u32, latency: Option<u32> }
 pub fn Dpb.new() -> Dpb {
     Dpb {
         entries: [], next: 0, anchor: 0, fresh: true, started: false, drop_rasl: false, current: .None, output_current: false,
-        limits: OutputLimits { buffering: 1, reorder: 0, latency: .None }, format: .None, sets: [[], [], []],
+        limits: OutputLimits { buffering: 1, reorder: 0, latency: .None }, format: .None, sets: [[], [], []], stand_in: .None, lacks_reference: false,
     }
 }
 
@@ -125,8 +133,26 @@ priv fn Dpb.find(d: Dpb, poc: i32, mask: i32, any: bool) -> Option<u64> {
     found
 }
 
+/// The intact picture closest in output order to one with count `poc`. If counts `restart` with it, that is the last one.
+@overflow(wrap)
+priv fn Dpb.nearest(d: Dpb, poc: i32, restart: bool) -> Option<RefPic> {
+    let best: Option<RefPic> = .None
+    let least = 0i64
+    for i in 0..d.entries.len() {
+        let e = d.entries[i]
+        if !e.intact { continue }
+        let distance = if restart { -e.poc.to_i64() } else { (e.poc.to_i64() - poc.to_i64()).abs() }
+        // Slot numbers depend on the batches, so they can't decide between equals.
+        let closer = if best is .Some(b) {
+            distance < least || (distance == least && (e.poc < b.poc || (e.poc == b.poc && e.number > d.entries[b.slot.to_u64()].number)))
+        } else { true }
+        if closer { best = .Some(RefPic { slot: i.to_u16(), poc: e.poc, long_term: false }); least = distance }
+    }
+    best
+}
+
 /// The reference picture set (8.3.2), after which only its members are still references. Pictures the
-/// current one needs but that don't exist become grey ones.
+/// current one needs but that don't exist are noted in `missing`.
 @overflow(wrap)
 priv fn Dpb.apply_set(mut d: Dpb, h: SliceHeader, poc: i32, lsb_mask: i32, mut missing: Vec<[u64; 2]>) {
     let keep: Vec<Marking> = [.Unused for _ in 0..d.entries.len()]
@@ -161,7 +187,7 @@ pub fn Dpb.begin(mut d: Dpb, sps: Sps, h: SliceHeader, mut out: Vec<Action>) -> 
     let irap = is_irap(h.nal_type)
     let restart = irap && (d.fresh || h.nal_type != 21)
     if irap { d.drop_rasl = restart }
-    let rasl = h.nal_type == 8 || h.nal_type == 9
+    let rasl = is_rasl(h.nal_type)
     let period = 1i32 << sps.poc_lsb_bits.to_i32()
     let lsb = h.poc_lsb.to_i32()
     let poc = if restart || d.fresh { lsb } else {
@@ -176,6 +202,8 @@ pub fn Dpb.begin(mut d: Dpb, sps: Sps, h: SliceHeader, mut out: Vec<Action>) -> 
     // Leading pictures (6 to 9) and sub-layer non-reference pictures never anchor (8.3.1).
     if h.temporal_id == 0 && !(h.nal_type <= 14 && h.nal_type & 1 == 0) && !(h.nal_type >= 6 && h.nal_type <= 9) { d.anchor = poc }
 
+    for e in mut d.entries { e.intact = !e.is_free() && !e.grey && d.format == .Some(sps.format()) }
+    d.stand_in = d.nearest(poc, restart)
     for i in 0..3u64 { d.sets[i].clear() }
     let missing: Vec<[u64; 2]> = []
     // Only a restart may change the format. Dropping references of another one keeps bad streams safe.
@@ -200,12 +228,15 @@ pub fn Dpb.begin(mut d: Dpb, sps: Sps, h: SliceHeader, mut out: Vec<Action>) -> 
     }
     d.started = true
 
+    d.lacks_reference = !missing.is_empty()
     for m in missing {
         let r = d.sets[m[0]][m[1]]
+        // It keeps its order count and marking, which vectors are predicted from.
+        if d.nearest(r.poc, false) is .Some(near) { d.sets[m[0]][m[1]] = RefPic { slot: near.slot, missing: true, ..r }; continue }
         // One picture can stand in for a count that the set names twice.
         let slot = if d.find(r.poc, -1, true) is .Some(i) { i.to_u16() } else {
             let marking: Marking = if r.long_term { .LongTerm } else { .ShortTerm }
-            let s = d.take_slot(Entry { poc: r.poc, marking, waiting: false, latency: 0, rested: false })
+            let s = d.take_slot(Entry { poc: r.poc, marking, waiting: false, latency: 0, rested: false, grey: true })
             out.push(.Grey { slot: s, poc: r.poc })
             s
         }

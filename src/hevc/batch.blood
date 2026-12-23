@@ -15,6 +15,8 @@ pub struct Job {
     /// of one level can be decoded at the same time.
     pub level: u64
     pub failure: Option<transfuse.media.Error>
+    /// What was damaged or missing, when concealing.
+    pub damage: transfuse.media.Damage
     priv state: ParseState
 }
 
@@ -79,6 +81,20 @@ pub fn Batch.plan(mut b: Batch, mut planner: Planner, earlier: Batch, threads: u
 }
 
 fn Batch.add(mut b: Batch, move plan: PicturePlan, move failure: Option<transfuse.media.Error>) {
+    let level = b.take_level(plan)
+    if b.len == b.jobs.len() {
+        b.jobs.push(Job { plan: move plan, syntax: PictureSyntax.new(), motion: Motion.new(), level, failure: move failure, damage: transfuse.media.Damage {}, state: ParseState.new() })
+    } else {
+        b.jobs[b.len].plan = move plan
+        b.jobs[b.len].level = level
+        b.jobs[b.len].failure = move failure
+        b.jobs[b.len].damage = transfuse.media.Damage {}
+    }
+    b.len += 1
+}
+
+/// The level of a picture after those that have one already.
+priv fn Batch.take_level(mut b: Batch, plan: PicturePlan) -> u64 {
     let level = 0u64
     for s in plan.slices { for list in s.refs.lists { for r in list {
         if r.slot.to_u64() < b.made.len() { level = std.num.max(level, b.made[r.slot.to_u64()]) }
@@ -87,14 +103,14 @@ fn Batch.add(mut b: Batch, move plan: PicturePlan, move failure: Option<transfus
     while b.made.len() <= slot { b.made.push(0) }
     b.made[slot] = level + 1
     b.levels = std.num.max(b.levels, level + 1)
-    if b.len == b.jobs.len() {
-        b.jobs.push(Job { plan: move plan, syntax: PictureSyntax.new(), motion: Motion.new(), level, failure: move failure, state: ParseState.new() })
-    } else {
-        b.jobs[b.len].plan = move plan
-        b.jobs[b.len].level = level
-        b.jobs[b.len].failure = move failure
-    }
-    b.len += 1
+    level
+}
+
+/// Finds the levels again: concealed pictures refer to one more.
+priv fn Batch.renew_levels(mut b: Batch) {
+    b.made.clear()
+    b.levels = 0
+    for i in 0..b.len { let level = b.take_level(b.jobs[i].plan); b.jobs[i].level = level }
 }
 
 /// How many jobs precede the first failure.
@@ -104,9 +120,10 @@ pub fn Batch.sound(b: Batch) -> u64 {
 }
 
 /// Parses the slices and derives the motion of every picture. `earlier` is the batch before, and `store` has
-/// the motion of older pictures by slot.
-pub fn Batch.parse(mut b: Batch, parameters: [Parameters], earlier: Batch, store: [Motion]) needs { std.tasks.Tasks } {
-    std.tasks.par_for_chunks_mut(mut b.jobs[0..b.len], 1) { _, mut job => job[0].parse(parameters[job[0].plan.parameters]) }
+/// the motion of older pictures by slot. `conceal` makes up for what is missing instead of failing.
+pub fn Batch.parse(mut b: Batch, parameters: [Parameters], earlier: Batch, store: [Motion], conceal: bool) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut b.jobs[0..b.len], 1) { _, mut job => job[0].parse(parameters[job[0].plan.parameters], conceal) }
+    if b.jobs[0..b.len].any({ j => j.damage.blocks > 0 }) { b.renew_levels() }
     let sound = b.sound()
     let none = Motion.new()
     let work = std.mem.take(mut b.work)
@@ -162,14 +179,36 @@ pub fn Batch.store_motion(mut b: Batch, mut store: Vec<Motion>) {
     }
 }
 
-priv fn Job.parse(mut j: Job, par: Parameters) {
+priv fn Job.parse(mut j: Job, par: Parameters, conceal: bool) {
     if j.failure is .Some(_) { return }
-    try { j.parse_slices(par)? } catch { e => j.failure = .Some(move e) }
+    // Where a picture predicts from itself, blocks can depend on any that came before.
+    try { j.parse_slices(par, conceal && !par.pps.current_ref)? } catch { e => j.failure = .Some(move e) }
 }
 
-priv fn Job.parse_slices(mut j: Job, par: Parameters) fails { transfuse.media.Error } {
+priv fn Job.parse_slices(mut j: Job, par: Parameters, conceal: bool) fails { transfuse.media.Error } {
     j.syntax.reset(par.sps, par.geometry)
     j.state.reset(par.sps)
-    for s in j.plan.segments { parse_slice(mut j.syntax, mut j.state, s.payload, par.sps, par.pps, par.geometry, s.header, s.slice)? }
-    for c in j.syntax.ctbs { if c.slice == NO_SLICE { fail .Malformed { what: "a picture lacks some of its slices" } } }
+    if j.plan.lacks_reference {
+        let e: transfuse.media.Error = .Malformed { what: "missing reference picture" }
+        if !conceal { fail move e }
+        j.damage.note(j.plan.at, e)
+        j.damage.pictures = 1
+    }
+    for s in j.plan.segments {
+        let parsed = try parse_slice(mut j.syntax, mut j.state, s.payload, par.sps, par.pps, par.geometry, s.header, s.slice)
+        if parsed is .Err(e) {
+            if !conceal { fail e.clone() }
+            j.damage.note(s.at, e)
+            j.damage.units += 1
+        }
+    }
+    let missing = j.syntax.ctbs.count { c => c.slice == NO_SLICE }
+    j.damage.decoded = missing < j.syntax.ctbs.len()
+    if missing == 0 { return }
+    let e: transfuse.media.Error = .Malformed { what: "a picture lacks some of its slices" }
+    if !conceal || j.plan.slices.is_empty() { fail move e }
+    j.damage.note(j.plan.end, e)
+    j.damage.blocks = missing
+    j.damage.pictures = 1
+    conceal_missing(mut j.syntax, mut j.plan, par)
 }

@@ -3,7 +3,16 @@ namespace transfuse.hevc
 /// Decodes an Annex B stream and hands every picture to `emit` in output order. Pictures that decoded
 /// before a failure are still handed over.
 pub fn decode<E>(data: [u8], emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
-    let _ = run<E>(data, false, emit)?
+    let _ = run<E>(data, false, false, emit)?
+}
+
+/// Like `decode`, but with `conceal` it leaves out what is damaged, copies what is then missing of a picture
+/// from the nearest other one, and only fails if nothing can be decoded or a damaged picture predicts from
+/// itself. Returns what it made up for.
+pub fn decode_with<E>(data: [u8], conceal: bool, emit: |transfuse.media.Picture| -> () from {} fails E) -> transfuse.media.Damage needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+    let (_, damage) = run<E>(data, false, conceal, emit)?
+    damage.check()?
+    damage
 }
 
 /// How many pictures a stream has, and how many of them carry a picture hash.
@@ -13,7 +22,8 @@ pub struct HashCount { pub pictures: u64, pub hashed: u64 }
 /// Like `decode`, but fails at the first plane that differs from its picture's decoded picture hash
 /// SEI message.
 pub fn decode_verified<E>(data: [u8], emit: |transfuse.media.Picture| -> () from {} fails E) -> HashCount needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
-    run<E>(data, true, emit)?
+    let (count, _) = run<E>(data, true, false, emit)?
+    count
 }
 
 /// One side of a step: the first lane parses a batch while the second reconstructs the batch before it.
@@ -37,16 +47,17 @@ priv struct Output {
     /// By slot: the picture decoded and wasn't handed over yet.
     waiting: Vec<bool>
     count: HashCount
+    damage: transfuse.media.Damage
     failure: Option<transfuse.media.Error>
     /// Where separate colour planes come together.
     joined: transfuse.media.Picture
 }
 
-priv fn run<E>(data: [u8], verify: bool, emit: |transfuse.media.Picture| -> () from {} fails E) -> HashCount needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+priv fn run<E>(data: [u8], verify: bool, conceal: bool, emit: |transfuse.media.Picture| -> () from {} fails E) -> (HashCount, transfuse.media.Damage) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
     let threads = std.tasks.Tasks.width()
-    let planner = Planner.new(data)
+    let planner = Planner.new(data, conceal)
     let planes: Vec<PlaneDecoder> = [PlaneDecoder.new()]
-    let out = Output { waiting: [], count: HashCount { pictures: 0, hashed: 0 }, failure: .None, joined: no_picture() }
+    let out = Output { waiting: [], count: HashCount { pictures: 0, hashed: 0 }, damage: transfuse.media.Damage {}, failure: .None, joined: no_picture() }
     let unplanned: Option<transfuse.media.Error> = .None
     let ended = false
     while !ended || planes[0].parsed.len > 0 {
@@ -55,7 +66,7 @@ priv fn run<E>(data: [u8], verify: bool, emit: |transfuse.media.Picture| -> () f
             ended = try { planes[0].plan(mut planner, threads)? } catch { e => { unplanned = .Some(move e); true } }
         }
         if planner.has_separate_planes() { separate(mut planes) }
-        std.tasks.par_for_chunks_mut(mut planes, 1) { _, mut p => p[0].step(planner.parameters, verify) }
+        std.tasks.par_for_chunks_mut(mut planes, 1) { _, mut p => p[0].step(planner.parameters, verify, conceal) }
         out.hand_over<E>(planes, emit)?
         if out.failure is .Some(e) { fail e.clone() }
         for p in mut planes { p.keep_parsed() }
@@ -64,7 +75,8 @@ priv fn run<E>(data: [u8], verify: bool, emit: |transfuse.media.Picture| -> () f
     planner.finish(mut rest)
     for a in rest { out.act<E>(a, planes, emit)? }
     if unplanned is .Some(e) { fail e.clone() }
-    out.count
+    out.damage.add(planner.damage)
+    (out.count, out.damage)
 }
 
 /// Plans the batch after the parsed one. Returns whether the stream ended.
@@ -73,10 +85,10 @@ priv fn PlaneDecoder.plan(mut d: PlaneDecoder, mut planner: Planner, threads: u6
 }
 
 /// Parses the planned batch and reconstructs the parsed one.
-priv fn PlaneDecoder.step(mut d: PlaneDecoder, parameters: [Parameters], verify: bool) needs { std.tasks.Tasks } {
+priv fn PlaneDecoder.step(mut d: PlaneDecoder, parameters: [Parameters], verify: bool, conceal: bool) needs { std.tasks.Tasks } {
     let lanes = std.mem.take(mut d.lanes)
     std.tasks.par_for_chunks_mut(mut lanes, 1) { i, mut lane =>
-        if i == 0 { lane[0].batch.parse(parameters, d.parsed, d.store) }
+        if i == 0 { lane[0].batch.parse(parameters, d.parsed, d.store, conceal) }
         else { lane[0].pool.reconstruct(d.parsed, parameters, verify) }
     }
     d.lanes = move lanes
@@ -109,6 +121,11 @@ priv fn Output.hand_over<E>(mut o: Output, planes: [PlaneDecoder], emit: |transf
 /// Counts picture `i` of the batch, unless it failed.
 priv fn Output.settle(mut o: Output, planes: [PlaneDecoder], i: u64) -> Option<transfuse.media.Error> {
     for p in planes { if p.parsed.jobs[i].failure is .Some(e) { return .Some(e.clone()) } }
+    let damage = transfuse.media.Damage {}
+    for p in planes { damage.add(p.parsed.jobs[i].damage) }
+    // Its planes count as one picture.
+    damage.pictures = std.num.min(damage.pictures, 1)
+    o.damage.add(damage)
     o.count.pictures += 1
     let plan = planes[0].parsed.jobs[i].plan
     if plan.hash is .Some(_) { o.count.hashed += 1 }

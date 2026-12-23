@@ -167,6 +167,8 @@ pub struct RefPic {
     pub long_term: bool
     /// The current picture before its in-loop filters.
     pub current: bool = false
+    /// Another picture's samples stand in for this one, whose motion is unknown.
+    pub missing: bool = false
 }
 
 /// Motion of one 4x4 luma block. Both `refs` are -1 when it isn't inter predicted. `pocs` and

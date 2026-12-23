@@ -21,7 +21,7 @@ pub enum Cli {
         threads: Option<u64>,
         @cli.Command(help: "Fail at the first H.265 picture that differs from the hash its stream carries")
         verify: bool,
-        @cli.Command(help: "Fail at the first damage instead of concealing it (H.264; H.265 always does)")
+        @cli.Command(help: "Fail at the first damage instead of concealing it")
         strict: bool,
     },
     @cli.Command(help: "Encode a video to a raw H.264 or H.265 stream")
@@ -148,11 +148,9 @@ priv fn decode_file(file: str, output: Option<str>, format: OutputFormat, verify
         complain("${n.hashed} of ${n.pictures} pictures carry a hash, and all of those match")
         return
     }
-    match codec {
-        .H264 => {
-            let damage = transfuse.h264.decode_with<std.tasks.NoError>(data, !strict) { p => sink.put_or_exit(p, fd) }?
-            if damage.message() is .Some(m) { complain(m) }
-        },
-        .Hevc => transfuse.hevc.decode<std.tasks.NoError>(data) { p => sink.put_or_exit(p, fd) }?,
+    let damage = match codec {
+        .H264 => transfuse.h264.decode_with<std.tasks.NoError>(data, !strict) { p => sink.put_or_exit(p, fd) }?,
+        .Hevc => transfuse.hevc.decode_with<std.tasks.NoError>(data, !strict) { p => sink.put_or_exit(p, fd) }?,
     }
+    if damage.message() is .Some(m) { complain(m) }
 }

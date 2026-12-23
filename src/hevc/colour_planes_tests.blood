@@ -29,7 +29,7 @@ priv fn plane_sample(plane: u32, i: u64) -> u8 { (16 + 70 * plane + (i % 61).to_
 
 /// One plane of a picture: an intra slice of raw samples or one that skips everything. The second coding
 /// tree block is in a dependent segment.
-priv fn push_plane(mut out: Vec<u8>, plane: u32, first: bool, intra: bool) {
+priv fn push_plane(mut out: Vec<u8>, plane: u32, first: bool, intra: bool, poc: u32 = 1) {
     let ctx = Contexts.new(if intra { 0 } else { 1 }, 26)
     for ctb in 0..2u64 {
         let w = transfuse.h264.encode.BitWriter.new()
@@ -40,8 +40,8 @@ priv fn push_plane(mut out: Vec<u8>, plane: u32, first: bool, intra: bool) {
         if ctb == 0 {
             w.ue(if intra { 2 } else { 1 })
             w.u(2, plane)
-            // Picture order count 1 with the set of the SPS, one reference, one merge candidate.
-            if !intra { w.u(4, 1); w.flag(true); w.flag(false); w.ue(4) }
+            // The set of the SPS, one reference, one merge candidate.
+            if !intra { w.u(4, poc); w.flag(true); w.flag(false); w.ue(4) }
             w.se(0)
         }
         w.flag(true)

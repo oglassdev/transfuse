@@ -1,0 +1,76 @@
+namespace transfuse.hevc
+
+/// Fills in the coding tree blocks that no slice covered. They copy the picture's `stand_in`, in a P slice
+/// of their own whose vectors are therefore zero. Without a picture to copy they are predicted from the
+/// samples to their left or above. Their edges aren't deblocked.
+fn conceal_missing(mut p: PictureSyntax, mut plan: PicturePlan, par: Parameters) {
+    let own = plan.slices.len().to_u16()
+    let first = plan.slices[0].header
+    let copies = plan.stand_in is .Some(_)
+    let header = SliceHeader {
+        kind: if copies { .P } else { .I }, num_ref: [if copies { 1 } else { 0 }, 0], list_entries: [[], []], weights: .None,
+        temporal_mvp: false, current_ref: false, two_versions: false, whole_mvs: false, ..first.clone()
+    }
+    let refs: Vec<RefPic> = []
+    if plan.stand_in is .Some(r) { refs.push(r) }
+    let wide = par.sps.ctbs_wide
+    for rs in 0..p.ctbs.len() {
+        if p.ctbs[rs].slice != NO_SLICE { continue }
+        let c = Ctb { slice: own, pus_at: p.pus.len().to_u32(), tbs_at: p.tbs.len().to_u32(), ts_addr: p.ctbs[rs].ts_addr, tile: p.ctbs[rs].tile }
+        let x = (rs % wide) << par.sps.log2_ctb
+        let y = (rs / wide) << par.sps.log2_ctb
+        if copies {
+            push_copies(mut p, par.sps, x, y, par.sps.log2_ctb)
+        } else {
+            // Samples can only be predicted from blocks of the same slice and tile.
+            if rs % wide > 0 && p.ctbs[rs - 1].tile == c.tile { c.slice = p.ctbs[rs - 1].slice }
+            else if rs >= wide && p.ctbs[rs - wide].tile == c.tile { c.slice = p.ctbs[rs - wide].slice }
+            push_intra(mut p, par.sps, x, y, par.sps.log2_ctb)
+        }
+        c.pus_len = p.pus.len().to_u32() - c.pus_at
+        c.tbs_len = p.tbs.len().to_u32() - c.tbs_at
+        p.ctbs[rs] = c
+        // The damaged end of a slice may have left something here.
+        for uy in y / 4..std.num.min(y + (1u64 << par.sps.log2_ctb), par.sps.height) / 4 {
+            for ux in x / 4..std.num.min(x + (1u64 << par.sps.log2_ctb), par.sps.width) / 4 {
+                p.units[uy * p.units_wide + ux] = if copies { UNIT_SKIP } else { UNIT_INTRA }
+                p.qps[uy * p.units_wide + ux] = first.qp.to_i8()
+            }
+        }
+    }
+    plan.slices.push(Slice { header, refs: SliceRefs { lists: [refs, []] } })
+}
+
+/// Prediction units with a zero vector for the part of a square that is inside the picture.
+priv fn push_copies(mut p: PictureSyntax, sps: Sps, x: u64, y: u64, log2: u32) {
+    if x >= sps.width || y >= sps.height { return }
+    let n = 1u64 << log2
+    if x + n > sps.width || y + n > sps.height {
+        for i in 0..4u64 { push_copies(mut p, sps, x + i % 2 * n / 2, y + i / 2 * n / 2, log2 - 1) }
+        return
+    }
+    p.pus.push(Pu {
+        x: x.to_u16(), y: y.to_u16(), w: n.to_u8(), h: n.to_u8(), cu_x: x.to_u16(), cu_y: y.to_u16(), cu_log2: log2.to_u8(),
+        mode: .P2Nx2N, part: 0, merge: false, merge_idx: 0, refs: [0, -1], mvds: [Mv { x: 0, y: 0 }; 2], mvp: [0; 2],
+    })
+}
+
+/// The same with DC predicted blocks of every plane.
+priv fn push_intra(mut p: PictureSyntax, sps: Sps, x: u64, y: u64, log2: u32) {
+    if x >= sps.width || y >= sps.height { return }
+    let n = 1u64 << log2
+    if log2 > 5 || x + n > sps.width || y + n > sps.height {
+        for i in 0..4u64 { push_intra(mut p, sps, x + i % 2 * n / 2, y + i / 2 * n / 2, log2 - 1) }
+        return
+    }
+    let luma = Tb { x: x.to_u16(), y: y.to_u16(), plane: 0, log2: log2.to_u8(), intra: 1, residual: .None, qp: 0 }
+    p.tbs.push(luma)
+    if sps.chroma is .Mono { return }
+    let (sx, sy) = (sps.chroma.shift_x(), sps.chroma.shift_y())
+    let side = n >> sx
+    for plane in 1..3u8 {
+        for i in 0..(n >> sy) / side {
+            p.tbs.push(Tb { x: (x >> sx).to_u16(), y: ((y >> sy) + i * side).to_u16(), plane, log2: log2.to_u8() - sx.to_u8(), ..luma })
+        }
+    }
+}

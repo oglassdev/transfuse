@@ -115,7 +115,7 @@ fn slice_motion(s: Slice, pps: Pps, poc: i32, stored: [StoredMotion], m: Motion)
     out.col_list = if h.collocated_from_l0 { 1 } else { 0 }
     let from: u64 = if out.bipred && !h.collocated_from_l0 { 1 } else { 0 }
     let at = h.collocated_ref.to_u64()
-    if h.temporal_mvp && at < s.refs.lists[from].len() {
+    if h.temporal_mvp && at < s.refs.lists[from].len() && !s.refs.lists[from][at].missing {
         let r = s.refs.lists[from][at]
         let slot = r.slot.to_u64()
         // A grey substitute or a picture of another size has no usable motion.

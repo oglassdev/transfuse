@@ -24,7 +24,10 @@ priv fn PicturePlan.take_plane(mut p: PicturePlan, c: u32) -> PicturePlan {
     for s in move std.mem.take(mut p.segments) { if s.header.colour_plane == c { taken.push(move s) } else { kept.push(move s) } }
     p.segments = move kept
     let hash: Option<PictureHash> = if p.hash is .Some(h) { .Some(PictureHash { planes: [h.planes[c.to_u64()]; 3], ..h }) } else { .None }
-    PicturePlan { parameters: p.parameters, target: p.target, segments: move taken, slices: p.slices.clone(), before: p.before.clone(), after: [], rest: [], hash }
+    PicturePlan {
+        parameters: p.parameters, target: p.target, segments: move taken, slices: p.slices.clone(), before: p.before.clone(), after: [], rest: [], hash,
+        stand_in: p.stand_in, lacks_reference: p.lacks_reference, at: p.at, end: p.end,
+    }
 }
 
 /// Puts the planes in `slot` together.

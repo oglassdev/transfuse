@@ -21,6 +21,8 @@ pub struct Segment {
     pub header: SliceHeader
     /// Index into the picture's slices.
     pub slice: u16
+    /// Where the NAL unit starts in the stream.
+    pub at: u64
 }
 
 /// Everything about one picture that can be known without decoding it.
@@ -36,6 +38,14 @@ pub struct PicturePlan {
     /// What is still to be output if decoding ends after this picture.
     pub rest: Vec<Action>
     pub hash: Option<PictureHash>
+    /// The picture to copy missing blocks from, if there is one.
+    pub stand_in: Option<RefPic>
+    /// A picture it may refer to is missing.
+    pub lacks_reference: bool
+    /// Where its first NAL unit starts in the stream.
+    pub at: u64
+    /// The byte of the stream before the unit that ended the picture.
+    pub end: u64
 }
 
 /// Whether a slice of the picture can predict from the picture in `slot`.
@@ -55,6 +65,15 @@ priv fn NalHeader.of(nal: [u8]) -> NalHeader {
         kind: (v >> 9) & 63, layer: (v >> 3) & 63, temporal_id: std.num.max(v & 7, 1) - 1, starts_picture: nal.len() > 2 && nal[2] & 0x80 != 0,
     }
 }
+
+/// Whether it holds a slice segment. Reserved types are ignored (7.4.2.2).
+priv fn NalHeader.is_segment(n: NalHeader) -> bool { n.layer == 0 && (n.kind <= 9 || (n.kind >= 16 && n.kind <= 21)) }
+
+/// What the independent slice segments of a picture have in common, and those of the next one hardly share.
+@derive(Copy, Eq)
+priv struct PictureKey { kind: u32, temporal_id: u32, poc_lsb: u32 }
+
+priv fn PictureKey.of(h: SliceHeader) -> PictureKey { PictureKey { kind: h.nal_type, temporal_id: h.temporal_id, poc_lsb: h.poc_lsb } }
 
 /// A parameter set as last received, and a number that changes whenever its content does.
 priv struct Stored { payload: Vec<u8>, version: u64 }
@@ -80,15 +99,22 @@ pub struct Planner {
     priv skipping: bool
     /// Whether the stream has separate colour planes, once a picture has said so.
     priv separate: Option<bool>
+    /// The last picture that began.
+    priv last: Option<PictureKey>
+    /// Leave out what is damaged instead of failing.
+    priv conceal: bool
+    /// What was left out.
+    pub damage: transfuse.media.Damage
 }
 
-pub fn Planner.new(data: [u8]) -> Planner from { data } {
+pub fn Planner.new(data: [u8], conceal: bool) -> Planner from { data } {
     Planner {
         data, nals: transfuse.bits.split_annexb(data), next: 0,
         sps: [.None for _ in 0..16u64], pps: [.None for _ in 0..64u64],
         stored_sps: [Stored { payload: [], version: 0 } for _ in 0..16u64],
         stored_pps: [Stored { payload: [], version: 0 } for _ in 0..64u64],
         versions: 0, parameters: [], batch: 0, dpb: Dpb.new(), open: [], skipping: false, separate: .None,
+        last: .None, conceal, damage: transfuse.media.Damage {},
     }
 }
 
@@ -104,21 +130,38 @@ pub fn Planner.start_batch(mut p: Planner) {
 
 /// The next picture in decoding order, or `None` at the end of the stream.
 pub fn Planner.next_picture(mut p: Planner) -> Option<PicturePlan> fails { transfuse.media.Error } {
+    loop {
+        let next = try p.read_picture()
+        match move next {
+            .Ok(plan) => { return move plan },
+            .Err(e) => {
+                if !p.conceal { fail move e }
+                p.damage.note(p.nals[p.next - 1].from, e)
+                p.damage.units += 1
+            },
+        }
+    }
+}
+
+priv fn Planner.read_picture(mut p: Planner) -> Option<PicturePlan> fails { transfuse.media.Error } {
     while p.next < p.nals.len() {
         let span = p.nals[p.next]
         let nal = NalHeader.of(p.data[span.from..span.to])
         let kind = nal.kind
-        // Reserved types are ignored (7.4.2.2), and so are enhancement layers.
-        let segment = kind <= 9 || (kind >= 16 && kind <= 21)
+        // Enhancement layers are ignored.
+        let segment = nal.is_segment()
         if nal.layer != 0 { p.next += 1; continue }
         // The picture ends where the next one's NAL units may start (7.4.2.4.4).
         let first = segment && nal.starts_picture
-        if first || (kind >= 32 && kind <= 37) || kind == 39 {
+        if (first && !p.completes(span, nal)) || (kind >= 32 && kind <= 37) || kind == 39 {
             if p.close() is .Some(done) { return .Some(move done) }
         }
         p.next += 1
         if segment {
-            p.add_segment(span, nal)?
+            if !p.add_segment(span, nal)? {
+                p.next -= 1
+                return p.close()
+            }
         } else if kind == 33 {
             let r = transfuse.bits.unescape(p.data[span.from + 2..span.to])
             let s = parse_sps(r.bytes)?
@@ -159,6 +202,7 @@ priv fn Planner.close(mut p: Planner) -> Option<PicturePlan> {
     p.skipping = false
     if p.open.is_empty() { return .None }
     p.dpb.finish(mut p.open[0].after)
+    p.open[0].end = if p.next < p.nals.len() { std.num.max(p.nals[p.next].from, 1) - 1 } else { p.data.len() }
     let end = p.dpb.clone()
     end.flush(mut p.open[0].rest)
     try { .Some(p.open.pop()?) } catch { std.NotFound { .. } => .None }
@@ -192,31 +236,77 @@ priv fn Planner.activate(mut p: Planner, pps_id: u64) -> u64 fails { transfuse.m
     p.parameters.len() - 1
 }
 
-priv fn Planner.add_segment(mut p: Planner, span: transfuse.bits.NalSpan, nal: NalHeader) fails { transfuse.media.Error } {
-    let first = nal.starts_picture
-    if p.skipping && !first { return }
+/// Which picture a slice segment belongs to, unless it is damaged or depends on others for that.
+priv fn Planner.key_of(p: Planner, span: transfuse.bits.NalSpan, nal: NalHeader) -> Option<PictureKey> {
+    let r = transfuse.bits.unescape(p.data[span.from + 2..span.to])
+    let header = try { parse_slice_header(r.bytes, r.removed, nal.kind, nal.temporal_id, p.sps, p.pps, .None)? } catch { _ => return .None }
+    .Some(PictureKey.of(header))
+}
+
+/// Whether a first slice segment comes after others of the open picture.
+priv fn Planner.completes(p: Planner, span: transfuse.bits.NalSpan, nal: NalHeader) -> bool {
+    if !p.conceal || p.open.is_empty() || p.open[0].segments.any({ s => s.header.first_in_picture }) { return false }
+    p.last == p.key_of(span, nal)
+}
+
+/// Whether an independent segment that isn't its picture's first starts one all the same, since the first
+/// was lost. `payload` tells it from a repeated one.
+priv fn Planner.starts_late(p: Planner, h: SliceHeader, payload: [u8]) -> bool fails { transfuse.media.Error } {
+    let same = p.last == .Some(PictureKey.of(h))
+    let late = if p.open.is_empty() {
+        // The rest of a picture that already ended is of no use, but instantaneous refreshes all look the same.
+        if !p.conceal || (same && !is_idr(h.nal_type)) { fail .Malformed { what: "a picture lacks its first slice" } }
+        true
+    } else {
+        !same || p.open[0].segments.any({ s => s.header.segment_addr == h.segment_addr && s.header.colour_plane == h.colour_plane && s.payload[..] != payload })
+    }
+    if !late { return false }
+    // If the open picture goes on after this segment, its header is damaged.
+    if !same && !p.open.is_empty() && p.next < p.nals.len() {
+        let span = p.nals[p.next]
+        let nal = NalHeader.of(p.data[span.from..span.to])
+        if nal.is_segment() && !nal.starts_picture && p.key_of(span, nal) == p.last { fail .Malformed { what: "a slice of another picture" } }
+    }
+    true
+}
+
+/// Adds a segment to its picture. Returns false if the open picture has to be closed before.
+priv fn Planner.add_segment(mut p: Planner, span: transfuse.bits.NalSpan, nal: NalHeader) -> bool fails { transfuse.media.Error } {
+    if p.skipping && !nal.starts_picture && is_rasl(nal.kind) { return true }
     let r = transfuse.bits.unescape(p.data[span.from + 2..span.to])
     let header = {
         let prev: Option<view SliceHeader> = if p.open.is_empty() { .None } else { .Some(p.open[0].segments[p.open[0].segments.len() - 1].header) }
         parse_slice_header(r.bytes, r.removed, nal.kind, nal.temporal_id, p.sps, p.pps, prev)?
+    }
+    let first = nal.starts_picture && p.open.is_empty()
+    if !nal.starts_picture && !header.dependent && p.starts_late(header, r.bytes)? {
+        if !p.open.is_empty() { return false }
+        first = true
     }
     if first {
         let parameters = p.activate(header.pps_id.to_u64())?
         let separate = p.parameters[parameters].sps.separate_planes
         if separate != (p.separate ?? separate) { fail .Unsupported { what: "separate colour planes in a part of the stream" } }
         p.separate = .Some(separate)
+        if !nal.starts_picture { p.damage.note(span.from, .Malformed { what: "a picture lacks its first slice" }) }
         let before: Vec<Action> = []
         let target = p.dpb.begin(p.parameters[parameters].sps, header, mut before)
-        if target.skip { p.skipping = true; return }
-        p.open.push(PicturePlan { parameters, target, segments: [], slices: [], before: move before, after: [], rest: [], hash: .None })
+        p.last = .Some(PictureKey.of(header))
+        p.skipping = target.skip
+        if target.skip { return true }
+        p.open.push(PicturePlan {
+            parameters, target, segments: [], slices: [], before: move before, after: [], rest: [], hash: .None, stand_in: p.dpb.stand_in,
+            lacks_reference: p.dpb.lacks_reference, at: span.from, end: 0,
+        })
     }
-    if p.open.is_empty() { fail .Malformed { what: "a picture lacks its first slice" } }
     let refs = if header.dependent { SliceRefs { lists: [[], []] } } else { p.dpb.slice_refs(header)? }
     if !first && p.open[0].segments[0].header.pps_id != header.pps_id { fail .Malformed { what: "a picture uses several PPSs" } }
     if !header.dependent {
-        if p.open[0].slices.len() >= NO_SLICE.to_u64() { fail .Malformed { what: "too many slices" } }
+        // One number stays free for the slice that conceals.
+        if p.open[0].slices.len() + 1 >= NO_SLICE.to_u64() { fail .Malformed { what: "too many slices" } }
         p.open[0].slices.push(Slice { header: header.clone(), refs: move refs })
     }
     let slice = (p.open[0].slices.len() - 1).to_u16()
-    p.open[0].segments.push(Segment { payload: move r.bytes, header: move header, slice })
+    p.open[0].segments.push(Segment { payload: move r.bytes, header: move header, slice, at: span.from })
+    true
 }

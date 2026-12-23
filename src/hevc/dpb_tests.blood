@@ -100,21 +100,28 @@ test "pictures with the same order count come out in decoding order whatever the
     assert out == [.Output { slot: 0 }, .Output { slot: 1 }, .Output { slot: 0 }]
 }
 
-test "a missing reference becomes a grey picture in the right list position" {
+test "the nearest picture stands in for a missing reference, or a grey one if there is none" {
     let d = Dpb.new()
     let out: Vec<Action> = []
     let first = d.begin(small_sps(), picture_header(19, 0, []), mut out)
     d.finish(mut out)
+    assert !d.lacks_reference
     out.clear()
     let h = picture_header(1, 3, [-3, -1])
     let _ = d.begin(small_sps(), h, mut out)
-    let grey: Option<u16> = .None
-    for a in out { if a is .Grey { slot, poc } { assert poc == 2; grey = .Some(slot) } }
     let refs = d.slice_refs(h)?
-    assert refs.lists[0].len() == 2
-    assert refs.lists[0][0] == RefPic { slot: first.slot, poc: 0, long_term: false }
-    assert grey == .Some(refs.lists[0][1].slot)
-    assert refs.lists[1][1].poc == 2
+    let stand_in = RefPic { slot: first.slot, poc: 2, long_term: false, missing: true }
+    assert refs.lists[0] == [RefPic { slot: first.slot, poc: 0, long_term: false }, stand_in]
+    assert refs.lists[1][1] == stand_in
+    assert out.is_empty() && d.lacks_reference
+
+    let empty = Dpb.new()
+    let _ = empty.begin(small_sps(), h, mut out)
+    let greys = empty.slice_refs(h)?
+    let made: Vec<(u16, i32)> = []
+    for a in out { if a is .Grey { slot, poc } { made.push((slot, poc)) } }
+    assert made == [(r.slot, r.poc) for r in greys.lists[0]]
+    assert empty.lacks_reference
 }
 
 test "the picture itself is the last reference, and always in list 0" {
