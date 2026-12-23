@@ -57,6 +57,14 @@ pub fn nal(kind: u32, ref_idc: u32, rbsp: [u8]) -> Vec<u8> {
     out.reserve(rbsp.len() + rbsp.len() / 64 + 8)
     out.push_bytes([0, 0, 0, 1])
     out.push(((ref_idc << 5) | kind).to_u8())
+    push_escaped(mut out, rbsp)
+    // A payload can end in `cabac_zero_words`, which would run into the next start code.
+    if !rbsp.is_empty() && rbsp[rbsp.len() - 1] == 0 { out.push(3) }
+    out
+}
+
+/// Appends `rbsp` with emulation prevention bytes. The byte before it must not be 0.
+pub fn push_escaped(mut out: Vec<u8>, rbsp: [u8]) {
     // Bytes before `from` are written; each `at` is a zero that may start a run.
     let from = 0u64
     let at = std.bytes.find_byte(rbsp, 0, rbsp.len(), 0)
@@ -70,9 +78,6 @@ pub fn nal(kind: u32, ref_idc: u32, rbsp: [u8]) -> Vec<u8> {
         at = std.bytes.find_byte(rbsp, next, rbsp.len(), 0)
     }
     out.push_bytes(rbsp[from..])
-    // A payload can end in `cabac_zero_words`, which would run into the next start code.
-    if !rbsp.is_empty() && rbsp[rbsp.len() - 1] == 0 { out.push(3) }
-    out
 }
 
 /// A sequence parameter set NAL unit (7.3.2.1.1). VUI parameters follow if `sps` has a frame rate or a

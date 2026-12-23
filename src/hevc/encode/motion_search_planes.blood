@@ -4,6 +4,9 @@ namespace transfuse.hevc.encode
 /// reach only repeat the edge, so `RefPlanes.hold` can keep every block and its filter inside.
 priv const PAD: u64 = 80
 priv const PAD_SIDE: i32 = 80
+/// The same for chroma.
+priv const CHROMA_PAD: u64 = 40
+priv const CHROMA_SIDE: i32 = 40
 /// How far out the half sample planes are filled.
 priv const HALF_SIDE: i32 = 72
 /// Rows each thread fills at once.
@@ -22,6 +25,11 @@ pub struct RefPlanes {
     across: Vec<i16>
     down: Vec<i16>
     centre: Vec<i16>
+    chroma_bits: u32
+    chroma_stride: u64
+    /// Empty without chroma.
+    cb: Vec<i16>
+    cr: Vec<i16>
 }
 
 pub fn RefPlanes.new(f: transfuse.media.Format) -> RefPlanes {
@@ -30,8 +38,11 @@ pub fn RefPlanes.new(f: transfuse.media.Format) -> RefPlanes {
     let apart = stride % 2048
     if apart < 32 || apart > 2016 { stride += 64 }
     let len = ((f.height + 15) / 16 * 16 + 2 * PAD) * stride
+    let chroma_stride = (f.width / 2 + 15) / 16 * 16 + 2 * CHROMA_PAD
+    let chroma_len = if f.chroma is .Mono { 0 } else { (f.height / 2 + 2 * CHROMA_PAD) * chroma_stride }
     RefPlanes {
-        width: f.width, height: f.height, bits: f.luma_bits, stride,
+        width: f.width, height: f.height, bits: f.luma_bits, stride, chroma_bits: f.chroma_bits, chroma_stride,
+        cb: Vec.filled(chroma_len, 0i16), cr: Vec.filled(chroma_len, 0i16),
         full: Vec.filled(len, 0i16), across: Vec.filled(len, 0i16), down: Vec.filled(len, 0i16), centre: Vec.filled(len, 0i16),
     }
 }
@@ -39,13 +50,10 @@ pub fn RefPlanes.new(f: transfuse.media.Format) -> RefPlanes {
 /// Fills all planes from a finished picture of the format given to `new`.
 pub fn RefPlanes.build(mut r: RefPlanes, p: transfuse.media.Picture) needs { std.tasks.Tasks } {
     let stride = r.stride
-    let luma = p.layout.planes[0]
-    std.tasks.par_for_chunks_mut(mut r.full, BAND * stride) { n, mut band =>
-        for i in 0..band.len() / stride {
-            let y = std.num.clamp((n * BAND + i).to_i32() - PAD_SIDE, 0, luma.height.to_i32() - 1).to_u64()
-            let from = luma.at + y * luma.stride
-            padded_row(p.samples[from..from + luma.width], mut band[i * stride..(i + 1) * stride])
-        }
+    pad_plane(p, 0, PAD, stride, mut r.full)
+    if r.cb.len() > 0 {
+        pad_plane(p, 1, CHROMA_PAD, r.chroma_stride, mut r.cb)
+        pad_plane(p, 2, CHROMA_PAD, r.chroma_stride, mut r.cr)
     }
     let bits = r.bits
     let rows = r.full.len() / stride
@@ -54,14 +62,26 @@ pub fn RefPlanes.build(mut r: RefPlanes, p: transfuse.media.Picture) needs { std
     half_plane(r.full, stride, rows, bits, 2, 2, mut r.centre)
 }
 
+/// Copies plane `i` with its edges repeated `pad` samples outwards.
+priv fn pad_plane(p: transfuse.media.Picture, i: u64, pad: u64, stride: u64, mut out: [i16]) needs { std.tasks.Tasks } {
+    let plane = p.layout.planes[i]
+    std.tasks.par_for_chunks_mut(mut out, BAND * stride) { n, mut band =>
+        for k in 0..band.len() / stride {
+            let y = std.num.clamp((n * BAND + k).to_i32() - pad.to_i32(), 0, plane.height.to_i32() - 1).to_u64()
+            let from = plane.at + y * plane.stride
+            padded_row(p.samples[from..from + plane.width], pad, mut band[k * stride..(k + 1) * stride])
+        }
+    }
+}
+
 /// Copies a row to its place in a padded one and repeats its ends.
 @inline @overflow(wrap)
-priv fn padded_row(s: [i16], mut d: [i16]) {
+priv fn padded_row(s: [i16], pad: u64, mut d: [i16]) {
     let first = s[0]
     let last = s[s.len() - 1]
-    for i in 0..PAD { d[i] = first }
-    for i in 0..s.len() { d[PAD + i] = s[i] }
-    for i in PAD + s.len()..d.len() { d[i] = last }
+    for i in 0..pad { d[i] = first }
+    for i in 0..s.len() { d[pad + i] = s[i] }
+    for i in pad + s.len()..d.len() { d[i] = last }
 }
 
 @overflow(wrap)
@@ -95,17 +115,49 @@ priv fn within(v: i32, low: i32, high: i32) -> i32 { if v < low { low } else if 
 @inline(always) @overflow(wrap)
 fn RefPlanes.at(r: RefPlanes, x: i32, y: i32) -> u64 { (y + PAD_SIDE).to_u64() * r.stride + (x + PAD_SIDE).to_u64() }
 
-/// Predicts a block from `(x, y)`, in quarter samples, a place that `hold` returned. Rows of `out` are
-/// `WORK_ROW` apart.
+/// How to interpolate from the place `(x, y)` in quarter samples that `hold` returned, in `full`.
+@inline(always) @overflow(wrap)
+fn RefPlanes.luma_strip(r: RefPlanes, x: i32, y: i32, h: u64) -> transfuse.hevc.Strip {
+    transfuse.hevc.Strip {
+        at: r.at(x >> 2, y >> 2), stride: r.stride, fx: (x & 3).to_u64(), fy: (y & 3).to_u64(), narrow: false, h, bits: r.bits, chroma: false, row: WORK_ROW,
+    }
+}
+
+/// The same for `cb` and `cr`. `(x, y)` is still a luma place, `h` counts chroma rows.
+@inline(always) @overflow(wrap)
+fn RefPlanes.chroma_strip(r: RefPlanes, x: i32, y: i32, h: u64) -> transfuse.hevc.Strip {
+    transfuse.hevc.Strip {
+        at: ((y >> 3) + CHROMA_SIDE).to_u64() * r.chroma_stride + ((x >> 3) + CHROMA_SIDE).to_u64(), stride: r.chroma_stride,
+        fx: (x & 7).to_u64(), fy: (y & 7).to_u64(), narrow: false, h, bits: r.chroma_bits, chroma: true, row: WORK_ROW,
+    }
+}
+
+/// Predicts a block of `w` columns, with rows of `out` `WORK_ROW` apart.
 @overflow(wrap)
-fn RefPlanes.interpolate(r: RefPlanes, x: i32, y: i32, w: u64, h: u64, mut mid: [i16], mut out: [i16]) {
-    let at = r.at(x >> 2, y >> 2)
-    let i = 0u64
-    while i < w {
-        let s = transfuse.hevc.Strip {
-            at: at + i, stride: r.stride, fx: (x & 3).to_u64(), fy: (y & 3).to_u64(), narrow: w - i <= 8, h, bits: r.bits, chroma: false, row: WORK_ROW,
-        }
-        transfuse.hevc.strip_run(r.full, s, .Single, [], mut mid, mut out[i..])
-        i += 16
+fn draw_single(ref: [i16], s: transfuse.hevc.Strip, w: u64, mut mid: [i16], mut out: [i16]) {
+    let x = 0u64
+    while x < w {
+        transfuse.hevc.strip_run(ref, transfuse.hevc.Strip { at: s.at + x, narrow: w - x <= 8, ..s }, .Single, [], mut mid, mut out[x..])
+        x += 16
+    }
+}
+
+/// Predicts one of two sides of a block for `draw_double`, in full precision.
+@overflow(wrap)
+fn draw_kept(ref: [i16], s: transfuse.hevc.Strip, w: u64, mut mid: [i16], mut kept: [i16]) {
+    let x = 0u64
+    while x < w {
+        transfuse.hevc.strip_run(ref, transfuse.hevc.Strip { at: s.at + x, narrow: w - x <= 8, row: 16, ..s }, .Keep, [], mut mid, mut kept[x * s.h..])
+        x += 16
+    }
+}
+
+/// Predicts a block from this side and the one in `kept`.
+@overflow(wrap)
+fn draw_double(ref: [i16], s: transfuse.hevc.Strip, w: u64, kept: [i16], mut mid: [i16], mut out: [i16]) {
+    let x = 0u64
+    while x < w {
+        transfuse.hevc.strip_run(ref, transfuse.hevc.Strip { at: s.at + x, narrow: w - x <= 8, ..s }, .Double, kept[x * s.h..], mut mid, mut out[x..])
+        x += 16
     }
 }

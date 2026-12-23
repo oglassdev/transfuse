@@ -72,17 +72,36 @@ test "distances match their definitions for every block size and depth" (seed: u
     }
 }
 
-/// The decoder's prediction of a block, with rows 64 apart.
+/// The decoder's prediction of a block. Luma rows are 64 apart, then come chroma rows with Cr 32 columns
+/// after Cb.
 fn decoded_block(mut c: transfuse.hevc.McScene, b: SearchBlock, u: transfuse.hevc.MotionUnit) -> Vec<i16> {
     c.motion.units[b.y / 4 * c.motion.units_wide + b.x / 4] = u
     let from = (transfuse.media.LEAD_ROWS + b.y / 64 * 64) * c.layout.row
     let chunk: Vec<i16> = Vec.filled(64 * c.layout.row, 0i16)
     transfuse.hevc.predict_pu(c.frames, c.slice, c.sps, c.pps, c.motion, c.layout, transfuse.hevc.mc_pu(b.x, b.y, b.w, b.h), mut chunk, from)
-    let plane = c.layout.planes[0]
-    let out: Vec<i16> = Vec.filled(4096, 0i16)
-    for y in 0..b.h { for x in 0..b.w { out[y * 64 + x] = chunk[plane.at + (b.y + y) * plane.stride + b.x + x - from] } }
+    let out: Vec<i16> = Vec.filled(4096 + 2048, 0i16)
+    for p in 0..3u64 {
+        let plane = c.layout.planes[p]
+        let k = if p == 0 { 1u64 } else { 2 }
+        for y in 0..b.h / k { for x in 0..b.w / k { out[[0u64, 4096, 4128][p] + y * 64 + x] = chunk[plane.at + (b.y / k + y) * plane.stride + b.x / k + x - from] } }
+    }
     out
 }
+
+/// Errors of luma and chroma for a block `at` its place in the coding tree block, by definition.
+fn defined_errors(src: CtuSource, b: SearchBlock, pred: [i16]) -> [u32; 2] {
+    let (x, y) = (b.x - src.x, b.y - src.y)
+    let out = [defined_satd(src.luma, y * 64 + x, 64, pred, 0, 64, b.w, b.h), 0]
+    for p in 0..2u64 {
+        let (w, h) = (b.w / 2, b.h / 2)
+        let d: Vec<i16> = Vec.filled(1024, 0i16)
+        for i in 0..h { for k in 0..w { d[i * 32 + k] = src.chroma[(y / 2 + i) * 64 + x / 2 + k + p * 32] - pred[4096 + p * 32 + i * 64 + k] } }
+        let none: Vec<i16> = Vec.filled(1024, 0i16)
+        out[1] += defined_satd(d, 0, 32, none, 0, 32, (w + 3) / 4 * 4, (h + 3) / 4 * 4)
+    }
+    out
+}
+
 fn one_vector(mv: transfuse.hevc.Mv) -> transfuse.hevc.MotionUnit { transfuse.hevc.MotionUnit { mvs: [mv, mv], pocs: [0; 2], refs: [0, -1], long: 0 } }
 
 fn planes_from(p: transfuse.media.Picture) -> RefPlanes needs { std.tasks.Tasks } {
@@ -104,20 +123,35 @@ test "errors are those of the decoder's prediction at every fraction, inside and
     provide { std.tasks.PoolTasks } {
         let r = std.rand.seeded(4)
         let work = SearchWork.new()
+        let src = CtuSource.new()
         for bits in [8u32, 10] {
             for seed in 0..2u64 {
-                let c = transfuse.hevc.mc_scene(.C420, bits, .P, seed + 1)
-                let planes = planes_from(c.frames[0])
-                let src = random_samples(mut r, 4096, (1u64 << bits.to_u64()) - 1)
-                for i in 0..192u64 {
+                let c = transfuse.hevc.mc_scene(.C420, bits, .B, seed + 1)
+                let planes = [planes_from(c.frames[0]), planes_from(c.frames[1])]
+                // The scene's lists are pictures 0 and 1, and 1 and 0.
+                let slots = [[0u8; 16], [1u8; 16]]
+                slots[0][1] = 1
+                slots[1][1] = 0
+                let max = (1u64 << bits.to_u64()) - 1
+                for i in 0..src.luma.len() { src.luma[i] = r.below(max + 1).to_i16() }
+                for i in 0..src.chroma.len() { src.chroma[i] = r.below(max + 1).to_i16() }
+                for i in 0..384u64 {
                     let size = transfuse.hevc.MC_SIZES[i % 24]
                     let b = block_anywhere(mut r, size[0], size[1])
-                    let reach = if i % 11 == 0 { 8191i32 } else { 150 }
-                    let x = r.range_i32(-reach - 1, reach) * 4 + (i % 4).to_i32()
-                    let y = r.range_i32(-reach - 1, reach) * 4 + (i / 24 * 3 % 4).to_i32()
-                    if i % 2 == 0 { y = (y & -4) + (i / 8 % 4).to_i32() }
-                    let want = decoded_block(mut c, b, one_vector(vector(x, y)))
-                    assert single_error(src, 0, planes, b, x, y, mut work) == defined_satd(src, 0, 64, want, 0, 64, b.w, b.h)
+                    src.y = b.y / 64 * 64
+                    let u = one_vector(vector(0, 0))
+                    for l in 0..2u64 {
+                        let reach = if r.below(11) == 0 { 4095i32 } else { 75 }
+                        // Eighths of chroma samples, to meet each fraction in both directions.
+                        let part = (i / 24 + l * 5) % 64
+                        u.mvs[l] = vector(r.range_i32(-reach - 1, reach) * 8 + (i % 8).to_i32(), r.range_i32(-reach - 1, reach) * 8 + (part % 8).to_i32())
+                        u.refs[l] = r.below(2).to_i8()
+                    }
+                    if i % 3 < 2 { u.refs[i % 3] = -1 }
+                    let want = defined_errors(src, b, decoded_block(mut c, b, u))
+                    assert motion_error(src, planes, slots, b, u, false, 4294967295, mut work) == want[0]
+                    assert motion_error(src, planes, slots, b, u, true, 4294967295, mut work) == want[0] + want[1]
+                    assert motion_error(src, planes, slots, b, u, true, want[0], mut work) >= want[0]
                 }
             }
         }
@@ -147,17 +181,55 @@ test "a search reports its true cost and never loses to its candidates" (seed: u
                 let candidates = [short_vector(mut r), short_vector(mut r), vector(-32768, 32767)]
                 let f = if b.w == b.h && b.w > 8 { search_square(src, planes, b, goal, effort, candidates, mut seeds, mut work) }
                     else { search_part(src, planes, b, goal, effort, candidates, mut seeds, mut work) }
-                let from = (b.y - src.y) * 64 + b.x
-                let error = defined_satd(src.luma, from, 64, decoded_block(mut c, b, one_vector(f.mv)), 0, 64, b.w, b.h)
-                assert f.error == error
+                let both = defined_errors(src, b, decoded_block(mut c, b, one_vector(f.mv)))
+                let error = both[0] + both[1]
+                assert f.error == error && f.chroma == both[1]
                 assert f.cost == error + goal.vector_cost(f.mv.x.to_i32(), f.mv.y.to_i32())
                 let alone = SearchGoal { preds: [goal.preds[f.mvp.to_u64()]; 2], ..goal }
                 assert alone.vector_cost(f.mv.x.to_i32(), f.mv.y.to_i32()) == f.cost - error
                 for v in [candidates[0], candidates[1], candidates[2], goal.preds[0], goal.preds[1], vector(0, 0)] {
-                    let other = defined_satd(src.luma, from, 64, decoded_block(mut c, b, one_vector(v)), 0, 64, b.w, b.h)
-                    assert f.cost <= other + goal.vector_cost(v.x.to_i32(), v.y.to_i32())
+                    let other = defined_errors(src, b, decoded_block(mut c, b, one_vector(v)))
+                    assert f.cost <= other[0] + other[1] + goal.vector_cost(v.x.to_i32(), v.y.to_i32())
                 }
             }
+        }
+    }
+}
+
+test "a pair search reports the true cost of the mean and never loses to its start" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed + 31)
+        let c = transfuse.hevc.mc_scene(.C420, if r.below(3) == 0 { 10 } else { 8 }, .B, 2 * r.below(20))
+        let planes = [planes_from(c.frames[0]), planes_from(c.frames[1])]
+        let work = SearchWork.new()
+        let src = CtuSource.new()
+        for i in 0..24u64 {
+            let size = transfuse.hevc.MC_SIZES[(i * 5 + seed) % 24]
+            let b = block_anywhere(mut r, size[0], size[1])
+            let truth = [short_vector(mut r), short_vector(mut r)]
+            let u = transfuse.hevc.MotionUnit { mvs: truth, pocs: [0; 2], refs: [0, 0], long: 0 }
+            let shown = decoded_block(mut c, b, u)
+            src.y = b.y / 64 * 64
+            for y in 0..b.h { for x in 0..b.w { src.luma[(b.y - src.y + y) * 64 + b.x + x] = shown[y * 64 + x] } }
+            for y in 0..b.h / 2 { for x in 0..b.w / 2 { for p in 0..2u64 { src.chroma[((b.y - src.y) / 2 + y) * 64 + b.x / 2 + x + 32 * p] = shown[4096 + y * 64 + x + 32 * p] } } }
+            let goals = [SearchGoal { preds: [short_vector(mut r), short_vector(mut r)], lambda: r.below(2000).to_u32() }; 2]
+            goals[1].preds[0] = short_vector(mut r)
+            let start = [vector(truth[0].x.to_i32() + 2, truth[0].y.to_i32() - 1), vector(truth[1].x.to_i32(), truth[1].y.to_i32() + 3)]
+            let effort = SearchEffort.of((i % 6).to_u32())
+            let f = search_pair(src, planes[0], planes[1], b, goals, effort, start, mut work)
+            let cost = [0u32; 2]
+            let error = [0u32; 2]
+            let ends = [start, f.mvs]
+            for k in 0..2u64 {
+                u.mvs = ends[k]
+                let both = defined_errors(src, b, decoded_block(mut c, b, u))
+                error[k] = both[0] + (if effort.chroma { both[1] } else { 0 })
+                cost[k] = error[k]
+                for l in 0..2u64 { cost[k] += goals[l].vector_cost(u.mvs[l].x.to_i32(), u.mvs[l].y.to_i32()) }
+                if k == 1 && effort.chroma { assert f.chroma == both[1] }
+            }
+            assert f.error == error[1] && f.cost == cost[1]
+            assert f.cost <= cost[0]
         }
     }
 }
@@ -183,6 +255,7 @@ test "searches of large blocks tell smaller ones where they moved" {
         let goal = SearchGoal { preds: [vector(0, 0); 2], lambda: 64 }
         let effort = SearchEffort.of(5)
         effort.reach = 12
+        effort.chroma = false
         let seeds = SearchSeeds.new()
         let _ = search_square(src, planes, SearchBlock { x: 64, y: 64, w: 64, h: 64 }, goal, effort, [], mut seeds, mut work)
         // Even without steps of its own, each part finds its motion.

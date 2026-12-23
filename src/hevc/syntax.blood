@@ -3,6 +3,7 @@ namespace transfuse.hevc
 /// What the entropy decoding phase leaves for motion derivation, reconstruction and filtering.
 /// It depends on no other picture, so pictures parse in parallel. Everything is validated: later
 /// phases can't fail.
+@derive(Eq)
 pub struct PictureSyntax {
     /// By raster address.
     pub ctbs: Vec<Ctb>
@@ -18,7 +19,7 @@ pub struct PictureSyntax {
     pub units_high: u64
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Ctb {
     /// Index into the picture's slices (dependent segments share their slice's entry). `NO_SLICE`
     /// when no slice covered this block.
@@ -70,7 +71,7 @@ pub struct Mv { pub x: i16, pub y: i16 }
 pub enum PartMode { P2Nx2N, P2NxN, PNx2N, PNxN, P2NxnU, P2NxnD, PnLx2N, PnRx2N }
 
 /// One inter prediction unit.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Pu {
     /// Luma position and size.
     pub x: u16
@@ -112,7 +113,7 @@ pub enum Rdpcm { None, Horizontal, Vertical }
 /// One transform block of one plane, in decoding order. An intra block has a record even without a
 /// residual, because prediction runs per transform block; an inter block only has one if it changes samples.
 /// 4:2:2 chroma has two square blocks, upper first. A 4x4 luma split puts its shared chroma after the fourth luma block.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Tb {
     /// Position in this plane's samples.
     pub x: u16

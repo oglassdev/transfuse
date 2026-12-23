@@ -9,12 +9,14 @@ priv const WORK_ROW: u64 = 64
 pub struct CtuSource {
     /// Rows `WORK_ROW` apart.
     luma: [i16; 4096]
+    /// Cb in the left half of the rows, Cr in the right half.
+    chroma: [i16; 2048]
     /// Its luma position in the picture.
     pub x: u64
     pub y: u64
 }
 
-pub fn CtuSource.new() -> CtuSource { CtuSource { luma: [0; 4096], x: 0, y: 0 } }
+pub fn CtuSource.new() -> CtuSource { CtuSource { luma: [0; 4096], chroma: [0; 2048], x: 0, y: 0 } }
 
 /// Copies the 64x64 block at `(x, y)`, or what the picture has of it.
 @overflow(wrap)
@@ -27,6 +29,16 @@ pub fn CtuSource.load(mut s: CtuSource, p: transfuse.media.Picture, x: u64, y: u
         let at = plane.at + (y + row) * plane.stride + x
         let from = p.samples[at..at + w]
         for i in 0..w { s.luma[row * WORK_ROW + i] = from[i] }
+    }
+    if p.layout.format.chroma is .Mono { return }
+    for c in 0..2u64 {
+        let plane = p.layout.planes[1 + c]
+        let w = std.num.min(plane.width - x / 2, WORK_ROW / 2)
+        for row in 0..std.num.min(plane.height - y / 2, 32) {
+            let at = plane.at + (y / 2 + row) * plane.stride + x / 2
+            let from = p.samples[at..at + w]
+            for i in 0..w { s.chroma[row * WORK_ROW + c * 32 + i] = from[i] }
+        }
     }
 }
 
@@ -59,24 +71,29 @@ pub struct SearchEffort {
     pub square: bool
     /// How many starting vectors compete at their exact place too, the predictors first.
     pub exact: u64
+    /// Count chroma error below full samples.
+    pub chroma: bool
+    /// How often `search_pair` goes through the two vectors in turn, and how far it moves one by full samples.
+    pub pair_rounds: u32
+    pub pair_reach: i32
 }
 
 /// `level` from 0, the fastest, to 5, exhaustive.
 pub fn SearchEffort.of(level: u32) -> SearchEffort {
     match level {
-        0 => SearchEffort { pattern: .Diamond, reach: 8, half_steps: 1, quarter_steps: 1, square: false, exact: 1 },
-        1 => SearchEffort { pattern: .Hexagon, reach: 16, half_steps: 1, quarter_steps: 1, square: false, exact: 2 },
-        2 => SearchEffort { pattern: .Hexagon, reach: 16, half_steps: 2, quarter_steps: 2, square: false, exact: 4 },
-        3 => SearchEffort { pattern: .MultiHexagon, reach: 16, half_steps: 2, quarter_steps: 3, square: false, exact: 16 },
-        4 => SearchEffort { pattern: .MultiHexagon, reach: 32, half_steps: 3, quarter_steps: 4, square: true, exact: 16 },
-        _ => SearchEffort { pattern: .Exhaustive, reach: 32, half_steps: 4, quarter_steps: 4, square: true, exact: 16 },
+        0 => SearchEffort { pattern: .Diamond, reach: 8, half_steps: 1, quarter_steps: 1, square: false, exact: 1, chroma: false, pair_rounds: 1, pair_reach: 0 },
+        1 => SearchEffort { pattern: .Hexagon, reach: 16, half_steps: 1, quarter_steps: 1, square: false, exact: 2, chroma: false, pair_rounds: 2, pair_reach: 0 },
+        2 => SearchEffort { pattern: .Hexagon, reach: 16, half_steps: 2, quarter_steps: 2, square: false, exact: 4, chroma: true, pair_rounds: 2, pair_reach: 0 },
+        3 => SearchEffort { pattern: .MultiHexagon, reach: 16, half_steps: 2, quarter_steps: 3, square: false, exact: 16, chroma: true, pair_rounds: 4, pair_reach: 4 },
+        4 => SearchEffort { pattern: .MultiHexagon, reach: 32, half_steps: 3, quarter_steps: 4, square: true, exact: 16, chroma: true, pair_rounds: 6, pair_reach: 8 },
+        _ => SearchEffort { pattern: .Exhaustive, reach: 32, half_steps: 4, quarter_steps: 4, square: true, exact: 16, chroma: true, pair_rounds: 8, pair_reach: 8 },
     }
 }
 
 /// A vector with its cost: `error`, the prediction's `block_satd`, plus the bits of `mvd` times lambda.
-/// `mvp` tells which predictor is cheaper.
+/// `mvp` tells which predictor is cheaper. `chroma` is the part of `error` that both chroma planes have.
 @derive(Copy, Eq)
-pub struct Found { pub mv: transfuse.hevc.Mv, pub mvp: u8, pub cost: u32, pub error: u32 }
+pub struct Found { pub mv: transfuse.hevc.Mv, pub mvp: u8, pub cost: u32, pub error: u32, pub chroma: u32 }
 
 /// Bits of a component of `mvd` with CABAC, in 1/256, by the length of its size in binary: two flags of
 /// about a bit together, the sign, and from 2 on an Exp-Golomb code (7.3.8.9).
@@ -105,9 +122,7 @@ fn SearchGoal.vector_cost(g: SearchGoal, x: i32, y: i32) -> u32 {
 }
 
 @inline(always)
-priv fn SearchGoal.found(g: SearchGoal, x: i32, y: i32, cost: u32, error: u32) -> Found {
-    Found { mv: vector(x, y), mvp: if g.bits(1, x, y) < g.bits(0, x, y) { 1 } else { 0 }, cost, error }
-}
+fn SearchGoal.cheaper(g: SearchGoal, x: i32, y: i32) -> u8 { if g.bits(1, x, y) < g.bits(0, x, y) { 1 } else { 0 } }
 
 @inline(always) @overflow(wrap)
 priv fn vector(x: i32, y: i32) -> transfuse.hevc.Mv { transfuse.hevc.Mv { x: x.to_i16(), y: y.to_i16() } }
@@ -117,11 +132,19 @@ pub struct SearchWork {
     pred: [i16; 4096]
     /// First pass of a 16 samples wide strip.
     mid: [i16; 1136]
+    /// The other side of a pair, for `draw_double`.
+    kept: [i16; 4096]
+    kept_cb: [i16; 1024]
+    kept_cr: [i16; 1024]
+    /// What one side of a pair should predict, given the other: twice the source less the other.
+    target: [i16; 4096]
 }
-pub fn SearchWork.new() -> SearchWork { SearchWork { pred: [0; 4096], mid: [0; 1136] } }
+pub fn SearchWork.new() -> SearchWork {
+    SearchWork { pred: [0; 4096], mid: [0; 1136], kept: [0; 4096], kept_cb: [0; 1024], kept_cr: [0; 1024], target: [0; 4096] }
+}
 
 /// The state of a full-sample search.
-priv struct Hunt {
+struct Hunt {
     /// Full samples, as are the bounds.
     x: i32
     y: i32
@@ -139,6 +162,19 @@ priv struct Hunt {
     /// Note the best vectors for the parts of a square block.
     track: bool
     parts: PartBests
+}
+
+/// `from` is the index of the source block.
+@overflow(wrap)
+fn Hunt.of(r: RefPlanes, block: SearchBlock, from: u64, goal: SearchGoal, track: bool) -> Hunt {
+    let (px, py) = (block.x.to_i32(), block.y.to_i32())
+    // As far as `hold` leaves a block in place.
+    Hunt {
+        x: 0, y: 0, cost: 2147483647,
+        min_x: std.num.max(-(px + block.w.to_i32() + 4), -8192), max_x: std.num.min(r.width.to_i32() + 3 - px, 8191),
+        min_y: std.num.max(-(py + block.h.to_i32() + 4), -8192), max_y: std.num.min(r.height.to_i32() + 3 - py, 8191),
+        origin: r.at(px, py), from, w: block.w, h: block.h, goal, track, parts: PartBests.new(),
+    }
 }
 
 /// Tries four places, moved into range.
@@ -173,12 +209,12 @@ priv fn Hunt.offer(mut t: Hunt, x: i32, y: i32, cost: i32) {
 }
 
 @inline(always) @overflow(wrap)
-priv fn Hunt.around(mut t: Hunt, src: [i16], r: RefPlanes, x: i32, y: i32, dx: [i32; 4], dy: [i32; 4]) {
+fn Hunt.around(mut t: Hunt, src: [i16], r: RefPlanes, x: i32, y: i32, dx: [i32; 4], dy: [i32; 4]) {
     t.try4(src, r, std.simd.i32x4.splat(x) + std.simd.i32x4.from_array(dx), std.simd.i32x4.splat(y) + std.simd.i32x4.from_array(dy))
 }
 
 @overflow(wrap)
-priv fn Hunt.diamond(mut t: Hunt, src: [i16], r: RefPlanes, steps: i32) {
+fn Hunt.diamond(mut t: Hunt, src: [i16], r: RefPlanes, steps: i32) {
     for _ in 0..steps {
         let (x, y) = (t.x, t.y)
         t.around(src, r, x, y, [-1, 1, 0, 0], [0, 0, -1, 1])
@@ -309,14 +345,7 @@ priv fn run_search(
     let known = seeds.of(cx, cy, block.w, block.h)
     for v in known { s.add(v) }
     for i in 0..std.num.min(candidates.len(), 10) { s.add(candidates[i]) }
-    let (px, py) = (block.x.to_i32(), block.y.to_i32())
-    // As far as `hold` leaves a block in place.
-    let t = Hunt {
-        x: 0, y: 0, cost: 2147483647,
-        min_x: std.num.max(-(px + block.w.to_i32() + 4), -8192), max_x: std.num.min(r.width.to_i32() + 3 - px, 8191),
-        min_y: std.num.max(-(py + block.h.to_i32() + 4), -8192), max_y: std.num.min(r.height.to_i32() + 3 - py, 8191),
-        origin: r.at(px, py), from: cy * WORK_ROW + cx, w: block.w, h: block.h, goal, track: square, parts: PartBests.new(),
-    }
+    let t = Hunt.of(r, block, src.from(block), goal, square)
     let i = 0u64
     while i < s.whole {
         // The last place repeats.
@@ -330,29 +359,32 @@ priv fn run_search(
         .MultiHexagon => t.multi_hexagon(src.luma, r, effort.reach),
         .Exhaustive => t.exhaustive(src.luma, r, effort.reach),
     }
-    let f = Fine { block, from: t.from, goal, x: 0, y: 0, cost: 4294967295, error: 0 }
-    let _ = f.offer(src.luma, r, t.x * 4, t.y * 4, mut work)
-    let _ = f.offer(src.luma, r, 0, 0, mut work)
+    let f = Fine { block, goal, chroma: effort.chroma && r.cb.len() > 0, pair: false, x: 0, y: 0, cost: 4294967295, error: 0, colour: 0 }
+    let _ = f.offer(src, r, t.x * 4, t.y * 4, mut work)
+    let _ = f.offer(src, r, 0, 0, mut work)
     for k in 0..std.num.min(s.n, effort.exact) {
         let v = s.v[k & 15]
-        if v != vector(t.x * 4, t.y * 4) { let _ = f.offer(src.luma, r, v.x.to_i32(), v.y.to_i32(), mut work) }
+        if v != vector(t.x * 4, t.y * 4) { let _ = f.offer(src, r, v.x.to_i32(), v.y.to_i32(), mut work) }
     }
-    f.refine(src.luma, r, 2, effort.half_steps, effort.square, mut work)
-    f.refine(src.luma, r, 1, effort.quarter_steps, effort.square, mut work)
+    f.refine(src, r, 2, effort.half_steps, effort.square, mut work)
+    f.refine(src, r, 1, effort.quarter_steps, effort.square, mut work)
     if block.w == block.h { seeds.keep(cx, cy, block.w, vector(f.x, f.y), if square { .Some(t.parts) } else { .None }) }
-    goal.found(f.x, f.y, f.cost, f.error)
+    Found { mv: vector(f.x, f.y), mvp: goal.cheaper(f.x, f.y), cost: f.cost, error: f.error, chroma: f.colour }
 }
 
 /// The state of a sub-sample search.
-priv struct Fine {
+struct Fine {
     block: SearchBlock
-    /// Index of the source block.
-    from: u64
     goal: SearchGoal
+    chroma: bool
+    /// The prediction is the mean with the one kept in `SearchWork`.
+    pair: bool
     x: i32
     y: i32
     cost: u32
     error: u32
+    /// Chroma's part of `error`.
+    colour: u32
 }
 
 /// The neighbours: 4 across and down, then the corners. Each is opposite the next or the last.
@@ -360,7 +392,7 @@ priv const NEAR_X: [i32; 8] = [-1, 1, 0, 0, -1, 1, -1, 1]
 priv const NEAR_Y: [i32; 8] = [0, 0, -1, 1, -1, 1, 1, -1]
 
 @overflow(wrap)
-priv fn Fine.refine(mut f: Fine, src: [i16], r: RefPlanes, step: i32, rounds: u32, square: bool, mut work: SearchWork) {
+fn Fine.refine(mut f: Fine, src: CtuSource, r: RefPlanes, step: i32, rounds: u32, square: bool, mut work: SearchWork) {
     // The neighbour that was the middle before.
     let back = 8u64
     for _ in 0..rounds {
@@ -377,32 +409,23 @@ priv fn Fine.refine(mut f: Fine, src: [i16], r: RefPlanes, step: i32, rounds: u3
 
 /// Tries a vector, and returns whether it is the best so far.
 @overflow(wrap)
-priv fn Fine.offer(mut f: Fine, src: [i16], r: RefPlanes, x: i32, y: i32, mut work: SearchWork) -> bool {
+fn Fine.offer(mut f: Fine, src: CtuSource, r: RefPlanes, x: i32, y: i32, mut work: SearchWork) -> bool {
     if x < -32768 || x > 32767 || y < -32768 || y > 32767 { return false }
     let extra = f.goal.vector_cost(x, y)
     if extra >= f.cost { return false }
-    let error = single_error(src, f.from, r, f.block, x, y, mut work)
-    if error + extra >= f.cost { return false }
+    let (px, py) = r.hold(f.block.x.to_i32() * 4 + x, f.block.y.to_i32() * 4 + y, f.block.w, f.block.h)
+    let error = extra + (if f.pair { double_luma(src, r, f.block, px, py, mut work) } else { single_luma(src, r, f.block, px, py, mut work) })
+    if error >= f.cost { return false }
+    let colour = 0u32
+    if f.chroma {
+        colour = if f.pair { double_chroma(src, r, f.block, px, py, mut work) } else { single_chroma(src, r, f.block, px, py, mut work) }
+        error += colour
+        if error >= f.cost { return false }
+    }
     f.x = x
     f.y = y
-    f.cost = error + extra
-    f.error = error
+    f.cost = error
+    f.error = error - extra
+    f.colour = colour
     true
-}
-
-/// `block_satd` of the prediction with the vector `(x, y)`.
-@overflow(wrap)
-priv fn single_error(src: [i16], from: u64, r: RefPlanes, b: SearchBlock, x: i32, y: i32, mut work: SearchWork) -> u32 {
-    let (px, py) = r.hold(b.x.to_i32() * 4 + x, b.y.to_i32() * 4 + y, b.w, b.h)
-    if (px | py) & 1 != 0 {
-        r.interpolate(px, py, b.w, b.h, mut work.mid, mut work.pred)
-        return block_satd(src, from, WORK_ROW, work.pred, 0, WORK_ROW, b.w, b.h)
-    }
-    let at = r.at(px >> 2, py >> 2)
-    if py & 2 == 0 {
-        if px & 2 == 0 { return block_satd(src, from, WORK_ROW, r.full, at, r.stride, b.w, b.h) }
-        return block_satd(src, from, WORK_ROW, r.across, at, r.stride, b.w, b.h)
-    }
-    if px & 2 == 0 { return block_satd(src, from, WORK_ROW, r.down, at, r.stride, b.w, b.h) }
-    block_satd(src, from, WORK_ROW, r.centre, at, r.stride, b.w, b.h)
 }

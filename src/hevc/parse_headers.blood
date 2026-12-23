@@ -1,7 +1,7 @@
 namespace transfuse.hevc
 
 /// `Ceil(Log2(n))`, the length of a `u(v)` index into `n` entries.
-priv fn index_bits(n: u32) -> u32 { if n <= 1 { 0 } else { 32 - (n - 1).leading_zeros() } }
+pub fn index_bits(n: u32) -> u32 { if n <= 1 { 0 } else { 32 - (n - 1).leading_zeros() } }
 
 /// `se(v)` in `low..=high`; `what` names the element in the error.
 priv fn signed(mut r: transfuse.bits.Reader, low: i32, high: i32, what: str) -> i32 fails { transfuse.media.Error } {

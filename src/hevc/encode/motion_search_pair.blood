@@ -1,0 +1,72 @@
+namespace transfuse.hevc.encode
+
+/// `Found` for the vectors of both lists. `cost` holds the bits of both.
+@derive(Copy, Eq)
+pub struct FoundPair { pub mvs: [transfuse.hevc.Mv; 2], pub mvps: [u8; 2], pub cost: u32, pub error: u32, pub chroma: u32 }
+
+/// Refines the vectors of a bi-predicted block, one by one with the other held. The result costs no more
+/// than `start`, which best comes from a search in each reference.
+@overflow(wrap)
+pub fn search_pair(
+    src: CtuSource, r0: RefPlanes, r1: RefPlanes, block: SearchBlock, goals: [SearchGoal; 2], effort: SearchEffort, start: [transfuse.hevc.Mv; 2],
+    mut work: SearchWork,
+) -> FoundPair {
+    let f = Fine {
+        block, goal: goals[1], chroma: effort.chroma && r0.cb.len() > 0, pair: true, x: start[1].x.to_i32(), y: start[1].y.to_i32(),
+        cost: 4294967295, error: 0, colour: 0,
+    }
+    let mvs = start
+    for round in 0..std.num.max(effort.pair_rounds, 1).to_u64() {
+        let l = (round + 1) & 1
+        f.goal = goals[l]
+        f.x = mvs[l].x.to_i32()
+        f.y = mvs[l].y.to_i32()
+        if round > 0 { f.cost = f.error + goals[l].vector_cost(f.x, f.y) }
+        if l == 1 { f.turn(src, r1, r0, mvs[0], effort, round, mut work) } else { f.turn(src, r0, r1, mvs[1], effort, round, mut work) }
+        let to = vector(f.x, f.y)
+        // The other vector already suits this one.
+        if round > 0 && to == mvs[l] { break }
+        mvs[l] = to
+    }
+    let cost = f.error
+    let mvps = [0u8; 2]
+    for l in 0..2u64 {
+        let (x, y) = (mvs[l].x.to_i32(), mvs[l].y.to_i32())
+        cost += goals[l].vector_cost(x, y)
+        mvps[l] = goals[l].cheaper(x, y)
+    }
+    FoundPair { mvs, mvps, cost, error: f.error, chroma: f.colour }
+}
+
+/// Moves this vector while `held` in `other` stays.
+@overflow(wrap)
+priv fn Fine.turn(mut f: Fine, src: CtuSource, r: RefPlanes, other: RefPlanes, held: transfuse.hevc.Mv, effort: SearchEffort, round: u64, mut work: SearchWork) {
+    let b = f.block
+    let (hx, hy) = other.place(b, held)
+    keep_luma(other, b, hx, hy, mut work)
+    if f.chroma { keep_chroma(other, b, hx, hy, mut work) }
+    if round == 0 { let _ = f.offer(src, r, f.x, f.y, mut work) }
+    if round < 2 {
+        if effort.pair_reach > 0 {
+            draw_single(other.full, other.luma_strip(hx, hy, b.h), b.w, mut work.mid, mut work.pred)
+            aim(src.luma[src.from(b)..], work.pred, b.w, b.h, mut work.target)
+            // Differences from the target are twice those of the mean.
+            let t = Hunt.of(r, b, 0, SearchGoal { lambda: 2 * f.goal.lambda, ..f.goal }, false)
+            t.around(work.target, r, (f.x + 2) >> 2, (f.y + 2) >> 2, [0, -1, 1, 0], [0, 0, 0, -1])
+            t.diamond(work.target, r, effort.pair_reach)
+            let _ = f.offer(src, r, t.x * 4, t.y * 4, mut work)
+        }
+        f.refine(src, r, 2, effort.half_steps, effort.square, mut work)
+    }
+    f.refine(src, r, 1, effort.quarter_steps, effort.square, mut work)
+}
+
+@inline @overflow(wrap)
+priv fn aim(src: [i16], pred: [i16], w: u64, h: u64, mut out: [i16]) {
+    for y in 0..h {
+        let i = y * WORK_ROW
+        aim_row(src[i..i + w], pred[i..i + w], mut out[i..i + w])
+    }
+}
+@inline(always) @overflow(wrap)
+priv fn aim_row(s: [i16], p: [i16], mut out: [i16]) { for x in 0..std.num.min(out.len(), std.num.min(s.len(), p.len())) { out[x] = 2 * s[x] - p[x] } }

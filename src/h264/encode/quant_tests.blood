@@ -63,7 +63,7 @@ impl BinSink for ResidualBits {
     }
     fn bypass(mut s: Self, bins: u32, count: u32) { s.bits += 256.0 * count.to_f32() }
     fn terminate(mut s: Self, bin: bool) {}
-    fn samples(mut s: Self, values: [i32], luma_bits: u32, chroma_bits: u32) {}
+    fn samples(mut s: Self, values: [i32], bits: u32) {}
 }
 
 fn a_border(mut r: Random) -> MbBorder {

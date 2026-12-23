@@ -1,0 +1,284 @@
+namespace transfuse.hevc.encode
+
+/// What coding units depend on in the blocks left of and above the next one: per 8 luma samples of the
+/// current coding tree block `CtDepth` and whether they are skipped, per 4 `IntraPredModeY`. Blocks outside
+/// the slice count as depth 0, not skipped and DC; so do modes above the coding tree block and of blocks
+/// that aren't intra.
+@derive(Copy)
+pub struct Neighbours {
+    left: NearEdge
+    top: NearEdge
+    left_mode: [u8; 16]
+    top_mode: [u8; 16]
+}
+
+/// The side of a coding tree block that its neighbours see.
+@derive(Copy)
+pub struct NearEdge { depth: [u8; 8], skip: [u8; 8] }
+priv const NO_NEIGHBOUR: NearEdge = NearEdge { depth: [0; 8], skip: [0; 8] }
+
+/// For the first coding tree block of a slice or row that has none above it. Otherwise `next_ctb` comes next.
+pub fn Neighbours.start() -> Neighbours {
+    Neighbours { left: NO_NEIGHBOUR, top: NO_NEIGHBOUR, left_mode: [1; 16], top_mode: [1; 16] }
+}
+
+/// Moves on to a coding tree block: what is on the right becomes the left side. `above` is `bottom()` of the
+/// block above, if that is in the slice.
+pub fn Neighbours.next_ctb(mut n: Neighbours, above: Option<NearEdge>) {
+    n.top = above ?? NO_NEIGHBOUR
+    n.top_mode = [1; 16]
+}
+
+/// The bottom side of the coding tree block that was just coded.
+pub fn Neighbours.bottom(n: Neighbours) -> NearEdge { n.top }
+
+/// `candModeList` (8.4.2) of a prediction block at a luma position in the picture.
+pub fn Neighbours.luma_candidates(n: Neighbours, x: u64, y: u64) -> [u8; 3] {
+    candidates(n.left_mode[(y >> 2) & 15], n.top_mode[(x >> 2) & 15])
+}
+
+@overflow(wrap)
+priv fn candidates(a: u8, b: u8) -> [u8; 3] {
+    if a != b { return [a, b, if a != 0 && b != 0 { 0 } else if a != 1 && b != 1 { 1 } else { 26 }] }
+    if a < 2 { [0, 1, 26] } else { [a, 2 + ((a + 29) & 31), 2 + ((a - 1) & 31)] }
+}
+
+/// Takes note of a unit, as `put_coding_unit` does.
+@overflow(wrap)
+pub fn Neighbours.mark(mut n: Neighbours, p: CodeParams, cu: CodingUnit) {
+    let depth = (p.log2_ctb - cu.log2.to_u32()).to_u8()
+    let skip: u8 = if cu.skip { 1 } else { 0 }
+    let x = (cu.x >> 2).to_u64() & 15
+    let y = (cu.y >> 2).to_u64() & 15
+    let size = 1u64 << (cu.log2 - 2).to_u64()
+    for i in 0..size >> 1 {
+        n.left.depth[(y / 2 + i) & 7] = depth
+        n.left.skip[(y / 2 + i) & 7] = skip
+        n.top.depth[(x / 2 + i) & 7] = depth
+        n.top.skip[(x / 2 + i) & 7] = skip
+    }
+    for i in 0..size {
+        let half = if 2 * i >= size { 1u64 } else { 0 }
+        n.left_mode[(y + i) & 15] = if cu.intra { cu.luma_modes[2 * half + 1] } else { 1 }
+        n.top_mode[(x + i) & 15] = if cu.intra { cu.luma_modes[2 + half] } else { 1 }
+    }
+}
+
+/// Luma QPs around the next coding unit (8.6.1).
+@derive(Copy)
+pub struct QpState {
+    /// Of a unit that codes no `cu_qp_delta_abs`: predicted, or that of the unit before in the same
+    /// quantization group.
+    pub qp: i32
+    /// Whether the quantization group has its `cu_qp_delta_abs`.
+    pub coded: bool
+    /// Of the last unit in coding order, and per 8 samples left of and above the next one.
+    last: i32
+    left: [i8; 8]
+    top: [i8; 8]
+}
+
+/// At the start of a slice, or of a row in wavefront coding.
+pub fn QpState.start(slice_qp: i32) -> QpState { QpState { qp: slice_qp, coded: false, last: slice_qp, left: [0; 8], top: [0; 8] } }
+
+/// Predicts the QP of the quantization group at `(x, y)`: every coding quadtree node of at least
+/// `CodeParams.log2_qp_group` starts one.
+@overflow(wrap)
+pub fn QpState.start_group(mut q: QpState, p: CodeParams, x: u64, y: u64) {
+    if !p.qp_delta { return }
+    let mask = (1u64 << p.log2_ctb.to_u64()) - 1
+    let a = if (x & mask) != 0 { q.left[(y >> 3) & 7].to_i32() } else { q.last }
+    let b = if (y & mask) != 0 { q.top[(x >> 3) & 7].to_i32() } else { q.last }
+    q.qp = (a + b + 1) >> 1
+    q.coded = false
+}
+
+/// Takes note of a unit's final QP.
+@overflow(wrap)
+priv fn QpState.finish(mut q: QpState, cu: CodingUnit) {
+    q.last = q.qp
+    for i in 0..1u64 << (cu.log2 - 3).to_u64() {
+        q.left[((cu.y >> 3).to_u64() + i) & 7] = q.qp.to_i8()
+        q.top[((cu.x >> 3).to_u64() + i) & 7] = q.qp.to_i8()
+    }
+}
+
+/// `CuQpDeltaVal` that takes the prediction to `qp`, the shorter way round (8-283).
+@overflow(wrap)
+priv fn qp_delta(p: CodeParams, predicted: i32, qp: i32) -> i32 {
+    let range = 52 + p.qp_bd
+    let d = qp - predicted
+    if d > 25 + p.qp_bd / 2 { d - range } else if d < -(26 + p.qp_bd / 2) { d + range } else { d }
+}
+
+/// `split_cu_flag` of the node at `(x, y)`, for nodes above the smallest size that are inside the picture.
+@overflow(wrap)
+pub fn put_split<S: transfuse.h264.encode.BinSink>(mut s: S, p: CodeParams, near: Neighbours, x: u64, y: u64, log2: u32, split: bool) {
+    let depth = (p.log2_ctb - log2).to_u8()
+    let inc = bit(near.left.depth[(y >> 3) & 7] > depth) + bit(near.top.depth[(x >> 3) & 7] > depth)
+    s.bin(transfuse.hevc.CTX_SPLIT_CU.to_u32() + inc, bit(split))
+}
+
+/// `coding_unit()` (7.3.8.5). `pus` and `tbs` are those of this unit, whose `levels_at` index `levels`. A skipped
+/// unit has one merged prediction unit; another merged one that isn't partitioned has coefficients. The unit
+/// changes `qp.qp` only if it has coefficients.
+@overflow(wrap)
+pub fn put_coding_unit<S: transfuse.h264.encode.BinSink>(
+    mut s: S, p: CodeParams, mut near: Neighbours, mut qp: QpState, cu: CodingUnit, pus: [transfuse.hevc.Pu], tbs: [transfuse.hevc.Tb], levels: [i32],
+) {
+    let log2 = cu.log2.to_u32()
+    let x = cu.x.to_u64()
+    let y = cu.y.to_u64()
+    if !p.intra_only {
+        let inc = near.left.skip[(y >> 3) & 7] + near.top.skip[(x >> 3) & 7]
+        s.bin(transfuse.hevc.CTX_SKIP.to_u32() + inc.to_u32(), bit(cu.skip))
+        if !cu.skip { s.bin(transfuse.hevc.CTX_PRED_MODE.to_u32(), bit(cu.intra)) }
+    }
+    if cu.skip {
+        put_merge_idx(mut s, p.max_merge, pus[0].merge_idx.to_u32())
+    } else {
+        if !cu.intra || log2 == p.log2_min_cb { put_part_mode(mut s, p, cu.intra, log2, cu.part) } else { assert cu.part is .P2Nx2N }
+        let raw = cu.intra && tbs[0].residual is .Pcm
+        if p.pcm is .Some(pcm) { if cu.intra && cu.part is .P2Nx2N && log2 >= pcm.log2_min && log2 <= pcm.log2_max { s.terminate(raw) } }
+        if raw {
+            put_pcm(mut s, p, tbs, levels)
+        } else if cu.intra {
+            put_intra_modes(mut s, near, cu)
+            put_transforms(mut s, p, mut qp, cu, tbs, levels)
+        } else {
+            for pu in pus { put_prediction_unit(mut s, p, p.log2_ctb - log2, pu) }
+            if cu.part is .P2Nx2N && pus[0].merge { assert !tbs.is_empty() }
+            else { s.bin(transfuse.hevc.CTX_ROOT_CBF.to_u32(), bit(!tbs.is_empty())) }
+            if !tbs.is_empty() { put_transforms(mut s, p, mut qp, cu, tbs, levels) }
+        }
+    }
+    near.mark(p, cu)
+    qp.finish(cu)
+}
+
+/// The samples of `pcm_sample()` (7.3.8.7).
+priv fn put_pcm<S: transfuse.h264.encode.BinSink>(mut s: S, p: CodeParams, tbs: [transfuse.hevc.Tb], levels: [i32]) {
+    let .Some(pcm) = p.pcm else { return }
+    for t in tbs {
+        let at = t.levels_at.to_u64()
+        s.samples(levels[at..at + t.levels_len.to_u64()], if t.plane == 0 { pcm.luma_bits } else { pcm.chroma_bits })
+    }
+}
+
+/// The prediction modes of an intra unit. Its later quadrants see the modes of the earlier ones.
+priv fn put_intra_modes<S: transfuse.h264.encode.BinSink>(mut s: S, near: Neighbours, cu: CodingUnit) {
+    let x = cu.x.to_u64()
+    let y = cu.y.to_u64()
+    let m = cu.luma_modes
+    let first = near.luma_candidates(x, y)
+    if cu.part is .PNxN {
+        let half = 1u64 << (cu.log2 - 1).to_u64()
+        let above = near.top_mode[((x + half) >> 2) & 15]
+        let beside = near.left_mode[((y + half) >> 2) & 15]
+        put_luma_modes(mut s, m, [first, candidates(m[0], above), candidates(beside, m[0]), candidates(m[2], m[1])])
+    } else { put_luma_modes(mut s, m[0..1], [first; 4]) }
+    put_chroma_mode(mut s, cu.chroma_mode)
+}
+
+/// The place of a transform tree node: its luma position, its parent's, and its quadrant there.
+@derive(Copy)
+priv struct Node { x: u64, y: u64, log2: u32, depth: u32, parent_x: u64, parent_y: u64, index: u32 }
+
+/// `transform_tree()` (7.3.8.8) of a unit with coefficients, or an intra one.
+priv fn put_transforms<S: transfuse.h264.encode.BinSink>(
+    mut s: S, p: CodeParams, mut qp: QpState, cu: CodingUnit, tbs: [transfuse.hevc.Tb], levels: [i32],
+) {
+    let x = cu.x.to_u64()
+    let y = cu.y.to_u64()
+    let at = 0u64
+    put_transform_node(mut s, p, mut qp, cu, tbs, levels, mut at, Node { x, y, log2: cu.log2.to_u32(), depth: 0, parent_x: x, parent_y: y, index: 0 }, 3)
+    assert at == tbs.len()
+}
+
+/// Whether a transform block belongs to a node of at least 8x8 luma samples.
+@inline(always) @overflow(wrap)
+priv fn Node.holds(n: Node, t: transfuse.hevc.Tb) -> bool {
+    let shift = if t.plane == 0 { 0u64 } else { 1 }
+    let size = n.log2.to_u64()
+    ((t.x.to_u64() << shift) ^ n.x) >> size == 0 && ((t.y.to_u64() << shift) ^ n.y) >> size == 0
+}
+
+/// One node of the transform tree, from `tbs[at]` on. `parent` has the parent's `cbf_cb` in bit 0 and
+/// `cbf_cr` in bit 1.
+@overflow(wrap)
+priv fn put_transform_node<S: transfuse.h264.encode.BinSink>(
+    mut s: S, p: CodeParams, mut qp: QpState, cu: CodingUnit, tbs: [transfuse.hevc.Tb], levels: [i32], mut at: u64, n: Node, parent: u32,
+) {
+    let quarters = cu.intra && cu.part is .PNxN && n.depth == 0
+    let inter_split = p.depth_inter == 0 && !cu.intra && !(cu.part is .P2Nx2N) && n.depth == 0
+    let max_depth = if cu.intra { p.depth_intra + bit(cu.part is .PNxN) } else { p.depth_inter }
+    // A node is split if its first block is smaller.
+    let split = at < tbs.len() && n.log2 > 2 && n.holds(tbs[at]) && tbs[at].log2.to_u32() + (if tbs[at].plane == 0 { 0u32 } else { 1 }) < n.log2
+    if n.log2 <= p.log2_max_tb && n.log2 > p.log2_min_tb && n.depth < max_depth && !quarters {
+        s.bin(transfuse.hevc.CTX_SPLIT_TU.to_u32() + 5 - n.log2, bit(split))
+    } else {
+        let forced = n.log2 > p.log2_max_tb || quarters || inter_split
+        assert forced || !split
+        split = forced
+    }
+    let chroma = parent
+    if n.log2 > 2 {
+        chroma = 0
+        let i = at
+        while i < tbs.len() && n.holds(tbs[i]) {
+            if tbs[i].plane > 0 && !(tbs[i].residual is .None) { chroma |= tbs[i].plane.to_u32() }
+            i += 1
+        }
+        for c in 0..2u32 { if ((parent >> c) & 1) != 0 { s.bin(transfuse.hevc.CTX_CBF_CHROMA.to_u32() + n.depth, (chroma >> c) & 1) } }
+    }
+    if split {
+        let half = 1u64 << (n.log2 - 1).to_u64()
+        for i in 0..4u32 {
+            let child = Node {
+                x: n.x + (i & 1).to_u64() * half, y: n.y + (i >> 1).to_u64() * half, log2: n.log2 - 1, depth: n.depth + 1,
+                parent_x: n.x, parent_y: n.y, index: i,
+            }
+            put_transform_node(mut s, p, mut qp, cu, tbs, levels, mut at, child, chroma)
+        }
+        return
+    }
+    let has_luma = at < tbs.len() && tbs[at].plane == 0 && tbs[at].x.to_u64() == n.x && tbs[at].y.to_u64() == n.y
+    assert if has_luma { tbs[at].log2.to_u32() == n.log2 } else { !cu.intra }
+    let luma = has_luma && !(tbs[at].residual is .None)
+    if cu.intra || n.depth != 0 || chroma != 0 { s.bin(transfuse.hevc.CTX_CBF_LUMA.to_u32() + bit(n.depth == 0), bit(luma)) }
+    if (luma || chroma != 0) && p.qp_delta && !qp.coded {
+        put_qp_delta(mut s, qp_delta(p, qp.qp, cu.qp.to_i32()))
+        qp.qp = cu.qp.to_i32()
+        qp.coded = true
+    }
+    if luma { put_transform_block(mut s, p, tbs[at], levels) }
+    if has_luma { at += 1 }
+    // Four 4x4 luma blocks share their chroma blocks, which follow the last one.
+    if n.log2 == 2 && n.index != 3 { return }
+    let cx = (if n.log2 == 2 { n.parent_x } else { n.x }) >> 1
+    let cy = (if n.log2 == 2 { n.parent_y } else { n.y }) >> 1
+    while at < tbs.len() && tbs[at].plane > 0 && tbs[at].x.to_u64() == cx && tbs[at].y.to_u64() == cy {
+        if !(tbs[at].residual is .None) { put_transform_block(mut s, p, tbs[at], levels) }
+        at += 1
+    }
+}
+
+/// `residual_coding()` of one block (7.3.8.11).
+@overflow(wrap)
+pub fn put_transform_block<S: transfuse.h264.encode.BinSink>(mut s: S, p: CodeParams, t: transfuse.hevc.Tb, levels: [i32]) {
+    let log2 = t.log2.to_u32()
+    let chroma = t.plane > 0
+    let skip = t.residual is .Skip
+    assert skip || t.residual is .Transform
+    if p.transform_skip && log2 == 2 { s.bin(transfuse.hevc.CTX_TRANSFORM_SKIP.to_u32() + bit(chroma), bit(skip)) } else { assert !skip }
+    let at = t.levels_at.to_u64()
+    put_residual(mut s, levels[at..at + t.levels_len.to_u64()], transfuse.hevc.Block {
+        log2, chroma, scan: scan_index(t.intra, log2, chroma), sign_hiding: p.sign_hiding, flat_context: false, rice_stat: .None, align: false,
+    })
+}
+
+/// `scanIdx` (7.4.9.11) of a 4:2:0 block with prediction mode `intra`, or `transfuse.hevc.INTER`.
+pub fn scan_index(intra: u8, log2: u32, chroma: bool) -> u64 {
+    if log2 != 2 && (log2 != 3 || chroma) { return 0 }
+    if intra >= 6 && intra <= 14 { 2 } else if intra >= 22 && intra <= 30 { 1 } else { 0 }
+}

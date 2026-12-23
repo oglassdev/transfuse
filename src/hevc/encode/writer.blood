@@ -1,0 +1,350 @@
+namespace transfuse.hevc.encode
+
+// NAL unit types (table 7-1).
+priv const NAL_VPS: u32 = 32
+priv const NAL_SPS: u32 = 33
+priv const NAL_PPS: u32 = 34
+
+/// The start of a NAL unit in the byte stream format: a four-byte start code and the header (7.3.1.2).
+priv fn nal_start(kind: u32, temporal_id: u32, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.reserve(len + len / 64 + 16)
+    out.push_bytes([0, 0, 0, 1, (kind << 1).to_u8(), (temporal_id + 1).to_u8()])
+    out
+}
+
+/// A parameter set NAL unit. Its payload ends with a stop bit, so never with a zero byte.
+priv fn parameter_nal(kind: u32, move w: transfuse.h264.encode.BitWriter) -> Vec<u8> {
+    let rbsp = w.finish()
+    let out = nal_start(kind, 0, rbsp.len())
+    transfuse.h264.encode.push_escaped(mut out, rbsp)
+    out
+}
+
+/// `profile_tier_level(1, 0)` (7.3.3) in the Main tier, for progressive frames.
+priv fn put_profile(mut w: transfuse.h264.encode.BitWriter, sps: transfuse.hevc.Sps) {
+    w.u(8, sps.profile)
+    // A Main stream is a Main 10 stream, and a still picture is both (A.3).
+    let compatible = 1u32 << (31 - sps.profile)
+    if sps.profile == 1 || sps.profile == 3 { compatible |= (1 << 30) | (1 << 29) }
+    w.u(32, compatible)
+    // progressive, interlaced, non_packed, frame_only
+    w.u(4, 0b1011)
+    w.u(32, 0)
+    w.u(12, 0)
+    w.u(8, sps.level)
+}
+
+priv fn put_buffering(mut w: transfuse.h264.encode.BitWriter, sps: transfuse.hevc.Sps) {
+    w.flag(true)
+    w.ue(sps.max_dec_buffering - 1)
+    w.ue(sps.max_reorder)
+    w.ue(sps.max_latency_plus1)
+}
+
+/// The video parameter set (7.3.2.1) that goes with `sps`: number 0, one layer without temporal sub-layers.
+pub fn write_vps(sps: transfuse.hevc.Sps) -> Vec<u8> {
+    let w = transfuse.h264.encode.BitWriter.new()
+    w.u(4, 0)
+    w.u(2, 3)
+    w.u(6, 0)
+    w.u(3, 0)
+    w.flag(true)
+    w.u(16, 0xffff)
+    put_profile(mut w, sps)
+    put_buffering(mut w, sps)
+    w.u(6, 0)
+    w.ue(0)
+    w.flag(sps.frame_rate is .Some(_))
+    if sps.frame_rate is .Some(rate) {
+        w.u(32, rate[1])
+        w.u(32, rate[0])
+        w.flag(false)
+        w.ue(0)
+    }
+    w.flag(false)
+    parameter_nal(NAL_VPS, move w)
+}
+
+/// A sequence parameter set NAL unit (7.3.2.2) for 4:2:0 without scaling lists or range extensions.
+pub fn write_sps(sps: transfuse.hevc.Sps) -> Vec<u8> {
+    assert sps.chroma is .C420 && !sps.scaling_enabled
+    assert !(sps.transform_skip_rotation || sps.transform_skip_context || sps.implicit_rdpcm || sps.explicit_rdpcm || sps.extended_precision)
+    assert !(sps.intra_smoothing_disabled || sps.high_precision_offsets || sps.persistent_rice || sps.bypass_alignment)
+    let w = transfuse.h264.encode.BitWriter.new()
+    w.u(4, 0)
+    w.u(3, 0)
+    w.flag(true)
+    put_profile(mut w, sps)
+    w.ue(sps.id)
+    w.ue(1)
+    w.ue(sps.width.to_u32())
+    w.ue(sps.height.to_u32())
+    let crop = sps.crop
+    let right = sps.width - crop.left - crop.width
+    let bottom = sps.height - crop.top - crop.height
+    let cropped = crop.left + right + crop.top + bottom > 0
+    w.flag(cropped)
+    if cropped { for edge in [crop.left, right, crop.top, bottom] { w.ue((edge / 2).to_u32()) } }
+    w.ue(sps.luma_bits - 8)
+    w.ue(sps.chroma_bits - 8)
+    w.ue(sps.poc_lsb_bits - 4)
+    put_buffering(mut w, sps)
+    w.ue(sps.log2_min_cb - 3)
+    w.ue(sps.log2_ctb - sps.log2_min_cb)
+    w.ue(sps.log2_min_tb - 2)
+    w.ue(sps.log2_max_tb - sps.log2_min_tb)
+    w.ue(sps.max_transform_depth_inter)
+    w.ue(sps.max_transform_depth_intra)
+    w.flag(false)
+    w.flag(sps.amp)
+    w.flag(sps.sao)
+    w.flag(sps.pcm is .Some(_))
+    if sps.pcm is .Some(pcm) {
+        w.u(4, pcm.luma_bits - 1)
+        w.u(4, pcm.chroma_bits - 1)
+        w.ue(pcm.log2_min - 3)
+        w.ue(pcm.log2_max - pcm.log2_min)
+        w.flag(pcm.loop_filter_disabled)
+    }
+    w.ue(sps.short_term_sets.len().to_u32())
+    for i in 0..sps.short_term_sets.len() { put_short_term_set(mut w, sps.short_term_sets[i], i) }
+    w.flag(sps.long_term_refs)
+    if sps.long_term_refs {
+        w.ue(sps.long_term_table.len().to_u32())
+        for e in sps.long_term_table {
+            w.u(sps.poc_lsb_bits, e.poc.to_u32())
+            w.flag(e.used)
+        }
+    }
+    w.flag(sps.temporal_mvp)
+    w.flag(sps.strong_intra_smoothing)
+    let vui = sps.signal != transfuse.media.Signal {} || sps.frame_rate is .Some(_)
+    w.flag(vui)
+    if vui { put_vui(mut w, sps) }
+    w.flag(false)
+    parameter_nal(NAL_SPS, move w)
+}
+
+/// `vui_parameters()` (E.2.1).
+priv fn put_vui(mut w: transfuse.h264.encode.BitWriter, sps: transfuse.hevc.Sps) {
+    sps.signal.write(mut w)
+    // Neutral chroma, field pictures, frame field info, default display window.
+    w.u(4, 0)
+    w.flag(sps.frame_rate is .Some(_))
+    if sps.frame_rate is .Some(rate) {
+        w.u(32, rate[1])
+        w.u(32, rate[0])
+        // Timing isn't proportional to order counts; no HRD parameters.
+        w.u(2, 0)
+    }
+    // No bitstream restrictions.
+    w.flag(false)
+}
+
+/// `st_ref_pic_set(index)` (7.3.7), coded on its own.
+priv fn put_short_term_set(mut w: transfuse.h264.encode.BitWriter, set: transfuse.hevc.ShortTermSet, index: u64) {
+    if index > 0 { w.flag(false) }
+    w.ue(set.before.len().to_u32())
+    w.ue(set.after.len().to_u32())
+    let last = 0i32
+    for e in set.before {
+        w.ue((last - e.delta - 1).to_u32())
+        w.flag(e.used)
+        last = e.delta
+    }
+    last = 0
+    for e in set.after {
+        w.ue((e.delta - last - 1).to_u32())
+        w.flag(e.used)
+        last = e.delta
+    }
+}
+
+/// A picture parameter set NAL unit (7.3.2.3) without tiles, scaling lists or extensions.
+pub fn write_pps(pps: transfuse.hevc.Pps) -> Vec<u8> {
+    assert !pps.tiles && pps.scaling is .None && !pps.cross_component && pps.chroma_qp_offsets.is_empty()
+    assert pps.log2_max_transform_skip == 2 && pps.log2_sao_scale_luma == 0 && pps.log2_sao_scale_chroma == 0
+    let w = transfuse.h264.encode.BitWriter.new()
+    w.ue(pps.id)
+    w.ue(pps.sps_id)
+    w.flag(pps.dependent_slices)
+    w.flag(pps.output_flag_present)
+    w.u(3, pps.extra_slice_header_bits)
+    w.flag(pps.sign_hiding)
+    w.flag(pps.cabac_init_present)
+    w.ue(pps.num_ref[0] - 1)
+    w.ue(pps.num_ref[1] - 1)
+    w.se(pps.qp - 26)
+    w.flag(pps.constrained_intra)
+    w.flag(pps.transform_skip)
+    w.flag(pps.cu_qp_delta)
+    if pps.cu_qp_delta { w.ue(pps.qg_depth) }
+    w.se(pps.cb_qp_offset)
+    w.se(pps.cr_qp_offset)
+    w.flag(pps.slice_chroma_qp_offsets)
+    w.flag(pps.weighted_pred)
+    w.flag(pps.weighted_bipred)
+    w.flag(pps.transquant_bypass)
+    w.flag(false)
+    w.flag(pps.wavefront)
+    w.flag(pps.loop_filter_across_slices)
+    let control = pps.deblocking_override || pps.deblocking_disabled || pps.beta_offset != 0 || pps.tc_offset != 0
+    w.flag(control)
+    if control {
+        w.flag(pps.deblocking_override)
+        w.flag(pps.deblocking_disabled)
+        if !pps.deblocking_disabled {
+            w.se(pps.beta_offset / 2)
+            w.se(pps.tc_offset / 2)
+        }
+    }
+    w.flag(false)
+    w.flag(pps.lists_modification)
+    w.ue(pps.log2_parallel_merge - 2)
+    w.flag(pps.slice_header_extension)
+    w.flag(false)
+    parameter_nal(NAL_PPS, move w)
+}
+
+/// `slice_segment_header()` (7.3.6.1) of an independent segment, up to where the slice data starts.
+/// `sizes` are the bytes of each substream but the last, with emulation prevention; `h.entry_points` and
+/// `h.data_at` are ignored.
+pub fn write_slice_header(mut w: transfuse.h264.encode.BitWriter, h: transfuse.hevc.SliceHeader, sps: transfuse.hevc.Sps, pps: transfuse.hevc.Pps, sizes: [u32]) {
+    assert !h.dependent && !h.cu_chroma_qp_offset
+    w.flag(h.first_in_picture)
+    if transfuse.hevc.is_irap(h.nal_type) { w.flag(h.no_output_of_prior_pics) }
+    w.ue(h.pps_id)
+    if !h.first_in_picture {
+        if pps.dependent_slices { w.flag(false) }
+        w.u(transfuse.hevc.index_bits((sps.ctbs_wide * sps.ctbs_high).to_u32()), h.segment_addr)
+    }
+    w.u(pps.extra_slice_header_bits, 0)
+    w.ue(match h.kind { .B => 0, .P => 1, .I => 2 })
+    if pps.output_flag_present { w.flag(h.pic_output) }
+    if !transfuse.hevc.is_idr(h.nal_type) {
+        w.u(sps.poc_lsb_bits, h.poc_lsb)
+        let known = set_index(sps.short_term_sets, h.short_term)
+        w.flag(known is .Some(_))
+        match known {
+            .Some(i) => w.u(transfuse.hevc.index_bits(sps.short_term_sets.len().to_u32()), i),
+            .None => put_short_term_set(mut w, h.short_term, sps.short_term_sets.len()),
+        }
+        if sps.long_term_refs { put_long_term_set(mut w, h, sps) }
+        if sps.temporal_mvp { w.flag(h.temporal_mvp) }
+    }
+    if sps.sao {
+        w.flag(h.sao_luma)
+        w.flag(h.sao_chroma)
+    }
+    if !(h.kind is .I) { put_inter_fields(mut w, h, sps, pps) }
+    w.se(h.qp - pps.qp)
+    if pps.slice_chroma_qp_offsets {
+        w.se(h.cb_qp_offset)
+        w.se(h.cr_qp_offset)
+    }
+    let differs = h.deblocking_disabled != pps.deblocking_disabled
+        || (!h.deblocking_disabled && (h.beta_offset != pps.beta_offset || h.tc_offset != pps.tc_offset))
+    assert pps.deblocking_override || !differs
+    if pps.deblocking_override { w.flag(differs) }
+    if differs {
+        w.flag(h.deblocking_disabled)
+        if !h.deblocking_disabled {
+            w.se(h.beta_offset / 2)
+            w.se(h.tc_offset / 2)
+        }
+    }
+    if pps.loop_filter_across_slices && (h.sao_luma || h.sao_chroma || !h.deblocking_disabled) { w.flag(h.loop_filter_across) }
+    if pps.wavefront {
+        w.ue(sizes.len().to_u32())
+        if !sizes.is_empty() {
+            let largest = 0u32
+            for size in sizes { largest = std.num.max(largest, size - 1) }
+            let bits = std.num.max(32 - largest.leading_zeros(), 1)
+            w.ue(bits - 1)
+            for size in sizes { w.u(bits, size - 1) }
+        }
+    }
+    if pps.slice_header_extension { w.ue(0) }
+    // byte_alignment(); the caller fills up the byte with zeros.
+    w.flag(true)
+}
+
+/// Which of `sets` equals `set`.
+priv fn set_index(sets: [transfuse.hevc.ShortTermSet], set: transfuse.hevc.ShortTermSet) -> Option<u32> {
+    for i in 0..sets.len() { if sets[i].before == set.before && sets[i].after == set.after { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// The long-term reference pictures, all coded here rather than taken from the SPS. Those with an MSB must
+/// come in order of their distance.
+priv fn put_long_term_set(mut w: transfuse.h264.encode.BitWriter, h: transfuse.hevc.SliceHeader, sps: transfuse.hevc.Sps) {
+    if !sps.long_term_table.is_empty() { w.ue(0) }
+    w.ue(h.long_term.len().to_u32())
+    let lsb = h.poc_lsb.to_i32()
+    let mask = (1i32 << sps.poc_lsb_bits.to_i32()) - 1
+    let cycle = 0i32
+    for e in h.long_term {
+        // With an MSB, `poc` is relative to this picture.
+        let own = if e.has_msb { (e.poc + lsb) & mask } else { e.poc }
+        w.u(sps.poc_lsb_bits, own.to_u32())
+        w.flag(e.used)
+        w.flag(e.has_msb)
+        if !e.has_msb { continue }
+        let far = (own - lsb - e.poc) >> sps.poc_lsb_bits.to_i32()
+        assert far >= cycle
+        w.ue((far - cycle).to_u32())
+        cycle = far
+    }
+}
+
+/// The part of the header that only P and B slices have, from `num_ref_idx_active_override_flag` on.
+priv fn put_inter_fields(mut w: transfuse.h264.encode.BitWriter, h: transfuse.hevc.SliceHeader, sps: transfuse.hevc.Sps, pps: transfuse.hevc.Pps) {
+    let b = h.kind is .B
+    let lists = if b { 2u64 } else { 1 }
+    let differs = h.num_ref[0] != pps.num_ref[0] || (b && h.num_ref[1] != pps.num_ref[1])
+    w.flag(differs)
+    if differs { for l in 0..lists { w.ue(h.num_ref[l] - 1) } }
+    let total = h.num_current_refs()
+    if pps.lists_modification && total > 1 {
+        for l in 0..lists {
+            w.flag(!h.list_entries[l].is_empty())
+            for entry in h.list_entries[l] { w.u(transfuse.hevc.index_bits(total), entry) }
+        }
+    }
+    if b { w.flag(h.mvd_l1_zero) }
+    if pps.cabac_init_present { w.flag(h.cabac_init) }
+    if h.temporal_mvp {
+        if b { w.flag(h.collocated_from_l0) }
+        if h.num_ref[if h.collocated_from_l0 { 0u64 } else { 1 }] > 1 { w.ue(h.collocated_ref) }
+    }
+    if h.weights is .Some(t) { put_weights(mut w, t, sps) }
+    assert h.weights is .Some(_) == (if b { pps.weighted_bipred } else { pps.weighted_pred })
+    w.ue(5 - h.max_merge)
+}
+
+/// `pred_weight_table()` (7.3.6.3). Default weights are sent as absent.
+priv fn put_weights(mut w: transfuse.h264.encode.BitWriter, t: transfuse.hevc.WeightTable, sps: transfuse.hevc.Sps) {
+    w.ue(t.luma_denom)
+    w.se(t.chroma_denom.to_i32() - t.luma_denom.to_i32())
+    let luma = 1i32 << t.luma_denom.to_i32()
+    let chroma = 1i32 << t.chroma_denom.to_i32()
+    let luma_shift = sps.luma_bits.to_i32() - 8
+    let chroma_shift = sps.chroma_bits.to_i32() - 8
+    for l in 0..2u64 {
+        for x in t.lists[l] { w.flag(x.w[0] != luma || x.o[0] != 0) }
+        for x in t.lists[l] { w.flag(x.w[1] != chroma || x.w[2] != chroma || x.o[1] != 0 || x.o[2] != 0) }
+        for x in t.lists[l] {
+            if x.w[0] != luma || x.o[0] != 0 {
+                w.se(x.w[0] - luma)
+                w.se(x.o[0] >> luma_shift)
+            }
+            if x.w[1] == chroma && x.w[2] == chroma && x.o[1] == 0 && x.o[2] == 0 { continue }
+            for c in 1..3u64 {
+                w.se(x.w[c] - chroma)
+                // The offset is coded as its distance from what keeps mid-grey in place (7-58).
+                w.se(std.num.clamp((x.o[c] >> chroma_shift) - 128 + ((128 * x.w[c]) >> t.chroma_denom.to_i32()), -512, 511))
+            }
+        }
+    }
+}

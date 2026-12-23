@@ -110,7 +110,8 @@ pub fn put_macroblock<S: BinSink>(
     } else {
         put_intra(mut s, p, left, top, mb, mut right, mut bottom)
         if mb.kind is .Pcm {
-            s.samples(levels, p.luma_bits, p.chroma_bits)
+            s.samples(levels[0..256], p.luma_bits)
+            s.samples(levels[256..], p.chroma_bits)
             run.changed = false
             right.cbp = 0x2f
             right.dc = 7

@@ -28,7 +28,7 @@ const SCAN4: [u8; 48] = [
 /// Sub-block orders: `y << 3 | x` at `(log2 - 2) * 192 + scanIdx * 64 + i`.
 const SCAN_BLOCKS: [u8; 1024] = scan_blocks()
 /// The inverse: `i` at `(log2 - 2) * 192 + scanIdx * 64 + (y << 3 | x)`.
-priv const BLOCK_ORDER: [u8; 1024] = invert_blocks()
+const BLOCK_ORDER: [u8; 1024] = invert_blocks()
 /// `n` at `scanIdx * 16 + (y << 2 | x)`.
 const ORDER4: [u8; 64] = invert4()
 /// `y << log2 | x` at `(log2 - 2) * 48 + scanIdx * 16 + n`.

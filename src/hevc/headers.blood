@@ -3,10 +3,12 @@ namespace transfuse.hevc
 /// Scaling factors `m[x][y]` in raster order (`y * size + x`), after prediction and defaults.
 /// Index is `sizeId` (4x4, 8x8, 16x16, 32x32), then `matrixId` 0..5, flattened to
 /// `matrix * size * size + y * size + x`. 32x32 chroma matrices (used by 4:4:4) are filled in too.
+@derive(Eq)
 pub struct ScalingFactors { pub sizes: [Vec<u8>; 4] }
 
 /// One short-term reference picture set. POC deltas are relative to the current picture:
 /// `before` is `DeltaPocS0` (negative, nearest first) and `after` is `DeltaPocS1`.
+@derive(Eq)
 pub struct ShortTermSet {
     pub before: Vec<RpsEntry>
     pub after: Vec<RpsEntry>
@@ -19,6 +21,7 @@ pub struct RpsEntry { pub delta: i32, pub used: bool }
 @derive(Copy, Eq)
 pub struct LongTermRef { pub poc: i32, pub has_msb: bool, pub used: bool }
 
+@derive(Eq)
 pub struct Sps {
     pub id: u32
     pub profile: u32
@@ -91,6 +94,7 @@ pub struct Pcm {
 @derive(Copy, Eq)
 pub enum PpsExtension { Readable, Malformed, Unsupported }
 
+@derive(Eq)
 pub struct Pps {
     pub id: u32
     pub sps_id: u32
@@ -152,12 +156,14 @@ pub enum SliceKind { B, P, I }
 /// sample range the weighted prediction equations use (`<< (BitDepth - 8)` applied).
 @derive(Copy, Eq)
 pub struct Weight { pub w: [i32; 3], pub o: [i32; 3] }
+@derive(Eq)
 pub struct WeightTable {
     pub luma_denom: u32
     pub chroma_denom: u32
     pub lists: [Vec<Weight>; 2]
 }
 
+@derive(Eq)
 pub struct SliceHeader {
     pub nal_type: u32
     pub temporal_id: u32

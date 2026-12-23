@@ -56,7 +56,7 @@ impl BinSink for AdaptiveCost {
     fn terminate(mut s: Self, bin: bool) { s.bits += (if bin { STOP_COST } else { CONTINUE_COST }).to_u64() }
 
     @overflow(wrap)
-    fn samples(mut s: Self, values: [i32], luma_bits: u32, chroma_bits: u32) { s.bits += sample_cost(values.len(), luma_bits, chroma_bits) }
+    fn samples(mut s: Self, values: [i32], bits: u32) { s.bits += 256 * values.len() * bits.to_u64() }
 }
 
 /// The same with contexts that stay as they are, so one value serves any number of estimates: `bits`
@@ -86,14 +86,11 @@ impl BinSink for FrozenCost {
     fn terminate(mut s: Self, bin: bool) { s.bits += (if bin { STOP_COST } else { CONTINUE_COST }).to_u64() }
 
     @overflow(wrap)
-    fn samples(mut s: Self, values: [i32], luma_bits: u32, chroma_bits: u32) { s.bits += sample_cost(values.len(), luma_bits, chroma_bits) }
+    fn samples(mut s: Self, values: [i32], bits: u32) { s.bits += 256 * values.len() * bits.to_u64() }
 
     @overflow(wrap)
     fn levels(mut s: Self, cat: u32, end: u32, map: u64, list: [i32; 64]) { s.bits += frozen_levels(s.ctx, cat, end, map, list).to_u64() }
 }
-
-@overflow(wrap)
-priv fn sample_cost(count: u64, luma_bits: u32, chroma_bits: u32) -> u64 { 256 * (256 * luma_bits.to_u64() + (count - 256) * chroma_bits.to_u64()) }
 
 /// The cost of one bin with the contexts as they are.
 @inline(always) @overflow(wrap)

@@ -1,0 +1,117 @@
+// What the prediction from given vectors is off by, in the measure of `block_satd`. Places `(x, y)` are
+// those of the block in the reference, in quarter luma samples, as `RefPlanes.hold` returns them.
+namespace transfuse.hevc.encode
+
+@inline(always) @overflow(wrap)
+fn CtuSource.from(s: CtuSource, b: SearchBlock) -> u64 { (b.y - s.y) * WORK_ROW + b.x - s.x }
+
+/// Error of the prediction from one reference.
+@overflow(wrap)
+fn single_luma(src: CtuSource, r: RefPlanes, b: SearchBlock, x: i32, y: i32, mut work: SearchWork) -> u32 {
+    let from = src.from(b)
+    if (x | y) & 1 != 0 {
+        draw_single(r.full, r.luma_strip(x, y, b.h), b.w, mut work.mid, mut work.pred)
+        return block_satd(src.luma, from, WORK_ROW, work.pred, 0, WORK_ROW, b.w, b.h)
+    }
+    let at = r.at(x >> 2, y >> 2)
+    if y & 2 == 0 {
+        if x & 2 == 0 { return block_satd(src.luma, from, WORK_ROW, r.full, at, r.stride, b.w, b.h) }
+        return block_satd(src.luma, from, WORK_ROW, r.across, at, r.stride, b.w, b.h)
+    }
+    if x & 2 == 0 { return block_satd(src.luma, from, WORK_ROW, r.down, at, r.stride, b.w, b.h) }
+    block_satd(src.luma, from, WORK_ROW, r.centre, at, r.stride, b.w, b.h)
+}
+
+/// The same for both chroma planes.
+@overflow(wrap)
+fn single_chroma(src: CtuSource, r: RefPlanes, b: SearchBlock, x: i32, y: i32, mut work: SearchWork) -> u32 {
+    let s = r.chroma_strip(x, y, b.h / 2)
+    draw_single(r.cb, s, b.w / 2, mut work.mid, mut work.pred)
+    let cb = chroma_satd(src, b, 0, work.pred)
+    draw_single(r.cr, s, b.w / 2, mut work.mid, mut work.pred)
+    cb + chroma_satd(src, b, 32, work.pred)
+}
+
+/// Keeps one side of a pair in `work`, for the functions below.
+@overflow(wrap)
+fn keep_luma(r: RefPlanes, b: SearchBlock, x: i32, y: i32, mut work: SearchWork) {
+    draw_kept(r.full, r.luma_strip(x, y, b.h), b.w, mut work.mid, mut work.kept)
+}
+@overflow(wrap)
+fn keep_chroma(r: RefPlanes, b: SearchBlock, x: i32, y: i32, mut work: SearchWork) {
+    let s = r.chroma_strip(x, y, b.h / 2)
+    draw_kept(r.cb, s, b.w / 2, mut work.mid, mut work.kept_cb)
+    draw_kept(r.cr, s, b.w / 2, mut work.mid, mut work.kept_cr)
+}
+
+/// Error of the mean of this prediction and the kept one.
+@overflow(wrap)
+fn double_luma(src: CtuSource, r: RefPlanes, b: SearchBlock, x: i32, y: i32, mut work: SearchWork) -> u32 {
+    draw_double(r.full, r.luma_strip(x, y, b.h), b.w, work.kept, mut work.mid, mut work.pred)
+    block_satd(src.luma, src.from(b), WORK_ROW, work.pred, 0, WORK_ROW, b.w, b.h)
+}
+
+@overflow(wrap)
+fn double_chroma(src: CtuSource, r: RefPlanes, b: SearchBlock, x: i32, y: i32, mut work: SearchWork) -> u32 {
+    let s = r.chroma_strip(x, y, b.h / 2)
+    draw_double(r.cb, s, b.w / 2, work.kept_cb, mut work.mid, mut work.pred)
+    let cb = chroma_satd(src, b, 0, work.pred)
+    draw_double(r.cr, s, b.w / 2, work.kept_cr, mut work.mid, mut work.pred)
+    cb + chroma_satd(src, b, 32, work.pred)
+}
+
+/// `block_satd` of a block's prediction for the chroma plane that starts at column `plane` of the source.
+/// Blocks with a side of 2 or 6 are continued without error to the next multiple of 4.
+@overflow(wrap)
+priv fn chroma_satd(src: CtuSource, b: SearchBlock, plane: u64, pred: [i16]) -> u32 {
+    let from = (b.y - src.y) / 2 * WORK_ROW + (b.x - src.x) / 2 + plane
+    let w = b.w / 2
+    let h = b.h / 2
+    if (w | h) & 3 == 0 { return block_satd(src.chroma, from, WORK_ROW, pred, 0, WORK_ROW, w, h) }
+    // These are at most 8x8.
+    let a = [0i16; 128]
+    let c = [0i16; 128]
+    for y in 0..h { for x in 0..w { a[y * 16 + x] = src.chroma[from + y * WORK_ROW + x]; c[y * 16 + x] = pred[y * WORK_ROW + x] } }
+    block_satd(a, 0, 16, c, 0, 16, (w + 3) & 124, (h + 3) & 124)
+}
+
+/// Error of a whole prediction unit's motion, one-sided or a pair, for judging merge candidates.
+/// `slots[X][refIdxLX]` is the index in `planes` of each reference. Stops early with some value of `limit` or
+/// more once the error gets there.
+@overflow(wrap)
+pub fn motion_error(
+    src: CtuSource, planes: [RefPlanes], slots: [[u8; 16]; 2], b: SearchBlock, unit: transfuse.hevc.MotionUnit, chroma: bool, limit: u32, mut work: SearchWork,
+) -> u32 {
+    if unit.refs[0] >= 0 && unit.refs[1] >= 0 {
+        let r0 = slots[0][(unit.refs[0] & 15).to_u64()].to_u64()
+        let r1 = slots[1][(unit.refs[1] & 15).to_u64()].to_u64()
+        return pair_motion_error(src, planes[r0], planes[r1], b, unit.mvs, chroma, limit, mut work)
+    }
+    let l = if unit.refs[0] >= 0 { 0u64 } else { 1 }
+    if unit.refs[l] < 0 { return limit }
+    single_motion_error(src, planes[slots[l][(unit.refs[l] & 15).to_u64()].to_u64()], b, unit.mvs[l], chroma, limit, mut work)
+}
+
+@overflow(wrap)
+fn RefPlanes.place(r: RefPlanes, b: SearchBlock, mv: transfuse.hevc.Mv) -> (i32, i32) {
+    r.hold(b.x.to_i32() * 4 + mv.x.to_i32(), b.y.to_i32() * 4 + mv.y.to_i32(), b.w, b.h)
+}
+
+@overflow(wrap)
+priv fn single_motion_error(src: CtuSource, r: RefPlanes, b: SearchBlock, mv: transfuse.hevc.Mv, chroma: bool, limit: u32, mut work: SearchWork) -> u32 {
+    let (x, y) = r.place(b, mv)
+    let error = single_luma(src, r, b, x, y, mut work)
+    if !chroma || error >= limit || r.cb.len() == 0 { return error }
+    error + single_chroma(src, r, b, x, y, mut work)
+}
+
+@overflow(wrap)
+priv fn pair_motion_error(src: CtuSource, r0: RefPlanes, r1: RefPlanes, b: SearchBlock, mvs: [transfuse.hevc.Mv; 2], chroma: bool, limit: u32, mut work: SearchWork) -> u32 {
+    let (x0, y0) = r0.place(b, mvs[0])
+    let (x1, y1) = r1.place(b, mvs[1])
+    keep_luma(r0, b, x0, y0, mut work)
+    let error = double_luma(src, r1, b, x1, y1, mut work)
+    if !chroma || error >= limit || r0.cb.len() == 0 { return error }
+    keep_chroma(r0, b, x0, y0, mut work)
+    error + double_chroma(src, r1, b, x1, y1, mut work)
+}

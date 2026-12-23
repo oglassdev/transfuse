@@ -1,0 +1,77 @@
+namespace transfuse.hevc.encode
+
+/// Bits of a terminating bin of 0, and of 1 with the alignment after it.
+priv const CONTINUE_COST: u64 = 2
+priv const STOP_COST: u64 = 2816
+
+/// Adds up what syntax elements cost without coding them, in 1/256 bit. Contexts adapt as in the slice itself,
+/// so a copy of the running contexts goes from element to element.
+@derive(Copy)
+pub struct AdaptiveCost {
+    /// Laid out as `transfuse.hevc.Contexts.states`.
+    pub ctx: [u8; 256]
+    pub bits: u64 = 0
+}
+
+/// Contexts as at the start of a slice.
+pub fn AdaptiveCost.start(h: transfuse.hevc.SliceHeader) -> AdaptiveCost { AdaptiveCost { ctx: initial_states(h) } }
+
+pub fn initial_states(h: transfuse.hevc.SliceHeader) -> [u8; 256] {
+    transfuse.hevc.Contexts.new(transfuse.hevc.init_type(h.kind, h.cabac_init), h.qp).states
+}
+
+impl transfuse.h264.encode.BinSink for AdaptiveCost {
+    @inline(always) @overflow(wrap)
+    fn bin(mut s: Self, ctx: u32, bin: u32) {
+        let at = (ctx & 255).to_u64()
+        let state = s.ctx[at]
+        s.bits += transfuse.h264.encode.COST[((state.to_u32() ^ bin) & 127).to_u64()].to_u64()
+        s.ctx[at] = transfuse.bits.adapted_state(state, bin)
+    }
+
+    @inline(always) @overflow(wrap)
+    fn run(mut s: Self, ctx: u32, ones: u32, stop: bool) {
+        for _ in 0..ones { s.bin(ctx, 1) }
+        if stop { s.bin(ctx, 0) }
+    }
+
+    @inline(always) @overflow(wrap)
+    fn bypass(mut s: Self, bins: u32, count: u32) { s.bits += (count * transfuse.h264.encode.BYPASS_COST).to_u64() }
+
+    @inline(always) @overflow(wrap)
+    fn terminate(mut s: Self, bin: bool) { s.bits += if bin { STOP_COST } else { CONTINUE_COST } }
+
+    @overflow(wrap)
+    fn samples(mut s: Self, values: [i32], bits: u32) { s.bits += 256 * values.len() * bits.to_u64() }
+}
+
+/// The same with contexts that stay as they are, so one value serves any number of estimates: `bits`
+/// can be set back to 0 between them. Good enough to compare ways to code one block or coding unit.
+@derive(Copy)
+pub struct FrozenCost {
+    /// Laid out as `transfuse.hevc.Contexts.states`.
+    pub ctx: [u8; 256]
+    pub bits: u64 = 0
+}
+
+impl transfuse.h264.encode.BinSink for FrozenCost {
+    @inline(always) @overflow(wrap)
+    fn bin(mut s: Self, ctx: u32, bin: u32) {
+        s.bits += transfuse.h264.encode.COST[((s.ctx[(ctx & 255).to_u64()].to_u32() ^ bin) & 127).to_u64()].to_u64()
+    }
+
+    @inline(always) @overflow(wrap)
+    fn run(mut s: Self, ctx: u32, ones: u32, stop: bool) {
+        for _ in 0..ones { s.bin(ctx, 1) }
+        if stop { s.bin(ctx, 0) }
+    }
+
+    @inline(always) @overflow(wrap)
+    fn bypass(mut s: Self, bins: u32, count: u32) { s.bits += (count * transfuse.h264.encode.BYPASS_COST).to_u64() }
+
+    @inline(always) @overflow(wrap)
+    fn terminate(mut s: Self, bin: bool) { s.bits += if bin { STOP_COST } else { CONTINUE_COST } }
+
+    @overflow(wrap)
+    fn samples(mut s: Self, values: [i32], bits: u32) { s.bits += 256 * values.len() * bits.to_u64() }
+}

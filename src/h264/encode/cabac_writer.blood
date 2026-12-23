@@ -28,12 +28,14 @@ impl BinSink for SliceWriter {
 
     fn terminate(mut s: Self, bin: bool) { s.c.terminate(bin) }
 
-    /// The terminating bin before them has left the encoder on a byte boundary.
-    fn samples(mut s: Self, values: [i32], luma_bits: u32, chroma_bits: u32) {
-        let w = BitWriter.new()
-        for i in 0..values.len() { w.u(if i < 256 { luma_bits } else { chroma_bits }, values[i].to_u32()) }
-        s.c.bytes.push_bytes(w.into_aligned(0))
-    }
+    fn samples(mut s: Self, values: [i32], bits: u32) { push_samples(mut s.c.bytes, values, bits) }
+}
+
+/// Packs samples of `bits` each, whole bytes together.
+pub fn push_samples(mut bytes: Vec<u8>, values: [i32], bits: u32) {
+    let w = BitWriter.new()
+    for v in values { w.u(bits, v.to_u32()) }
+    bytes.push_bytes(w.into_aligned(0))
 }
 
 /// One slice as a complete NAL unit with its start code: the slice of `syn` that starts at `h.first_mb` and goes
