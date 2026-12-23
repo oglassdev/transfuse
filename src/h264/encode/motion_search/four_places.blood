@@ -1,0 +1,100 @@
+namespace transfuse.h264.encode
+
+/// Sums of absolute differences for four places in one plane.
+fn block_sad4(src: [i16], from: u64, ref: [i16], at: [u64; 4], stride: u64, w: u64, h: u64) -> [u32; 4] {
+    if w == 16 { return if h == 16 { sad4_kernel(src, from, ref, at, stride, 16, 16) } else { sad4_kernel(src, from, ref, at, stride, 16, 8) } }
+    if w == 8 {
+        if h == 16 { return sad4_kernel(src, from, ref, at, stride, 8, 16) }
+        return if h == 8 { sad4_kernel(src, from, ref, at, stride, 8, 8) } else { sad4_kernel(src, from, ref, at, stride, 8, 4) }
+    }
+    if h == 8 { sad4_kernel(src, from, ref, at, stride, 4, 8) } else { sad4_kernel(src, from, ref, at, stride, 4, 4) }
+}
+
+/// A source block and four places it is compared with, equally long.
+@derive(Copy)
+priv struct FourPlaces { src: [i16], r0: [i16], r1: [i16], r2: [i16], r3: [i16], stride: u64 }
+
+@inline(always) @overflow(wrap)
+priv fn FourPlaces.at(src: [i16], from: u64, ref: [i16], at: [u64; 4], distance: u64, w: u64, h: u64) -> FourPlaces {
+    let stride = distance & 0xfffff
+    let len = (h - 1) * stride + w
+    FourPlaces {
+        src: src[from..from + (h - 1) * transfuse.h264.PRED_STRIDE + w], stride,
+        r0: ref[at[0]..at[0] + len], r1: ref[at[1]..at[1] + len], r2: ref[at[2]..at[2] + len], r3: ref[at[3]..at[3] + len],
+    }
+}
+
+@inline(always)
+priv fn sad4_kernel(src: [i16], from: u64, ref: [i16], at: [u64; 4], stride: u64, w: u64, h: u64) -> [u32; 4] {
+    let p = FourPlaces.at(src, from, ref, at, stride, w, h)
+    let v = [transfuse.mc.splat16(0); 4]
+    p.add_rows(0, w, mut v)
+    if h >= 8 { p.add_rows(4, w, mut v) }
+    if h == 16 { p.add_rows(8, w, mut v); p.add_rows(12, w, mut v) }
+    totals4(spread16(v[0]), spread16(v[1]), spread16(v[2]), spread16(v[3]))
+}
+
+/// Adds the differences of rows `y` to `y + 3`.
+@inline(always) @overflow(wrap)
+priv fn FourPlaces.add_rows(p: FourPlaces, y: u64, w: u64, mut sum: [simd<i16, 16>; 4]) {
+    p.add_row(y, w, mut sum)
+    if w == 16 { p.add_row(y + 1, w, mut sum) }
+    p.add_row(y + 2, w, mut sum)
+    if w == 16 { p.add_row(y + 3, w, mut sum) }
+}
+/// Adds those of row `y`, or for narrow blocks of the next one as well.
+@inline(always) @overflow(wrap)
+priv fn FourPlaces.add_row(p: FourPlaces, y: u64, w: u64, mut sum: [simd<i16, 16>; 4]) {
+    let i = y * transfuse.h264.PRED_STRIDE
+    let k = y * p.stride
+    if w == 16 {
+        let v = row16(p.src, i)
+        sum[0] = sum[0] + size16(v - row16(p.r0, k))
+        sum[1] = sum[1] + size16(v - row16(p.r1, k))
+        sum[2] = sum[2] + size16(v - row16(p.r2, k))
+        sum[3] = sum[3] + size16(v - row16(p.r3, k))
+        return
+    }
+    let v = narrow_rows(p.src, i, transfuse.h264.PRED_STRIDE, w, true)
+    sum[0] = sum[0] + size16(v - narrow_rows(p.r0, k, p.stride, w, true))
+    sum[1] = sum[1] + size16(v - narrow_rows(p.r1, k, p.stride, w, true))
+    sum[2] = sum[2] + size16(v - narrow_rows(p.r2, k, p.stride, w, true))
+    sum[3] = sum[3] + size16(v - narrow_rows(p.r3, k, p.stride, w, true))
+}
+
+/// Four sums over all lanes.
+@inline(always) @overflow(wrap)
+priv fn totals4(a: simd<i32, 8>, b: simd<i32, 8>, c: simd<i32, 8>, d: simd<i32, 8>) -> [u32; 4] {
+    let v = pair_sums(pair_sums(a, b), pair_sums(c, d)).to_array()
+    [(v[0] + v[4]).to_u32(), (v[1] + v[5]).to_u32(), (v[2] + v[6]).to_u32(), (v[3] + v[7]).to_u32()]
+}
+/// Sums of lanes 0-1 and 2-3 of each half of `a`, then of `b`.
+@inline(always) @overflow(wrap)
+priv fn pair_sums(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i32x8.from_array([x[0], x[2], y[0], y[2], x[4], x[6], y[4], y[6]]) + std.simd.i32x8.from_array([x[1], x[3], y[1], y[3], x[5], x[7], y[5], y[7]])
+}
+
+/// For four places of a 16x16 block, the sums of its 8x8 quadrants, in raster order.
+fn quadrant_sads(src: [i16], from: u64, ref: [i16], at: [u64; 4], stride: u64) -> [simd<i32, 4>; 4] {
+    let p = FourPlaces.at(src, from, ref, at, stride, 16, 16)
+    let up = [transfuse.mc.splat16(0); 4]
+    p.add_rows(0, 16, mut up)
+    p.add_rows(4, 16, mut up)
+    let low = [transfuse.mc.splat16(0); 4]
+    p.add_rows(8, 16, mut low)
+    p.add_rows(12, 16, mut low)
+    [quadrants_of(up[0], low[0]), quadrants_of(up[1], low[1]), quadrants_of(up[2], low[2]), quadrants_of(up[3], low[3])]
+}
+
+/// Sums of lanes 0 to 7 and 8 to 15 of `up`, then of `low`. Every lane is below 8192.
+@inline(always) @overflow(wrap)
+priv fn quadrants_of(up: simd<i16, 16>, low: simd<i16, 16>) -> simd<i32, 4> {
+    let (x, y) = split_fours(up, low)
+    let (p, q) = split_twos(x + y, x + y)
+    // Lanes 0 and 1 have half the sum each of the left upper block, 2 and 3 of the left lower one, the upper half those on the right.
+    let v = (p + q).to_array()
+    std.simd.i32x4.from_array([positive(v[0]), positive(v[8]), positive(v[4]), positive(v[12])])
+        + std.simd.i32x4.from_array([positive(v[1]), positive(v[9]), positive(v[5]), positive(v[13])])
+}

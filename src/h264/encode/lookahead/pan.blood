@@ -1,0 +1,61 @@
+namespace transfuse.h264.encode
+
+/// Sums of columns and rows, less their average: enough to find the motion of the whole picture.
+struct Profile { columns: Vec<i32>, rows: Vec<i32> }
+
+priv fn profile_of(luma: [i16], size: LowSize) -> Profile {
+    let w = size.wide * 8
+    let h = size.high * 8
+    let columns: Vec<i32> = Vec.filled(w, 0)
+    let rows: Vec<i32> = Vec.with_capacity(h)
+    for y in 0..h {
+        let at = size.at + y * size.stride
+        rows.push(add_row(luma[at..at + w], mut columns.view_of_mut()))
+    }
+    centre(mut rows)
+    centre(mut columns)
+    Profile { columns: move columns, rows: move rows }
+}
+@overflow(wrap)
+priv fn add_row(row: [i16], mut columns: [i32]) -> i32 {
+    let sum = 0i32
+    for i in 0..std.num.min(row.len(), columns.len()) {
+        sum += row[i].to_i32()
+        columns[i] += row[i].to_i32()
+    }
+    sum
+}
+priv fn centre(mut v: Vec<i32>) {
+    let mean = (v.fold(0i64) { a, x => a + x.to_i64() } / v.len().to_i64()).to_i32()
+    for x in mut v { x -= mean }
+}
+
+/// The shift that lines up two profiles best, up to a quarter of their length.
+@overflow(wrap)
+priv fn align(cur: [i32], ref: [i32]) -> i32 {
+    let n = std.num.min(cur.len(), ref.len())
+    let reach = std.num.min(n / 4, (MAX_SHIFT / 2).to_u64())
+    let best = 0i32
+    let least = std.u64.MAX
+    for k in 0..2 * reach + 1 {
+        // 0, 1, -1, 2, -2 and so on, so that ties keep the shorter shift.
+        let d = (k + 1) / 2
+        let overlap = n - d
+        let (a, b) = if k & 1 == 1 { (cur[0..overlap], ref[d..n]) } else { (cur[d..n], ref[0..overlap]) }
+        let total = distance_between(a, b) * n / overlap
+        if total < least { least = total; best = if k & 1 == 1 { d.to_i32() } else { -d.to_i32() } }
+    }
+    best
+}
+@overflow(wrap)
+priv fn distance_between(a: [i32], b: [i32]) -> u64 {
+    let sum = 0i64
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let d = a[i] - b[i]
+        sum += (if d < 0 { -d } else { d }).to_i64()
+    }
+    sum.to_u64()
+}
+priv fn find_pan(cur: Profile, ref: Profile) -> Shift {
+    Shift { x: 2 * align(cur.columns.view_of(), ref.columns.view_of()), y: 2 * align(cur.rows.view_of(), ref.rows.view_of()) }
+}

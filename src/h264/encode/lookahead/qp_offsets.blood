@@ -1,5 +1,50 @@
 namespace transfuse.h264.encode
 
+/// QP offsets of the first `count` steps, from texture and from what the window takes from them.
+fn Lookahead.offsets(la: Lookahead, steps: [Step], count: u64, end: u64) -> Vec<Vec<f32>> {
+    let n = la.size.wide * la.size.high
+    if la.o.tree == 0.0 && la.o.texture == 0.0 { return [[] for _ in 0..count] }
+    // The picture before the window may be a reference too.
+    let first = la.start - std.num.min(la.start, 1)
+    let gains: Vec<Importance> = []
+    let result: Vec<Vec<f32>> = []
+    let used = if la.o.tree > 0.0 { steps.len() } else { count }
+    if la.o.tree > 0.0 { gains = [Importance { future: Vec.filled(n, 0.0f32) } for _ in first..end] }
+    let k = la.o.tree.to_f32()
+    let hidden = hidden_cost(la.rate.typical_qp(la.ahead))
+    for back in 0..used {
+        let i = used - 1 - back
+        let s = steps[i]
+        let f = la.frames[s.frame - la.base]
+        let offsets = texture_offsets(f, la.o.texture)
+        if la.o.tree > 0.0 {
+            let information = own_information(f, offsets.view_of())
+            let total: Vec<f32> = [information[m] + gains[s.frame - first].future[m] for m in 0..n]
+            propagate(la.frames.view_of(), la.base, la.size, s, total.view_of(), mut gains, first, hidden)
+            if i < count {
+                for m in 0..n { offsets[m] = offsets[m] - k * std.f32.log2(total[m] / information[m]) }
+            }
+        }
+        if i < count { result.push(move offsets) }
+    }
+    result.reverse()
+    result
+}
+
+/// QP offsets from texture alone: errors count for less where the picture is busy.
+priv fn texture_offsets(f: LowFrame, strength: f64) -> Vec<f32> {
+    if strength == 0.0 { return Vec.filled(f.masking.len(), 0.0f32) }
+    let k = strength.to_f32()
+    [k * (m - MEAN_MASKING) for m in f.masking]
+}
+/// `LowFrame.masking` of ordinary video.
+priv const MEAN_MASKING: f32 = 8.0
+
+/// A macroblock's information that later pictures can reuse, in SATD: more where QP is lower.
+priv fn own_information(f: LowFrame, texture: [f32]) -> Vec<f32> {
+    [f.intra[i].to_f32() * std.f32.exp2(-texture[i] / 6.0) for i in 0..f.intra.len()]
+}
+
 /// How much the rest of the window gains from each macroblock of a picture, in SATD.
 struct Importance { future: Vec<f32> }
 
@@ -67,16 +112,18 @@ priv fn credit(mut to: Vec<f32>, size: LowSize, i: u64, s: Shift, amount: f32) {
     to[y1 + x1] += amount * fx * fy
 }
 
-/// QP offsets from texture alone: errors count for less where the picture is busy.
-priv fn texture_offsets(f: LowFrame, strength: f64) -> Vec<f32> {
-    if strength == 0.0 { return Vec.filled(f.masking.len(), 0.0f32) }
-    let k = strength.to_f32()
-    [k * (m - MEAN_MASKING) for m in f.masking]
+/// What the window's average difficulty adds to QP when there is no tree to spread bits by.
+fn Lookahead.window_complexity(la: Lookahead, end: u64) -> f64 {
+    if la.o.tree > 0.0 { return 0.0 }
+    let sum = 0u64
+    for i in la.start..end {
+        let f = la.frames[i - la.base]
+        sum += if f.before.is_empty() { f.intra_sum } else { f.best_before(1).sum }
+    }
+    let average = sum.to_f64() / ((end - la.start) * la.size.wide * la.size.high).to_f64()
+    6.0 * (1.0 - COMPLEXITY_SHARE) * std.f64.log2((average + 1.0) / TYPICAL_COST)
 }
-/// `LowFrame.masking` of ordinary video.
-priv const MEAN_MASKING: f32 = 8.0
-
-/// A macroblock's information that later pictures can reuse, in SATD: more where QP is lower.
-priv fn own_information(f: LowFrame, texture: [f32]) -> Vec<f32> {
-    [f.intra[i].to_f32() * std.f32.exp2(-texture[i] / 6.0) for i in 0..f.intra.len()]
-}
+/// Cost of an average macroblock of ordinary video at half size.
+priv const TYPICAL_COST: f64 = 100.0
+/// 1 would keep QP constant and 0 the bits per picture.
+priv const COMPLEXITY_SHARE: f64 = 0.6

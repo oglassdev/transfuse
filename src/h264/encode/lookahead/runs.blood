@@ -1,0 +1,168 @@
+namespace transfuse.h264.encode
+
+/// A picture's place in the coding order. `lo` and `hi` are the nearest references around it.
+@derive(Copy)
+struct Step {
+    frame: u64
+    kind: transfuse.h264.SliceKind
+    idr: bool
+    reference: bool
+    lo: u64
+    hi: u64
+    /// Where a B picture's QP sits between that of its P picture, 0, and the last level, 1.
+    level: f64
+}
+
+/// A run of B pictures in coding order: `lo`, `hi` and `frame` count from the picture before the run.
+struct Run { length: u64, steps: Vec<Step> }
+
+/// What there is to choose from with some longest run and some `levels` of B pictures that others refer to.
+struct Runs {
+    /// Shortest first.
+    list: Vec<Run>
+    /// How far away references can be, nearest first: before and after the picture.
+    before: Vec<u64>
+    after: Vec<u64>
+}
+
+fn Runs.of(max_b: u64, levels: u64) -> Runs {
+    let r = Runs { list: [], before: [], after: [] }
+    for n in 0..max_b + 1 {
+        if !is_worthwhile(n, max_b, levels) { continue }
+        let steps: Vec<Step> = []
+        split_run(0, n + 1, 1, levels, mut steps)
+        let deepest = steps.fold(1.0) { a, s => std.f64.max(a, s.level) }
+        add_distance(mut r.before, n + 1)
+        for s in mut steps {
+            s.level = s.level / deepest
+            add_distance(mut r.before, s.frame - s.lo)
+            add_distance(mut r.after, s.hi - s.frame)
+        }
+        r.list.push(Run { length: n, steps: move steps })
+    }
+    r.before.sort()
+    r.after.sort()
+    r
+}
+
+/// Whether runs of `n` B pictures are worth trying. Longer runs that a pyramid halves evenly do as well
+/// as the lengths between, and share most of their costs.
+priv fn is_worthwhile(n: u64, max_b: u64, levels: u64) -> bool { n <= 2 || (if levels == 0 { n == max_b } else { (n & (n + 1)) == 0 }) }
+
+priv fn add_distance(mut to: Vec<u64>, d: u64) { if !to.contains(d) { to.push(d) } }
+
+/// Appends the B pictures between `lo` and `hi` in coding order. `level` counts from 1.
+priv fn split_run(lo: u64, hi: u64, level: u64, levels: u64, mut out: Vec<Step>) {
+    let step = Step { frame: 0, kind: .B, idr: false, reference: false, lo, hi, level: level.to_f64() }
+    if hi - lo >= 4 && level <= levels {
+        let middle = (lo + hi) / 2
+        out.push(Step { frame: middle, reference: true, ..step })
+        split_run(lo, middle, level + 1, levels, mut out)
+        split_run(middle, hi, level + 1, levels, mut out)
+        return
+    }
+    for k in lo + 1..hi { out.push(Step { frame: k, ..step }) }
+}
+
+/// Fills in the B costs any run inside the window may need.
+fn Lookahead.compare_pairs(mut la: Lookahead, end: u64) needs { std.tasks.Tasks } {
+    let base = la.base
+    let wanted: Vec<Step> = []
+    for lo in la.start - std.num.min(la.start, 1)..end {
+        for run in la.runs.list {
+            for s in run.steps {
+                let t = Step { frame: lo + s.frame, lo: lo + s.lo, hi: lo + s.hi, ..s }
+                if t.hi >= end || la.frames[t.frame - base].has_pair(t.frame - t.lo, t.hi - t.frame) { continue }
+                if !(wanted.any { w => w.frame == t.frame && w.lo == t.lo && w.hi == t.hi }) { wanted.push(t) }
+            }
+        }
+    }
+    let frames = la.frames.view_of()
+    let size = la.size
+    let pairs = std.tasks.par_map_dynamic(wanted.view_of(), 1) { s =>
+        let f = frames[s.frame - base]
+        pair_costs(
+            f.luma.view_of(), frames[s.lo - base].luma.view_of(), frames[s.hi - base].luma.view_of(), f.intra.view_of(),
+            size, f.before[place_of(f.before, s.frame - s.lo)], f.after[place_of(f.after, s.hi - s.frame)],
+        )
+    }
+    let i = 0u64
+    for pair in move pairs {
+        la.frames[wanted[i].frame - base].pairs.push(move pair)
+        i += 1
+    }
+}
+
+/// The cheapest coding order for the pictures from `start` to `end`.
+fn Lookahead.arrange(la: Lookahead, end: u64) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let at = la.start
+    let key = la.last_idr
+    while at < end {
+        let kind = la.key_at(at, end, key)
+        if kind is .Some(idr) {
+            if idr { key = at }
+            out.push(Step { frame: at, kind: .I, idr, reference: true, lo: at, hi: at, level: 0.0 })
+            at += 1
+            continue
+        }
+        // Runs can't cross a key picture.
+        let stop = at + 1
+        while stop < end && la.key_at(stop, end, key) is .None { stop += 1 }
+        la.arrange_scene(at - 1, stop - 1, mut out)
+        at = stop
+    }
+    out
+}
+
+/// Shortest path from picture `from` to `last`, both P or I, where an edge is a run of B pictures and
+/// the P picture after it.
+priv fn Lookahead.arrange_scene(la: Lookahead, from: u64, last: u64, mut out: Vec<Step>) {
+    let n = last - from
+    let best: Vec<u64> = [0]
+    let run: Vec<u64> = [0]
+    for j in 1..n + 1 {
+        let cost = std.u64.MAX
+        let choice = 0u64
+        for r in 0..la.runs.list.len() {
+            let b = la.runs.list[r].length
+            if b >= j { continue }
+            let hi = from + j
+            let between = la.runs.list[r].steps.fold(0u64) { a, s => a + la.pair_cost(hi - b - 1, s) }
+            let c = best[j - b - 1] + la.frames[hi - la.base].best_before(b + 1).sum + between * B_PERCENT / 100
+            if c <= cost { cost = c; choice = r }
+        }
+        best.push(cost)
+        run.push(choice)
+    }
+    let ends: Vec<u64> = []
+    let j = n
+    while j > 0 {
+        ends.push(j)
+        j -= la.runs.list[run[j]].length + 1
+    }
+    ends.reverse()
+    for e in ends {
+        let hi = from + e
+        let lo = hi - la.runs.list[run[e]].length - 1
+        out.push(Step { frame: hi, kind: .P, idr: false, reference: true, lo, hi, level: 0.0 })
+        for s in la.runs.list[run[e]].steps { out.push(Step { frame: lo + s.frame, lo: lo + s.lo, hi: lo + s.hi, ..s }) }
+    }
+}
+
+/// B pictures code less of what prediction leaves, because their quantiser is coarser. Forcing the
+/// resulting picture types on libx264 at constant QP was most efficient between 80 and 90.
+priv const B_PERCENT: u64 = 85
+
+priv fn Lookahead.pair_cost(la: Lookahead, before: u64, s: Step) -> u64 {
+    la.frames[before + s.frame - la.base].pair(s.frame - s.lo, s.hi - s.frame).sum
+}
+
+/// The estimated SATD of a picture coded as `s`.
+fn Lookahead.step_cost(la: Lookahead, s: Step) -> u64 {
+    match s.kind {
+        .I => la.frames[s.frame - la.base].intra_sum,
+        .P => la.frames[s.frame - la.base].best_before(s.frame - s.lo).sum,
+        .B => la.pair_cost(0, s),
+    }
+}

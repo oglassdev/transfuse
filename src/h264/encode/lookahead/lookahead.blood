@@ -1,0 +1,139 @@
+namespace transfuse.h264.encode
+
+pub struct LookaheadOptions {
+    /// Coded size, which source pictures must have.
+    pub mbs_wide: u64
+    pub mbs_high: u64
+    pub frame_rate: f64
+    pub rate: RateMode
+    pub limit: Option<BufferLimit> = .None
+    /// Pictures to look at beyond the last coded P or I picture.
+    pub window: u64 = 40
+    /// Longest run of B pictures.
+    pub max_b: u64 = 7
+    /// The lowest `QPY` there is: 0, or less above 8 bits.
+    pub least_qp: i32 = 0
+    /// Levels of B pictures that others refer to. Capped at `refs - 2`.
+    pub pyramid: u64 = 3
+    /// `max_num_ref_frames`.
+    pub refs: u64 = 5
+    /// Limits on the distance between IDR pictures. A cut sooner than `min_key` gets an I picture.
+    pub min_key: u64 = 25
+    pub max_key: u64 = 250
+    pub scene_cuts: bool = true
+    /// The error, summed over the 64 samples of a block, up to which its motion isn't searched further.
+    pub settled: i32 = 64
+    /// Strength of QP offsets by texture: 3 follows SSIM fully, 0 is best for PSNR.
+    pub texture: f64 = 2.0
+    /// QP decrease per doubling of a macroblock's value to later pictures.
+    pub tree: f64 = 2.0
+    /// Quantiser step ratio of the last level of B pictures to P pictures.
+    pub pb_ratio: f64 = 1.3
+}
+
+pub struct Lookahead {
+    o: LookaheadOptions
+    size: LowSize
+    /// Pictures from display number `base` on; the first `analysed` have their costs.
+    frames: Vec<LowFrame>
+    base: u64
+    analysed: u64
+    finished: bool
+    /// First picture that has no plan.
+    start: u64
+    last_idr: u64
+    frame_num: u32
+    /// References in coding order.
+    stored: Vec<StoredRef>
+    runs: Runs
+    /// Steps of the current run, last first, with their QP offsets.
+    queue: Vec<Step>
+    queue_offsets: Vec<Vec<f32>>
+    ahead: RateWindow
+    complexity: f64
+    rate: RateControl
+}
+
+pub fn Lookahead.new(o: LookaheadOptions) -> Lookahead {
+    let options = o.clone()
+    options.refs = std.num.max(o.refs, 1)
+    options.max_b = if options.refs < 2 { 0 } else { std.num.min(o.max_b, 16) }
+    options.window = std.num.max(o.window, options.max_b + 2)
+    if o.rate is .Constant { .. } | .Lossless { options.tree = 0.0; options.texture = 0.0 }
+    let levels = std.num.min(o.pyramid, std.num.max(options.refs, 2) - 2)
+    let runs = Runs.of(options.max_b, levels)
+    let rate = RateControl.new(o.rate, o.frame_rate, options.tree, o.limit)
+    Lookahead {
+        size: LowSize.of(o.mbs_wide, o.mbs_high), o: move options, frames: [], base: 0, analysed: 0, finished: false,
+        start: 0, last_idr: 0, frame_num: 0, stored: [], runs: move runs, queue: [], queue_offsets: [],
+        ahead: RateWindow { steps: [], last: false }, complexity: 0.0, rate: move rate,
+    }
+}
+
+/// Takes the next picture in display order. Only a small copy is kept.
+pub fn Lookahead.push(mut la: Lookahead, p: transfuse.media.Picture) needs { std.tasks.Tasks } {
+    la.frames.push(LowFrame.new(p, la.size))
+    if la.frames.len() - la.analysed >= BATCH { la.analyse() }
+}
+
+/// No more pictures will come: `next` plans all that are left.
+pub fn Lookahead.finish(mut la: Lookahead) needs { std.tasks.Tasks } {
+    la.finished = true
+    la.analyse()
+}
+
+/// The next picture to code, or `None` until more pictures are pushed. With a target bitrate or a buffer limit, plans
+/// depend on the sizes reported before: report each picture the same number of plans later every time.
+pub fn Lookahead.next(mut la: Lookahead) -> Option<Plan> needs { std.tasks.Tasks } {
+    if la.queue.is_empty() && !la.plan_run() { return .None }
+    let step = la.queue.try_pop() ?? return .None
+    let offsets = la.queue_offsets.try_pop() ?? return .None
+    .Some(la.emit(step, offsets))
+}
+
+/// What a second pass over the same video needs to spread its bits, once all pictures are reported.
+pub fn Lookahead.learned(la: Lookahead) -> Vec<RateStep> { la.rate.learned.clone() }
+
+/// Uses what the first pass learned. Its lookahead must have had the same options, except for the rate.
+pub fn Lookahead.follow(mut la: Lookahead, move learned: Vec<RateStep>) { la.rate.follow(move learned) }
+
+/// By how much to raise every QP of the oldest picture not reported yet, up to 51, and code it again before
+/// reporting it. More than 0 when its `bits`, parameter sets included, would arrive too late.
+pub fn Lookahead.raise(mut la: Lookahead, bits: u64) -> i32 { la.rate.raise(bits.to_f64()) }
+
+/// The number of pictures that arrive too late even at the highest QP.
+pub fn Lookahead.missed(la: Lookahead) -> u64 { la.rate.missed }
+
+/// The size of a coded picture, in coding order.
+pub fn Lookahead.report(mut la: Lookahead, bits: u64) { la.rate.report(bits.to_f64()) }
+
+/// Decides the types of the next run of pictures and their QP offsets.
+priv fn Lookahead.plan_run(mut la: Lookahead) -> bool needs { std.tasks.Tasks } {
+    let known = la.base + la.analysed
+    if known == la.start || (!la.finished && known < la.start + la.o.window) { return false }
+    let end = std.num.min(known, la.start + la.o.window)
+    la.compare_pairs(end)
+    let steps = la.arrange(end)
+
+    // The first run ends with the first step that isn't a B picture, in display order.
+    let count = 1u64
+    while count < steps.len() && steps[count].kind is .B { count += 1 }
+    la.ahead = RateWindow { steps: [RateStep { kind: rate_kind(s.kind), cost: la.step_cost(s).to_f64() } for s in steps], last: la.finished && end == known }
+    let offsets = la.offsets(steps.view_of(), count, end)
+    la.complexity = la.window_complexity(end)
+    la.start = steps[0].frame + 1
+    for i in 0..count { la.queue.push(steps[count - 1 - i]) }
+    la.queue_offsets = move offsets
+    la.queue_offsets.reverse()
+    true
+}
+
+/// Frees pictures that no later decision looks at.
+fn Lookahead.forget(mut la: Lookahead) {
+    let keep = la.start - std.num.min(la.start, std.num.max(la.o.max_b, MAX_REPEATS) + 1)
+    if keep > la.base {
+        la.frames.drop_front(keep - la.base)
+        la.analysed -= keep - la.base
+        la.base = keep
+    }
+}

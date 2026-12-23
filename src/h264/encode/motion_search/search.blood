@@ -1,0 +1,182 @@
+namespace transfuse.h264.encode
+
+/// A macroblock to predict. `samples` holds it with rows `PRED_STRIDE` apart, plane `p` from `at[p]`,
+/// like the output of `predict_inter`.
+@derive(Copy)
+pub struct SearchSource {
+    pub samples: [i16]
+    pub at: [u64; 3]
+    /// Its luma position in the picture.
+    pub x: u64
+    pub y: u64
+}
+
+/// A partition's place in its macroblock, in luma samples.
+@derive(Copy, Eq)
+pub struct SearchPart { pub x: u64, pub y: u64, pub w: u64, pub h: u64 }
+
+pub const WHOLE_PART: SearchPart = SearchPart { x: 0, y: 0, w: 16, h: 16 }
+
+/// The vectors a macroblock may use, inclusive, in quarter samples.
+@derive(Copy, Eq)
+pub struct MvRange { pub min_x: i32, pub max_x: i32, pub min_y: i32, pub max_y: i32 }
+
+/// How far past the picture's edge a macroblock may lie, in full samples. Everything beyond the filters'
+/// reach repeats the edge, and `REF_PAD` leaves room for the filters.
+priv const OUTSIDE: i32 = 24
+
+/// Bounded by the level (table A-1; `level` is `level_idc`) and by the padding of `RefPlanes`.
+@overflow(wrap)
+pub fn MvRange.of(level: u32, r: RefPlanes, x: u64, y: u64) -> MvRange {
+    let down = if level <= 10 { 64i32 } else if level <= 20 { 128 } else if level <= 30 { 256 } else { 512 }
+    let px = x.to_i32()
+    let py = y.to_i32()
+    MvRange {
+        min_x: std.num.max(-(px + OUTSIDE) * 4, -8192), max_x: std.num.min((r.width.to_i32() - 16 + OUTSIDE - px) * 4, 8191),
+        min_y: std.num.max(-(py + OUTSIDE) * 4, -down * 4), max_y: std.num.min((r.height.to_i32() - 16 + OUTSIDE - py) * 4, down * 4 - 1),
+    }
+}
+
+@inline(always) @overflow(wrap)
+pub fn MvRange.clamp(r: MvRange, v: transfuse.h264.Mv) -> transfuse.h264.Mv {
+    vector(std.num.clamp(v.x.to_i32(), r.min_x, r.max_x), std.num.clamp(v.y.to_i32(), r.min_y, r.max_y))
+}
+@inline(always)
+fn MvRange.has(r: MvRange, x: i32, y: i32) -> bool { x >= r.min_x && x <= r.max_x && y >= r.min_y && y <= r.max_y }
+
+@inline(always) @overflow(wrap)
+priv fn vector(x: i32, y: i32) -> transfuse.h264.Mv { transfuse.h264.Mv { x: x.to_i16(), y: y.to_i16() } }
+
+/// What a vector costs besides its prediction's error.
+@derive(Copy)
+pub struct SearchGoal {
+    /// The predicted vector that `mvd` counts from.
+    pub pred: transfuse.h264.Mv
+    /// What a bit is worth in absolute differences, times 256.
+    pub lambda: u32
+    pub range: MvRange
+    /// If no full-sample vector costs less than this in absolute differences, the search ends there.
+    pub refine_below: u32 = 4294967295
+}
+
+/// How full-sample positions are searched, after the candidates.
+@derive(Copy, Eq)
+pub enum SearchPattern { Diamond, Hexagon, MultiHexagon }
+
+@derive(Copy, Eq)
+pub struct SearchEffort {
+    pub pattern: SearchPattern
+    /// Farthest a pattern looks from the best candidate, in full samples.
+    pub reach: i32
+    /// Most steps of the half and the quarter sample refinement.
+    pub half_steps: u32
+    pub quarter_steps: u32
+    /// Refine with all 8 neighbours instead of 4.
+    pub square: bool
+    /// Count chroma error in the refinement.
+    pub chroma: bool
+    /// How many candidates compete at their exact sub-sample position too, the predicted vector first.
+    pub exact: u64 = 16
+    /// Down to half samples, compare by absolute differences of luma alone.
+    pub plain_halves: bool = false
+}
+
+/// `level` from 0, the fastest, to 4.
+pub fn SearchEffort.of(level: u32) -> SearchEffort {
+    match level {
+        0 => SearchEffort { pattern: .Diamond, reach: 8, half_steps: 1, quarter_steps: 1, square: false, chroma: false },
+        1 => SearchEffort { pattern: .Hexagon, reach: 16, half_steps: 1, quarter_steps: 1, square: false, chroma: false },
+        2 => SearchEffort { pattern: .Hexagon, reach: 16, half_steps: 2, quarter_steps: 2, square: false, chroma: true },
+        3 => SearchEffort { pattern: .MultiHexagon, reach: 16, half_steps: 2, quarter_steps: 3, square: false, chroma: true },
+        _ => SearchEffort { pattern: .MultiHexagon, reach: 24, half_steps: 3, quarter_steps: 4, square: true, chroma: true },
+    }
+}
+
+/// A vector with its cost: half the 4x4 Hadamard magnitudes of the error, `error`, plus the vector's bits
+/// times lambda. `rough` is the best full-sample cost in absolute differences.
+@derive(Copy, Eq)
+pub struct Found { pub mv: transfuse.h264.Mv, pub cost: u32, pub error: u32, pub rough: u32 }
+
+/// Finds a vector for one partition. Unless the effort has `plain_halves`, the result costs no more than any
+/// of the `candidates`, the predicted vector or the zero vector, each moved into the goal's range. At most 14
+/// candidates count.
+pub fn search(src: SearchSource, r: RefPlanes, part: SearchPart, goal: SearchGoal, effort: SearchEffort, candidates: [transfuse.h264.Mv]) -> Found {
+    let seeds = PartSeeds.new()
+    run_search(src, r, part, goal, effort, candidates, false, mut seeds)
+}
+
+/// `search` for a whole macroblock, which also notes the best vectors for its parts on the way.
+pub fn search_whole(src: SearchSource, r: RefPlanes, goal: SearchGoal, effort: SearchEffort, candidates: [transfuse.h264.Mv], mut seeds: PartSeeds) -> Found {
+    seeds = PartSeeds.new()
+    run_search(src, r, WHOLE_PART, goal, effort, candidates, true, mut seeds)
+}
+
+/// Where a search starts.
+struct Starts {
+    /// The first `count` are distinct vectors, the predicted one first.
+    mvs: [transfuse.h264.Mv; 16]
+    count: u64
+    /// The first `whole` are the distinct full samples nearest to them.
+    x: [i32; 16]
+    y: [i32; 16]
+    whole: u64
+}
+
+@inline(always) @overflow(wrap)
+priv fn Starts.of(goal: SearchGoal, candidates: [transfuse.h264.Mv]) -> Starts {
+    let s = Starts { mvs: [transfuse.h264.Mv { x: 0, y: 0 }; 16], count: 0, x: [0; 16], y: [0; 16], whole: 0 }
+    for i in 0..std.num.min(candidates.len(), 14) + 2 {
+        let v = goal.range.clamp(if i == 0 { goal.pred } else if i == 1 { transfuse.h264.Mv { x: 0, y: 0 } } else { candidates[i - 2] })
+        let known = false
+        for k in 0..s.count { if s.mvs[k & 15] == v { known = true } }
+        if known { continue }
+        s.mvs[s.count & 15] = v
+        s.count += 1
+        let x = (v.x.to_i32() + 2) >> 2
+        let y = (v.y.to_i32() + 2) >> 2
+        for k in 0..s.whole { if s.x[k & 15] == x && s.y[k & 15] == y { known = true } }
+        if known { continue }
+        s.x[s.whole & 15] = x
+        s.y[s.whole & 15] = y
+        s.whole += 1
+    }
+    s
+}
+
+@overflow(wrap)
+priv fn run_search(
+    src: SearchSource, r: RefPlanes, part: SearchPart, goal: SearchGoal, effort: SearchEffort, candidates: [transfuse.h264.Mv],
+    track: bool, mut seeds: PartSeeds,
+) -> Found {
+    let starts = Starts.of(goal, candidates)
+    let t = Hunt {
+        x: starts.x[0], y: starts.y[0], cost: 4294967295,
+        min_x: (goal.range.min_x + 3) >> 2, max_x: goal.range.max_x >> 2, min_y: (goal.range.min_y + 3) >> 2, max_y: goal.range.max_y >> 2,
+        origin: r.full_at((src.x + part.x).to_i32(), (src.y + part.y).to_i32()),
+        from: src.at[0] + part.y * transfuse.h264.PRED_STRIDE + part.x, w: part.w, h: part.h, goal, track, seeds,
+    }
+    t.visit(src.samples, r, starts)
+    match effort.pattern {
+        .Diamond => t.diamond(src.samples, r, effort.reach),
+        .Hexagon => { let _ = t.hexagon(src.samples, r, effort.reach) }
+        .MultiHexagon => t.multi_hexagon(src.samples, r, effort.reach),
+    }
+    seeds = t.seeds
+    let f = Fine { src, part, goal, chroma: effort.chroma && part.w >= 8 && part.h >= 8 && !(r.chroma is .Mono), x: 0, y: 0, cost: 4294967295, error: 0 }
+    if effort.plain_halves && t.cost < goal.refine_below {
+        let rough = t.cost
+        let v = t.halves(src, part, r, starts.mvs[0..std.num.min(starts.count, effort.exact)], effort.half_steps)
+        f.offer(r, v.x.to_i32(), v.y.to_i32())
+        f.refine(r, 1, effort.quarter_steps, effort.square)
+        return Found { mv: vector(f.x, f.y), cost: f.cost, error: f.error, rough }
+    }
+    f.offer(r, t.x * 4, t.y * 4)
+    if t.cost >= goal.refine_below { return Found { mv: vector(f.x, f.y), cost: f.cost, error: f.error, rough: t.cost } }
+    for k in 0..std.num.min(starts.count, effort.exact) {
+        let v = starts.mvs[k & 15]
+        if v != vector(t.x * 4, t.y * 4) { f.offer(r, v.x.to_i32(), v.y.to_i32()) }
+    }
+    f.refine(r, 2, effort.half_steps, effort.square)
+    f.refine(r, 1, effort.quarter_steps, effort.square)
+    Found { mv: vector(f.x, f.y), cost: f.cost, error: f.error, rough: t.cost }
+}

@@ -1,0 +1,72 @@
+namespace transfuse.h264.encode
+
+/// Pictures analysed together, so that threads have work.
+priv const BATCH: u64 = 8
+
+/// Fills in the costs of new pictures: intra, and inter against every reference in reach.
+fn Lookahead.analyse(mut la: Lookahead) needs { std.tasks.Tasks } {
+    let from = la.analysed
+    let n = la.frames.len()
+    if from == n { return }
+    let size = la.size
+    let frames = la.frames.view_of()
+    let fresh: Vec<u64> = [i for i in from..n]
+    let intra = std.tasks.par_map_dynamic(fresh.view_of(), 1) { i => intra_costs(frames[i].luma.view_of(), size) }
+    let at = from
+    for costs in move intra {
+        la.frames[at].intra_sum = costs.fold(0u64) { a, v => a + v.to_u64() }
+        la.frames[at].intra = move costs
+        at += 1
+    }
+
+    // Each task follows one picture outwards in one direction, so motion can start from the nearer reference.
+    let settled = la.o.settled
+    let jobs: Vec<u64> = [2 * i for i in from..n]
+    for i in from - std.num.min(from, la.o.max_b)..n { jobs.push(2 * i + 1) }
+    let views = la.frames.view_of()
+    let before = la.runs.before.view_of()
+    let after = la.runs.after.view_of()
+    let found = std.tasks.par_map_dynamic(jobs.view_of(), 1) { j =>
+        if j & 1 == 0 { search_before(views, j / 2, before, size, settled) } else { search_after(views, j / 2, after, size, settled) }
+    }
+    let i = 0u64
+    for result in move found {
+        let (inters, faded) = move result
+        let f = jobs[i] / 2
+        if jobs[i] & 1 == 0 {
+            la.frames[f].before = move inters
+            la.frames[f].faded = move faded
+        } else {
+            la.frames[f].after.append_move(move inters)
+        }
+        i += 1
+    }
+    la.analysed = n
+}
+
+priv fn search_before(frames: [LowFrame], i: u64, distances: [u64], size: LowSize, settled: i32) -> (Vec<Inter>, Vec<Faded>) {
+    let f = frames[i]
+    let inters: Vec<Inter> = []
+    let faded: Vec<Faded> = []
+    for d in distances {
+        if d > i { break }
+        let ref = frames[i - d]
+        let pan = find_pan(f.profile, ref.profile)
+        let inter = inter_costs(f.luma.view_of(), ref.luma.view_of(), f.intra.view_of(), size, inters.view_of(), d, pan, settled)
+        if faded_costs(f, ref, size, inter, inters.view_of(), pan, settled) is .Some(w) { faded.push(move w) }
+        inters.push(move inter)
+    }
+    (move inters, move faded)
+}
+/// Only for pictures that weren't there yet the last time.
+priv fn search_after(frames: [LowFrame], i: u64, distances: [u64], size: LowSize, settled: i32) -> (Vec<Inter>, Vec<Faded>) {
+    let f = frames[i]
+    let inters: Vec<Inter> = []
+    for d in distances[f.after.len()..] {
+        if i + d >= frames.len() { break }
+        let ref = frames[i + d]
+        let closer = if inters.is_empty() { f.after.view_of() } else { inters.view_of() }
+        inters.push(inter_costs(f.luma.view_of(), ref.luma.view_of(), f.intra.view_of(), size, closer, d, find_pan(f.profile, ref.profile), settled))
+    }
+    (move inters, [])
+}

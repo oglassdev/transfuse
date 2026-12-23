@@ -1,0 +1,100 @@
+namespace transfuse.h264.encode
+
+/// The best by absolute differences of the search so far, the `starts` and up to `steps` rounds of half
+/// samples around whichever of these is best.
+@overflow(wrap)
+fn Hunt.halves(mut t: Hunt, src: SearchSource, part: SearchPart, r: RefPlanes, starts: [transfuse.h264.Mv], steps: u32) -> transfuse.h264.Mv {
+    let best = vector(t.x * 4, t.y * 4)
+    let px = ((src.x + part.x) * 4).to_i32()
+    let py = ((src.y + part.y) * 4).to_i32()
+    for v in starts {
+        if (v.x | v.y) & 3 == 0 { continue }
+        let s = r.spot(px + v.x.to_i32(), py + v.y.to_i32())
+        let cost = block_sad(src.samples, t.from, r.samples, s, r.row, t.w, t.h) + t.goal.vector_cost(v.x.to_i32(), v.y.to_i32())
+        if cost < t.cost { t.cost = cost; best = v }
+    }
+    if (best.x | best.y) & 1 != 0 { return best }
+    for _ in 0..steps {
+        let from = best
+        let at = [0u64; 4]
+        let near = [from; 4]
+        for i in 0..4u64 {
+            let (x, y) = (from.x.to_i32() + 2 * NEAR_X[i], from.y.to_i32() + 2 * NEAR_Y[i])
+            if t.goal.range.has(x, y) { near[i] = vector(x, y) }
+            at[i] = r.spot(px + near[i].x.to_i32(), py + near[i].y.to_i32()).a
+        }
+        let sads = block_sad4(src.samples, t.from, r.samples, at, r.row, t.w, t.h)
+        for i in 0..4u64 {
+            let cost = sads[i] + t.goal.vector_cost(near[i].x.to_i32(), near[i].y.to_i32())
+            if cost < t.cost { t.cost = cost; best = near[i] }
+        }
+        if best == from { break }
+    }
+    best
+}
+
+/// The state of a sub-sample search.
+struct Fine {
+    src: SearchSource
+    part: SearchPart
+    goal: SearchGoal
+    chroma: bool
+    x: i32
+    y: i32
+    cost: u32
+    error: u32
+}
+
+/// The neighbours: 4 across and down, then the corners. Each is opposite the next or the last.
+priv const NEAR_X: [i32; 8] = [-1, 1, 0, 0, -1, 1, -1, 1]
+priv const NEAR_Y: [i32; 8] = [0, 0, -1, 1, -1, 1, 1, -1]
+
+@overflow(wrap)
+fn Fine.refine(mut f: Fine, r: RefPlanes, step: i32, rounds: u32, square: bool) {
+    // The neighbour that was the middle before.
+    let back = 8u64
+    for _ in 0..rounds {
+        let (x, y) = (f.x, f.y)
+        let to = 8u64
+        for i in 0..(if square { 8u64 } else { 4 }) {
+            if i == back { continue }
+            if f.offer(r, x + step * NEAR_X[i], y + step * NEAR_Y[i]) { to = i }
+        }
+        if to == 8 { return }
+        back = to ^ 1
+    }
+}
+
+/// Tries a vector, and returns whether it is the best so far.
+@overflow(wrap)
+fn Fine.offer(mut f: Fine, r: RefPlanes, x: i32, y: i32) -> bool {
+    if !f.goal.range.has(x, y) { return false }
+    let extra = f.goal.vector_cost(x, y)
+    if extra >= f.cost { return false }
+    let px = f.src.x + f.part.x
+    let py = f.src.y + f.part.y
+    let from = f.src.at[0] + f.part.y * transfuse.h264.PRED_STRIDE + f.part.x
+    let error = block_satd(f.src.samples, from, r.samples, r.spot(px.to_i32() * 4 + x, py.to_i32() * 4 + y), r.row, f.part.w, f.part.h)
+    if error + extra >= f.cost { return false }
+    if f.chroma {
+        error += chroma_satd(f.src, r, f.part, x, y)
+        if error + extra >= f.cost { return false }
+    }
+    f.x = x
+    f.y = y
+    f.cost = error + extra
+    f.error = error
+    true
+}
+
+/// Error of both chroma planes. The part is at least 8x8.
+@overflow(wrap)
+priv fn chroma_satd(src: SearchSource, r: RefPlanes, part: SearchPart, x: i32, y: i32) -> u32 {
+    let from = r.chroma_offset(part)
+    if r.chroma is .C444 {
+        let s = r.spot(((src.x + part.x) * 4).to_i32() + x, ((src.y + part.y) * 4).to_i32() + y)
+        return block_satd(src.samples, src.at[1] + from, r.samples, s.in_plane(r, 1), r.row, part.w, part.h)
+            + block_satd(src.samples, src.at[2] + from, r.samples, s.in_plane(r, 2), r.row, part.w, part.h)
+    }
+    r.chroma_error(src.samples, src.at[1] + from, src.at[2] + from, r.chroma_spot(src.x, src.y, part, x, y), part.w >> 1)
+}

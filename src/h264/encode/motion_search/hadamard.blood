@@ -1,0 +1,90 @@
+namespace transfuse.h264.encode
+
+// Sums of absolute Hadamard coefficients, the usual guess at what a difference costs after its transform.
+
+/// Half the magnitudes of four 4x4 blocks' coefficients, summed in parts. The last step of the transform
+/// only takes the larger magnitude, as `|a + b| + |a - b|` is `2 * max(|a|, |b|)`.
+@inline(always) @overflow(wrap)
+fn transformed4(d0: simd<i16, 16>, d1: simd<i16, 16>, d2: simd<i16, 16>, d3: simd<i16, 16>) -> simd<i16, 16> {
+    let a = d0 + d1
+    let b = d0 - d1
+    let c = d2 + d3
+    let d = d2 - d3
+    across4(a + c, a - c) + across4(b + d, b - d)
+}
+@inline(always)
+priv fn across4(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<i16, 16> {
+    let (s, d) = fold_ones(p, q)
+    let (x, y) = split_twos(s, d)
+    std.simd.i16x16.max(size16(x), size16(y))
+}
+
+/// The last step down, then all across.
+@inline(always) @overflow(wrap)
+priv fn across8(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let (s, d) = fold_ones(a + b, a - b)
+    let (x, y) = split_twos(s, d)
+    let (p, q) = split_fours(x + y, x - y)
+    std.simd.i16x16.max(size16(p), size16(q))
+}
+
+/// The same for two 8x8 blocks, each in its own half of the result.
+@inline(always) @overflow(wrap)
+fn transformed8(r: [simd<i16, 16>; 8]) -> simd<i32, 8> {
+    let a = r
+    for i in 0..4u64 { a[i] = r[i] + r[i + 4]; a[i + 4] = r[i] - r[i + 4] }
+    let b = a
+    for i in 0..2u64 {
+        for k in 0..2u64 { b[4 * k + i] = a[4 * k + i] + a[4 * k + i + 2]; b[4 * k + i + 2] = a[4 * k + i] - a[4 * k + i + 2] }
+    }
+    spread_beside(across8(b[0], b[1]) + across8(b[2], b[3])) + spread_beside(across8(b[4], b[5]) + across8(b[6], b[7]))
+}
+
+/// Sums and differences of neighbouring lanes 0-1, 2-3 and so on, those of `p` and `q` interleaved.
+@inline(always) @overflow(wrap)
+priv fn fold_ones(p: simd<i16, 16>, q: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>) {
+    let a = p.to_array()
+    let b = q.to_array()
+    let even = std.simd.i16x16.from_array([a[0], b[0], a[2], b[2], a[4], b[4], a[6], b[6], a[8], b[8], a[10], b[10], a[12], b[12], a[14], b[14]])
+    let odd = std.simd.i16x16.from_array([a[1], b[1], a[3], b[3], a[5], b[5], a[7], b[7], a[9], b[9], a[11], b[11], a[13], b[13], a[15], b[15]])
+    (even + odd, even - odd)
+}
+/// Lanes 0-1 and 4-5 of every eight from `p` then `q`, and lanes 2-3 and 6-7.
+@inline(always)
+priv fn split_twos(p: simd<i16, 16>, q: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>) {
+    let a = p.to_array()
+    let b = q.to_array()
+    (std.simd.i16x16.from_array([a[0], a[1], b[0], b[1], a[4], a[5], b[4], b[5], a[8], a[9], b[8], b[9], a[12], a[13], b[12], b[13]]),
+        std.simd.i16x16.from_array([a[2], a[3], b[2], b[3], a[6], a[7], b[6], b[7], a[10], a[11], b[10], b[11], a[14], a[15], b[14], b[15]]))
+}
+@inline(always)
+priv fn split_fours(p: simd<i16, 16>, q: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>) {
+    let a = p.to_array()
+    let b = q.to_array()
+    (std.simd.i16x16.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], a[8], a[9], a[10], a[11], b[8], b[9], b[10], b[11]]),
+        std.simd.i16x16.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7], a[12], a[13], a[14], a[15], b[12], b[13], b[14], b[15]]))
+}
+
+/// The sum of all lanes, which count as unsigned.
+@inline(always) @overflow(wrap)
+fn total_of(v: simd<i16, 16>) -> u32 { std.simd.i32x8.reduce_add(spread16(v)).to_u32() }
+
+/// Sums of a lower and an upper lane each, which count as unsigned.
+@inline(always) @overflow(wrap)
+fn spread16(v: simd<i16, 16>) -> simd<i32, 8> {
+    let a = v.to_array()
+    std.simd.i32x8.from_array([positive(a[0]), positive(a[1]), positive(a[2]), positive(a[3]), positive(a[4]), positive(a[5]), positive(a[6]), positive(a[7])])
+        + std.simd.i32x8.from_array([positive(a[8]), positive(a[9]), positive(a[10]), positive(a[11]), positive(a[12]), positive(a[13]), positive(a[14]), positive(a[15])])
+}
+/// Sums of neighbouring lanes, which count as unsigned.
+@inline(always) @overflow(wrap)
+priv fn spread_beside(v: simd<i16, 16>) -> simd<i32, 8> {
+    let a = v.to_array()
+    std.simd.i32x8.from_array([positive(a[0]), positive(a[2]), positive(a[4]), positive(a[6]), positive(a[8]), positive(a[10]), positive(a[12]), positive(a[14])])
+        + std.simd.i32x8.from_array([positive(a[1]), positive(a[3]), positive(a[5]), positive(a[7]), positive(a[9]), positive(a[11]), positive(a[13]), positive(a[15])])
+}
+@inline(always) @overflow(wrap)
+priv fn positive(v: i16) -> i32 { v.to_i32() & 65535 }
+
+@inline(always) @overflow(wrap)
+fn size16(v: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.max(v, transfuse.mc.splat16(0) - v) }

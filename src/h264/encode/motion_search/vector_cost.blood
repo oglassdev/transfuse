@@ -1,0 +1,64 @@
+namespace transfuse.h264.encode
+
+/// Bits of one component of `mvd` with CABAC, in 1/256, by size: about `2 log2(d + 1) + 1.7`. The last 64
+/// entries are what `d / 64` adds for sizes over 191.
+priv const MVD_BITS: [u16; 256] = [
+    205, 947, 1247, 1459, 1624, 1759, 1873, 1971, 2058, 2136, 2206, 2271, 2330, 2385, 2436, 2483,
+    2528, 2570, 2610, 2648, 2684, 2718, 2751, 2783, 2813, 2842, 2870, 2897, 2922, 2948, 2972, 2995,
+    3018, 3040, 3061, 3082, 3102, 3122, 3141, 3160, 3178, 3196, 3213, 3230, 3247, 3263, 3279, 3295,
+    3310, 3325, 3339, 3354, 3368, 3382, 3395, 3409, 3422, 3434, 3447, 3460, 3472, 3484, 3496, 3507,
+    3519, 3530, 3541, 3552, 3563, 3573, 3584, 3594, 3604, 3614, 3624, 3634, 3644, 3653, 3663, 3672,
+    3681, 3690, 3699, 3708, 3717, 3725, 3734, 3742, 3751, 3759, 3767, 3775, 3783, 3791, 3799, 3807,
+    3814, 3822, 3829, 3837, 3844, 3851, 3859, 3866, 3873, 3880, 3887, 3894, 3901, 3907, 3914, 3921,
+    3927, 3934, 3940, 3946, 3953, 3959, 3965, 3972, 3978, 3984, 3990, 3996, 4002, 4008, 4013, 4019,
+    4025, 4031, 4036, 4042, 4048, 4053, 4059, 4064, 4069, 4075, 4080, 4085, 4091, 4096, 4101, 4106,
+    4111, 4116, 4121, 4126, 4131, 4136, 4141, 4146, 4151, 4156, 4161, 4165, 4170, 4175, 4179, 4184,
+    4189, 4193, 4198, 4202, 4207, 4211, 4216, 4220, 4224, 4229, 4233, 4237, 4242, 4246, 4250, 4254,
+    4259, 4263, 4267, 4271, 4275, 4279, 4283, 4287, 4291, 4295, 4299, 4303, 4307, 4311, 4315, 4319,
+    0, 0, 0, 117, 302, 450, 573, 678, 770, 852, 926, 993, 1055, 1112, 1164, 1213,
+    1260, 1303, 1344, 1383, 1420, 1455, 1489, 1521, 1551, 1581, 1609, 1637, 1663, 1689, 1713, 1737,
+    1760, 1782, 1804, 1825, 1846, 1866, 1885, 1904, 1922, 1940, 1958, 1975, 1992, 2008, 2024, 2040,
+    2056, 2071, 2085, 2100, 2114, 2128, 2142, 2155, 2168, 2181, 2194, 2207, 2219, 2231, 2243, 2255,
+]
+
+@inline(always) @overflow(wrap)
+priv fn mvd_bits(d: i32) -> u32 {
+    let n = std.num.max(d, -d).to_u32()
+    let near = std.num.min(n, 191)
+    let far = 192 + std.num.min(n >> 6, 63)
+    MVD_BITS[near.to_u64()].to_u32() + MVD_BITS[far.to_u64()].to_u32()
+}
+
+/// The bits of the vector `(x, y)` where `pred` is predicted, as absolute error. `lambda` is that of `SearchGoal`.
+@inline(always) @overflow(wrap)
+fn mv_cost(pred: transfuse.h264.Mv, lambda: u32, x: i32, y: i32) -> u32 {
+    ((mvd_bits(x - pred.x.to_i32()) + mvd_bits(y - pred.y.to_i32())) * lambda + 32768) >> 16
+}
+
+@inline(always)
+fn SearchGoal.vector_cost(g: SearchGoal, x: i32, y: i32) -> u32 { mv_cost(g.pred, g.lambda, x, y) }
+
+/// Costs of four full-sample vectors.
+@inline(always) @overflow(wrap)
+fn SearchGoal.full_costs(g: SearchGoal, x: simd<i32, 4>, y: simd<i32, 4>) -> [u32; 4] {
+    let dx = distance4(x, g.pred.x)
+    let dy = distance4(y, g.pred.y)
+    let cost = [0u32; 4]
+    if std.simd.boolx4.any(std.simd.i32x4.max(dx, dy) > std.simd.i32x4.splat(191)) {
+        let (a, b) = (dx.to_array(), dy.to_array())
+        for i in 0..4u64 { cost[i] = ((mvd_bits(a[i]) + mvd_bits(b[i])) * g.lambda + 32768) >> 16 }
+        return cost
+    }
+    let (a, b) = (dx.to_array(), dy.to_array())
+    for i in 0..4u64 {
+        cost[i] = ((MVD_BITS[(a[i] & 255).to_u64()].to_u32() + MVD_BITS[(b[i] & 255).to_u64()].to_u32()) * g.lambda + 32768) >> 16
+    }
+    cost
+}
+
+/// Quarter samples between full samples `v` and `pred`.
+@inline(always) @overflow(wrap)
+priv fn distance4(v: simd<i32, 4>, pred: i16) -> simd<i32, 4> {
+    let d = v * std.simd.i32x4.splat(4) - std.simd.i32x4.splat(pred.to_i32())
+    std.simd.i32x4.max(d, std.simd.i32x4.splat(0) - d)
+}

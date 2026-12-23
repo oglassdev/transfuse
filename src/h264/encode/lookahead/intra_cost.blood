@@ -1,0 +1,57 @@
+namespace transfuse.h264.encode
+
+/// Intra cost of every block, predicted from source samples. Fills `intra`.
+priv fn intra_costs(luma: [i16], size: LowSize) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(size.wide * size.high)
+    for by in 0..size.high {
+        for bx in 0..size.wide { out.push(std.num.min(intra_cost(luma, size, bx, by) + 3 * LOW_LAMBDA, 65535).to_u16()) }
+    }
+    out
+}
+
+/// The best of DC, vertical, horizontal and gradient prediction.
+@overflow(wrap)
+priv fn intra_cost(s: [i16], size: LowSize, bx: u64, by: u64) -> i32 {
+    let w = size.stride
+    let at = size.at + by * 8 * w + bx * 8
+    let top = load8(s, at - w)
+    let left = [0i16; 8]
+    let left_sum = 0i32
+    for i in 0..8u64 {
+        left[i] = s[at + i * w - 1]
+        left_sum += left[i].to_i32()
+    }
+    let top_sum = total8(top)
+    let dc = if bx > 0 && by > 0 {
+        (left_sum + top_sum + 8) >> 4
+    } else if bx > 0 {
+        (left_sum + 4) >> 3
+    } else if by > 0 {
+        (top_sum + 4) >> 3
+    } else {
+        128
+    }
+    let zero = splat8(0)
+    let best = intra_satd(s, at, w, splat8(dc.to_i16()), left, 0, 0)
+    if by > 0 { best = std.num.min(best, intra_satd(s, at, w, top, left, 0, 0)) }
+    if bx > 0 { best = std.num.min(best, intra_satd(s, at, w, zero, left, 1, 0)) }
+    if bx > 0 && by > 0 { best = std.num.min(best, intra_satd(s, at, w, top, left, 1, s[at - w - 1])) }
+    best
+}
+
+/// SATD against rows `base + use_left * (left[y] - corner)`.
+@inline(always) @overflow(wrap)
+priv fn intra_satd(s: [i16], at: u64, w: u64, base: simd<i16, 8>, left: [i16; 8], use_left: i16, corner: i16) -> i32 {
+    let sum = splat8(0)
+    for half in 0..2u64 {
+        let i = 4 * half
+        let a = at + i * w
+        sum = sum + satd8x4(
+            load8(s, a) - base - splat8(use_left * (left[i] - corner)),
+            load8(s, a + w) - base - splat8(use_left * (left[i + 1] - corner)),
+            load8(s, a + 2 * w) - base - splat8(use_left * (left[i + 2] - corner)),
+            load8(s, a + 3 * w) - base - splat8(use_left * (left[i + 3] - corner)),
+        )
+    }
+    total8(sum)
+}

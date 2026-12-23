@@ -1,0 +1,63 @@
+namespace transfuse.h264.encode
+
+/// `block_satd` against a blend of the reference, at `weight` 64ths, with a prediction in `held` from `at`,
+/// rows `PRED_STRIDE` apart (8-273 and 8-276).
+@overflow(wrap)
+fn blended_satd(src: [i16], from: u64, ref: [i16], s: Spot, stride: u64, held: [i16], at: u64, weight: i32, max: i16, w: u64, h: u64) -> u32 {
+    let k = weight.to_i16()
+    let other = held[at..]
+    if w == 16 {
+        if h == 16 { return measure_blend(Compared.at(src, from, ref, s, stride, 16, 16), other, k, max, 16, 16) }
+        return measure_blend(Compared.at(src, from, ref, s, stride, 16, 8), other, k, max, 16, 8)
+    }
+    if w == 8 {
+        if h == 16 { return measure_blend(Compared.at(src, from, ref, s, stride, 8, 16), other, k, max, 8, 16) }
+        if h == 8 { return measure_blend(Compared.at(src, from, ref, s, stride, 8, 8), other, k, max, 8, 8) }
+        return measure_blend(Compared.at(src, from, ref, s, stride, 8, 4), other, k, max, 8, 4)
+    }
+    if h == 8 { return measure_blend(Compared.at(src, from, ref, s, stride, 4, 8), other, k, max, 4, 8) }
+    measure_blend(Compared.at(src, from, ref, s, stride, 4, 4), other, k, max, 4, 4)
+}
+
+@inline(always) @overflow(wrap)
+priv fn measure_blend(c: Compared, after: [i16], weight: i16, max: i16, w: u64, h: u64) -> u32 {
+    let held = after[0..(h - 1) * transfuse.h264.PRED_STRIDE + w]
+    let step = if w == 16 { 4u64 } else { 8 }
+    let sum = c.blended_strip(held, weight, max, 0, w, h)
+    if h > step { sum = sum + c.blended_strip(held, weight, max, step, w, h) }
+    if h > 2 * step { sum = sum + c.blended_strip(held, weight, max, 2 * step, w, h) + c.blended_strip(held, weight, max, 3 * step, w, h) }
+    total_of(sum)
+}
+
+@inline(always) @overflow(wrap)
+priv fn Compared.blended_strip(c: Compared, held: [i16], weight: i16, max: i16, y: u64, w: u64, h: u64) -> simd<i16, 16> {
+    let paired = w == 16 || h >= 8
+    transformed4(
+        c.blend_difference(held, weight, max, y, w, paired), c.blend_difference(held, weight, max, y + 1, w, paired),
+        c.blend_difference(held, weight, max, y + 2, w, paired), c.blend_difference(held, weight, max, y + 3, w, paired),
+    )
+}
+
+@inline(always) @overflow(wrap)
+priv fn Compared.blend_difference(c: Compared, held: [i16], weight: i16, max: i16, y: u64, w: u64, paired: bool) -> simd<i16, 16> {
+    let i = y * transfuse.h264.PRED_STRIDE
+    let k = y * c.stride
+    let far = 4 * transfuse.h264.PRED_STRIDE
+    let src = if w == 16 { row16(c.src, i) } else { narrow_rows(c.src, i, far, w, paired) }
+    let other = if w == 16 { row16(held, i) } else { narrow_rows(held, i, far, w, paired) }
+    let a = if w == 16 { row16(c.a, k) } else { narrow_rows(c.a, k, 4 * c.stride, w, paired) }
+    let b = if w == 16 { row16(c.b, k) } else { narrow_rows(c.b, k, 4 * c.stride, w, paired) }
+    let new = transfuse.mc.mean16(a, b)
+    if weight == 32 { return src - transfuse.mc.mean16(new, other) }
+    src - blend_rows(new, other, weight, max)
+}
+
+@inline(always) @overflow(wrap)
+priv fn blend_rows(new: simd<i16, 16>, other: simd<i16, 16>, weight: i16, max: i16) -> simd<i16, 16> {
+    let weights = transfuse.mc.pairs(weight, 64 - weight)
+    let round = std.simd.i32x8.splat(32)
+    let shift = std.simd.i32x8.splat(6)
+    let low = (std.simd.i16x16.madd(transfuse.mc.zip_low(new, other), weights) + round) >> shift
+    let high = (std.simd.i16x16.madd(transfuse.mc.zip_high(new, other), weights) + round) >> shift
+    transfuse.mc.clip_pack(low, high, max)
+}

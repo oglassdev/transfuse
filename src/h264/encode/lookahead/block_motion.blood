@@ -1,0 +1,164 @@
+namespace transfuse.h264.encode
+
+/// Motion of a low-resolution block, in samples of the full-size picture: half-sample steps here.
+@derive(Copy, Eq)
+struct Shift { x: i32, y: i32 }
+
+/// Blocks of one picture predicted from the one `distance` pictures away.
+struct Inter {
+    distance: u64
+    shifts: Vec<Shift>
+    costs: Vec<u16>
+    /// Of the cheaper of this and intra prediction, over all blocks.
+    sum: u64
+}
+
+/// SATD that one bit of side information is worth.
+priv const LOW_LAMBDA: i32 = 2
+/// Longest shift, about the vertical vector limit of level 3 and up.
+priv const MAX_SHIFT: i32 = 500
+
+/// Bits of a signed Exp-Golomb code.
+@inline(always) @overflow(wrap)
+priv fn code_length(v: i32) -> i32 {
+    let code = if v > 0 { 2 * v } else { 1 - 2 * v }
+    63 - 2 * code.to_u32().leading_zeros().to_i32()
+}
+@inline(always) @overflow(wrap)
+priv fn shift_cost(s: Shift, p: Shift) -> i32 { LOW_LAMBDA * (code_length(s.x - p.x) + code_length(s.y - p.y)) }
+
+@inline(always)
+priv fn median(a: i32, b: i32, c: i32) -> i32 { std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c)) }
+
+/// Predicts every block of `cur` from `ref`, which is `distance` pictures away. `closer`
+/// has the same picture's predictions from closer ones, nearest first, and `pan` its motion as a whole.
+/// Blocks with a sum of absolute differences up to `settled` aren't searched further.
+priv fn inter_costs(cur: [i16], ref: [i16], intra: [u16], size: LowSize, closer: [Inter], distance: u64, pan: Shift, settled: i32) -> Inter {
+    let n = size.wide * size.high
+    let shifts: Vec<Shift> = Vec.with_capacity(n)
+    let costs: Vec<u16> = Vec.with_capacity(n)
+    let sum = 0u64
+    let zero = Shift { x: 0, y: 0 }
+    let known = closer.len()
+    for by in 0..size.high {
+        for bx in 0..size.wide {
+            let i = by * size.wide + bx
+            let left = if bx > 0 { shifts[i - 1] } else { zero }
+            let top = if by > 0 { shifts[i - size.wide] } else { left }
+            let corner = if by > 0 && bx + 1 < size.wide { shifts[i - size.wide + 1] } else { top }
+            let further = if known > 0 { extend(closer[known - 1].shifts[i], closer[known - 1].distance.to_i32(), distance.to_i32()) } else { zero }
+            let (s, cost) = search_block(cur, ref, size, bx * 8, by * 8, [left, top, corner, further, pan], settled)
+            shifts.push(s)
+            costs.push(cost.to_u16())
+            sum += std.num.min(cost.to_u16(), intra[i]).to_u64()
+        }
+    }
+    Inter { distance, shifts: move shifts, costs: move costs, sum }
+}
+/// Motion over `from` pictures continued to `to`.
+@inline(always) @overflow(wrap)
+priv fn extend(s: Shift, from: i32, to: i32) -> Shift { limit(Shift { x: s.x * to / from, y: s.y * to / from }) }
+@inline(always)
+priv fn limit(s: Shift) -> Shift { Shift { x: within(s.x, -MAX_SHIFT, MAX_SHIFT), y: within(s.y, -MAX_SHIFT, MAX_SHIFT) } }
+
+/// The search for the motion of one block.
+priv struct BlockSearch {
+    source: [i16; 64]
+    ref: [i16]
+    size: LowSize
+    x: u64
+    y: u64
+    /// The motion that differences are coded against.
+    predicted: Shift
+    best: Shift
+    cost: i32
+}
+
+/// Tries whole samples only.
+@inline(always) @overflow(wrap)
+priv fn BlockSearch.offer_whole(mut b: BlockSearch, s: Shift) -> bool {
+    let c = sad_whole(b.source, b.ref, b.size, b.x, b.y, s) + shift_cost(s, b.predicted)
+    if c >= b.cost { return false }
+    b.cost = c
+    b.best = s
+    true
+}
+
+@inline(always) @overflow(wrap)
+priv fn BlockSearch.offer(mut b: BlockSearch, s: Shift) {
+    let c = sad_at(b.source, b.ref, b.size, b.x, b.y, s) + shift_cost(s, b.predicted)
+    if c < b.cost { b.cost = c; b.best = s }
+}
+
+/// The best motion of a block and its cost. `near` are guesses, the first three those of its neighbours.
+@overflow(wrap)
+priv fn search_block(source: [i16], ref: [i16], size: LowSize, x: u64, y: u64, near: [Shift; 5], settled: i32) -> (Shift, i32) {
+    let p = Shift { x: median(near[0].x, near[1].x, near[2].x), y: median(near[0].y, near[1].y, near[2].y) }
+    let still = Shift { x: 0, y: 0 }
+    let b = BlockSearch { source: copy_block(source, size, x, y), ref, size, x, y, predicted: p, best: still, cost: std.i32.MAX }
+    b.offer_whole(still)
+    let starts = [p, near[0], near[1], near[2], near[3], near[4]]
+    for i in 0..6u64 {
+        let seen = starts[i] == still
+        for j in 0..i { seen = seen || starts[j] == starts[i] }
+        if !seen { b.offer(starts[i]) }
+    }
+    if b.cost > settled { b.descend() }
+    (b.best, satd_at(b.source, ref, size, x, y, b.best) + shift_cost(b.best, p))
+}
+
+/// Follows falling costs from the best place so far.
+@inline(always) @overflow(wrap)
+priv fn BlockSearch.descend(mut b: BlockSearch) {
+    if !is_whole(b.best) {
+        b.cost = std.i32.MAX
+        b.offer_whole(Shift { x: b.best.x & -2, y: b.best.y & -2 })
+    }
+    // Hexagons of radius 2. Each step only has the three corners the last one didn't see.
+    let from = 0u64
+    let count = 6u64
+    for _ in 0..16 {
+        let centre = b.best
+        let towards = 6u64
+        for k in from..from + count {
+            let corner = HEXAGON[k % 6]
+            if b.offer_whole(limit(Shift { x: centre.x + 2 * corner[0], y: centre.y + 2 * corner[1] })) { towards = k % 6 }
+        }
+        if towards == 6 { break }
+        from = towards + 5
+        count = 3
+    }
+    let centre = b.best
+    for k in 0..4u64 { b.offer_whole(limit(Shift { x: centre.x + 2 * CROSS[k][0], y: centre.y + 2 * CROSS[k][1] })) }
+    for _ in 0..2 {
+        let centre = b.best
+        for k in 0..4u64 { b.offer(limit(Shift { x: centre.x + CROSS[k][0], y: centre.y + CROSS[k][1] })) }
+        if b.best == centre { break }
+    }
+}
+
+/// Clockwise.
+priv const HEXAGON: [[i32; 2]; 6] = [[-2, 0], [-1, -2], [1, -2], [2, 0], [1, 2], [-1, 2]]
+priv const CROSS: [[i32; 2]; 4] = [[0, -1], [-1, 0], [1, 0], [0, 1]]
+
+/// Which prediction a block of a B picture uses: bit 0 for list 0, bit 1 for list 1, 0 for intra.
+@derive(Copy)
+struct PairBlock { cost: u16, lists: u8 }
+/// Blocks of a B picture between the pictures `back` earlier and `ahead` later.
+struct Pair { back: u64, ahead: u64, blocks: Vec<PairBlock>, sum: u64 }
+
+/// Chooses between both references, their average and intra for every block.
+priv fn pair_costs(cur: [i16], ref0: [i16], ref1: [i16], intra: [u16], size: LowSize, a: Inter, b: Inter) -> Pair {
+    let blocks: Vec<PairBlock> = Vec.with_capacity(size.wide * size.high)
+    let sum = 0u64
+    for i in 0..size.wide * size.high {
+        let best = PairBlock { cost: intra[i], lists: 0 }
+        if a.costs[i] < best.cost { best = PairBlock { cost: a.costs[i], lists: 1 } }
+        if b.costs[i] < best.cost { best = PairBlock { cost: b.costs[i], lists: 2 } }
+        let mean = satd_mean(cur, ref0, ref1, size, i % size.wide * 8, i / size.wide * 8, a.shifts[i], b.shifts[i]) + 4 * LOW_LAMBDA
+        if mean < best.cost.to_i32() { best = PairBlock { cost: mean.to_u16(), lists: 3 } }
+        sum += best.cost.to_u64()
+        blocks.push(best)
+    }
+    Pair { back: a.distance, ahead: b.distance, blocks: move blocks, sum }
+}

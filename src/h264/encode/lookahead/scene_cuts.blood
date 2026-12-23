@@ -1,0 +1,46 @@
+namespace transfuse.h264.encode
+
+/// `Some(true)` for an IDR picture, `Some(false)` for another I picture.
+fn Lookahead.key_at(la: Lookahead, i: u64, end: u64, last_idr: u64) -> Option<bool> {
+    if i == 0 { return .Some(true) }
+    let since = i - last_idr
+    if since >= la.o.max_key { return .Some(true) }
+    if la.o.scene_cuts && la.is_cut(i, end, since) { return .Some(since >= la.o.min_key) }
+    .None
+}
+
+/// Whether picture `i` starts a scene: neither it nor the next one resembles either of the two before.
+/// The next ones tell a cut from a flash. `end` limits which pictures count.
+priv fn Lookahead.is_cut(la: Lookahead, i: u64, end: u64, since_key: u64) -> bool {
+    // A key picture gets cheaper the longer the last one has served.
+    let served = std.f64.min(since_key.to_f64() / la.o.max_key.to_f64(), 1.0)
+    let threshold = if since_key < la.o.min_key { 0.94 } else { 0.94 - 0.25 * served * served }
+    // Chance matches make a new scene look less new. A jump from calm to calm gives it away.
+    let jump = la.step_change(i)
+    let before = std.num.min(since_key.saturating_sub(1), i - la.base - 1)
+    let calm = i + 1 < end && la.is_calm(jump, end - i - 1, { k => i + 1 + k }) && la.is_calm(jump, before, { k => i - 1 - k })
+    if calm { threshold = std.f64.min(threshold, 0.65) }
+    for m in i..std.num.min(i + 2, end) {
+        let f = la.frames[m - la.base]
+        for d in m + 1 - i..m + 3 - i {
+            if !f.has_before(d) { continue }
+            if f.best_before(d).sum.to_f64() < threshold * f.intra_sum.to_f64() { return false }
+        }
+    }
+    true
+}
+
+/// Whether up to `n` pictures on one side of a change of `jump` change much less. Looks past repeated
+/// pictures, because all motion comes in jumps when every picture is shown more than once.
+priv fn Lookahead.is_calm(la: Lookahead, jump: u64, n: u64, picture: |u64| -> u64 from {}) -> bool {
+    for k in 0..std.num.min(n, MAX_REPEATS) {
+        let change = la.step_change(picture(k))
+        if change * 8 >= jump { return change * 5 < jump * 2 }
+    }
+    true
+}
+/// Enough for 10 pictures a second shown at 60.
+priv const MAX_REPEATS: u64 = 6
+
+/// Cost of predicting picture `i` from the one before.
+priv fn Lookahead.step_change(la: Lookahead, i: u64) -> u64 { la.frames[i - la.base].best_before(1).sum }

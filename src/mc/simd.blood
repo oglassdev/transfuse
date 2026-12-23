@@ -16,25 +16,6 @@ pub fn clamp16(v: simd<i16, 16>, lo: i16, hi: i16) -> simd<i16, 16> {
 @inline(always) @overflow(wrap)
 pub fn mean16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { (a + b + splat16(1)) >> splat16(1) }
 
-/// The first `w` lanes from `d`, the rest 0.
-@inline(always)
-pub fn fetch_part(d: [i16], w: u64) -> simd<i16, 16> {
-    let z = 0i16
-    if w == 16 { return load16(d, 0) }
-    if w == 8 { return std.simd.i16x16.from_array([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], z, z, z, z, z, z, z, z]) }
-    if w == 4 { return std.simd.i16x16.from_array([d[0], d[1], d[2], d[3], z, z, z, z, z, z, z, z, z, z, z, z]) }
-    std.simd.i16x16.from_array([d[0], d[1], z, z, z, z, z, z, z, z, z, z, z, z, z, z])
-}
-
-/// Writes the first `w` lanes, 2, 4 or 8, to `d`.
-@inline(always)
-pub fn store_part(v: simd<i16, 16>, mut d: [i16], w: u64) {
-    let x = v.to_array()
-    d[0] = x[0]; d[1] = x[1]
-    if w >= 4 { d[2] = x[2]; d[3] = x[3] }
-    if w == 8 { d[4] = x[4]; d[5] = x[5]; d[6] = x[6]; d[7] = x[7] }
-}
-
 /// Two alternating factors for `madd`.
 @inline(always)
 pub fn pairs(a: i16, b: i16) -> simd<i16, 16> { std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b]) }
