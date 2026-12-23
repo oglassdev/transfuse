@@ -1,0 +1,61 @@
+namespace transfuse.hevc.encode
+
+/// Rounding when levels aren't searched for.
+priv const KEEP_INTRA: f32 = 0.33
+priv const KEEP_INTER: f32 = 0.17
+
+/// A square transform block of one plane: position in the coding tree block, in the plane's samples.
+@derive(Copy)
+struct PlaneSpot { plane: u64, x: u64, y: u64, log2: u32 }
+
+/// Codes one block, whose prediction is in place, and reconstructs it. `depth` is that of its transform unit.
+/// Appends its levels, and its record if it needs one.
+@overflow(wrap)
+fn code_block(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, b: PlaneSpot, intra: u8, depth: u32) -> Coded {
+    let luma = b.plane == 0
+    let inter = intra == transfuse.hevc.INTER
+    let spec = TbSpec {
+        log2: b.log2, plane: b.plane.to_u8(), intra, qp: c.qps[b.plane], bits: if luma { c.sps.luma_bits } else { c.sps.chroma_bits },
+        cbf_ctx: if luma { transfuse.hevc.CTX_CBF_LUMA + bit_of(depth == 0) } else { transfuse.hevc.CTX_CBF_CHROMA + depth.to_u64() },
+        sign_hiding: c.pps.sign_hiding, skip_allowed: c.pps.transform_skip,
+    }
+    let q = Quantizer {
+        costs: w.costs,
+        rule: QuantRule { lambda: if luma { c.lambda.ssd } else { c.lambda.ssd / c.lambda.chroma }, trellis: true, keep: if inter { KEEP_INTER } else { KEEP_INTRA } },
+    }
+    let at = canvas_at(b.plane, b.x, b.y)
+    let stride = CANVAS_ROW[b.plane]
+    let first = job.levels.len()
+    let coded = q.code(mut w.scratch, spec, Samples { data: w.source, at, stride }, Samples { data: w.s, at, stride }, mut job.levels)
+    if !(coded.residual is .None) { w.scratch.reconstruct(spec, coded.residual, job.levels.view_of()[first..], mut w.s, at, stride) }
+    else if inter { return coded }
+    let h = half_for(b.plane)
+    job.tbs.push(transfuse.hevc.Tb {
+        x: ((cur.x >> h) + b.x).to_u16(), y: ((cur.y >> h) + b.y).to_u16(), plane: b.plane.to_u8(), log2: b.log2.to_u8(), intra,
+        residual: coded.residual, qp: c.qps[b.plane].to_i8(), levels_at: first.to_u32(), levels_len: (job.levels.len() - first).to_u32(),
+    })
+    coded
+}
+
+/// Codes the residual of an inter unit with the largest transforms.
+@overflow(wrap)
+fn code_inter_residual(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad) {
+    let log2 = std.num.min(n.log2, c.sps.log2_max_tb)
+    let parts = if log2 < n.log2 { 4u64 } else { 1 }
+    for i in 0..parts {
+        let x = n.x + ((i & 1) << log2.to_u64())
+        let y = n.y + ((i >> 1) << log2.to_u64())
+        for p in 0..3u64 {
+            let h = half_for(p)
+            let _ = code_block(c, cur, mut job, mut w, PlaneSpot { plane: p, x: x >> h, y: y >> h, log2: log2 - h.to_u32() }, transfuse.hevc.INTER, n.log2 - log2)
+        }
+    }
+}
+
+/// A unit without anything in it yet.
+fn new_unit(cur: Current, n: Quad, intra: bool) -> CodingUnit {
+    CodingUnit {
+        x: (cur.x + n.x).to_u16(), y: (cur.y + n.y).to_u16(), log2: n.log2.to_u8(), skip: false, intra, part: .P2Nx2N, luma_modes: [1; 4], chroma_mode: 4,
+        qp: 0, pus_at: 0, pus_len: 0, tbs_at: 0, tbs_len: 0,
+    }
+}

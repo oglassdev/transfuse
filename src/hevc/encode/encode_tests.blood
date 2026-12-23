@@ -1,0 +1,49 @@
+namespace transfuse.hevc.encode
+
+/// The samples inside the crop.
+priv fn raw_of(p: transfuse.media.Picture) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    p.write_raw(mut out)
+    out
+}
+
+/// Encodes the pictures, checks that a decoder shows what the encoder kept, in order, and returns the
+/// stream.
+priv fn encode_and_check(o: transfuse.h264.encode.EncodeOptions, pictures: [transfuse.media.Picture]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let e = Encoder.new(o)
+    let stream: Vec<u8> = []
+    let shown: Vec<transfuse.media.Picture> = []
+    for p in pictures { e.push<std.tasks.NoError>(p.clone(), mut stream) { q => shown.push(q.clone()) } }
+    e.finish<std.tasks.NoError>(mut stream) { q => shown.push(q.clone()) }
+    assert shown.len() == pictures.len()
+
+    let at = 0u64
+    let decoded = try transfuse.hevc.decode<std.tasks.NoError>(stream) { p =>
+        assert at < shown.len() && p.crop == shown[at].crop && raw_of(p).view_of() == raw_of(shown[at]).view_of()
+        at += 1
+    }
+    assert decoded.is_ok()
+    assert at == pictures.len()
+    stream
+}
+
+/// Not whole coding tree blocks, so cropping and forced splits count too.
+priv const FORMAT: transfuse.h264.encode.VideoFormat = transfuse.h264.encode.VideoFormat { width: 150, height: 86, rate: [25, 1] }
+priv fn moving_scenes(count: u64) -> Vec<transfuse.media.Picture> { [transfuse.h264.encode.moving_scene(FORMAT, t) for t in 0..count] }
+
+test "a decoder shows exactly what the encoder reconstructed" {
+    provide { std.tasks.PoolTasks } {
+        let pictures = moving_scenes(8)
+        for qp in [4i32, 26, 44] {
+            let stream = encode_and_check(transfuse.h264.encode.EncodeOptions { format: FORMAT, rate: .Constant { qp }, max_key: 6 }, pictures)
+            assert stream.len() > 100
+        }
+    }
+}
+
+test "later pictures cost less than the first when the scene only moves" {
+    provide { std.tasks.PoolTasks } {
+        let o = transfuse.h264.encode.EncodeOptions { format: FORMAT, rate: .Constant { qp: 30 } }
+        assert encode_and_check(o, moving_scenes(5)).len() < 4 * encode_and_check(o, moving_scenes(1)).len()
+    }
+}

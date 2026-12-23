@@ -44,36 +44,14 @@ pub struct CodingUnit {
     pub tbs_len: u32
 }
 
-/// What coding a unit depends on in the blocks to its left and above it. Depth 0, not skipped and DC where
-/// there is no such block, or no such intra block.
-@derive(Copy)
-pub struct CuNear {
-    /// `CtDepth`.
-    pub left_depth: u8 = 0
-    pub top_depth: u8 = 0
-    pub left_skip: bool = false
-    pub top_skip: bool = false
-    /// `IntraPredModeY` left of the upper and the lower half, and above the left and the right half. Modes
-    /// above come from inside the coding tree block only.
-    pub left_modes: [u8; 2] = [1, 1]
-    pub top_modes: [u8; 2] = [1, 1]
-}
-
-/// Width and height of the largest coding tree block, and that in 4x4 units.
-const MAX_CTB: u64 = 64
-const MAX_UNITS: u64 = 16
-
 /// What the row below needs to know of a coding tree block: everything along its bottom.
 @derive(Copy)
 struct CtbEdge {
-    available: bool
     /// Samples before the in-loop filters: 64 of luma, 32 of Cb, 32 of Cr.
     samples: [i16; 128]
     motion: [transfuse.hevc.MotionUnit; 16]
-    /// By 8 luma samples.
-    depth: [u8; 8]
-    skip: [bool; 8]
+    near: NearEdge
 }
 const NO_EDGE: CtbEdge = CtbEdge {
-    available: false, samples: [0; 128], motion: [transfuse.hevc.NO_MOTION; 16], depth: [0; 8], skip: [false; 8],
+    samples: [0; 128], motion: [transfuse.hevc.NO_MOTION; 16], near: NO_NEIGHBOUR,
 }

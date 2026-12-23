@@ -12,9 +12,9 @@ pub struct SaoGain {
     pub blocks: u32 = 0
 }
 
-/// Offsets for one or both chroma planes, or for luma. `bits` leaves out the context coded bin of the type.
+/// Offsets for both chroma planes, or for luma. `cost` is in bits and leaves out the context coded bin of the type.
 @derive(Copy)
-priv struct SaoOption { sao: [transfuse.hevc.Sao; 2], bits: f32, change: [i64; 2], cost: f32 }
+priv struct SaoOption { sao: [transfuse.hevc.Sao; 2], change: [i64; 2], cost: f32 }
 
 /// The best offsets of one block that don't depend on its neighbours: for luma, and for both chroma planes together.
 @derive(Copy)
@@ -24,7 +24,7 @@ priv struct SaoOptions { luma: SaoOption, chroma: SaoOption, per_error: [f32; 2]
 @derive(Copy)
 struct SaoBlockWork { stats: [SaoStats; 3], options: SaoOptions }
 
-priv const NO_OPTION: SaoOption = SaoOption { sao: [.Off; 2], bits: 0.0, change: [0; 2], cost: 0.0 }
+priv const NO_OPTION: SaoOption = SaoOption { sao: [.Off; 2], change: [0; 2], cost: 0.0 }
 priv const NO_WORK: SaoBlockWork = SaoBlockWork { stats: [NO_STATS; 3], options: SaoOptions { luma: NO_OPTION, chroma: NO_OPTION, per_error: [0.0; 2] } }
 
 /// Chooses the offsets of every block of a deblocked picture. Returns them with the slice flags for luma
@@ -58,101 +58,81 @@ fn choose_sao(ctx: transfuse.hevc.FilterContext, source: [i16], samples: [i16], 
     (move best, best_on, best_gain)
 }
 
-/// Picks each block's type and merges in coding order, as each choice changes what the next can merge with.
-/// The cost is in bits, relative to a picture without offsets.
+/// Picks for each block, in coding order, between its own offsets for luma and chroma, for one of them or for
+/// neither, and those of the block to the left or above. The cost is in bits, relative to a picture without offsets.
 priv fn settle(ctx: transfuse.hevc.FilterContext, work: [SaoBlockWork], on: [bool; 2]) -> (Vec<[transfuse.hevc.Sao; 3]>, f32, SaoGain) {
     let wide = ctx.sps.ctbs_wide
     let ctbs = ctx.syntax.ctbs.view_of()
     let out: Vec<[transfuse.hevc.Sao; 3]> = Vec.filled(work.len(), [.Off; 3])
     let total = 0f32
     let gain = SaoGain {}
-    let bins = SaoBins { merge: 0, kind: 0 }
-    let above = bins
+    let running = AdaptiveCost.start(ctx.slices[0].header)
+    let above = running
     for at in 0..work.len() {
         let x = at % wide
         let slice = ctbs[at].slice
-        let left = x > 0 && ctbs[at - 1].slice == slice && ctbs[at - 1].tile == ctbs[at].tile
-        let up = at >= wide && ctbs[at - wide].slice == slice && ctbs[at - wide].tile == ctbs[at].tile
-        if at == 0 || ctbs[at - 1].slice != slice { bins = SaoBins.start(ctx.slices[slice.to_u64()].header) }
-        else if x == 0 && ctx.pps.wavefront { bins = if up { above } else { SaoBins.start(ctx.slices[slice.to_u64()].header) } }
+        let header: view transfuse.hevc.SliceHeader = ctx.slices[slice.to_u64()].header
+        let params = CodeParams { sao: on, ..CodeParams.of(ctx.sps, ctx.pps, header) }
+        let left: Option<[transfuse.hevc.Sao; 3]> = if x > 0 && ctbs[at - 1].slice == slice && ctbs[at - 1].tile == ctbs[at].tile { .Some(out[at - 1]) } else { .None }
+        let top: Option<[transfuse.hevc.Sao; 3]> = if at >= wide && ctbs[at - wide].slice == slice && ctbs[at - wide].tile == ctbs[at].tile { .Some(out[at - wide]) } else { .None }
+        if at > 0 && ctbs[at - 1].slice != slice { running = AdaptiveCost.start(header) }
+        else if x == 0 && ctx.pps.wavefront && at > 0 {
+            running = if wide > 1 && ctbs[at - wide + 1].slice == slice { above } else { AdaptiveCost.start(header) }
+        }
+        running.bits = 0
 
-        let options = work[at].options
-        let next = bins
-        let bits = 0f32
-        if left { bits += code_bin(mut next.merge, 0) }
-        if up { bits += code_bin(mut next.merge, 0) }
-        let mine: [transfuse.hevc.Sao; 3] = [.Off; 3]
-        let change = 0i64
-        let cost = 0f32
-        for part in 0..2u64 {
-            if !on[part] { continue }
-            let o = if part == 0 { options.luma } else { options.chroma }
-            let with = next.kind
-            let without = next.kind
-            let bits_on = o.bits + code_bin(mut with, 1)
-            let bits_off = code_bin(mut without, 0)
-            let cost_on = o.cost - o.bits + bits_on
-            if !(o.sao[0] is .Off && o.sao[1] is .Off) && cost_on < bits_off {
-                next.kind = with
-                bits += bits_on
-                cost += cost_on - bits_on
-                change += o.change[0] + o.change[1]
-                if part == 0 { mine[0] = o.sao[0] } else {
-                    mine[1] = o.sao[0]
-                    mine[2] = o.sao[1]
+        let luma = work[at].options.luma
+        let chroma = work[at].options.chroma
+        let best: [transfuse.hevc.Sao; 3] = [.Off; 3]
+        let best_change = 0i64
+        let best_cost = 0f32
+        let next = running
+        for i in 0..6u64 {
+            let sao: [transfuse.hevc.Sao; 3] = [.Off; 3]
+            let change = 0i64
+            let error = 0f32
+            if i < 4 {
+                if i & 1 != 0 {
+                    if !on[0] { continue }
+                    sao[0] = luma.sao[0]
+                    change = luma.change[0]
+                    error = luma.change[0].to_f32() * work[at].options.per_error[0]
+                }
+                if i & 2 != 0 {
+                    if !on[1] { continue }
+                    sao[1] = chroma.sao[0]
+                    sao[2] = chroma.sao[1]
+                    change += chroma.change[0] + chroma.change[1]
+                    error += (chroma.change[0] + chroma.change[1]).to_f32() * work[at].options.per_error[1]
                 }
             } else {
-                next.kind = without
-                bits += bits_off
+                let .Some(theirs) = if i == 4 { left } else { top } else { continue }
+                sao = theirs
+                for c in 0..3u64 {
+                    let e = error_change(work[at].stats[c], theirs[c])
+                    change += e
+                    error += e.to_f32() * work[at].options.per_error[std.num.min(c, 1)]
+                }
+            }
+            let coded = running
+            put_sao(mut coded, params, sao, left, top)
+            let cost = error + coded.bits.to_f32() / 256.0
+            if i == 0 || cost < best_cost {
+                best = sao
+                best_change = change
+                best_cost = cost
+                next = coded
             }
         }
-        cost += bits
-        for side in 0..2u64 {
-            if !(if side == 0 { left } else { up }) { continue }
-            let theirs = out[if side == 0 { at - 1 } else { at - wide }]
-            let merged = bins
-            let merge_bits = if side == 1 && left { code_bin(mut merged.merge, 0) } else { 0.0 }
-            merge_bits += code_bin(mut merged.merge, 1)
-            let merge_cost = merge_bits
-            let merge_change = 0i64
-            for i in 0..3u64 {
-                let e = error_change(work[at].stats[i], theirs[i])
-                merge_change += e
-                merge_cost += e.to_f32() * options.per_error[std.num.min(i, 1)]
-            }
-            if merge_cost < cost {
-                cost = merge_cost
-                bits = merge_bits
-                change = merge_change
-                mine = theirs
-                next = merged
-            }
-        }
-        out[at] = mine
-        bins = next
-        if x == 1 || wide == 1 { above = bins }
-        total += cost
-        gain.error -= change
-        gain.bits += bits
-        if !(mine[0] is .Off && mine[1] is .Off && mine[2] is .Off) { gain.blocks += 1 }
+        out[at] = best
+        running = next
+        if x == 1 { above = running }
+        total += best_cost
+        gain.error -= best_change
+        gain.bits += running.bits.to_f32() / 256.0
+        if !(best[0] is .Off && best[1] is .Off && best[2] is .Off) { gain.blocks += 1 }
     }
     (move out, total, gain)
-}
-
-/// The states of the two contexts that `sao()` uses.
-@derive(Copy)
-priv struct SaoBins { merge: u8, kind: u8 }
-
-priv fn SaoBins.start(h: transfuse.hevc.SliceHeader) -> SaoBins {
-    let c = transfuse.hevc.Contexts.new(transfuse.hevc.init_type(h.kind, h.cabac_init), h.qp)
-    SaoBins { merge: c.states[transfuse.hevc.CTX_SAO_MERGE], kind: c.states[transfuse.hevc.CTX_SAO_TYPE] }
-}
-
-@overflow(wrap)
-priv fn code_bin(mut state: u8, bin: u32) -> f32 {
-    let bits = transfuse.h264.encode.COST[((state.to_u32() ^ bin) & 127).to_u64()].to_f32() / 256.0
-    state = transfuse.bits.adapted_state(state, bin)
-    bits
 }
 
 /// How the squared error of a plane of a block changes with these offsets.
@@ -177,12 +157,12 @@ priv fn offset_change(count: i32, sum: i32, o: i32) -> i64 { count.to_i64() * (o
 
 /// An offset for one class of samples. `cost` is in bits.
 @derive(Copy)
-priv struct Offset { value: i16, bits: f32, change: i64, cost: f32 }
+priv struct Offset { value: i16, change: i64, cost: f32 }
 
 /// The best offset of magnitude up to `max`. `sign` is 1 or -1 for edges, whose offsets have a fixed sign, or 0.
 @overflow(wrap)
 priv fn best_offset(count: i32, sum: i32, max: i32, sign: i32, per_error: f32) -> Offset {
-    let best = Offset { value: 0, bits: 1.0, change: 0, cost: 1.0 }
+    let best = Offset { value: 0, change: 0, cost: 1.0 }
     if count == 0 || sum == 0 || (sign > 0 && sum < 0) || (sign < 0 && sum > 0) { return best }
     // The error falls up to the mean difference. Beyond it both error and bits rise.
     let mean = (sum.abs() + count / 2) / count
@@ -192,7 +172,7 @@ priv fn best_offset(count: i32, sum: i32, max: i32, sign: i32, per_error: f32) -
         // `sao_offset_abs` in truncated unary code, and `sao_offset_sign`.
         let bits = (if m < max { m + 1 } else { m }).to_f32() + (if sign == 0 { 1.0 } else { 0.0 })
         let cost = change.to_f32() * per_error + bits
-        if cost < best.cost { best = Offset { value: o.to_i16(), bits, change, cost } }
+        if cost < best.cost { best = Offset { value: o.to_i16(), change, cost } }
     }
     best
 }
@@ -204,7 +184,6 @@ priv fn best_edge(s: SaoStats, class: u64, max: i32, per_error: f32) -> SaoOptio
     for k in 0..4u64 {
         let o = best_offset(s.edge_counts[class][k], s.edge_sums[class][k], max, if k < 2 { 1 } else { -1 }, per_error)
         offsets[k] = o.value
-        out.bits += o.bits
         out.change[0] = out.change[0] + o.change
         out.cost += o.cost
     }
@@ -214,7 +193,7 @@ priv fn best_edge(s: SaoStats, class: u64, max: i32, per_error: f32) -> SaoOptio
 
 @overflow(wrap)
 priv fn best_band(s: SaoStats, max: i32, per_error: f32) -> SaoOption {
-    let bands = [Offset { value: 0, bits: 1.0, change: 0, cost: 1.0 }; 32]
+    let bands = [Offset { value: 0, change: 0, cost: 1.0 }; 32]
     for k in 0..32u64 { bands[k] = best_offset(s.band_counts[k], s.band_sums[k], max, 0, per_error) }
     let first = 0u64
     let least = 0f32
@@ -230,12 +209,10 @@ priv fn best_band(s: SaoStats, max: i32, per_error: f32) -> SaoOption {
     for k in 0..4u64 {
         let o = bands[(first + k) & 31]
         offsets[k] = o.value
-        out.bits += o.bits
         out.change[0] = out.change[0] + o.change
         out.cost += o.cost
     }
     // `sao_band_position`.
-    out.bits += 5.0
     out.cost += 5.0
     out.sao[0] = .Band { first: first.to_u8(), offsets }
     out
@@ -252,7 +229,6 @@ priv fn block_options(ctx: transfuse.hevc.FilterContext, rule: SaoRule, at: u64,
     for class in 0..4u64 {
         let e = best_edge(s[0], class, max[0], per_error[0])
         // `sao_eo_class_luma`.
-        e.bits += 2.0
         e.cost += 2.0
         if e.cost < luma.cost { luma = e }
     }
@@ -261,21 +237,18 @@ priv fn block_options(ctx: transfuse.hevc.FilterContext, rule: SaoRule, at: u64,
         chroma = pair_options(best_band(s[1], max[1], per_error[1]), best_band(s[2], max[1], per_error[1]))
         for class in 0..4u64 {
             let e = pair_options(best_edge(s[1], class, max[1], per_error[1]), best_edge(s[2], class, max[1], per_error[1]))
-            e.bits += 2.0
-            e.cost += 2.0
+                e.cost += 2.0
             if e.cost < chroma.cost { chroma = e }
         }
     }
     // The bypass bin that tells band from edge offsets.
-    luma.bits += 1.0
     luma.cost += 1.0
-    chroma.bits += 1.0
     chroma.cost += 1.0
     SaoOptions { luma, chroma, per_error }
 }
 
 priv fn pair_options(a: SaoOption, b: SaoOption) -> SaoOption {
-    SaoOption { sao: [a.sao[0], b.sao[0]], bits: a.bits + b.bits, change: [a.change[0], b.change[0]], cost: a.cost + b.cost }
+    SaoOption { sao: [a.sao[0], b.sao[0]], change: [a.change[0], b.change[0]], cost: a.cost + b.cost }
 }
 
 /// The largest `sao_offset_abs`.

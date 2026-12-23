@@ -15,7 +15,7 @@ pub struct Neighbours {
 /// The side of a coding tree block that its neighbours see.
 @derive(Copy)
 pub struct NearEdge { depth: [u8; 8], skip: [u8; 8] }
-priv const NO_NEIGHBOUR: NearEdge = NearEdge { depth: [0; 8], skip: [0; 8] }
+const NO_NEIGHBOUR: NearEdge = NearEdge { depth: [0; 8], skip: [0; 8] }
 
 /// For the first coding tree block of a slice or row that has none above it. Otherwise `next_ctb` comes next.
 pub fn Neighbours.start() -> Neighbours {
@@ -93,9 +93,9 @@ pub fn QpState.start_group(mut q: QpState, p: CodeParams, x: u64, y: u64) {
     q.coded = false
 }
 
-/// Takes note of a unit's final QP.
+/// Takes note of a unit that has QP `qp`, as `put_coding_unit` does.
 @overflow(wrap)
-priv fn QpState.finish(mut q: QpState, cu: CodingUnit) {
+pub fn QpState.mark(mut q: QpState, cu: CodingUnit) {
     q.last = q.qp
     for i in 0..1u64 << (cu.log2 - 3).to_u64() {
         q.left[((cu.y >> 3).to_u64() + i) & 7] = q.qp.to_i8()
@@ -120,8 +120,8 @@ pub fn put_split<S: transfuse.h264.encode.BinSink>(mut s: S, p: CodeParams, near
 }
 
 /// `coding_unit()` (7.3.8.5). `pus` and `tbs` are those of this unit, whose `levels_at` index `levels`. A skipped
-/// unit has one merged prediction unit; another merged one that isn't partitioned has coefficients. The unit
-/// changes `qp.qp` only if it has coefficients.
+/// unit has one merged prediction unit; another merged one that isn't partitioned must have coefficients, unless
+/// it is larger than any transform block. The unit changes `qp.qp` only if it has coefficients.
 @overflow(wrap)
 pub fn put_coding_unit<S: transfuse.h264.encode.BinSink>(
     mut s: S, p: CodeParams, mut near: Neighbours, mut qp: QpState, cu: CodingUnit, pus: [transfuse.hevc.Pu], tbs: [transfuse.hevc.Tb], levels: [i32],
@@ -147,13 +147,14 @@ pub fn put_coding_unit<S: transfuse.h264.encode.BinSink>(
             put_transforms(mut s, p, mut qp, cu, tbs, levels)
         } else {
             for pu in pus { put_prediction_unit(mut s, p, p.log2_ctb - log2, pu) }
-            if cu.part is .P2Nx2N && pus[0].merge { assert !tbs.is_empty() }
-            else { s.bin(transfuse.hevc.CTX_ROOT_CBF.to_u32(), bit(!tbs.is_empty())) }
-            if !tbs.is_empty() { put_transforms(mut s, p, mut qp, cu, tbs, levels) }
+            // A merged unit without coefficients should be skipped, so these are taken for granted.
+            let inferred = cu.part is .P2Nx2N && pus[0].merge
+            if !inferred { s.bin(transfuse.hevc.CTX_ROOT_CBF.to_u32(), bit(!tbs.is_empty())) }
+            if inferred || !tbs.is_empty() { put_transforms(mut s, p, mut qp, cu, tbs, levels) }
         }
     }
     near.mark(p, cu)
-    qp.finish(cu)
+    qp.mark(cu)
 }
 
 /// The samples of `pcm_sample()` (7.3.8.7).
@@ -245,7 +246,7 @@ priv fn put_transform_node<S: transfuse.h264.encode.BinSink>(
     let has_luma = at < tbs.len() && tbs[at].plane == 0 && tbs[at].x.to_u64() == n.x && tbs[at].y.to_u64() == n.y
     assert if has_luma { tbs[at].log2.to_u32() == n.log2 } else { !cu.intra }
     let luma = has_luma && !(tbs[at].residual is .None)
-    if cu.intra || n.depth != 0 || chroma != 0 { s.bin(transfuse.hevc.CTX_CBF_LUMA.to_u32() + bit(n.depth == 0), bit(luma)) }
+    if cu.intra || n.depth != 0 || chroma != 0 { s.bin(transfuse.hevc.CTX_CBF_LUMA.to_u32() + bit(n.depth == 0), bit(luma)) } else { assert luma }
     if (luma || chroma != 0) && p.qp_delta && !qp.coded {
         put_qp_delta(mut s, qp_delta(p, qp.qp, cu.qp.to_i32()))
         qp.qp = cu.qp.to_i32()

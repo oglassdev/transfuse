@@ -1,0 +1,89 @@
+namespace transfuse.hevc.encode
+
+/// The samples of one coding tree block and those around it: per plane a row above, which goes on over the
+/// next block, and the block's rows, each with spare samples to the left. Prediction may run over to the right.
+const CANVAS: u64 = 14704
+/// Where the block starts and how far rows are apart, by plane.
+const CANVAS_AT: [u64; 3] = [160, 9456, 12096]
+const CANVAS_ROW: [u64; 3] = [144, 80, 80]
+
+/// Index of the sample at `(x, y)`, which count in the plane's samples from the coding tree block's corner.
+@inline(always) @overflow(wrap)
+fn canvas_at(plane: u64, x: u64, y: u64) -> u64 { CANVAS_AT[plane] + y * CANVAS_ROW[plane] + x }
+
+/// 4:2:0 halves chroma both ways.
+@inline(always)
+fn half_for(plane: u64) -> u64 { if plane == 0 { 0 } else { 1 } }
+
+/// Copies a block of luma size `size` at luma position `(x, y)`, with its chroma.
+@overflow(wrap)
+fn copy_square(from: [i16; 14704], mut to: [i16; 14704], x: u64, y: u64, size: u64) {
+    for p in 0..3u64 {
+        let h = half_for(p)
+        let n = size >> h
+        for r in 0..n {
+            let at = canvas_at(p, x >> h, (y >> h) + r)
+            copy_row(mut to[at..at + n], from[at..at + n])
+        }
+    }
+}
+
+@inline @overflow(wrap)
+fn copy_row(mut to: [i16], from: [i16]) {
+    let n = std.num.min(to.len(), from.len())
+    let i = 0u64
+    while i + 16 <= n {
+        std.simd.i16x16.load_slice(from, i).store_slice(mut to, i)
+        i += 16
+    }
+    while i < n {
+        to[i] = from[i]
+        i += 1
+    }
+}
+
+/// What lies around a coding tree block.
+@derive(Copy)
+struct Sides {
+    left: bool
+    up: bool
+    up_right: bool
+    up_left: bool
+    /// How far the picture goes on to the right and down from the block's corner, in luma samples.
+    wide: u64
+    high: u64
+}
+
+/// The order of 4x4 units in a coding tree block, by one coordinate.
+priv const Z_SPREAD: [u8; 16] = [0, 1, 4, 5, 16, 17, 20, 21, 64, 65, 68, 69, 80, 81, 84, 85]
+@inline(always) @overflow(wrap)
+priv fn z_place(x: u64, y: u64) -> u32 { Z_SPREAD[(x >> 2) & 15].to_u32() | (Z_SPREAD[(y >> 2) & 15].to_u32() << 1) }
+
+/// Neighbouring samples (8.4.4.2.1, 8.4.4.2.2) of the intra block of `n` samples at `(x, y)` in its plane, for
+/// `predict_intra`. `s` is reconstructed up to the block.
+@overflow(wrap)
+fn neighbour_line(s: [i16; 14704], sides: Sides, ctb: u64, plane: u64, x: u64, y: u64, n: u64, bits: u32) -> [i16; 160] {
+    let h = half_for(plane)
+    // In luma samples.
+    let (lx, ly, size) = (x << h, y << h, n << h)
+    let here = z_place(lx, ly)
+    let left = lx > 0 || sides.left
+    let up = ly > 0 || sides.up
+    let corner = if ly > 0 { left } else if lx > 0 { sides.up } else { sides.up_left }
+    let has_below = ly + size < ctb && ly + size < sides.high && (if lx == 0 { sides.left } else { z_place(lx - 1, ly + size) < here })
+    let has_right = lx + size < sides.wide
+        && (if ly == 0 { if lx + size < ctb { sides.up } else { sides.up_right } } else { lx + size < ctb && z_place(lx + size, ly - 1) < here })
+    let below = if has_below { std.num.min(n, (sides.high - ly - size) >> h) } else { 0 }
+    let right = if has_right { std.num.min(n, (sides.wide - lx - size) >> h) } else { 0 }
+
+    let line = [0i16; 160]
+    let at = canvas_at(plane, x, y)
+    let row = CANVAS_ROW[plane]
+    if left { transfuse.hevc.gather_left(s[at - 1..at + (n + below - 1) * row], row, n + below, mut line) }
+    if corner { line[transfuse.hevc.CORNER] = s[at - row - 1] }
+    if up { transfuse.hevc.copy_top(s[at - row..], n + right, mut line) }
+    if !(left && corner && up && below == n && right == n) {
+        transfuse.hevc.substitute(n, left, corner, up, below, right, bits, mut line)
+    }
+    line
+}

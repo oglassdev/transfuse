@@ -7,7 +7,7 @@ pub enum OutputFormat { Yuv, Framemd5, Null }
 pub enum VideoCodec { H264, Hevc }
 
 @derive(cli.Command)
-@cli.Command(name: "transfuse", about: "Decodes raw H.264 and H.265 video, and encodes H.264", version: "0.1.0")
+@cli.Command(name: "transfuse", about: "Decodes raw H.264 and H.265 video, and encodes both", version: "0.1.0")
 pub enum Cli {
     @cli.Command(help: "Decode a raw H.264 or H.265 stream")
     Decode {

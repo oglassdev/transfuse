@@ -1,0 +1,118 @@
+namespace transfuse.hevc.encode
+
+/// Predicts a whole unit with the motion `unit` in place.
+@overflow(wrap)
+priv fn predict_node(c: PictureContext, cur: Current, mut w: Workbench, n: Quad, unit: transfuse.hevc.MotionUnit) {
+    let pu = pu_of(cur, n)
+    let to = transfuse.hevc.ChunkSpot { at: [canvas_at(0, n.x, n.y), canvas_at(1, n.x / 2, n.y / 2), canvas_at(2, n.x / 2, n.y / 2)], stride: CANVAS_ROW }
+    transfuse.hevc.predict_unit(c.frames, c.slice, c.pps, unit, c.source.layout, pu, to, mut w.s)
+}
+
+/// A prediction unit that is a whole coding unit, merged with the first candidate.
+@overflow(wrap)
+priv fn pu_of(cur: Current, n: Quad) -> transfuse.hevc.Pu {
+    let zero = transfuse.hevc.Mv { x: 0, y: 0 }
+    let (x, y) = ((cur.x + n.x).to_u16(), (cur.y + n.y).to_u16())
+    transfuse.hevc.Pu {
+        x, y, w: n.size.to_u8(), h: n.size.to_u8(), cu_x: x, cu_y: y, cu_log2: n.log2.to_u8(), mode: .P2Nx2N, part: 0,
+        merge: true, merge_idx: 0, refs: [-1, -1], mvds: [zero, zero], mvp: [0, 0],
+    }
+}
+
+/// Half the 4x4 Hadamard magnitudes of the prediction in place against the source, luma alone.
+priv fn Workbench.satd_of(w: Workbench, n: Quad) -> u32 {
+    let at = canvas_at(0, n.x, n.y)
+    block_satd(w.source, at, CANVAS_ROW[0], w.s, at, CANVAS_ROW[0], n.size, n.size)
+}
+
+/// Tries a node as one inter unit: skipped or merged with the best candidates, then with a vector of its own.
+@overflow(wrap)
+fn try_inter(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad, base: Marks, mut best: Best) {
+    let block = transfuse.hevc.PredBlock {
+        x: ((cur.x + n.x) / 4).to_i32(), y: ((cur.y + n.y) / 4).to_i32(), w: (n.size / 4).to_i32(), h: (n.size / 4).to_i32(),
+    }
+    let pu = pu_of(cur, n)
+    let cu = new_unit(cur, n, false)
+    cu.qp = c.qp.to_i8()
+
+    let units = [transfuse.hevc.NO_MOTION; 5]
+    let costs = [0xffff_ffffu32; 5]
+    let count = c.slice.header.max_merge.to_u64()
+    let starts: Vec<transfuse.hevc.Mv> = []
+    for i in 0..count {
+        pu.merge_idx = i.to_u8()
+        let unit = transfuse.hevc.merge(job.motion.view_of(), cur.scope, c.motion, c.col, pu, block)
+        let seen = false
+        for k in 0..i { seen = seen || units[k] == unit }
+        units[i] = unit
+        if seen { continue }
+        starts.push(unit.mvs[0])
+        predict_node(c, cur, mut w, n, unit)
+        costs[i] = w.satd_of(n) + (((i + 1) * c.lambda.sad.to_u64()) >> 8).to_u32()
+    }
+    let first = 0xffff_ffffu32
+    for _ in 0..std.num.min(c.effort.merge_tries, count) {
+        let i = 0u64
+        for k in 1..count { if costs[k] < costs[i] { i = k } }
+        if costs[i] == 0xffff_ffff || costs[i].to_u64() * 16 > first.to_u64() * c.effort.merge_margin { break }
+        first = std.num.min(first, costs[i])
+        costs[i] = 0xffff_ffff
+        pu.merge_idx = i.to_u8()
+        try_merge(c, cur, mut job, mut w, n, base, cu, pu, units[i], mut best)
+    }
+    if best.skip && best.cost < c.effort.skip_worth * c.lambda.ssd { return }
+
+    let found = Found { mv: transfuse.hevc.Mv { x: 0, y: 0 }, mvp: 0, cost: 0xffff_ffff, error: 0, chroma: 0 }
+    let mvd = found.mv
+    let list = c.slice.refs.lists[0]
+    let at = SearchBlock { x: cur.x + n.x, y: cur.y + n.y, w: n.size, h: n.size }
+    for r in 0..list.len() {
+        let preds = [
+            transfuse.hevc.predict_mv(job.motion.view_of(), cur.scope, c.motion, c.col, block, 0, list[r], 0),
+            transfuse.hevc.predict_mv(job.motion.view_of(), cur.scope, c.motion, c.col, block, 0, list[r], 1),
+        ]
+        let goal = SearchGoal { preds, lambda: c.lambda.sad }
+        let slot = list[r].slot.to_u64()
+        let f = if n.size > 8 { search_square(w.search, c.planes[slot], at, goal, c.effort.search, starts, mut w.seeds[r], mut w.work) }
+            else { search_part(w.search, c.planes[slot], at, goal, c.effort.search, starts, mut w.seeds[r], mut w.work) }
+        f.cost += (r.to_u32() * c.lambda.sad) >> 8
+        if f.cost < found.cost {
+            found = f
+            pu.refs[0] = r.to_i8()
+            let p = preds[(f.mvp & 1).to_u64()]
+            mvd = transfuse.hevc.Mv { x: f.mv.x - p.x, y: f.mv.y - p.y }
+        }
+    }
+    if pu.refs[0] < 0 { return }
+    pu.merge = false
+    pu.merge_idx = 0
+    pu.mvds[0] = mvd
+    pu.mvp[0] = found.mvp
+    let unit = transfuse.hevc.NO_MOTION
+    let target = list[pu.refs[0].to_u64()]
+    unit.mvs[0] = found.mv
+    unit.refs[0] = pu.refs[0]
+    unit.pocs[0] = target.poc
+    for k in 0..count { if units[k] == unit { return } }
+    let from = job.marks()
+    predict_node(c, cur, mut w, n, unit)
+    job.pus.push(pu)
+    code_inter_residual(c, cur, mut job, mut w, n)
+    consider(c, cur, mut job, mut w, n, base, from, cu, unit, mut best)
+}
+
+/// Tries a merge candidate without and with a residual.
+priv fn try_merge(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad, base: Marks, unit: CodingUnit, pu: transfuse.hevc.Pu, motion: transfuse.hevc.MotionUnit, mut best: Best) {
+    let cu = unit
+    let from = job.marks()
+    predict_node(c, cur, mut w, n, motion)
+    job.pus.push(pu)
+    cu.skip = true
+    consider(c, cur, mut job, mut w, n, base, from, cu, motion, mut best)
+    let from = job.marks()
+    job.pus.push(pu)
+    code_inter_residual(c, cur, mut job, mut w, n)
+    if job.tbs.len() == from.tbs { job.cut(from); return }
+    cu.skip = false
+    consider(c, cur, mut job, mut w, n, base, from, cu, motion, mut best)
+}

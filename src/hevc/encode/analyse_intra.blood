@@ -1,0 +1,145 @@
+namespace transfuse.hevc.encode
+
+/// Row distance of predictions that are only compared.
+priv const PROBE_ROW: u64 = 64
+
+@inline
+priv fn intra_block(c: PictureContext, plane: u64, log2: u32, mode: u8) -> transfuse.hevc.IntraBlock {
+    let edges = plane == 0 && log2 < 5
+    transfuse.hevc.IntraBlock {
+        log2, mode, bits: if plane == 0 { c.sps.luma_bits } else { c.sps.chroma_bits }, smooth: plane == 0,
+        strong: plane == 0 && c.sps.strong_intra_smoothing, dc_edges: edges, angular_edges: edges,
+    }
+}
+
+/// `IntraPredModeC` in 4:2:0 for `intra_chroma_pred_mode` (8.4.3).
+fn chroma_mode_of(coded: u8, luma: u8) -> u8 {
+    if coded == 4 { return luma }
+    let m = [0u8, 26, 10, 1][(coded & 3).to_u64()]
+    if m == luma { 34 } else { m }
+}
+
+/// The best modes of a block by estimated cost, best first.
+@derive(Copy)
+priv struct Shortlist { modes: [u8; 4], costs: [u32; 4] }
+
+@overflow(wrap)
+priv fn Shortlist.add(mut l: Shortlist, mode: u8, cost: u32) {
+    if cost >= l.costs[3] { return }
+    let i = 3u64
+    while i > 0 && l.costs[i - 1] > cost {
+        l.costs[i] = l.costs[i - 1]
+        l.modes[i] = l.modes[i - 1]
+        i -= 1
+    }
+    l.costs[i] = cost
+    l.modes[i] = mode
+}
+
+/// Bits of a luma mode, about: most probable modes take a flag and one or two bins, others a flag and five.
+@inline
+priv fn mode_bits(candidates: [u8; 3], mode: u8) -> u32 {
+    if mode == candidates[0] { 2 } else if mode == candidates[1] || mode == candidates[2] { 3 } else { 6 }
+}
+
+/// Estimates luma modes from their prediction errors: planar, DC and every fourth angle, then around the best.
+@overflow(wrap)
+priv fn rough_modes(c: PictureContext, mut w: Workbench, line: [i16; 160], b: PlaneSpot, candidates: [u8; 3]) -> Shortlist {
+    let l = Shortlist { modes: [0; 4], costs: [0xffff_ffff; 4] }
+    let seen = 0u64
+    for mode in [0u8, 1, 2, 6, 10, 14, 18, 22, 26, 30, 34, candidates[0], candidates[1], candidates[2]] {
+        if ((seen >> mode.to_u64()) & 1) != 0 { continue }
+        seen |= 1u64 << mode.to_u64()
+        l.add(mode, probe_mode(c, mut w, line, b, candidates, mode))
+    }
+    for step in [2u8, 1] {
+        let middle = l.modes
+        for m in middle[0..2] {
+            if m < 2 { continue }
+            for mode in [m - step, m + step] {
+                if mode < 2 || mode > 34 || ((seen >> mode.to_u64()) & 1) != 0 { continue }
+                seen |= 1u64 << mode.to_u64()
+                l.add(mode, probe_mode(c, mut w, line, b, candidates, mode))
+            }
+        }
+    }
+    l
+}
+
+@overflow(wrap)
+priv fn probe_mode(c: PictureContext, mut w: Workbench, line: [i16; 160], b: PlaneSpot, candidates: [u8; 3], mode: u8) -> u32 {
+    transfuse.hevc.predict_intra(intra_block(c, 0, b.log2, mode), line, mut w.probe, 0, PROBE_ROW)
+    let n = 1u64 << b.log2.to_u64()
+    block_satd(w.source, canvas_at(0, b.x, b.y), CANVAS_ROW[0], w.probe, 0, PROBE_ROW, n, n) + ((mode_bits(candidates, mode) * c.lambda.sad) >> 8)
+}
+
+/// Predicts and codes the luma block `b`, trying the likeliest modes in full. Returns the mode it left in place.
+@overflow(wrap)
+priv fn code_luma(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, b: PlaneSpot, candidates: [u8; 3], depth: u32) -> u8 {
+    let n = 1u64 << b.log2.to_u64()
+    let line = neighbour_line(w.s, cur.sides, cur.size, 0, b.x, b.y, n, c.sps.luma_bits)
+    let l = rough_modes(c, mut w, line, b, candidates)
+    let base = job.marks()
+    let at = canvas_at(0, b.x, b.y)
+    let best = HUGE
+    let mode = l.modes[0]
+    let last = mode
+    for i in 0..std.num.min(c.effort.intra_tries, 4) {
+        if l.costs[i] == 0xffff_ffff || l.costs[i].to_u64() * 16 > l.costs[0].to_u64() * c.effort.intra_margin { break }
+        last = l.modes[i]
+        job.cut(base)
+        transfuse.hevc.predict_intra(intra_block(c, 0, b.log2, last), line, mut w.s, at, CANVAS_ROW[0])
+        let coded = code_block(c, cur, mut job, mut w, b, last, depth)
+        let cost = coded.error + (coded.bits + (256 * mode_bits(candidates, last)).to_f32()) * c.lambda.ssd / 256.0
+        if cost < best {
+            best = cost
+            mode = last
+        }
+    }
+    if last != mode || best == HUGE {
+        job.cut(base)
+        transfuse.hevc.predict_intra(intra_block(c, 0, b.log2, mode), line, mut w.s, at, CANVAS_ROW[0])
+        let _ = code_block(c, cur, mut job, mut w, b, mode, depth)
+    }
+    mode
+}
+
+/// Chooses `intra_chroma_pred_mode` by prediction error, then codes both chroma blocks at `(x, y)`.
+@overflow(wrap)
+priv fn code_chroma(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, x: u64, y: u64, log2: u32, luma: u8, depth: u32) -> u8 {
+    let n = 1u64 << log2.to_u64()
+    let lines = [neighbour_line(w.s, cur.sides, cur.size, 1, x, y, n, c.sps.chroma_bits), neighbour_line(w.s, cur.sides, cur.size, 2, x, y, n, c.sps.chroma_bits)]
+    let best = 0xffff_ffffu32
+    let choice = 4u8
+    for coded in [4u8, 0, 1, 2, 3] {
+        let mode = chroma_mode_of(coded, luma)
+        let cost = ((if coded == 4 { 1u32 } else { 3 }) * c.lambda.sad) >> 8
+        for p in 1..3u64 {
+            transfuse.hevc.predict_intra(intra_block(c, p, log2, mode), lines[p - 1], mut w.probe, 0, PROBE_ROW)
+            cost += block_satd(w.source, canvas_at(p, x, y), CANVAS_ROW[p], w.probe, 0, PROBE_ROW, n, n)
+        }
+        if cost < best {
+            best = cost
+            choice = coded
+        }
+    }
+    let mode = chroma_mode_of(choice, luma)
+    for p in 1..3u64 {
+        transfuse.hevc.predict_intra(intra_block(c, p, log2, mode), lines[p - 1], mut w.s, canvas_at(p, x, y), CANVAS_ROW[p])
+        let _ = code_block(c, cur, mut job, mut w, PlaneSpot { plane: p, x, y, log2 }, mode, depth)
+    }
+    choice
+}
+
+/// Tries a node as an intra unit with one mode.
+@overflow(wrap)
+fn try_intra(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad, base: Marks, mut best: Best) {
+    let from = job.marks()
+    let cu = new_unit(cur, n, true)
+    cu.qp = c.qp.to_i8()
+    let candidates = w.near.luma_candidates(cur.x + n.x, cur.y + n.y)
+    let mode = code_luma(c, cur, mut job, mut w, PlaneSpot { plane: 0, x: n.x, y: n.y, log2: n.log2 }, candidates, 0)
+    cu.luma_modes = [mode; 4]
+    cu.chroma_mode = code_chroma(c, cur, mut job, mut w, n.x / 2, n.y / 2, n.log2 - 1, mode, 0)
+    consider(c, cur, mut job, mut w, n, base, from, cu, transfuse.hevc.NO_MOTION, mut best)
+}

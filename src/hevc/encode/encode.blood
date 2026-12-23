@@ -1,0 +1,145 @@
+namespace transfuse.hevc.encode
+
+/// Encodes a video picture by picture. It plans references with the decoder's own picture buffer, so
+/// both sides always agree on them.
+pub struct Encoder {
+    setup: Setup
+    lookahead: transfuse.h264.encode.Lookahead
+    order: SliceOrder
+    dpb: transfuse.hevc.Dpb
+    /// Source pictures without a plan, by display number.
+    sources: Vec<Source>
+    pushed: u64
+    /// Reconstructed pictures, their motion and what searching needs of them, by slot.
+    pool: Vec<transfuse.media.Picture>
+    motions: Vec<transfuse.hevc.Motion>
+    planes: Vec<RefPlanes>
+    /// The first `begun` are planned and don't depend on each other.
+    jobs: Vec<PictureJob>
+    begun: u64
+}
+
+/// What all pictures share.
+struct Setup {
+    sps: transfuse.hevc.Sps
+    pps: transfuse.hevc.Pps
+    geometry: transfuse.hevc.Geometry
+    effort: Effort
+}
+
+priv struct Source { frame: u64, picture: transfuse.media.Picture }
+
+/// Most pictures coded at the same time.
+priv const AT_ONCE: u64 = 8
+
+pub fn Encoder.new(options: transfuse.h264.encode.EncodeOptions) -> Encoder {
+    let (sps, pps) = parameter_sets(options)
+    let geometry = transfuse.hevc.Geometry.of(sps, pps)
+    Encoder {
+        lookahead: transfuse.h264.encode.Lookahead.new(planning(options)), order: SliceOrder.new(ref_frames(options)),
+        setup: Setup { sps: move sps, pps: move pps, geometry: move geometry, effort: Effort.of(options.effort) },
+        dpb: transfuse.hevc.Dpb.new(), sources: [], pushed: 0, pool: [], motions: [], planes: [], jobs: [], begun: 0,
+    }
+}
+
+/// Takes the next picture in display order and appends what can be coded now to `out`. `emit` gets every
+/// reconstructed picture that this lets a decoder output.
+pub fn Encoder.push<E>(
+    mut e: Encoder, move source: transfuse.media.Picture, mut out: Vec<u8>, emit: |transfuse.media.Picture| -> () from {} fails E
+) needs { std.tasks.Tasks } fails E {
+    e.lookahead.push(source)
+    e.sources.push(Source { frame: e.pushed, picture: move source })
+    e.pushed += 1
+    e.advance<E>(mut out, emit)?
+}
+
+/// Codes all pictures that are left and ends the stream.
+pub fn Encoder.finish<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails E {
+    e.lookahead.finish()
+    e.advance<E>(mut out, emit)?
+    e.code_begun<E>(mut out, emit)?
+    let actions: Vec<transfuse.hevc.Action> = []
+    e.dpb.flush(mut actions)
+    e.act<E>(actions, emit)?
+}
+
+/// References are never missing, so the only actions are outputs.
+priv fn Encoder.act<E>(e: Encoder, actions: [transfuse.hevc.Action], emit: |transfuse.media.Picture| -> () from {} fails E) fails E {
+    for a in actions { if a is .Output { slot } { emit(e.pool[slot.to_u64()])? } }
+}
+
+/// Codes every picture that has a plan, except that the last ones may wait for others to be coded with.
+priv fn Encoder.advance<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails E {
+    while e.lookahead.next() is .Some(plan) {
+        let depends = false
+        for i in 0..e.begun { for list in plan.refs { depends = depends || list.contains(e.jobs[i].frame) } }
+        if depends || e.begun == AT_ONCE { e.code_begun<E>(mut out, emit)? }
+        e.begin(plan)
+    }
+}
+
+/// Settles everything about a picture that depends on the ones coded before it.
+priv fn Encoder.begin(mut e: Encoder, plan: transfuse.h264.encode.Plan) {
+    let at = e.sources.find_index { s => s.frame == plan.frame } ?? return
+    let Source { picture: source, .. } = e.sources.try_remove(at) ?? return
+    let header = e.order.header(e.setup.sps, plan)
+    let before: Vec<transfuse.hevc.Action> = []
+    let after: Vec<transfuse.hevc.Action> = []
+    // Pictures coded together must not reuse each other's slots.
+    if e.begun == 0 { e.dpb.start_batch() }
+    let target = e.dpb.begin(e.setup.sps, header, mut before)
+    let refs = e.dpb.slice_refs(header) ?? transfuse.hevc.SliceRefs { lists: [[], []] }
+    e.dpb.finish(mut after)
+    if e.jobs.len() == e.begun { e.jobs.push(PictureJob.new(e.setup, move source, target)) } else { e.jobs[e.begun].source = move source }
+    let j = e.begun
+    e.jobs[j].slices.clear()
+    e.jobs[j].slices.push(transfuse.hevc.Slice { header: move header, refs: move refs })
+    e.jobs[j].target = target
+    e.jobs[j].frame = plan.frame
+    e.jobs[j].before = move before
+    e.jobs[j].after = move after
+    e.begun += 1
+}
+
+/// Codes the pictures begun and adds them to the stream.
+priv fn Encoder.code_begun<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails E {
+    let count = e.begun
+    e.begun = 0
+    e.code_together(count)
+    for i in 0..count {
+        if transfuse.hevc.is_idr(e.jobs[i].slices[0].header.nal_type) {
+            out.push_bytes(write_vps(e.setup.sps))
+            out.push_bytes(write_sps(e.setup.sps))
+            out.push_bytes(write_pps(e.setup.pps))
+        }
+        out.push_bytes(e.jobs[i].stream)
+        e.lookahead.report(8 * e.jobs[i].stream.len())
+        e.act<E>(e.jobs[i].before, emit)?
+        e.keep(i)
+        e.act<E>(e.jobs[i].after, emit)?
+    }
+}
+
+/// Codes the first `count` jobs at the same time.
+priv fn Encoder.code_together(mut e: Encoder, count: u64) needs { std.tasks.Tasks } {
+    let setup = e.setup
+    let pool = e.pool.view_of()
+    let motions = e.motions.view_of()
+    let planes = e.planes.view_of()
+    std.tasks.par_for_chunks_mut(mut e.jobs.slice_mut(0, count), 1) { _, mut one => for job in mut one { job.code(setup, pool, motions, planes) } }
+}
+
+/// Moves the picture of job `i` to its slot and prepares it for being referred to.
+priv fn Encoder.keep(mut e: Encoder, i: u64) needs { std.tasks.Tasks } {
+    let slot = e.jobs[i].target.slot.to_u64()
+    let format = e.setup.sps.format()
+    while e.pool.len() <= slot {
+        e.pool.push(transfuse.media.Picture.new(format, e.setup.sps.crop))
+        e.motions.push(transfuse.hevc.Motion.new())
+        e.planes.push(RefPlanes.new(format))
+    }
+    std.mem.swap(mut e.pool[slot], mut e.jobs[i].picture)
+    std.mem.swap(mut e.motions[slot], mut e.jobs[i].motion)
+    if e.jobs[i].slices[0].header.nal_type == 0 { return }
+    e.planes[slot].build(e.pool[slot])
+}

@@ -1,0 +1,95 @@
+namespace transfuse.hevc.encode
+
+/// One picture on its way through the encoder. Buffers stay for the next picture.
+struct PictureJob {
+    /// Display number.
+    frame: u64
+    source: transfuse.media.Picture
+    /// The only slice.
+    slices: Vec<transfuse.hevc.Slice>
+    target: transfuse.hevc.Target
+    /// What the decoder's picture buffer does before and after this picture.
+    before: Vec<transfuse.hevc.Action>
+    after: Vec<transfuse.hevc.Action>
+    /// The reconstruction.
+    picture: transfuse.media.Picture
+    motion: transfuse.hevc.Motion
+    rows: Vec<RowJob>
+    syntax: transfuse.hevc.PictureSyntax
+    cus: Vec<CodingUnit>
+    /// The coded slice.
+    stream: Vec<u8>
+}
+
+fn PictureJob.new(s: Setup, move source: transfuse.media.Picture, target: transfuse.hevc.Target) -> PictureJob {
+    PictureJob {
+        frame: 0, picture: transfuse.media.Picture.new(source.layout.format, source.crop), source: move source, slices: [], target, before: [], after: [],
+        motion: transfuse.hevc.Motion.new(), rows: [RowJob.new() for _ in 0..s.sps.ctbs_high], syntax: transfuse.hevc.PictureSyntax.new(), cus: [], stream: [],
+    }
+}
+
+/// Analyses, reconstructs and filters the picture and writes its slice to `stream`. `pool` and `motions` hold the
+/// decoded pictures and their motion by slot, `planes` what the search needs of them.
+fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.media.Picture], motions: [transfuse.hevc.Motion], planes: [RefPlanes]) needs { std.tasks.Tasks } {
+    j.motion.reset(s.sps)
+    let h = j.slices[0].header
+    let stored: Vec<transfuse.hevc.StoredMotion> = []
+    for i in 0..motions.len() { stored.push(transfuse.hevc.StoredMotion { field: motions[i] }) }
+    let motion = transfuse.hevc.slice_motion(j.slices[0], s.pps, j.target.poc, stored, j.motion)
+    let none: [transfuse.hevc.MotionUnit] = []
+    let chroma_qp = transfuse.hevc.chroma_qp(h.qp)
+    let contexts = transfuse.hevc.Contexts.new(transfuse.hevc.init_type(h.kind, h.cabac_init), h.qp).states
+    let deeper = 6 * (s.sps.luma_bits.to_i32() - 8)
+    let lambda = Lambda.of(h.qp, chroma_qp, s.sps.luma_bits)
+    let c = PictureContext {
+        sps: s.sps, pps: s.pps, slice: j.slices[0], frames: pool, planes, col: if motion.col_slot == transfuse.hevc.NO_COL { none } else { motions[motion.col_slot].units.view_of() },
+        motion, source: j.source, params: CodeParams.of(s.sps, s.pps, h), lambda, qp: h.qp, qps: [h.qp + deeper, chroma_qp + deeper, chroma_qp + deeper],
+        contexts, effort: s.effort,
+    }
+    let wide = s.sps.ctbs_wide
+    let high = s.sps.ctbs_high
+    let edges = [std.sync.Mutex.new(NO_EDGE) for _ in 0..wide * high]
+    let progress = std.Vec.zeroed_atomic_u64(high * transfuse.h264.PROGRESS_STEP)
+    let starts = [std.sync.Mutex.new(contexts) for _ in 0..high]
+    let front = Wavefront { edges, contexts: starts, progress, wide }
+    std.tasks.par_for_chunks_mut(mut j.rows, 1) { y, mut one => for job in mut one { analyse_row(c, front, y, mut job) } }
+    for m in move starts { let _ = std.sync.Mutex.into_inner(move m) }
+    for m in move edges { let _ = std.sync.Mutex.into_inner(move m) }
+
+    j.gather(s)
+    let rule = SaoRule { lambda: [lambda.ssd, lambda.ssd / lambda.chroma], effort: if s.sps.sao { .Full } else { .Off } }
+    let _ = filter_picture(s.sps, s.pps, mut j.slices, mut j.syntax, j.motion, j.source, rule, mut j.picture)
+    j.stream = write_slice(j.syntax, j.cus, s.sps, s.pps, j.slices[0].header)
+}
+
+/// Joins the rows into one picture.
+@overflow(wrap)
+priv fn PictureJob.gather(mut j: PictureJob, s: Setup) {
+    let layout = j.picture.layout
+    let units_wide = s.sps.width / 4
+    let size = 1u64 << s.sps.log2_ctb.to_u64()
+    j.syntax.reset(s.sps, s.geometry)
+    j.syntax.levels.clear()
+    j.cus.clear()
+    for y in 0..s.sps.ctbs_high {
+        let row = j.rows[y]
+        let pus = j.syntax.pus.len().to_u32()
+        let tbs = j.syntax.tbs.len().to_u32()
+        let levels = j.syntax.levels.len().to_u32()
+        for x in 0..row.ctbs.len() {
+            let from = row.ctbs[x]
+            let to = y * s.sps.ctbs_wide + x
+            let ctb = j.syntax.ctbs[to]
+            j.syntax.ctbs[to] = transfuse.hevc.Ctb { slice: 0, pus_at: from.pus_at + pus, pus_len: from.pus_len, tbs_at: from.tbs_at + tbs, tbs_len: from.tbs_len, ..ctb }
+        }
+        for cu in row.cus { j.cus.push(CodingUnit { pus_at: cu.pus_at + pus, tbs_at: cu.tbs_at + tbs, ..cu }) }
+        for t in row.tbs { j.syntax.tbs.push(transfuse.hevc.Tb { levels_at: t.levels_at + levels, ..t }) }
+        j.syntax.pus.append_copy(row.pus)
+        j.syntax.levels.append_copy(row.levels)
+        let at = y * size / 4 * units_wide
+        transfuse.h264.encode.copy_into(mut j.syntax.units, at, row.units)
+        transfuse.h264.encode.copy_into(mut j.syntax.qps, at, row.qps)
+        transfuse.h264.encode.copy_into(mut j.motion.units, at, row.motion.view_of()[units_wide..units_wide + row.units.len()])
+        transfuse.h264.encode.copy_into(mut j.picture.samples, (transfuse.media.LEAD_ROWS + y * size) * layout.row, row.samples)
+    }
+}

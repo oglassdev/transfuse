@@ -1,0 +1,46 @@
+namespace transfuse.hevc.encode
+
+/// Turns the lookahead's plans into slice headers. It follows H.264's sliding window, which the plans count
+/// on, to know which pictures a reference picture set has to keep.
+struct SliceOrder {
+    max_refs: u64
+    /// References in coding order.
+    marked: Vec<Marked>
+}
+
+@derive(Copy)
+priv struct Marked { frame: u64, poc: i32 }
+
+fn SliceOrder.new(max_refs: u64) -> SliceOrder { SliceOrder { max_refs: std.num.max(max_refs, 1), marked: [] } }
+
+/// `PicOrderCntVal` of a plan, which counts fields.
+fn poc_of(p: transfuse.h264.encode.Plan) -> i32 { p.poc / 2 }
+
+/// The header of the only slice of the next picture in coding order.
+fn SliceOrder.header(mut s: SliceOrder, sps: transfuse.hevc.Sps, p: transfuse.h264.encode.Plan) -> transfuse.hevc.SliceHeader {
+    let poc = poc_of(p)
+    if p.idr { s.marked.clear() }
+    let set = transfuse.hevc.ShortTermSet { before: [], after: [] }
+    for m in s.marked {
+        let entry = transfuse.hevc.RpsEntry { delta: m.poc - poc, used: p.refs[0].contains(m.frame) || p.refs[1].contains(m.frame) }
+        if entry.delta < 0 { set.before.push(entry) } else { set.after.push(entry) }
+    }
+    set.before.sort_by_key { e => -e.delta }
+    set.after.sort_by_key { e => e.delta }
+    if p.reference {
+        if p.drop is .Some(frame) && s.marked.find_index({ m => m.frame == frame }) is .Some(i) { let _ = s.marked.try_remove(i) }
+        else if s.marked.len() >= s.max_refs { s.marked.drop_front(1) }
+        s.marked.push(Marked { frame: p.frame, poc })
+    }
+    let kind: transfuse.hevc.SliceKind = match p.kind { .P => .P, .B => .B, _ => .I }
+    transfuse.hevc.SliceHeader {
+        // IDR_N_LP, TRAIL_R and TRAIL_N.
+        nal_type: if p.idr { 20 } else if p.reference { 1 } else { 0 },
+        temporal_id: 0, first_in_picture: true, no_output_of_prior_pics: false, pps_id: 0, dependent: false, segment_addr: 0, slice_addr: 0, kind,
+        pic_output: true, poc_lsb: if p.idr { 0 } else { poc.to_u32() & ((1u32 << sps.poc_lsb_bits) - 1) }, short_term: move set, long_term: [],
+        temporal_mvp: sps.temporal_mvp && !p.idr, sao_luma: false, sao_chroma: false, num_ref: [p.refs[0].len().to_u32(), p.refs[1].len().to_u32()],
+        list_entries: [[], []], mvd_l1_zero: false, cabac_init: false, collocated_from_l0: true, collocated_ref: 0, weights: .None, max_merge: 5,
+        qp: p.qp, cb_qp_offset: 0, cr_qp_offset: 0, cu_chroma_qp_offset: false, deblocking_disabled: false, beta_offset: 0, tc_offset: 0,
+        loop_filter_across: true, entry_points: [], data_at: 0,
+    }
+}

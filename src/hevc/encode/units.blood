@@ -1,0 +1,62 @@
+namespace transfuse.hevc.encode
+
+/// Marks the units of a finished row for the in-loop filters, as `parse_slice` would. `top` is the row's first luma row.
+fn mark_units(c: PictureContext, mut job: RowJob, top: u64) {
+    let wide = c.sps.width / 4
+    for i in 0..job.cus.len() {
+        let cu = job.cus[i]
+        let (x, y, size) = (cu.x.to_u64(), cu.y.to_u64(), 1u64 << cu.log2.to_u64())
+        let area = Area { wide, top, x, y }
+        let flags = (if cu.intra { transfuse.hevc.UNIT_INTRA } else { 0 }) | (if cu.skip { transfuse.hevc.UNIT_SKIP } else { 0 })
+        area.mark(mut job.units, 0, 0, size, size, flags)
+        if x > 0 { area.mark(mut job.units, 0, 0, 4, size, transfuse.hevc.UNIT_TB_LEFT | transfuse.hevc.UNIT_PB_LEFT) }
+        if y > 0 { area.mark(mut job.units, 0, 0, size, 4, transfuse.hevc.UNIT_TB_TOP | transfuse.hevc.UNIT_PB_TOP) }
+        if cu.tbs_len == 0 { continue }
+        let at = cu.tbs_at.to_u64()
+        mark_transforms(c, area, mut job.units, job.tbs, mut at, at + cu.tbs_len.to_u64(), 0, 0, cu.log2.to_u32())
+    }
+}
+
+/// A coding unit's corner, for marking units inside it.
+@derive(Copy)
+priv struct Area { wide: u64, top: u64, x: u64, y: u64 }
+
+@overflow(wrap)
+priv fn Area.mark(a: Area, mut units: Vec<u8>, dx: u64, dy: u64, w: u64, h: u64, flags: u8) {
+    for r in 0..h / 4 {
+        let at = ((a.y - a.top + dy) / 4 + r) * a.wide + (a.x + dx) / 4
+        let row = units.slice_mut(at, at + w / 4)
+        for u in mut row { u |= flags }
+    }
+}
+
+/// Follows the transform tree along its records from `at` to `end`: a node is split if it holds a smaller block than itself.
+@overflow(wrap)
+priv fn mark_transforms(c: PictureContext, a: Area, mut units: Vec<u8>, tbs: [transfuse.hevc.Tb], mut at: u64, end: u64, dx: u64, dy: u64, log2: u32) {
+    let size = 1u64 << log2.to_u64()
+    let split = log2 > c.sps.log2_max_tb
+    if at < end && !split {
+        let t = tbs[at]
+        let h = half_for(t.plane.to_u64())
+        let (x, y) = ((t.x.to_u64() << h) - a.x, (t.y.to_u64() << h) - a.y)
+        // The chroma of an 8x8 node split into 4x4 blocks comes after their luma.
+        split = x >= dx && y >= dy && x < dx + size && y < dy + size && t.log2.to_u32() + h.to_u32() < log2 && log2 > 2
+    }
+    if split {
+        let half = size / 2
+        for i in 0..4u64 { mark_transforms(c, a, mut units, tbs, mut at, end, dx + (i & 1) * half, dy + (i >> 1) * half, log2 - 1) }
+        return
+    }
+    if dx > 0 && ((a.x + dx) & 7) == 0 { a.mark(mut units, dx, dy, 4, size, transfuse.hevc.UNIT_TB_LEFT) }
+    if dy > 0 && ((a.y + dy) & 7) == 0 { a.mark(mut units, dx, dy, size, 4, transfuse.hevc.UNIT_TB_TOP) }
+    while at < end {
+        let t = tbs[at]
+        let h = half_for(t.plane.to_u64())
+        let (x, y) = ((t.x.to_u64() << h) - a.x, (t.y.to_u64() << h) - a.y)
+        // Chroma shared by four 4x4 blocks belongs to the last of them.
+        let shared = log2 == 2 && t.plane > 0 && x + 4 == dx && y + 4 == dy
+        if !shared && !(x >= dx && y >= dy && x < dx + size && y < dy + size) { return }
+        if t.plane == 0 && !(t.residual is .None) { a.mark(mut units, dx, dy, size, size, transfuse.hevc.UNIT_CODED) }
+        at += 1
+    }
+}

@@ -1,0 +1,20 @@
+namespace transfuse.hevc.encode
+
+/// How hard to look for the best way to code a block. Margins are in 16ths of the best estimate.
+@derive(Copy)
+struct Effort {
+    search: SearchEffort
+    ref_frames: u32
+    /// Merge candidates and intra modes tried in full, and how far behind the best they may be.
+    merge_tries: u64
+    merge_margin: u64
+    intra_tries: u64
+    intra_margin: u64
+    /// Settle for a skipped unit worth fewer bits than this.
+    skip_worth: f32
+}
+
+/// The settings of a level from 0, the fastest, to 5, the smallest output.
+fn Effort.of(level: u32) -> Effort {
+    Effort { search: SearchEffort.of(std.num.min(level + 1, 4)), ref_frames: 1, merge_tries: 2, merge_margin: 20, intra_tries: 3, intra_margin: 20, skip_worth: 8.0 }
+}

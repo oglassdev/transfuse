@@ -57,7 +57,6 @@ pub struct EncodeRequest {
 }
 
 priv fn encode_file(r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
-    if r.codec is .Hevc { fail .Unsupported { what: "encoding H.265" } }
     let input = std.sys.Fs.open(r.file, .Read)?
     defer std.sys.Fs.close_quiet(move input)
     let reader = transfuse.h264.encode.VideoReader.open(input, raw_format(r)?)?
@@ -66,24 +65,35 @@ priv fn encode_file(r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys
     let shown = std.sys.Fs.open(r.recon ?? "/dev/null", .Truncate)?
     defer std.sys.Fs.close_quiet(move shown)
     let sink = Sink {
-        codec: .H264, format: .Yuv, raw: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), frames: 0, name: (r.recon ?? "").clone(),
+        codec: match r.codec { .H264 => .H264, .Hevc => .Hevc }, format: .Yuv, raw: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), frames: 0, name: (r.recon ?? "").clone(),
     }
     let keep = !r.recon.is_none()
 
     let format = reader.format
     r.override_signal(mut format.signal)?
-    let encoder = transfuse.h264.encode.Encoder.new(transfuse.h264.encode.EncodeOptions {
+    let options = transfuse.h264.encode.EncodeOptions {
         format, rate: rate_mode(r)?, tune: r.tune, refs: r.refs.map({ move n => std.num.clamp(n, 1, 16).to_u32() }), max_b: r.b_frames,
         effort: std.num.min(r.effort, 5).to_u32(), max_key: std.num.max(r.keyint, 1), min_key: r.min_keyint, scene_cuts: !r.no_scenecut,
-    })
-    let out: Vec<u8> = []
-    loop {
-        let .Some(picture) = reader.next(input)? else { break }
-        encoder.push<std.tasks.NoError>(move picture, mut out) { p => if keep { sink.put_or_exit(p, shown) } }
-        std.sys.Fs.write_all(fd, out)?
-        out.clear()
     }
-    encoder.finish<std.tasks.NoError>(mut out) { p => if keep { sink.put_or_exit(p, shown) } }
+    let out: Vec<u8> = []
+    if r.codec is .Hevc {
+        if !(format.chroma is .C420) { fail .Unsupported { what: "encoding H.265 other than 4:2:0" } }
+        let encoder = transfuse.hevc.encode.Encoder.new(options)
+        while reader.next(input)? is .Some(picture) {
+            encoder.push<std.tasks.NoError>(move picture, mut out) { p => if keep { sink.put_or_exit(p, shown) } }
+            std.sys.Fs.write_all(fd, out)?
+            out.clear()
+        }
+        encoder.finish<std.tasks.NoError>(mut out) { p => if keep { sink.put_or_exit(p, shown) } }
+    } else {
+        let encoder = transfuse.h264.encode.Encoder.new(options)
+        while reader.next(input)? is .Some(picture) {
+            encoder.push<std.tasks.NoError>(move picture, mut out) { p => if keep { sink.put_or_exit(p, shown) } }
+            std.sys.Fs.write_all(fd, out)?
+            out.clear()
+        }
+        encoder.finish<std.tasks.NoError>(mut out) { p => if keep { sink.put_or_exit(p, shown) } }
+    }
     std.sys.Fs.write_all(fd, out)?
 }
 
