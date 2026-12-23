@@ -27,6 +27,7 @@ pub struct Sps {
     pub profile: u32
     pub level: u32
     pub chroma: transfuse.media.Chroma
+    /// `separate_colour_plane_flag`; `chroma` is then `.Mono` (ChromaArrayType 0).
     pub separate_planes: bool
     pub width: u64
     pub height: u64
@@ -93,6 +94,16 @@ pub struct PaletteLimits { pub size: u32, pub predictor: u32 }
 /// `motion_vector_resolution_control_idc`: quarter samples, whole samples, or chosen by each slice.
 @derive(Copy, Eq)
 pub enum MvResolution { Quarter, Whole, PerSlice }
+
+/// `log2TransformRange` for samples of `bits` (8-300, 8-304).
+pub fn Sps.coefficient_bits(s: Sps, bits: u32) -> u32 { if s.extended_precision { std.num.max(15, bits + 6) } else { 15 } }
+
+/// Whether coefficients or residuals need more than 16 bits. Then `PictureSyntax.levels` has two entries per
+/// coefficient, the level and its position.
+pub fn Sps.is_deep(s: Sps) -> bool {
+    let bits = std.num.max(s.luma_bits, s.chroma_bits)
+    bits > 14 || s.coefficient_bits(bits) > 15
+}
 
 pub fn Sps.format(s: Sps) -> transfuse.media.Format {
     transfuse.media.Format { width: s.width, height: s.height, chroma: s.chroma, luma_bits: s.luma_bits, chroma_bits: s.chroma_bits }
@@ -210,6 +221,8 @@ pub struct SliceHeader {
     pub slice_addr: u32
     pub kind: SliceKind
     pub pic_output: bool
+    /// `colour_plane_id`.
+    pub colour_plane: u32 = 0
     pub poc_lsb: u32
     /// The set in use, from the SPS or coded here. Empty for IDR pictures.
     pub short_term: ShortTermSet

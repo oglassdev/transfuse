@@ -20,72 +20,112 @@ pub fn decode_verified<E>(data: [u8], emit: |transfuse.media.Picture| -> () from
 /// Each uses only its own field.
 priv struct Lane { batch: Batch, pool: Pool }
 
+/// What decodes all planes of the pictures, or one colour plane if they are separate.
+priv struct PlaneDecoder {
+    lanes: Vec<Lane>
+    parsed: Batch
+    /// Motion of the pictures before `parsed`, by slot.
+    store: Vec<Motion>
+}
+
+fn PlaneDecoder.new() -> PlaneDecoder {
+    PlaneDecoder { lanes: [Lane { batch: Batch.new(), pool: Pool.new() } for _ in 0..2u64], parsed: Batch.new(), store: [] }
+}
+
 /// What has been handed over, and what still can be.
 priv struct Output {
     /// By slot: the picture decoded and wasn't handed over yet.
     waiting: Vec<bool>
     count: HashCount
     failure: Option<transfuse.media.Error>
+    /// Where separate colour planes come together.
+    joined: transfuse.media.Picture
 }
 
 priv fn run<E>(data: [u8], verify: bool, emit: |transfuse.media.Picture| -> () from {} fails E) -> HashCount needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
     let threads = std.tasks.Tasks.width()
     let planner = Planner.new(data)
-    let lanes: Vec<Lane> = [Lane { batch: Batch.new(), pool: Pool.new() } for _ in 0..2u64]
-    let parsed = Batch.new()
-    let store: Vec<Motion> = []
-    let out = Output { waiting: [], count: HashCount { pictures: 0, hashed: 0 }, failure: .None }
+    let planes: Vec<PlaneDecoder> = [PlaneDecoder.new()]
+    let out = Output { waiting: [], count: HashCount { pictures: 0, hashed: 0 }, failure: .None, joined: no_picture() }
     let unplanned: Option<transfuse.media.Error> = .None
     let ended = false
-    while !ended || parsed.len > 0 {
-        lanes[0].batch.clear()
+    while !ended || planes[0].parsed.len > 0 {
+        for p in mut planes { p.lanes[0].batch.clear() }
         if !ended {
-            ended = try { lanes[0].batch.plan(mut planner, parsed, threads)? } catch { e => { unplanned = .Some(move e); true } }
+            ended = try { planes[0].plan(mut planner, threads)? } catch { e => { unplanned = .Some(move e); true } }
         }
-        std.tasks.par_for_chunks_mut(mut lanes, 1) { i, mut lane =>
-            if i == 0 { lane[0].batch.parse(planner.parameters, parsed, store) }
-            else { lane[0].pool.reconstruct(parsed, planner.parameters, verify) }
-        }
-        out.hand_over<E>(parsed, lanes[1].pool, emit)?
+        if planner.has_separate_planes() { separate(mut planes) }
+        std.tasks.par_for_chunks_mut(mut planes, 1) { _, mut p => p[0].step(planner.parameters, verify) }
+        out.hand_over<E>(planes, emit)?
         if out.failure is .Some(e) { fail e.clone() }
-        parsed.store_motion(mut store)
-        std.mem.swap(mut parsed, mut lanes[0].batch)
+        for p in mut planes { p.keep_parsed() }
     }
     let rest: Vec<Action> = []
     planner.finish(mut rest)
-    for a in rest { out.act<E>(a, lanes[1].pool, emit)? }
+    for a in rest { out.act<E>(a, planes, emit)? }
     if unplanned is .Some(e) { fail e.clone() }
     out.count
 }
 
+/// Plans the batch after the parsed one. Returns whether the stream ended.
+priv fn PlaneDecoder.plan(mut d: PlaneDecoder, mut planner: Planner, threads: u64) -> bool fails { transfuse.media.Error } {
+    d.lanes[0].batch.plan(mut planner, d.parsed, threads)?
+}
+
+/// Parses the planned batch and reconstructs the parsed one.
+priv fn PlaneDecoder.step(mut d: PlaneDecoder, parameters: [Parameters], verify: bool) needs { std.tasks.Tasks } {
+    let lanes = std.mem.take(mut d.lanes)
+    std.tasks.par_for_chunks_mut(mut lanes, 1) { i, mut lane =>
+        if i == 0 { lane[0].batch.parse(parameters, d.parsed, d.store) }
+        else { lane[0].pool.reconstruct(d.parsed, parameters, verify) }
+    }
+    d.lanes = move lanes
+}
+
+/// Keeps the motion of the reconstructed batch and takes the one parsed meanwhile.
+priv fn PlaneDecoder.keep_parsed(mut d: PlaneDecoder) {
+    d.parsed.store_motion(mut d.store)
+    std.mem.swap(mut d.parsed, mut d.lanes[0].batch)
+}
+
 /// Hands over what comes out around the pictures of a reconstructed batch, in decoding order. At a
 /// failure, hands over everything decoded before it and stops.
-priv fn Output.hand_over<E>(mut o: Output, b: Batch, pool: Pool, emit: |transfuse.media.Picture| -> () from {} fails E) fails E {
-    for i in 0..b.len {
-        let job = b.jobs[i]
-        for a in job.plan.before { o.act<E>(a, pool, emit)? }
-        o.failure = o.settle(job, if i < pool.mismatches.len() { pool.mismatches[i] } else { .None })
-        let slot = job.plan.target.slot.to_u64()
+priv fn Output.hand_over<E>(mut o: Output, planes: [PlaneDecoder], emit: |transfuse.media.Picture| -> () from {} fails E) fails E {
+    for i in 0..planes[0].parsed.len {
+        let plan = planes[0].parsed.jobs[i].plan
+        for a in plan.before { o.act<E>(a, planes, emit)? }
+        o.failure = o.settle(planes, i)
+        let slot = plan.target.slot.to_u64()
         while o.waiting.len() <= slot { o.waiting.push(false) }
         o.waiting[slot] = o.failure is .None
-        for a in job.plan.after { o.act<E>(a, pool, emit)? }
+        for a in plan.after { o.act<E>(a, planes, emit)? }
         if o.failure is .Some(_) {
-            for a in job.plan.rest { o.act<E>(a, pool, emit)? }
+            for a in plan.rest { o.act<E>(a, planes, emit)? }
             return
         }
     }
 }
 
-/// Counts a picture, unless it failed.
-priv fn Output.settle(mut o: Output, job: Job, mismatch: Option<u64>) -> Option<transfuse.media.Error> {
-    if job.failure is .Some(e) { return .Some(e.clone()) }
+/// Counts picture `i` of the batch, unless it failed.
+priv fn Output.settle(mut o: Output, planes: [PlaneDecoder], i: u64) -> Option<transfuse.media.Error> {
+    for p in planes { if p.parsed.jobs[i].failure is .Some(e) { return .Some(e.clone()) } }
     o.count.pictures += 1
-    if job.plan.hash is .Some(_) { o.count.hashed += 1 }
-    let .Some(plane) = mismatch else { return .None }
-    .Some(.Malformed { what: "plane $plane of picture ${job.plan.target.poc}, number ${o.count.pictures} in decoding order, differs from its hash" })
+    let plan = planes[0].parsed.jobs[i].plan
+    if plan.hash is .Some(_) { o.count.hashed += 1 }
+    for c in 0..planes.len() {
+        let mismatches = planes[c].lanes[1].pool.mismatches.view_of()
+        if i < mismatches.len() && mismatches[i] is .Some(plane) {
+            return .Some(.Malformed { what: "plane ${c + plane} of picture ${plan.target.poc}, number ${o.count.pictures} in decoding order, differs from its hash" })
+        }
+    }
+    .None
 }
 
-priv fn Output.act<E>(mut o: Output, a: Action, pool: Pool, emit: |transfuse.media.Picture| -> () from {} fails E) fails E {
+priv fn Output.act<E>(mut o: Output, a: Action, planes: [PlaneDecoder], emit: |transfuse.media.Picture| -> () from {} fails E) fails E {
     let .Output { slot } = a else { return }
-    if slot.to_u64() < o.waiting.len() && std.mem.replace(mut o.waiting[slot.to_u64()], false) { emit(pool.frames[slot.to_u64()])? }
+    let at = slot.to_u64()
+    if at >= o.waiting.len() || !std.mem.replace(mut o.waiting[at], false) { return }
+    if planes.len() == 1 { emit(planes[0].lanes[1].pool.frames[at])?; return }
+    join(planes, at, mut o.joined)
+    emit(o.joined)?
 }

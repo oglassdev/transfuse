@@ -1,0 +1,124 @@
+/// Residuals whose steps need more than 16 bits: extended precision above 9 bits per sample, and all of them above
+/// 14 bits. One sample at a time, since few streams have them.
+namespace transfuse.hevc
+
+/// Buffers for one transform block. Empty for pictures without such residuals.
+priv struct DeepScratch {
+    used: bool
+    /// The residual, `1 << log2` samples per row.
+    residual: Vec<i32>
+    /// The last luma residual, for cross-component prediction.
+    luma: Vec<i32>
+    coefs: Vec<i64>
+}
+
+fn DeepScratch.new(sps: Sps) -> DeepScratch {
+    let used = sps.is_deep()
+    let len = if used { 1024u64 } else { 0 }
+    DeepScratch { used, residual: std.Vec.filled(len, 0i32), luma: std.Vec.filled(len, 0i32), coefs: std.Vec.filled(len, 0i64) }
+}
+
+/// `block_residual` for these pictures. `levels` has a level and a position in turn. Leaves the residual in
+/// `st.deep.residual`.
+@overflow(wrap)
+priv fn deep_residual(ctx: ReconContext, mut st: RowState, tb: Tb, levels: [i32], i: u64, n: u64, bits: u32) -> bool {
+    let intra = tb.intra != INTER
+    let log2 = tb.log2.to_u32()
+    let last = n * n - 1
+    let coded = !(tb.residual is .None) && levels.len() > 1
+    let range = ctx.sps.coefficient_bits(bits)
+    // (8-295)
+    let down = std.num.max(20 - bits.to_i64(), if ctx.sps.extended_precision { 11 } else { 0 })
+    if coded {
+        let rotate = intra && log2 == 2 && ctx.sps.transform_skip_rotation
+        std.slice.fill(mut st.deep.coefs[0..n * n], 0)
+        if tb.residual is .Bypass {
+            for k in 0..levels.len() / 2 { st.deep.coefs[levels[2 * k + 1].to_u64() & last] = levels[2 * k].to_i64() }
+        } else {
+            let s = scaling(ctx, tb, i, bits, tb.residual is .Skip && log2 > 2, intra)
+            let shift = (bits + log2).to_i64() + 10 - range.to_i64()
+            for k in 0..levels.len() / 2 {
+                let at = levels[2 * k + 1].to_u64() & last
+                let d = (levels[2 * k].to_i64() * s.multiplier() * factor_at(s.factors, at) + (1i64 << (shift - 1))) >> shift
+                st.deep.coefs[at] = clip_coefficient(d, range)
+            }
+        }
+        if tb.residual is .Transform { deep_transform(mut st.deep, log2, intra && i == 0 && log2 == 2, range, down) } else {
+            for k in 0..n * n {
+                let d = st.deep.coefs[if rotate { last - k } else { k }]
+                st.deep.residual[k] = if tb.residual is .Bypass { d } else { ((d << (5 + log2).to_i64()) + (1i64 << (down - 1))) >> down }.to_i32()
+            }
+        }
+        // 8.6.5
+        match tb.rdpcm {
+            .None => {}
+            .Horizontal => for k in 0..n * n { if k % n != 0 { st.deep.residual[k] += st.deep.residual[k - 1] } }
+            .Vertical => for k in n..n * n { st.deep.residual[k] += st.deep.residual[k - n] }
+        }
+    }
+    if !ctx.pps.cross_component { return coded }
+    if i == 0 {
+        st.luma_x = tb.x
+        st.luma_y = tb.y
+        st.luma_n = if coded { n } else { 0 }
+        if coded { let _ = std.slice.copy_from(mut st.deep.luma[0..n * n], st.deep.residual[0..n * n]) }
+        return coded
+    }
+    if tb.cross == 0 || st.luma_n != n || st.luma_x != tb.x || st.luma_y != tb.y { return coded }
+    if !coded { std.slice.fill(mut st.deep.residual[0..n * n], 0) }
+    // 8.6.6
+    for k in 0..n * n {
+        st.deep.residual[k] += ((tb.cross.to_i64() * ((st.deep.luma[k].to_i64() << bits.to_i64()) >> ctx.sps.luma_bits.to_i64())) >> 3).to_i32()
+    }
+    true
+}
+
+@inline(always) @overflow(wrap)
+priv fn clip_coefficient(v: i64, range: u32) -> i64 { std.num.clamp(v, -(1i64 << range.to_i64()), (1i64 << range.to_i64()) - 1) }
+
+/// Both passes of 8.6.4 over `d.coefs`, and the shift that ends 8.6.2.
+@overflow(wrap)
+priv fn deep_transform(mut d: DeepScratch, log2: u32, dst: bool, range: u32, down: i64) {
+    let n = 1u64 << log2.to_u64()
+    let mid = [0i64; 1024]
+    for x in 0..n {
+        let rows = n
+        while rows > 0 && d.coefs[(rows - 1) * n + x] == 0 { rows -= 1 }
+        for y in 0..n {
+            let sum = 64i64
+            for k in 0..rows { sum += matrix_factor(log2, dst, k, y) * d.coefs[k * n + x] }
+            mid[y * n + x] = clip_coefficient(sum >> 7, range)
+        }
+    }
+    for y in 0..n {
+        for x in 0..n {
+            let sum = 1i64 << (down - 1)
+            for k in 0..n { sum += matrix_factor(log2, dst, k, x) * mid[y * n + k] }
+            d.residual[y * n + x] = (sum >> down).to_i32()
+        }
+    }
+}
+
+/// Row `k`, column `i` of the matrix for `1 << log2` points (8.6.4.2).
+@inline(always) @overflow(wrap)
+priv fn matrix_factor(log2: u32, dst: bool, k: u64, i: u64) -> i64 {
+    if dst { return DST[(8 * (k >> 1) + 2 * i + (k & 1)) & 15].to_i64() }
+    let row = k << (5 - log2).to_u64()
+    // Columns past the middle of the 32-point matrix mirror the first ones; smaller matrices are part of those.
+    let (col, mirrored) = if i < 16 { (i, false) } else { (31 - i, true) }
+    let at = (32 * (row >> 2) + 2 * col + ((row >> 1) & 1)) & 255
+    if (row & 1) == 0 { return EVEN32[at].to_i64() }
+    if mirrored { -(ODD32[at].to_i64()) } else { ODD32[at].to_i64() }
+}
+
+/// `add_residual` for these pictures.
+@overflow(wrap)
+priv fn add_deep(residual: [i32], n: u64, bits: u32, mut chunk: [i16], at: u64, stride: u64) {
+    let (low, high) = transfuse.media.sample_limits(bits)
+    for y in 0..n {
+        for x in 0..n {
+            let to = at + y * stride + x
+            chunk[to] = std.num.clamp(chunk[to].to_i64() + residual[y * n + x].to_i64(), low.to_i64(), high.to_i64()).to_i16()
+        }
+    }
+}

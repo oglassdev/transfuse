@@ -78,6 +78,8 @@ pub struct Planner {
     priv open: Vec<PicturePlan>
     /// The open picture is one that can't be decoded, so its segments are dropped.
     priv skipping: bool
+    /// Whether the stream has separate colour planes, once a picture has said so.
+    priv separate: Option<bool>
 }
 
 pub fn Planner.new(data: [u8]) -> Planner from { data } {
@@ -86,9 +88,12 @@ pub fn Planner.new(data: [u8]) -> Planner from { data } {
         sps: [.None for _ in 0..16u64], pps: [.None for _ in 0..64u64],
         stored_sps: [Stored { payload: [], version: 0 } for _ in 0..16u64],
         stored_pps: [Stored { payload: [], version: 0 } for _ in 0..64u64],
-        versions: 0, parameters: [], batch: 0, dpb: Dpb.new(), open: [], skipping: false,
+        versions: 0, parameters: [], batch: 0, dpb: Dpb.new(), open: [], skipping: false, separate: .None,
     }
 }
+
+/// Whether the pictures so far have separate colour planes, each with slices of its own.
+fn Planner.has_separate_planes(p: Planner) -> bool { p.separate ?? false }
 
 /// Starts a batch of pictures for `Dpb.start_batch`. From now on, the parameter sets that only batches
 /// before the last one used may be replaced.
@@ -197,6 +202,9 @@ priv fn Planner.add_segment(mut p: Planner, span: transfuse.bits.NalSpan, nal: N
     }
     if first {
         let parameters = p.activate(header.pps_id.to_u64())?
+        let separate = p.parameters[parameters].sps.separate_planes
+        if separate != (p.separate ?? separate) { fail .Unsupported { what: "separate colour planes in a part of the stream" } }
+        p.separate = .Some(separate)
         let before: Vec<Action> = []
         let target = p.dpb.begin(p.parameters[parameters].sps, header, mut before)
         if target.skip { p.skipping = true; return }

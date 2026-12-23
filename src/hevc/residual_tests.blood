@@ -45,9 +45,22 @@ priv fn encode_remaining(mut e: transfuse.bits.CabacEncoder, value: u32, rice: u
     e.bypass(rest, k)
 }
 
+/// The same with extended precision (9.3.3.4).
+priv fn encode_limited(mut e: transfuse.bits.CabacEncoder, value: u32, rice: u32, range: u32) {
+    if value < 4 << rice { return encode_remaining(mut e, value, rice) }
+    encode_ones(mut e, 4)
+    let rest = value - (4 << rice)
+    let k = rice + 1
+    let more = 0u32
+    while more < 28 - range && (rest >> k) > (2u32 << more) - 2 { more += 1; e.bypass(1, 1) }
+    let len = range
+    if more < 28 - range { e.bypass(0, 1); len = more + k }
+    e.bypass(rest - (((1 << more) - 1) << k), len)
+}
+
 /// Writes the levels of a block (raster order, at least one not 0) one syntax element at a time, as
 /// 7.3.8.11 lists them. Changes a level where a hidden sign needs the other parity.
-pub fn encode_residual(mut e: transfuse.bits.CabacEncoder, mut ctx: Contexts, mut levels: [i32], b: Block) {
+pub fn encode_residual(mut e: transfuse.bits.CabacEncoder, mut ctx: Contexts, mut levels: [i32], b: Block, wide: Option<WideLevels> = .None) {
     let n = 1u64 << b.log2.to_u64()
     let plane = if b.chroma { 1u64 } else { 0 }
     let blocks = scan_order(n / 4, b.scan)
@@ -138,7 +151,7 @@ pub fn encode_residual(mut e: transfuse.bits.CabacEncoder, mut ctx: Contexts, mu
             let known = if k >= 8 { 1u32 } else if second is .Some(s) { if s == k { 3 } else { 2 } } else { 2 }
             if abs[k] < known { continue }
             let more = abs[k] - known
-            encode_remaining(mut e, more, rice)
+            if wide is .Some(form) { encode_limited(mut e, more, rice, form.range) } else { encode_remaining(mut e, more, rice) }
             if b.rice_stat is .Some(s) {
                 let stat = ctx.rice_stats[s]
                 if first && more >= 3u32 << (stat / 4).to_u32() { ctx.rice_stats[s] = stat + 1 }
@@ -150,16 +163,16 @@ pub fn encode_residual(mut e: transfuse.bits.CabacEncoder, mut ctx: Contexts, mu
     }
 }
 
-priv fn random_block(mut r: Rand, size: u64) -> Vec<i32> {
+priv fn random_block(mut r: Rand, size: u64, most: i32) -> Vec<i32> {
     let density = [2u64, 15, 50, 95][r.next(4)]
-    let reach = [2u64, 3, 40, 32768][r.next(4)]
+    let reach = [2u64, 3, 40, most.to_u64() + 1][r.next(4)]
     let out = [0i32 for _ in 0..size * size]
     for i in 0..size * size {
         if !r.chance(density) { continue }
         let v = 1 + r.next(if r.chance(70) { 2 } else { reach }).to_i32()
-        out[i] = if r.chance(50) { -v } else { std.num.min(v, 32767) }
+        out[i] = if r.chance(50) { -v } else { std.num.min(v, most) }
     }
-    out[r.next(size * size)] = if r.chance(50) { -32768 } else { 1 }
+    out[r.next(size * size)] = if r.chance(50) { -most - 1 } else { 1 }
     out
 }
 
@@ -170,6 +183,10 @@ test "residual blocks of every size, scan and option come back" {
         let sent: Vec<Vec<i32>> = []
         let e = transfuse.bits.CabacEncoder.start([])
         let persistent = r.chance(50)
+        let limited = r.chance(40)
+        let range = if limited { [15u32, 16, 18, 22][r.next(4)] } else { 15 }
+        let pairs = range != 15
+        let wide: Option<WideLevels> = if limited { .Some(WideLevels { limited, range, pairs }) } else { .None }
         let ctx = Contexts.new(round % 3, 30)
         for _ in 0..12u64 {
             let log2 = 2 + r.next(4).to_u32()
@@ -178,8 +195,8 @@ test "residual blocks of every size, scan and option come back" {
                 log2, chroma, scan: if log2 < 4 { r.next(3) } else { 0 }, sign_hiding: r.chance(50), flat_context: r.chance(20),
                 rice_stat: if persistent { .Some(r.next(4)) } else { .None }, align: false,
             }
-            let levels = random_block(mut r, 1 << log2.to_u64())
-            encode_residual(mut e, mut ctx, mut levels, b)
+            let levels = random_block(mut r, 1 << log2.to_u64(), (1i32 << range.to_i32()) - 1)
+            encode_residual(mut e, mut ctx, mut levels, b, wide)
             blocks.push(b)
             sent.push(move levels)
         }
@@ -188,10 +205,10 @@ test "residual blocks of every size, scan and option come back" {
         let d = Entropy { c: transfuse.bits.Cabac.start(e.bytes, 0), ctx: Contexts.new(round % 3, 30), bad: false }
         for i in 0..blocks.len() {
             let size = sent[i].len()
-            let packed = [0i32 for _ in 0..size]
-            let count = residual(mut d, mut packed, blocks[i])
+            let packed = [0i32 for _ in 0..2 * size]
+            let count = if wide is .Some(form) { wide_residual(mut d, mut packed, blocks[i], form) } else { residual(mut d, mut packed, blocks[i]) }
             let got = [0i32 for _ in 0..size]
-            for c in packed[0..count] { got[position_of(c)] = level_of(c) }
+            if pairs { for k in 0..count / 2 { got[packed[2 * k + 1].to_u64()] = packed[2 * k] } } else { for c in packed[0..count] { got[position_of(c)] = level_of(c) } }
             assert got == sent[i]
         }
         assert !d.bad && d.c.terminate()

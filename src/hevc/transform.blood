@@ -105,7 +105,7 @@ priv fn saturate(v: i32) -> i16 { std.num.clamp(v, -32768, 32767).to_i16() }
 priv fn Scaling.shift(s: Scaling, log2: u32) -> i64 { (s.bits + log2).to_i64() - 5 }
 
 @inline(always) @overflow(wrap)
-priv fn Scaling.multiplier(s: Scaling) -> i64 {
+fn Scaling.multiplier(s: Scaling) -> i64 {
     let qp = std.num.clamp(s.qp, 0, 99)
     LEVEL_SCALE[(qp % 6).to_u64()] << (qp / 6).to_i64()
 }

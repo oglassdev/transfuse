@@ -221,9 +221,10 @@ priv fn near_vectors(a: Mv, b: Mv) -> bool {
 @overflow(wrap)
 priv fn filter_deep_luma(l: transfuse.media.Layout, e: LumaEdge, vertical: bool, n: u64, mut chunk: [i16], at: u64) {
     let (across, along) = if vertical { (1u64, l.row) } else { (l.row, 1u64) }
+    let (low, high) = transfuse.media.sample_limits(l.format.luma_bits)
     for i in 0..n {
         if e.beta[i] > 0 {
-            filter_segment(mut chunk, at + 4 * i * along, across, along, e.beta[i].to_i32(), e.tc[i].to_i32(), e.p[i] != 0, e.q[i] != 0, (1i32 << l.format.luma_bits.to_i32()) - 1)
+            filter_segment(mut chunk, at + 4 * i * along, across, along, e.beta[i].to_i32(), e.tc[i].to_i32(), e.p[i] != 0, e.q[i] != 0, low, high)
         }
     }
 }
@@ -259,6 +260,14 @@ priv fn filter_chroma(l: transfuse.media.Layout, e: LumaEdge, vertical: bool, n:
     let at = (y >> chroma.shift_y()) * stride + (x >> chroma.shift_x()) - from
     // A chroma segment spans two luma segments where the plane is halved along the edge.
     let halved = if vertical { chroma.shift_y() } else { chroma.shift_x() } == 1
+    if bits > 14 {
+        let (across, along) = if vertical { (1u64, stride) } else { (stride, 1u64) }
+        for i in 0..(if halved { (n + 1) / 2 } else { n }) {
+            let s = if halved { 2 * i } else { i }
+            for c in 0..2u64 { filter_deep_chroma(mut chunk, l.planes[1 + c].at + at + 4 * i * along, across, along, tc[c][s].to_i32(), e.p[s] != 0, e.q[s] != 0, bits) }
+        }
+        return
+    }
     let s = 0u64
     while s < n {
         let t = if halved { s + 2 } else { s + 1 }
@@ -365,7 +374,7 @@ priv fn luma_lanes(mut v: [simd<i16, 16>; 8], e: LumaEdge, bits: u32) -> bool {
 }
 
 /// Filters 16 chroma samples along an edge, held as `[_, _, p1, p0, q0, q1, _, _]` (8.7.2.5.8).
-/// `(4 * a + b + 4) >> 3` equals `(a + (b >> 2) + 1) >> 1`, which fits 16 bits at every depth.
+/// `(4 * a + b + 4) >> 3` equals `(a + (b >> 2) + 1) >> 1`, which fits 16 bits for samples of up to 14.
 @inline(always) @overflow(wrap)
 priv fn chroma_lanes(mut v: [simd<i16, 16>; 8], tc: simd<i16, 16>, p_on: simd<i16, 16>, q_on: simd<i16, 16>, max: simd<i16, 16>) {
     let zero = std.simd.i16x16.splat(0)
@@ -377,7 +386,7 @@ priv fn chroma_lanes(mut v: [simd<i16, 16>; 8], tc: simd<i16, 16>, p_on: simd<i1
 
 /// One luma segment in 32-bit arithmetic, for depths whose sums overflow 16 bits.
 @overflow(wrap)
-priv fn filter_segment(mut s: [i16], at: u64, across: u64, along: u64, beta: i32, tc: i32, p_on: bool, q_on: bool, max: i32) {
+priv fn filter_segment(mut s: [i16], at: u64, across: u64, along: u64, beta: i32, tc: i32, p_on: bool, q_on: bool, low: i32, high: i32) {
     // `x[k]` is line `k` as p3..p0, q0..q3.
     let x = [[0i32; 8]; 4]
     for k in 0..4u64 { for i in 0..8u64 { x[k][i] = s[at + k * along + i * across - 4 * across].to_i32() } }
@@ -403,14 +412,28 @@ priv fn filter_segment(mut s: [i16], at: u64, across: u64, along: u64, beta: i32
             if delta.abs() >= tc * 10 { continue }
             let step = std.num.clamp(delta, -tc, tc)
             let half = tc >> 1
-            r[3] = std.num.clamp(v[3] + step, 0, max)
-            r[4] = std.num.clamp(v[4] - step, 0, max)
-            if dp0 + dp3 < side { r[2] = std.num.clamp(v[2] + std.num.clamp((((v[1] + v[3] + 1) >> 1) - v[2] + step) >> 1, -half, half), 0, max) }
-            if dq0 + dq3 < side { r[5] = std.num.clamp(v[5] + std.num.clamp((((v[6] + v[4] + 1) >> 1) - v[5] - step) >> 1, -half, half), 0, max) }
+            r[3] = std.num.clamp(v[3] + step, low, high)
+            r[4] = std.num.clamp(v[4] - step, low, high)
+            if dp0 + dp3 < side { r[2] = std.num.clamp(v[2] + std.num.clamp((((v[1] + v[3] + 1) >> 1) - v[2] + step) >> 1, -half, half), low, high) }
+            if dq0 + dq3 < side { r[5] = std.num.clamp(v[5] + std.num.clamp((((v[6] + v[4] + 1) >> 1) - v[5] - step) >> 1, -half, half), low, high) }
         }
         let line = at + k * along
         if p_on { for i in 1..4u64 { s[line + i * across - 4 * across] = r[i].to_i16() } }
         if q_on { for i in 4..7u64 { s[line + i * across - 4 * across] = r[i].to_i16() } }
+    }
+}
+
+/// Four chroma samples along an edge, for depths where the difference of two doesn't fit 16 bits.
+@overflow(wrap)
+priv fn filter_deep_chroma(mut s: [i16], at: u64, across: u64, along: u64, tc: i32, p_on: bool, q_on: bool, bits: u32) {
+    let (low, high) = transfuse.media.sample_limits(bits)
+    for k in 0..4u64 {
+        let q = at + k * along
+        let p0 = s[q - across].to_i32()
+        let q0 = s[q].to_i32()
+        let delta = std.num.clamp((4 * (q0 - p0) + s[q - 2 * across].to_i32() - s[q + across].to_i32() + 4) >> 3, -tc, tc)
+        if p_on { s[q - across] = std.num.clamp(p0 + delta, low, high).to_i16() }
+        if q_on { s[q] = std.num.clamp(q0 - delta, low, high).to_i16() }
     }
 }
 

@@ -60,7 +60,11 @@ priv fn recon_act(ctx: ReconContext, mut st: RowState, mut x: ScreenScratch, tbs
         let tb = tbs[i]
         if tb.residual is .Bypass { lossless = true }
         let levels = ctx.syntax.levels[tb.levels_at.to_u64()..(tb.levels_at + tb.levels_len).to_u64()]
-        if block_residual(ctx, mut st, tb, levels, i, n, bits[i]) {
+        if st.deep.used {
+            // Those that fit fewer than 15 bits per sample fit here too.
+            let coded = deep_residual(ctx, mut st, tb, levels, i, n, bits[i])
+            for k in 0..n * n { x.residuals[i][k] = if coded { clip_residual(st.deep.residual[k]) } else { 0 } }
+        } else if block_residual(ctx, mut st, tb, levels, i, n, bits[i]) {
             let _ = std.slice.copy_from(mut x.residuals[i][0..n * n], st.t.residual[0..n * n])
         } else { std.slice.fill(mut x.residuals[i][0..n * n], 0) }
     }

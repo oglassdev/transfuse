@@ -1,0 +1,116 @@
+namespace transfuse.hevc
+
+/// A NAL unit: its start code, header and escaped payload.
+priv fn unit_of(kind: u32, rbsp: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0, 0, 1, (kind << 1).to_u8(), 1]
+    transfuse.h264.encode.push_escaped(mut out, rbsp)
+    out
+}
+
+/// 4:4:4 in separate planes, 32x16 in two coding tree blocks that can be raw samples.
+priv fn separate_sets() -> Vec<u8> {
+    let w = transfuse.h264.encode.BitWriter.new()
+    w.u(8, 1)
+    // Profile 4, level 1.
+    w.u(8, 4); w.u(32, 1 << 27); w.u(32, 0); w.u(16, 0); w.u(8, 30)
+    w.ue(0); w.ue(3); w.flag(true); w.ue(32); w.ue(16); w.flag(false)
+    w.ue(0); w.ue(0); w.ue(0); w.flag(true); w.ue(1); w.ue(0); w.ue(0)
+    w.ue(1); w.ue(0); w.ue(0); w.ue(2); w.ue(0); w.ue(0); w.flag(false)
+    w.flag(false); w.flag(false); w.flag(true); w.u(4, 7); w.u(4, 7); w.ue(1); w.ue(0); w.flag(true)
+    // One set: the picture before.
+    w.ue(1); w.ue(1); w.ue(0); w.ue(0); w.flag(true)
+    w.u(5, 0)
+    let out = unit_of(33, w.finish())
+    out.push_bytes(transfuse.hevc.encode.write_pps(Pps { dependent_slices: true, deblocking_disabled: true, num_ref: [1, 1], log2_max_transform_skip: 2, ..scene_pps() }))
+    out
+}
+
+priv fn plane_sample(plane: u32, i: u64) -> u8 { (16 + 70 * plane + (i % 61).to_u32()).to_u8() }
+
+/// One plane of a picture: an intra slice of raw samples or one that skips everything. The second coding
+/// tree block is in a dependent segment.
+priv fn push_plane(mut out: Vec<u8>, plane: u32, first: bool, intra: bool) {
+    let ctx = Contexts.new(if intra { 0 } else { 1 }, 26)
+    for ctb in 0..2u64 {
+        let w = transfuse.h264.encode.BitWriter.new()
+        w.flag(first && ctb == 0)
+        if intra { w.flag(false) }
+        w.ue(0)
+        if !(first && ctb == 0) { w.flag(ctb == 1); w.u(1, ctb.to_u32()) }
+        if ctb == 0 {
+            w.ue(if intra { 2 } else { 1 })
+            w.u(2, plane)
+            // Picture order count 1 with the set of the SPS, one reference, one merge candidate.
+            if !intra { w.u(4, 1); w.flag(true); w.flag(false); w.ue(4) }
+            w.se(0)
+        }
+        w.flag(true)
+        let e = transfuse.bits.CabacEncoder.start(w.into_aligned(0))
+        if intra {
+            e.bin(mut ctx.states[CTX_PART_MODE], 1)
+            e.terminate(true)
+            for i in 0..256u64 { e.bytes.push(plane_sample(plane, i / 16 * 32 + ctb * 16 + i % 16)) }
+        } else {
+            e.bin(mut ctx.states[CTX_SKIP + ctb], 1)
+        }
+        e.terminate(true)
+        out.push_bytes(unit_of(if intra { 19 } else { 1 }, e.bytes))
+    }
+}
+
+/// An intra picture and one that repeats it, each with the planes of `order`.
+priv fn separate_stream(order: [u32], hash: [u8]) -> Vec<u8> {
+    let out = separate_sets()
+    for intra in [true, false] {
+        for i in 0..order.len() { push_plane(mut out, order[i], i == 0, intra) }
+        out.push_bytes(unit_of(40, hash))
+    }
+    out
+}
+
+/// The hash message of the planes that `separate_stream` holds.
+priv fn separate_hash() -> Vec<u8> {
+    let out: Vec<u8> = [132, 49, 0]
+    for c in 0..3u32 {
+        let samples: Vec<u8> = [plane_sample(c, i) for i in 0..512u64]
+        out.push_bytes(std.crypto.md5(samples))
+    }
+    out.push(128)
+    out
+}
+
+/// The pictures of a stream as raw video, and what `decode_verified` says about it.
+priv fn verified(data: [u8]) -> (Vec<Vec<u8>>, str) needs { std.tasks.Tasks } {
+    let shown: Vec<Vec<u8>> = []
+    let result = try {
+        let n = decode_verified<std.tasks.NoError>(data) { p =>
+            let raw = std.bytes.Bytes.new()
+            p.write_raw(mut raw)
+            shown.push(raw.into_vec())
+        }?
+        "${n.hashed} of ${n.pictures}"
+    } catch { e => e.message() }
+    (shown, result)
+}
+
+test "h265 separate colour planes come out as one picture, in any order" {
+    let want: Vec<u8> = [plane_sample((i / 512).to_u32(), i % 512) for i in 0..1536u64]
+    provide { std.tasks.PoolTasks } {
+        for order in [[0u32, 1, 2], [2, 0, 1]] {
+            let (shown, result) = verified(separate_stream(order, separate_hash()))
+            assert result == "2 of 2"
+            assert shown.len() == 2 && shown[0] == want && shown[1] == want
+        }
+    }
+}
+
+test "h265 a missing or damaged colour plane is an error" {
+    provide { std.tasks.PoolTasks } {
+        let (shown, result) = verified(separate_stream([0, 2], separate_hash()))
+        assert shown.is_empty() && result == "malformed stream: a picture lacks some of its slices"
+        let hash = separate_hash()
+        hash[3 + 2 * 16] ^= 1
+        let (_, damaged) = verified(separate_stream([0, 1, 2], hash))
+        assert damaged == "malformed stream: plane 2 of picture 0, number 1 in decoding order, differs from its hash"
+    }
+}

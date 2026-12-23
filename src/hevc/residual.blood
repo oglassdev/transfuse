@@ -156,10 +156,93 @@ priv fn level_remaining(mut c: transfuse.bits.Core, data: [u8], rice: u32) -> u3
     (((1u32 << more) + 1) << (rice + 1)) + c.take_bypass(bits)
 }
 
+/// The same with `extended_precision_processing_flag` (9.3.3.4).
+@inline(never) @overflow(wrap)
+priv fn limited_remaining(mut c: transfuse.bits.Core, data: [u8], rice: u32, range: u32) -> u32 {
+    let peek = transfuse.bits.PEEK
+    c.refill(data)
+    let bins = c.peek_bypass()
+    let most = 32 - range
+    let prefix = std.num.min(((bins ^ 0xffff_ffff) << (32 - peek)).leading_zeros(), most)
+    if prefix < 4 {
+        c.skip_bypass(bins, prefix + 1)
+        return (prefix << rice) + take_long(mut c, data, rice)
+    }
+    let more = prefix - 4
+    let bits = if prefix == most { range } else { more + rice + 1 }
+    if bits > 24 { return TOO_LONG }
+    c.skip_bypass(bins, if prefix == most { prefix } else { prefix + 1 })
+    (4 << rice) + (((1 << more) - 1) << (rice + 1)) + take_long(mut c, data, bits)
+}
+
+/// Up to 32 bypass bins.
+@inline(always) @overflow(wrap)
+priv fn take_long(mut c: transfuse.bits.Core, data: [u8], n: u32) -> u32 {
+    let first = n / 2
+    c.refill(data)
+    let v = c.take_bypass(first)
+    c.refill(data)
+    (v << (n - first)) | c.take_bypass(n - first)
+}
+
+/// Writes a sub-block's levels as pairs. The arguments are what `residual` has in the variables of these names.
+@inline(never) @overflow(wrap)
+priv fn write_pairs(mut out: [i32], abs: [u32; 16], sig: u32, signs: u32, hidden: bool, raster_row: u64, origin: u32, range: u32) -> u64 {
+    let n = sig.popcount().to_u64()
+    let rest = sig
+    let sum = 0u32
+    for k in 0..n {
+        let v = abs[k & 15]
+        sum += v
+        let negative = if hidden && k + 1 == n { sum & 1 } else { (signs >> (15 - k).to_u32()) & 1 }
+        let place = 31 - rest.leading_zeros()
+        rest ^= 1u32 << place
+        let level = std.num.min(v, (1u32 << range) - 1 + negative).to_i32()
+        out[2 * k] = if negative != 0 { -level } else { level }
+        out[2 * k + 1] = (origin + RASTER[(raster_row + place.to_u64()) & 255].to_u32()).to_i32()
+    }
+    2 * n
+}
+
 /// `residual_coding()` from `last_sig_coeff_x_prefix` on. Writes one `pack_level` entry per nonzero
 /// coefficient to `out`, which must have room for the whole block, and returns how many.
+pub fn residual(mut e: Entropy, mut out: [i32], b: Block) -> u64 { residual_of(mut e, mut out, b, PlainLevels {}) }
+
+/// The same for levels with extended precision, or of samples above 14 bits.
+fn wide_residual(mut e: Entropy, mut out: [i32], b: Block, levels: WideLevels) -> u64 { residual_of(mut e, mut out, b, levels) }
+
+/// How levels are coded and written. Ordinary ones have code of their own, which pays nothing for the others.
+priv trait LevelForm {
+    /// `extended_precision_processing_flag`.
+    fn limited(k: Self) -> bool
+    /// `log2TransformRange`.
+    fn range(k: Self) -> u32
+    /// Whether to write two entries per coefficient, the level and its position, as levels above 16 bits need.
+    fn pairs(k: Self) -> bool
+}
+@derive(Copy)
+priv struct PlainLevels {}
+@derive(Copy)
+priv struct WideLevels { limited: bool, range: u32, pairs: bool }
+impl LevelForm for PlainLevels {
+    @inline(always)
+    fn limited(k: Self) -> bool { false }
+    @inline(always)
+    fn range(k: Self) -> u32 { 15 }
+    @inline(always)
+    fn pairs(k: Self) -> bool { false }
+}
+impl LevelForm for WideLevels {
+    @inline(always)
+    fn limited(k: Self) -> bool { k.limited }
+    @inline(always)
+    fn range(k: Self) -> u32 { k.range }
+    @inline(always)
+    fn pairs(k: Self) -> bool { k.pairs }
+}
+
 @overflow(wrap)
-pub fn residual(mut e: Entropy, mut out: [i32], b: Block) -> u64 {
+priv fn residual_of<F: LevelForm>(mut e: Entropy, mut out: [i32], b: Block, form: F) -> u64 {
     let c = e.c.core
     let data = e.c.data
     let log2 = b.log2
@@ -266,14 +349,14 @@ pub fn residual(mut e: Entropy, mut out: [i32], b: Block) -> u64 {
             let rice = 0u32
             let limit = 4u32
             if b.rice_stat is .Some(s) {
-                rice = std.num.min((e.ctx.rice_stats[s & 3] >> 2).to_u32(), MAX_RICE)
-                limit = MAX_RICE
+                limit = if form.limited() { form.range() } else { MAX_RICE }
+                rice = std.num.min((e.ctx.rice_stats[s & 3] >> 2).to_u32(), limit)
             }
             let fresh = true
             while escapes != 0 {
                 let k = escapes.trailing_zeros().to_u64()
                 escapes &= escapes - 1
-                let more = level_remaining(mut c, data, rice)
+                let more = if form.limited() { limited_remaining(mut c, data, rice, form.range()) } else { level_remaining(mut c, data, rice) }
                 if more == TOO_LONG { e.bad = true; more = 0 }
                 if fresh {
                     if b.rice_stat is .Some(s) { update_stat(mut e.ctx.rice_stats[s & 3], more) }
@@ -286,6 +369,12 @@ pub fn residual(mut e: Entropy, mut out: [i32], b: Block) -> u64 {
         }
 
         let origin = ((((xy >> 3) << 2) << log2.to_u64()) | ((xy & 7) << 2)).to_u32()
+        if form.pairs() {
+            count += write_pairs(mut out[count..], abs, sig, signs, hidden, raster_row, origin, form.range())
+            if i == 0 { break }
+            i -= 1
+            continue
+        }
         let sum = 0u32
         let at = 0u32
         for k in 0..n_sig {

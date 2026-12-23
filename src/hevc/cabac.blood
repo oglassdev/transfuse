@@ -40,8 +40,12 @@ pub struct Entropy {
     pub bad: bool
 }
 
+/// `Cabac.bin`, spelled out because Blood stops inlining a few calls deep.
 @inline(always)
-pub fn Entropy.bin(mut e: Entropy, at: u64) -> bool { e.c.bin(mut e.ctx.states[at & 255]) != 0 }
+pub fn Entropy.bin(mut e: Entropy, at: u64) -> bool {
+    e.c.core.refill(e.c.data)
+    e.c.core.bin(mut e.ctx.states[at & 255]) != 0
+}
 
 @inline(always)
 pub fn Entropy.bypass(mut e: Entropy) -> bool { e.c.bypass() != 0 }

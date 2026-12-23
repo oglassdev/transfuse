@@ -9,7 +9,7 @@ pub struct PictureSyntax {
     pub ctbs: Vec<Ctb>
     pub pus: Vec<Pu>
     pub tbs: Vec<Tb>
-    /// Coefficients packed by `pack_level`, or raw PCM samples.
+    /// Coefficients packed by `pack_level`, or in pairs if `Sps.is_deep`, or raw PCM samples.
     pub levels: Vec<i32>
     /// One entry per 4x4 luma block in raster order, `units_wide` per row; see the `UNIT_*` bits.
     pub units: Vec<u8>

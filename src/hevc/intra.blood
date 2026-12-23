@@ -241,15 +241,15 @@ priv fn angular(p: [i16; 160], b: IntraBlock, mut dst: [i16], at: u64, stride: u
         }
     }
     if angle == 0 && b.angular_edges {
-        let high = (1 << b.bits.to_i32()) - 1
+        let (low, high) = transfuse.media.sample_limits(b.bits)
         let corner = p[CORNER].to_i32()
         for i in 0..n {
             if vertical {
                 let v = p[CORNER + 1].to_i32() + ((p[CORNER - 1 - i].to_i32() - corner) >> 1)
-                dst[at + i * stride] = std.num.clamp(v, 0, high).to_i16()
+                dst[at + i * stride] = std.num.clamp(v, low, high).to_i16()
             } else {
                 let v = p[CORNER - 1].to_i32() + ((p[CORNER + 1 + i].to_i32() - corner) >> 1)
-                dst[at + i] = std.num.clamp(v, 0, high).to_i16()
+                dst[at + i] = std.num.clamp(v, low, high).to_i16()
             }
         }
     }

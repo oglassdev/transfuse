@@ -197,7 +197,7 @@ pub struct PaletteIndices { coded: [u8; 1024], count: u64, copies_last: bool }
 /// unit. `qps` has `Qp'` by plane, or is `None` when samples are coded losslessly.
 @overflow(wrap)
 pub fn PaletteUnit.finish(
-    mut u: PaletteUnit, mut e: Entropy, i: PaletteIndices, f: PaletteFormat, qps: Option<[i8; 3]>, mut out: [[i16; 1024]; 3],
+    mut u: PaletteUnit, mut e: Entropy, i: PaletteIndices, f: PaletteFormat, qps: Option<[i8; 3]>, mut out: [[u16; 1024]; 3],
 ) fails { transfuse.media.Error } {
     read_runs(mut e, mut u, i.coded, i.count, i.copies_last)?
     let n = 1u64 << u.log2
@@ -217,7 +217,7 @@ pub fn PaletteUnit.finish(
                 if qps is .Some(q) { scale_escape(e.c.exp_golomb(3), q[c], bits)? } else { e.c.bypass_bits(bits).to_i32() }
             }
             let to = if u.transposed { ((x >> across) << (u.log2 - sx)) + (y >> down) } else { ((y >> down) << (u.log2 - sx)) + (x >> across) }
-            out[c][to & (MOST - 1)] = v.to_i16()
+            out[c][to & (MOST - 1)] = v.to_u16()
         }
     }
 }

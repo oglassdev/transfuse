@@ -1,6 +1,6 @@
 namespace transfuse.hevc
 
-/// Prediction above 12 bits, where intermediate values need more than 16. `r1` and `k.w1` count
+/// Prediction above 12 bits per sample, where intermediate values need more than 16. `r1` and `k.w1` count
 /// only if `both`.
 @overflow(wrap)
 priv fn wide_block(r0: Reference, r1: Reference, b: PlaneBlock, k: Option<Weights>, both: bool, mut out: [i16]) {
@@ -9,6 +9,7 @@ priv fn wide_block(r0: Reference, r1: Reference, b: PlaneBlock, k: Option<Weight
     wide_predict(r0, b, mut first)
     if both { wide_predict(r1, b, mut second) }
     let max = (1i32 << b.bits.to_i32()) - 1
+    let offset = transfuse.media.sample_offset(b.bits)
     // The default process is weighting by 1 (8-262, 8-264).
     let e = Weights { w0: 1, w1: if both { 1 } else { 0 }, log2: out_shift(b.bits), offset: if both { 1 } else { 0 } }
     if k is .Some(given) { e = given }
@@ -17,7 +18,7 @@ priv fn wide_block(r0: Reference, r1: Reference, b: PlaneBlock, k: Option<Weight
     for y in 0..b.h {
         for x in 0..b.w {
             let v = first[y * 64 + x] * e.w0 + second[y * 64 + x] * e.w1 + round
-            out[b.to + y * b.row + x] = std.num.clamp(v >> shift, 0, max).to_i16()
+            out[b.to + y * b.row + x] = (std.num.clamp(v >> shift, 0, max) - offset).to_i16()
         }
     }
 }
@@ -30,13 +31,14 @@ priv fn wide_predict(r: Reference, b: PlaneBlock, mut out: [i32]) {
     let before = if b.chroma { 1i32 } else { 3 }
     let mid = [0i32; 4544]
     let row = [0i16; 80]
+    let offset = transfuse.media.sample_offset(b.bits)
     for y in 0..b.h + taps - 1 {
         transfuse.mc.pad_block(r.samples, r.plane, r.x - before, r.y - before + y.to_i32(), b.w + taps - 1, 1, mut row)
         for x in 0..b.w {
             let v = 0i32
-            if r.fx == 0 { v = row[x + before.to_u64()].to_i32() << out_shift(b.bits) }
+            if r.fx == 0 { v = (row[x + before.to_u64()].to_i32() + offset) << out_shift(b.bits) }
             else {
-                for n in 0..taps { v += tap(b, r.fx, n) * row[x + n].to_i32() }
+                for n in 0..taps { v += tap(b, r.fx, n) * (row[x + n].to_i32() + offset) }
                 v = v >> first_shift(b.bits)
             }
             mid[y * 64 + x] = v

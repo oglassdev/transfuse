@@ -18,7 +18,7 @@ priv struct PictureWork {
 
 pub fn Pool.new() -> Pool { Pool { frames: [], mismatches: [], work: [] } }
 
-priv fn no_picture() -> transfuse.media.Picture {
+fn no_picture() -> transfuse.media.Picture {
     let format = transfuse.media.Format { width: 0, height: 0, chroma: .Mono, luma_bits: 8, chroma_bits: 8 }
     transfuse.media.Picture.new(format, transfuse.media.Crop { left: 0, top: 0, width: 0, height: 0 })
 }

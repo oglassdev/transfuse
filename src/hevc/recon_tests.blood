@@ -12,6 +12,7 @@ priv struct Setup {
     height: u64
     constrained: bool
     range_tools: bool
+    extended_precision: bool
     /// Two tile columns.
     tiles: bool
 }
@@ -42,7 +43,7 @@ priv fn Case.build(c: Setup) -> Case {
         pcm: .Some(Pcm { luma_bits: 5, chroma_bits: 7, log2_min: 3, log2_max: 5, loop_filter_disabled: false }),
         short_term_sets: [], long_term_refs: false, long_term_table: [], temporal_mvp: false,
         strong_intra_smoothing: r.chance(70), transform_skip_rotation: c.range_tools, transform_skip_context: false,
-        implicit_rdpcm: c.range_tools, explicit_rdpcm: c.range_tools, extended_precision: false,
+        implicit_rdpcm: c.range_tools, explicit_rdpcm: c.range_tools, extended_precision: c.extended_precision,
         intra_smoothing_disabled: c.range_tools && r.chance(30), high_precision_offsets: false, persistent_rice: false,
         bypass_alignment: false, ctbs_wide: wide, ctbs_high: high,
     }
@@ -68,7 +69,7 @@ priv fn Case.build(c: Setup) -> Case {
     let flat = r.chance(50)
     for i in 0..picture.samples.len() {
         let bits = std.num.min(c.luma_bits, c.chroma_bits)
-        picture.samples[i] = (if flat { 90 + r.next(3) } else { r.next(1u64 << bits) }).to_i16()
+        picture.samples[i] = ((if flat { 90 + r.next(3) } else { r.next(1u64 << bits) }).to_i32() - transfuse.media.sample_offset(bits)).to_i16()
     }
     let units_wide = c.width / 4
     let units_high = c.height / 4
@@ -145,6 +146,8 @@ priv fn transform_block(mut r: Rand, c: Setup, mut s: PictureSyntax, u: Unit, pl
     let mode = if plane == 0 || r.chance(50) { u.mode } else { r.next(35).to_u8() }
     let residual = if u.pcm { Residual.Pcm } else if r.chance(35) { Residual.None } else if u.bypass { Residual.Bypass }
         else if c.range_tools && r.chance(20) { Residual.Skip } else { Residual.Transform }
+    let most_bits = std.num.max(c.luma_bits, c.chroma_bits)
+    let deep = most_bits > 14 || (c.extended_precision && most_bits > 9)
     // Accumulated residuals must fit 16 bits in a valid stream, so these blocks get small ones.
     let dpcm = residual is .Bypass | .Skip && r.chance(50)
     if u.pcm {
@@ -153,7 +156,11 @@ priv fn transform_block(mut r: Rand, c: Setup, mut s: PictureSyntax, u: Unit, pl
         let reach = 1 + r.next(n)
         let count = 1 + r.next(reach * reach)
         let levels = random_levels(mut r, log2, count, reach, if dpcm { 4 } else if r.chance(10) { 32767 } else { 40 })
-        for v in levels { s.levels.push(v) }
+        let bits = if plane == 0 { c.luma_bits } else { c.chroma_bits }
+        let more = if c.extended_precision && r.chance(30) { std.num.max(bits, 9) - 9 } else { 0 }
+        for v in levels {
+            if deep { s.levels.push(level_of(v) << more.to_i32()); s.levels.push(position_of(v).to_i32()) } else { s.levels.push(v) }
+        }
     }
     s.tbs.push(Tb {
         x: x.to_u16(), y: y.to_u16(), plane, log2: log2.to_u8(), intra: if u.intra { mode } else { INTER }, residual,
@@ -182,16 +189,18 @@ priv fn direct_picture(k: Case) -> Vec<i16> {
             let n = 1u64 << tb.log2
             let bits = if p == 0 { sps.luma_bits } else { sps.chroma_bits }
             let high = (1i64 << bits.to_i64()) - 1
+            let offset = transfuse.media.sample_offset(bits).to_i64()
+            let deep = std.num.max(sps.luma_bits, sps.chroma_bits) > 14 || (sps.extended_precision && std.num.max(sps.luma_bits, sps.chroma_bits) > 9)
             let at = plane.at + tb.y.to_u64() * plane.stride + tb.x.to_u64()
             let raw = k.syntax.levels[tb.levels_at..tb.levels_at + tb.levels_len]
             if tb.residual is .Pcm {
                 let up = bits - (if p == 0 { 5 } else { 7 })
-                for y in 0..n { for x in 0..n { out[at + y * plane.stride + x] = (raw[y * n + x] << up.to_i32()).to_i16() } }
+                for y in 0..n { for x in 0..n { out[at + y * plane.stride + x] = ((raw[y * n + x] << up.to_i32()).to_i64() - offset).to_i16() } }
                 continue
             }
             if tb.intra != INTER {
                 let pred = direct_intra(k, tb, out, ctb)
-                for y in 0..n { for x in 0..n { out[at + y * plane.stride + x] = pred[y * n + x].to_i16() } }
+                for y in 0..n { for x in 0..n { out[at + y * plane.stride + x] = (pred[y * n + x] - offset).to_i16() } }
             }
             let intra = tb.intra != INTER
             let res = [0i64 for _ in 0..n * n]
@@ -202,22 +211,22 @@ priv fn direct_picture(k: Case) -> Vec<i16> {
                     let own = if k.pps.scaling is .Some(f) { f.sizes[tb.log2 - 2].clone() } else { sps.scaling.sizes[tb.log2 - 2].clone() }
                     for i in 0..n * n { factors.push(own[matrix * n * n + i]) }
                 }
-                res = direct_residual(raw, tb.log2.to_u32(), tb.residual, tb.rdpcm, intra && p == 0 && n == 4,
-                    intra && n == 4 && sps.transform_skip_rotation, Scaling { qp: tb.qp.to_i32(), bits, factors })
+                res = direct_residual(all_levels(raw, tb.log2.to_u32(), deep), tb.log2.to_u32(), tb.residual, tb.rdpcm, intra && p == 0 && n == 4,
+                    intra && n == 4 && sps.transform_skip_rotation, Scaling { qp: tb.qp.to_i32(), bits, factors }, sps.extended_precision)
             }
             if p == 0 {
                 luma = res.clone()
                 luma_at = (tb.x, tb.y, tb.log2)
             } else if tb.cross != 0 && luma_at == (tb.x, tb.y, tb.log2) {
                 for i in 0..n * n {
-                    let c = std.num.clamp(luma[i], -32768, 32767)
-                    let own = std.num.clamp(res[i], -32768, 32767)
+                    let c = if deep { luma[i] } else { std.num.clamp(luma[i], -32768, 32767) }
+                    let own = if deep { res[i] } else { std.num.clamp(res[i], -32768, 32767) }
                     res[i] = own + ((tb.cross.to_i64() * ((c << sps.chroma_bits.to_i64()) >> sps.luma_bits.to_i64())) >> 3)
                 }
             }
             for y in 0..n { for x in 0..n {
-                let v = out[at + y * plane.stride + x].to_i64() + res[y * n + x]
-                out[at + y * plane.stride + x] = std.num.clamp(v, 0, high).to_i16()
+                let v = out[at + y * plane.stride + x].to_i64() + offset + res[y * n + x]
+                out[at + y * plane.stride + x] = (std.num.clamp(v, 0, high) - offset).to_i16()
             } }
         }
     }
@@ -257,7 +266,7 @@ priv fn direct_intra(k: Case, tb: Tb, samples: [i16], ctb: u64) -> Vec<i64> {
         if ok && k.pps.constrained_intra {
             ok = (k.syntax.units[(((y + dy) << sy) / 4).to_u64() * k.syntax.units_wide + (((x + dx) << sx) / 4).to_u64()] & UNIT_INTRA) != 0
         }
-        line.push(if ok { .Some(samples[plane.at + (y + dy).to_u64() * plane.stride + (x + dx).to_u64()].to_i64()) } else { .None })
+        line.push(if ok { .Some(samples[plane.at + (y + dy).to_u64() * plane.stride + (x + dx).to_u64()].to_i64() + transfuse.media.sample_offset(bits.to_u32()).to_i64()) } else { .None })
     }
     let last = 1i64 << (bits - 1)
     for v in line { if v is .Some(s) { last = s; break } }
@@ -376,9 +385,9 @@ test "random pictures match a direct reading of the specification" (seed: u64) {
         for i in 0..8u64 {
             let r = Rand { state: seed * 100 + i }
             let c = Setup {
-                seed: seed * 1000 + i, chroma: chromas[i % 4], luma_bits: 8 + r.next(7).to_u32(), chroma_bits: 8 + r.next(7).to_u32(),
+                seed: seed * 1000 + i, chroma: chromas[i % 4], luma_bits: 8 + r.next(9).to_u32(), chroma_bits: 8 + r.next(9).to_u32(),
                 log2_ctb: 4 + r.next(3).to_u32(), width: 8 * (1 + r.next(24)), height: 8 * (1 + r.next(20)),
-                constrained: r.chance(40), range_tools: r.chance(50), tiles: r.chance(30),
+                constrained: r.chance(40), range_tools: r.chance(50), extended_precision: r.chance(40), tiles: r.chance(30),
             }
             let k = Case.build(c)
             let got = rebuild(k, false)

@@ -244,13 +244,9 @@ pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
     let _ = r.u(1)?
     let ptl = profile_tier_level(mut r, sub_layers)?
     let id = r.ue_max(15, "sps_seq_parameter_set_id")?
-    let chroma: transfuse.media.Chroma = match r.ue_max(3, "chroma_format_idc")? {
-        0 => .Mono,
-        1 => .C420,
-        2 => .C422,
-        _ => .C444,
-    }
-    if chroma is .C444 && r.flag()? { fail .Unsupported { what: "separate_colour_plane_flag" } }
+    let chroma_format = r.ue_max(3, "chroma_format_idc")?
+    let separate_planes = chroma_format == 3 && r.flag()?
+    let chroma: transfuse.media.Chroma = if separate_planes || chroma_format == 0 { .Mono } else if chroma_format == 1 { .C420 } else if chroma_format == 2 { .C422 } else { .C444 }
     let width = r.ue_max(65535, "pic_width_in_luma_samples")?.to_u64()
     let height = r.ue_max(65535, "pic_height_in_luma_samples")?.to_u64()
     if width == 0 || height == 0 { fail .Malformed { what: "empty picture" } }
@@ -268,7 +264,6 @@ pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
     }
     let luma_bits = 8 + r.ue_max(8, "bit_depth_luma_minus8")?
     let chroma_bits = 8 + r.ue_max(8, "bit_depth_chroma_minus8")?
-    if luma_bits > 14 || chroma_bits > 14 { fail .Unsupported { what: "more than 14 bits per sample" } }
     let poc_lsb_bits = 4 + r.ue_max(12, "log2_max_pic_order_cnt_lsb_minus4")?
     let max_dec_buffering = 1u32
     let max_reorder = 0u32
@@ -342,17 +337,16 @@ pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
         if r.flag()? {
             if predictor == 0 { fail .Malformed { what: "sps_palette_predictor_initializers_present_flag" } }
             let count = 1 + r.ue_max(predictor - 1, "sps_num_palette_predictor_initializers_minus1")?
-            palette_start = palette_entries(mut r, count, chroma is .Mono, luma_bits, chroma_bits)?
+            palette_start = palette_entries(mut r, count, chroma_format == 0, luma_bits, chroma_bits)?
         }
     }
     let mv_resolution: MvResolution = if !screen { .Quarter } else {
         match r.u(2)? { 0 => .Quarter, 1 => .Whole, 2 => .PerSlice, _ => fail .Malformed { what: "motion_vector_resolution_control_idc" } }
     }
     let no_boundary_filter = screen && r.flag()?
-    if range & 0x10 != 0 { fail .Unsupported { what: "extended_precision_processing_flag" } }
 
     Sps {
-        id, profile: ptl[0], level: ptl[1], chroma, separate_planes: false, width, height, crop,
+        id, profile: ptl[0], level: ptl[1], chroma, separate_planes, width, height, crop,
         luma_bits, chroma_bits, poc_lsb_bits, max_dec_buffering, max_reorder, max_latency_plus1,
         log2_min_cb, log2_ctb, log2_min_tb, log2_max_tb, max_transform_depth_inter, max_transform_depth_intra,
         scaling_enabled, scaling: lists.expand(), amp, sao, pcm, short_term_sets, long_term_refs, long_term_table,
@@ -361,7 +355,7 @@ pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
         transform_skip_context: range & 0x80 != 0,
         implicit_rdpcm: range & 0x40 != 0,
         explicit_rdpcm: range & 0x20 != 0,
-        extended_precision: false,
+        extended_precision: range & 0x10 != 0,
         intra_smoothing_disabled: range & 8 != 0,
         high_precision_offsets: range & 4 != 0,
         persistent_rice: range & 2 != 0,
@@ -538,11 +532,13 @@ pub fn resolve_tiles(mut pps: Pps, sps: Sps) fails { transfuse.media.Error } {
     }
     if pps.current_ref && !sps.current_ref { fail .Malformed { what: "pps_curr_pic_ref_enabled_flag" } }
     if pps.colour_transform is .Some(_) && !(sps.chroma is .C444) { fail .Malformed { what: "residual_adaptive_colour_transform_enabled_flag" } }
+    // No profile combines them.
+    if pps.colour_transform is .Some(_) && std.num.max(sps.luma_bits, sps.chroma_bits) > 14 { fail .Unsupported { what: "colour transform above 14 bits per sample" } }
     if pps.palette_start is .Some(start) {
         let most = if sps.palette is .Some(limits) { limits.predictor.to_u64() } else { 0 }
         if start.entries.len() > most { fail .Malformed { what: "pps_num_palette_predictor_initializers" } }
         if !start.entries.is_empty() {
-            let mono = sps.chroma is .Mono
+            let mono = sps.chroma is .Mono && !sps.separate_planes
             if start.mono != mono || start.luma_bits != sps.luma_bits || (!mono && start.chroma_bits != sps.chroma_bits) {
                 fail .Malformed { what: "palette predictor initializers of another format" }
             }
@@ -747,6 +743,10 @@ priv fn independent_header(mut r: transfuse.bits.Reader, nal_type: u32, sps: Sps
         two_versions: current_ref && (sps.sao || !pps.deblocking_disabled || pps.deblocking_override),
     }
     if pps.output_flag_present { h.pic_output = r.flag()? }
+    if sps.separate_planes {
+        h.colour_plane = r.u(2)?
+        if h.colour_plane > 2 { fail .Malformed { what: "colour_plane_id" } }
+    }
     if !is_idr(nal_type) {
         h.poc_lsb = r.u(sps.poc_lsb_bits)?
         if !r.flag()? {

@@ -121,6 +121,13 @@ struct SliceConfig {
     deblock: bool
     /// `pps_curr_pic_ref_enabled_flag`.
     current_ref: bool
+    extended_precision: bool
+    /// Of luma and chroma.
+    coefficient_bits: [u32; 2]
+    /// Entries of `PictureSyntax.levels` per coefficient.
+    level_entries: u64
+    /// Whether levels need `wide_residual`.
+    wide_levels: bool
     palette: Option<PaletteFormat>
     /// `PpsActQpOffset* + slice_act_*_qp_offset`, if transform units may use the colour transform.
     act: Option<[i32; 3]>
@@ -188,6 +195,8 @@ priv fn SliceConfig.of(sps: Sps, pps: Pps, h: SliceHeader) -> SliceConfig {
         sao_scale: [pps.log2_sao_scale_luma, pps.log2_sao_scale_chroma],
         deblock: !h.deblocking_disabled,
         current_ref: h.current_ref,
+        extended_precision: sps.extended_precision, coefficient_bits: [sps.coefficient_bits(luma_bits), sps.coefficient_bits(chroma_bits)],
+        level_entries: if sps.is_deep() { 2 } else { 1 }, wide_levels: sps.extended_precision || sps.is_deep(),
         palette: if sps.palette is .Some(limits) { .Some(PaletteFormat {
             limits, bits: [luma_bits, if sps.chroma is .Mono { 0 } else { chroma_bits }], shift_x: sps.chroma.shift_x(), shift_y: sps.chroma.shift_y(),
         }) } else { .None },
@@ -201,8 +210,6 @@ priv fn SliceConfig.of(sps: Sps, pps: Pps, h: SliceHeader) -> SliceConfig {
 pub fn parse_slice(
     mut p: PictureSyntax, mut st: ParseState, payload: [u8], sps: Sps, pps: Pps, g: Geometry, h: SliceHeader, slice: u16,
 ) fails { transfuse.media.Error } {
-    if sps.extended_precision { fail .Unsupported { what: "extended_precision_processing_flag" } }
-    if sps.separate_planes { fail .Unsupported { what: "separate_colour_plane_flag" } }
     let total = p.ctbs.len()
     if h.segment_addr.to_u64() >= total { fail .Malformed { what: "slice_segment_address" } }
     let ts = g.rs_to_ts[h.segment_addr.to_u64()].to_u64()
@@ -271,7 +278,7 @@ pub fn parse_slice(
         w.edge_top = k.deblock && has_top && p.ctbs[rs - wide].slice != NO_SLICE
             && (top_ours || h.loop_filter_across) && (top_tile || pps.loop_filter_across_tiles)
 
-        let room = st.levels_used + (3u64 << (2 * log2_ctb))
+        let room = st.levels_used + (k.level_entries * 3u64 << (2 * log2_ctb))
         if p.levels.len() < room { p.levels.append_copy(std.Vec.filled(std.num.max(room, 1u64 << 16), 0i32)) }
 
         let pus_at = p.pus.len()
@@ -511,7 +518,7 @@ priv fn palette_samples(mut w: Walk, k: SliceConfig, cu: CodingUnit, mut p: Pict
     let .Some(f) = k.palette else { return }
     let (u, indices) = PaletteUnit.begin(mut w.e, mut w.palette, f, cu.log2)?
     if u.escapes { parse_qp_changes(mut w, k, pps, !cu.bypass)? }
-    let samples = [[0i16; 1024]; 3]
+    let samples = [[0u16; 1024]; 3]
     u.finish(mut w.e, indices, f, if cu.bypass { .None } else { .Some(w.tb_qps) }, mut samples)?
     for plane in 0..(if k.has_chroma { 3u64 } else { 1 }) {
         let sx = if plane == 0 { 0 } else { f.shift_x }
@@ -815,7 +822,10 @@ priv fn parse_transform_block(
             align: k.bypass_alignment,
         }
         let at = st.levels_used
-        let n = residual(mut w.e, mut p.levels.slice_mut(at, at + (1u64 << (2 * log2.to_u64()))), block)
+        let room = k.level_entries << (2 * log2.to_u64())
+        let n = if k.wide_levels {
+            wide_residual(mut w.e, mut p.levels.slice_mut(at, at + room), block, WideLevels { limited: k.extended_precision, range: k.coefficient_bits[bit(chroma)], pairs: k.level_entries == 2 })
+        } else { residual(mut w.e, mut p.levels.slice_mut(at, at + room), block) }
         st.levels_used = at + n
         tb.residual = if cu.bypass { .Bypass } else if skip { .Skip } else { .Transform }
         tb.levels_at = at.to_u32()

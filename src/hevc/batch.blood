@@ -78,7 +78,7 @@ pub fn Batch.plan(mut b: Batch, mut planner: Planner, earlier: Batch, threads: u
     false
 }
 
-priv fn Batch.add(mut b: Batch, move plan: PicturePlan, move failure: Option<transfuse.media.Error>) {
+fn Batch.add(mut b: Batch, move plan: PicturePlan, move failure: Option<transfuse.media.Error>) {
     let level = 0u64
     for s in plan.slices { for list in s.refs.lists { for r in list {
         if r.slot.to_u64() < b.made.len() { level = std.num.max(level, b.made[r.slot.to_u64()]) }

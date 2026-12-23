@@ -45,7 +45,9 @@ pub fn PictureHash.mismatch(h: PictureHash, p: transfuse.media.Picture) -> Optio
     for i in 0..3u64 {
         let plane = p.layout.planes[i]
         if plane.width == 0 { continue }
-        let wide = (if i == 0 { f.luma_bits } else { f.chroma_bits }) > 8
+        let bits = if i == 0 { f.luma_bits } else { f.chroma_bits }
+        let wide = bits > 8
+        let offset = transfuse.media.sample_offset(bits)
         let hash: [u8; 16] = [0; 16]
         if h.method is .Checksum {
             let sum = 0u32
@@ -53,7 +55,7 @@ pub fn PictureHash.mismatch(h: PictureHash, p: transfuse.media.Picture) -> Optio
                 let row = p.samples[plane.at + y * plane.stride..plane.at + y * plane.stride + plane.width]
                 for x in 0..plane.width {
                     let mask = ((x & 255) ^ (y & 255) ^ (x >> 8) ^ (y >> 8)).to_u32()
-                    let v = row[x].to_u32()
+                    let v = (row[x].to_i32() + offset).to_u32()
                     sum += (v & 255) ^ mask
                     if wide { sum += (v >> 8) ^ mask }
                 }
@@ -62,7 +64,8 @@ pub fn PictureHash.mismatch(h: PictureHash, p: transfuse.media.Picture) -> Optio
         } else {
             let bytes = std.bytes.Bytes.with_capacity(plane.width * plane.height * 2 + 2)
             for y in 0..plane.height {
-                for v in p.samples[plane.at + y * plane.stride..plane.at + y * plane.stride + plane.width] {
+                for stored in p.samples[plane.at + y * plane.stride..plane.at + y * plane.stride + plane.width] {
+                    let v = stored.to_i32() + offset
                     bytes.push_byte((v & 255).to_u8())
                     if wide { bytes.push_byte((v >> 8).to_u8()) }
                 }

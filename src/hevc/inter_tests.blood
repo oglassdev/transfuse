@@ -14,7 +14,7 @@ priv fn mc_ref(f: transfuse.media.Picture, p: u64, x: i32, y: i32) -> i32 {
     let plane = f.layout.planes[p]
     let cx = std.num.clamp(x, 0, plane.width.to_i32() - 1).to_u64()
     let cy = std.num.clamp(y, 0, plane.height.to_i32() - 1).to_u64()
-    f.samples[plane.at + cy * plane.stride + cx].to_i32()
+    f.samples[plane.at + cy * plane.stride + cx].to_i32() + transfuse.media.sample_offset(if p == 0 { f.layout.format.luma_bits } else { f.layout.format.chroma_bits })
 }
 
 /// `predSampleLX` at whole position `(x, y)` and a fraction in quarters (luma) or eighths (chroma).
@@ -51,14 +51,15 @@ priv fn mc_noise(f: transfuse.media.Format, seed: u64) -> transfuse.media.Pictur
     let chroma = [false, true, true, false, false, true, true, false]
     for p in 0..3u64 {
         let plane = pic.layout.planes[p]
-        let max = (1u64 << (if p == 0 { f.luma_bits } else { f.chroma_bits }).to_u64()) - 1
+        let bits = if p == 0 { f.luma_bits } else { f.chroma_bits }
+        let max = (1u64 << bits.to_u64()) - 1
         let high = if p == 0 { luma } else { chroma }
         for y in 0..plane.height {
             for x in 0..plane.width {
                 let pick = r.below(4)
                 let v = if pick == 0 { 0 } else if pick == 1 { max } else { r.below(max + 1) }
                 if seed % 2 == 1 && r.below(300) != 0 { v = if high[x % 8] == high[y % 8] { max } else { 0 } }
-                pic.samples[plane.at + y * plane.stride + x] = v.to_i16()
+                pic.samples[plane.at + y * plane.stride + x] = (v.to_i32() - transfuse.media.sample_offset(bits)).to_i16()
             }
         }
     }
@@ -142,7 +143,7 @@ priv fn mc_matches(mut c: McScene, pu: Pu, u: MotionUnit) -> bool {
             let at = plane.at + ((pu.y.to_u64() >> sy) + y) * plane.stride + (pu.x.to_u64() >> sx) - from
             for x in 0..w {
                 let want = mc_sample(c, u, p, ((pu.x.to_u64() >> sx) + x).to_i32(), ((pu.y.to_u64() >> sy) + y).to_i32())
-                let got = chunk[at + x].to_i32()
+                let got = chunk[at + x].to_i32() + transfuse.media.sample_offset(if p == 0 { f.luma_bits } else { f.chroma_bits })
                 if got != want {
                     dbg("plane $p ($x, $y): $got, not $want")
                     return false
@@ -170,7 +171,7 @@ const MC_SIZES: [[u64; 2]; 24] = [
 
 test "every fractional position and block size matches the specification" {
     let chromas: [transfuse.media.Chroma; 4] = [.C420, .C422, .C444, .Mono]
-    let depths: [u32; 5] = [8, 10, 9, 12, 14]
+    let depths: [u32; 6] = [8, 10, 9, 12, 14, 16]
     let n = 0u64
     for bits in depths {
         for chroma in chromas {
@@ -192,9 +193,9 @@ test "every fractional position and block size matches the specification" {
 test "random units, lists and weights match the specification" (seed: u64) {
     let r = std.rand.seeded(seed + 5)
     let chromas: [transfuse.media.Chroma; 4] = [.C420, .C420, .C422, .C444]
-    let depths: [u32; 6] = [8, 8, 10, 10, 12, 14]
+    let depths: [u32; 7] = [8, 8, 10, 10, 12, 14, 16]
     for round in 0..10u64 {
-        let bits = depths[r.below(6)]
+        let bits = depths[r.below(7)]
         let kind: SliceKind = if r.below(4) == 0 { .P } else { .B }
         let c = mc_scene(chromas[r.below(4)], bits, kind, seed * 10 + round)
         c.pps.weighted_pred = r.below(2) == 0

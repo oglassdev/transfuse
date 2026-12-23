@@ -54,22 +54,31 @@ pub fn Rand.next(mut r: Rand, below: u64) -> u64 {
 }
 pub fn Rand.chance(mut r: Rand, percent: u64) -> bool { r.next(100) < percent }
 
+/// All levels of a block, from entries of `PictureSyntax.levels`.
+pub fn all_levels(entries: [i32], log2: u32, pairs: bool) -> Vec<i64> {
+    let out = [0i64 for _ in 0..1u64 << (2 * log2)]
+    if pairs { for i in 0..entries.len() / 2 { out[entries[2 * i + 1].to_u64()] = entries[2 * i].to_i64() } }
+    else { for c in entries { out[position_of(c)] = level_of(c).to_i64() } }
+    out
+}
+
 /// Residual of a block straight from the equations of 8.6.2 to 8.6.5, in raster order.
-pub fn direct_residual(levels: [i32], log2: u32, kind: Residual, rdpcm: Rdpcm, dst: bool, rotate: bool, s: Scaling) -> Vec<i64> {
+pub fn direct_residual(level: [i64], log2: u32, kind: Residual, rdpcm: Rdpcm, dst: bool, rotate: bool, s: Scaling, extended: bool) -> Vec<i64> {
     let n = 1u64 << log2
-    let level = [0i64 for _ in 0..n * n]
-    for c in levels { level[position_of(c)] = level_of(c).to_i64() }
+    let range = if extended { std.num.max(15, s.bits + 6) } else { 15 }.to_i64()
+    let low = -(1i64 << range)
+    let high = (1i64 << range) - 1
     let r = [0i64 for _ in 0..n * n]
     if kind is .Bypass {
         for i in 0..n * n { r[i] = level[if rotate { n * n - 1 - i } else { i }] }
     } else {
         let scales: [i64; 6] = [40, 45, 51, 57, 64, 72]
-        let shift = (s.bits + log2).to_i64() - 5
+        let shift = (s.bits + log2).to_i64() + 10 - range
         let d = [0i64 for _ in 0..n * n]
         for i in 0..n * n {
             let m = if s.factors.len() > 0 { s.factors[i].to_i64() } else { 16 }
             let v = (((level[i] * m * scales[(s.qp % 6).to_u64()]) << (s.qp / 6).to_i64()) + (1i64 << (shift - 1))) >> shift
-            d[i] = std.num.clamp(v, -32768, 32767)
+            d[i] = std.num.clamp(v, low, high)
         }
         if kind is .Skip {
             for i in 0..n * n { r[i] = d[if rotate { n * n - 1 - i } else { i }] << (5 + log2).to_i64() }
@@ -78,7 +87,7 @@ pub fn direct_residual(levels: [i32], log2: u32, kind: Residual, rdpcm: Rdpcm, d
             for x in 0..n { for y in 0..n {
                 let e = 0i64
                 for j in 0..n { e += matrix_entry(n, dst, y, j) * d[j * n + x] }
-                g[y * n + x] = std.num.clamp((e + 64) >> 7, -32768, 32767)
+                g[y * n + x] = std.num.clamp((e + 64) >> 7, low, high)
             } }
             for y in 0..n { for x in 0..n {
                 let e = 0i64
@@ -86,7 +95,7 @@ pub fn direct_residual(levels: [i32], log2: u32, kind: Residual, rdpcm: Rdpcm, d
                 r[y * n + x] = e
             } }
         }
-        let down = (20 - s.bits).to_i64()
+        let down = std.num.max(20 - s.bits.to_i64(), if extended { 11 } else { 0 })
         for i in 0..n * n { r[i] = (r[i] + (1i64 << (down - 1))) >> down }
     }
     if rdpcm is .Horizontal { for y in 0..n { for x in 1..n { r[y * n + x] += r[y * n + x - 1] } } }
@@ -133,7 +142,7 @@ test "residuals match the matrix equations" {
                 .Bypass => t.bypass(levels, log2, rotate)
                 _ => t.transform(levels, log2, dst, s)
             }
-            let want = direct_residual(levels, log2, kind, .None, dst, rotate, s)
+            let want = direct_residual(all_levels(levels, log2, false), log2, kind, .None, dst, rotate, s, false)
             checked += 1
             if kind is .Transform && !dst && flat_residual(levels, log2, s) is .Some(v) {
                 for i in 0..n * n { if v.to_i64() != std.num.clamp(want[i], -32768, 32767) { wrong += 1 } }
@@ -159,7 +168,7 @@ test "extreme coefficients of one sign reach every clip" {
             }
             let s = Scaling { qp: 51, bits: 8, factors: [] }
             t.transform(levels, log2, false, s)
-            let want = direct_residual(levels, log2, .Transform, .None, false, false, s)
+            let want = direct_residual(all_levels(levels, log2, false), log2, .Transform, .None, false, false, s, false)
             let same = true
             for i in 0..n * n { if t.residual[i].to_i64() != std.num.clamp(want[i], -32768, 32767) { same = false } }
             assert same

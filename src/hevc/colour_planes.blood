@@ -1,0 +1,46 @@
+/// With `separate_colour_plane_flag`, a 4:4:4 picture is three monochrome pictures that share nothing but their
+/// headers and their place in the decoded picture buffer (8.1.1). They are planned as one, and each plane has a
+/// `PlaneDecoder` of its own.
+namespace transfuse.hevc
+
+/// Gives every plane its part of the batch that the first one planned.
+fn separate(mut planes: Vec<PlaneDecoder>) {
+    while planes.len() < 3 { planes.push(PlaneDecoder.new()) }
+    let whole = std.mem.replace(mut planes[0].lanes[0].batch, Batch.new())
+    for c in 1..3u64 { planes[c].lanes[0].batch.take_plane(mut whole, c.to_u32()) }
+    planes[0].lanes[0].batch = move whole
+}
+
+/// Moves the slices of plane `c` out of the pictures of `whole`.
+priv fn Batch.take_plane(mut b: Batch, mut whole: Batch, c: u32) {
+    b.clear()
+    for i in 0..whole.len { b.add(whole.jobs[i].plan.take_plane(c), .None) }
+}
+
+/// The plan for plane `c`. Slices keep their numbers, so that each plane has those of all three.
+priv fn PicturePlan.take_plane(mut p: PicturePlan, c: u32) -> PicturePlan {
+    let kept: Vec<Segment> = []
+    let taken: Vec<Segment> = []
+    for s in move std.mem.take(mut p.segments) { if s.header.colour_plane == c { taken.push(move s) } else { kept.push(move s) } }
+    p.segments = move kept
+    let hash: Option<PictureHash> = if p.hash is .Some(h) { .Some(PictureHash { planes: [h.planes[c.to_u64()]; 3], ..h }) } else { .None }
+    PicturePlan { parameters: p.parameters, target: p.target, segments: move taken, slices: p.slices.clone(), before: p.before.clone(), after: [], rest: [], hash }
+}
+
+/// Puts the planes in `slot` together.
+fn join(planes: [PlaneDecoder], slot: u64, mut out: transfuse.media.Picture) {
+    let first = planes[0].lanes[1].pool.frames[slot]
+    let format = transfuse.media.Format { chroma: .C444, chroma_bits: first.layout.format.luma_bits, ..first.layout.format }
+    if out.layout.format != format { out = transfuse.media.Picture.new(format, first.crop) }
+    out.crop = first.crop
+    for c in 0..3u64 {
+        let p = planes[c].lanes[1].pool.frames[slot]
+        let from = p.layout.planes[0]
+        let to = out.layout.planes[c]
+        for y in 0..from.height {
+            let src = from.at + y * from.stride
+            let dst = to.at + y * to.stride
+            let _ = std.slice.copy_from(mut out.samples[dst..dst + from.width], p.samples[src..src + from.width])
+        }
+    }
+}
