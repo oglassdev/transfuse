@@ -14,6 +14,9 @@ pub fn PartSeeds.new() -> PartSeeds {
     PartSeeds { cost: std.simd.i32x8.splat(1073741823), mv: std.simd.i32x8.splat(0) }
 }
 
+/// What the best place found for each part costs, in the order of `cost`.
+pub fn PartSeeds.costs(s: PartSeeds) -> [i32; 8] { s.cost.to_array() }
+
 /// A candidate for `part`. Parts under 8x8 get their quadrant's.
 @inline
 pub fn PartSeeds.of(s: PartSeeds, part: SearchPart) -> transfuse.h264.Mv {

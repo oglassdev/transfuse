@@ -129,12 +129,15 @@ fn Current.try_p(cur: Current, c: PictureContext, mut w: Workbench, mut m: trans
     // Parts look at the best references of the whole macroblock's search.
     let grids = [transfuse.h264.Grid.around(m, cur.near, 0), transfuse.h264.Grid.around(m, cur.near, 1)]
     let mask = if c.effort.all_refs { 0xffffu32 } else { 1u32 | (1u32 << found[0].ref[0].to_u32()) }
-    let quads = cur.search_quads(c, mut w, s, grids, mask)
-    if quads.cost.to_u64() * 16 > least.to_u64() * c.effort.halves {
-        cur.try_divisions(c, mut w, mut m, [quads], least, mut k)
-        return
+    let quads = cur.division(.P8x8)
+    if s.quads_promise(c.effort.promise_p) {
+        quads = cur.search_quads(c, mut w, s, grids, mask)
+        if quads.cost.to_u64() * 16 > least.to_u64() * c.effort.halves {
+            cur.try_divisions(c, mut w, mut m, [quads], least, mut k)
+            return
+        }
+        for q in 0..4u64 { mask |= 1u32 << quads.mb.refs[0][q].to_u32() }
     }
-    for q in 0..4u64 { mask |= 1u32 << quads.mb.refs[0][q].to_u32() }
     let across = cur.search_halves(c, mut w, s, grids, true, mask)
     let down = cur.search_halves(c, mut w, s, grids, false, mask)
     cur.try_divisions(c, mut w, mut m, [across, down, quads], least, mut k)

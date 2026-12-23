@@ -48,7 +48,7 @@ priv fn Current.fill_samples(cur: Current, c: PictureContext, mut w: Workbench, 
 
 /// Try intra only if Intra 16x16 predicts at most this many 16ths as badly as inter. B pictures predict from
 /// both sides, so intra has to come closer to have a chance there.
-priv const INTRA_GAP_P: u64 = 40
+priv const INTRA_GAP_P: u64 = 32
 priv const INTRA_GAP_B: u64 = 18
 
 /// Tries intra macroblocks, after `inter` only if they have a chance.

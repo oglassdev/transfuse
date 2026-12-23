@@ -1,9 +1,10 @@
 namespace transfuse.h264.encode
 
 /// The best by absolute differences of the search so far, the `starts` and up to `steps` rounds of half
-/// samples around whichever of these is best.
+/// samples around whichever of these is best. If all neighbours of the result were tried, says too in which direction
+/// the better ones are.
 @overflow(wrap)
-fn Hunt.halves(mut t: Hunt, part: SearchPart, starts: [transfuse.h264.Mv], steps: u32) -> transfuse.h264.Mv {
+fn Hunt.halves(mut t: Hunt, part: SearchPart, starts: [transfuse.h264.Mv], steps: u32) -> (transfuse.h264.Mv, Option<[i32; 2]>) {
     let best = vector(t.x * 4, t.y * 4)
     let px = ((t.src.x + part.x) * 4).to_i32()
     let py = ((t.src.y + part.y) * 4).to_i32()
@@ -13,7 +14,7 @@ fn Hunt.halves(mut t: Hunt, part: SearchPart, starts: [transfuse.h264.Mv], steps
         let cost = block_sad(t.src.samples[..], t.from, t.r.samples, s, t.r.row, t.w, t.h) + t.goal.vector_cost(v.x.to_i32(), v.y.to_i32())
         if cost < t.cost { t.cost = cost; best = v }
     }
-    if (best.x | best.y) & 1 != 0 { return best }
+    if (best.x | best.y) & 1 != 0 { return (best, .None) }
     for _ in 0..steps {
         let from = best
         let at = [0u64; 4]
@@ -28,9 +29,9 @@ fn Hunt.halves(mut t: Hunt, part: SearchPart, starts: [transfuse.h264.Mv], steps
             let cost = sads[i] + t.goal.vector_cost(near[i].x.to_i32(), near[i].y.to_i32())
             if cost < t.cost { t.cost = cost; best = near[i] }
         }
-        if best == from { break }
+        if best == from { return (best, .Some([if sads[0] < sads[1] { -1 } else { 1 }, if sads[2] < sads[3] { -1 } else { 1 }])) }
     }
-    best
+    (best, .None)
 }
 
 /// The state of a sub-sample search, which goes by luma alone.
@@ -48,38 +49,40 @@ struct Fine {
 priv const NEAR_X: [i32; 8] = [-1, 1, 0, 0, -1, 1, -1, 1]
 priv const NEAR_Y: [i32; 8] = [0, 0, -1, 1, -1, 1, 1, -1]
 
+/// Goes up to `rounds` times to the best neighbour `step` away, across or down. If `corner`, it may also be the one
+/// between the better two of those.
 @overflow(wrap)
-fn Fine.refine(mut f: Fine, r: RefPlanes, step: i32, rounds: u32, square: bool) {
+fn Fine.refine(mut f: Fine, r: RefPlanes, step: i32, rounds: u32, corner: bool) {
     // The neighbour that was the middle before.
-    let back = 8u64
+    let back = 4u64
     for _ in 0..rounds {
         let (x, y) = (f.x, f.y)
-        let to = 8u64
-        for i in 0..(if square { 8u64 } else { 4 }) {
-            if i == back { continue }
-            if f.offer(r, x + step * NEAR_X[i], y + step * NEAR_Y[i]) { to = i }
-        }
-        if to == 8 { return }
-        back = to ^ 1
+        let costs = [0xffff_ffffu32; 4]
+        for i in 0..4u64 { if i != back { costs[i] = f.offer(r, x + step * NEAR_X[i], y + step * NEAR_Y[i]) } }
+        if corner { f.offer(r, x + (if costs[0] < costs[1] { -step } else { step }), y + (if costs[2] < costs[3] { -step } else { step })) }
+        if f.x == x && f.y == y { return }
+        back = if f.y == y { one_if(f.x < x).to_u64() } else if f.x == x { 2 + one_if(f.y < y).to_u64() } else { 4 }
     }
 }
 
-/// Tries a vector, and returns whether it is the best so far.
+/// Tries a vector and returns what it costs, or the most there is if that is clearly no less than the best.
 @overflow(wrap)
-fn Fine.offer(mut f: Fine, r: RefPlanes, x: i32, y: i32) -> bool {
-    if !f.goal.range.has(x, y) { return false }
+fn Fine.offer(mut f: Fine, r: RefPlanes, x: i32, y: i32) -> u32 {
+    if !f.goal.range.has(x, y) { return 0xffff_ffff }
     let extra = f.goal.vector_cost(x, y)
-    if extra >= f.cost { return false }
+    if extra >= f.cost { return 0xffff_ffff }
     let px = f.src.x + f.part.x
     let py = f.src.y + f.part.y
     let from = f.src.at[0] + f.part.y * transfuse.h264.PRED_STRIDE + f.part.x
     let error = block_satd(f.src.samples[..], from, r.samples, r.spot(px.to_i32() * 4 + x, py.to_i32() * 4 + y), r.row, f.part.w, f.part.h)
-    if error + extra >= f.cost { return false }
-    f.x = x
-    f.y = y
-    f.cost = error + extra
-    f.error = error
-    true
+    let cost = error + extra
+    if cost < f.cost {
+        f.x = x
+        f.y = y
+        f.cost = cost
+        f.error = error
+    }
+    cost
 }
 
 /// The result, with the error of `chroma` if the part isn't too small for that.

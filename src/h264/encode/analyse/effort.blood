@@ -21,7 +21,11 @@ struct Effort {
     skip_worth: u64
     /// Settle for a whole macroblock if it needs no residual.
     settle: bool
-    /// Search halves only if quadrants cost at most this many 16ths of the whole macroblock.
+    /// Search quadrants in P and in B pictures only if the whole macroblock's search came past places for them that
+    /// together cost at most this many 16ths of the best place for the whole.
+    promise_p: u64
+    promise_b: u64
+    /// Search halves only if quadrants, where searched, cost at most this many 16ths of the whole macroblock.
     halves: u64
     /// Predict from both lists only if neither costs more than this many 16ths of the other.
     pair_gap: u64
@@ -46,10 +50,12 @@ priv const ANY: u64 = 0xffff
 fn Effort.of(level: u32) -> Effort {
     let e = Effort {
         search: SearchEffort.of(4), part_search: SearchEffort.of(2), ref_frames: 8, pair_refs: 1, enough: 64, ref_gap: 20, all_refs: true, small_parts: true,
-        skip_worth: 64, settle: true, halves: 18, pair_gap: 24, pair_lead: 16, margin: 4, still_tries: 4, intra_tries: 3, doubt_inter: false,
+        skip_worth: 64, settle: true, promise_p: 16, promise_b: 15, halves: 18, pair_gap: 24, pair_lead: 16, margin: 4, still_tries: 4, intra_tries: 3, doubt_inter: false,
         intra_lead: 22,
     }
     e.part_search.plain_halves = true
+    // The whole macroblock's search leaves good places to start from.
+    e.part_search.pattern = .Diamond
     if level < 3 {
         e.search = SearchEffort.of(3)
         e.search.plain_halves = true
@@ -60,11 +66,13 @@ fn Effort.of(level: u32) -> Effort {
     }
     match level {
         0 => {
-            e.search = SearchEffort.of(1)
+            e.search = SearchEffort.of(0)
+            e.search.reach = 16
             e.search.exact = 3
             e.search.plain_halves = true
             e.part_search = SearchEffort.of(0)
             e.part_search.plain_halves = true
+            e.promise_b = 14
             e.halves = 14
             e.pair_lead = 15
             e.margin = 0
@@ -80,6 +88,7 @@ fn Effort.of(level: u32) -> Effort {
         }
         2 => {
             e.part_search = SearchEffort.of(1)
+            e.part_search.pattern = .Diamond
             e.part_search.plain_halves = true
             e.halves = 16
             e.margin = 1
@@ -87,6 +96,8 @@ fn Effort.of(level: u32) -> Effort {
         }
         3 => {}
         4 => {
+            e.promise_p = ANY
+            e.promise_b = ANY
             e.enough = 32
             e.skip_worth = 32
             e.settle = false
@@ -97,6 +108,8 @@ fn Effort.of(level: u32) -> Effort {
             e.part_search = SearchEffort.of(3)
             e.part_search.plain_halves = true
             e.pair_refs = 2
+            e.promise_p = ANY
+            e.promise_b = ANY
             e.enough = 0
             e.skip_worth = 32
             e.settle = false

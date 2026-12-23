@@ -75,15 +75,27 @@ priv fn Current.load_samples(mut cur: Current, c: PictureContext, above_left: Mb
         let w = c.shape.width[p]
         let plane = c.source.layout.planes[p]
         let at = plane.at + cur.y * c.shape.height[p] * plane.stride + cur.x * w
-        for r in 0..c.shape.height[p] {
-            transfuse.h264.put_row(mut cur.source, to + r * transfuse.h264.STRIDE, c.source.samples, at + r * plane.stride, w)
-        }
+        copy_plane(c.source.samples.view_of(), at, plane.stride, mut cur.source, to, transfuse.h264.STRIDE, w, c.shape.height[p])
         let line = to - transfuse.h264.STRIDE
         cur.around[line - 1] = above_left.samples[from + w - 1]
-        for i in 0..w { cur.around[line + i] = above.samples[from + i] }
+        transfuse.h264.put_row(mut cur.around, line, above.samples, from, w)
         if w == 16 { for i in 0..8u64 { cur.around[line + 16 + i] = above_right.samples[from + i] } }
         from += w
     }
+}
+
+/// Copies a macroblock's part of a plane from rows `row` apart to rows `to_row` apart.
+@inline(always) @overflow(wrap)
+priv fn copy_plane(from: [i16], at: u64, row: u64, mut to: [i16], to_at: u64, to_row: u64, w: u64, h: u64) {
+    // Constant sizes let the compiler drop bounds checks.
+    let (a, b) = (row & 0xfffff, to_row & 0xfffff)
+    if w == 16 && h == 16 { copy_rows(from[at..at + 15 * a + 16], a, mut to[to_at..to_at + 15 * b + 16], b, 16, 16) }
+    else if h == 16 { copy_rows(from[at..at + 15 * a + 8], a, mut to[to_at..to_at + 15 * b + 8], b, 8, 16) }
+    else { copy_rows(from[at..at + 7 * a + 8], a, mut to[to_at..to_at + 7 * b + 8], b, 8, 8) }
+}
+@inline(always) @overflow(wrap)
+priv fn copy_rows(from: [i16], row: u64, mut to: [i16], to_row: u64, w: u64, h: u64) {
+    for r in 0..h { transfuse.h264.put_row(mut to, r * to_row, from, r * row, w) }
 }
 
 /// Stores the chosen macroblock.
@@ -99,10 +111,8 @@ fn Current.commit(mut cur: Current, shape: transfuse.h264.Shape, best: Trial, mu
     for p in 0..shape.planes {
         let w = shape.width[p]
         let from = transfuse.h264.PLANE_AT[p]
-        for r in 0..shape.height[p] {
-            transfuse.h264.put_row(mut job.samples, rows.at[p] + r * rows.stride[p] + cur.x * w, best.s, from + r * transfuse.h264.STRIDE, w)
-            cur.around[from + r * transfuse.h264.STRIDE - 1] = best.s[from + r * transfuse.h264.STRIDE + w - 1]
-        }
+        copy_plane(best.s, from, transfuse.h264.STRIDE, mut job.samples.view_of_mut(), rows.at[p] + cur.x * w, rows.stride[p], w, shape.height[p])
+        for r in 0..shape.height[p] { cur.around[from + r * transfuse.h264.STRIDE - 1] = best.s[from + r * transfuse.h264.STRIDE + w - 1] }
     }
 }
 

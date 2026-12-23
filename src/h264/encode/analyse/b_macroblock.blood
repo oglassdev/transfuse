@@ -3,6 +3,7 @@ namespace transfuse.h264.encode
 @overflow(wrap)
 priv fn Current.search_b_halves(cur: Current, c: PictureContext, mut w: Workbench, s: Search, grids: [transfuse.h264.Grid; 2], wide: bool, masks: [u32; 2]) -> Division {
     let d = cur.division(if wide { .P16x8 } else { .P8x16 })
+    d.cost = 0
     let inc = direct_inc(cur.left, cur.top)
     // By the lists of the first half: the cheapest type, and what the second half's choice adds.
     let least = [0xffff_ffffu32; 3]
@@ -100,10 +101,13 @@ fn Current.try_b(cur: Current, c: PictureContext, mut w: Workbench, mut m: trans
     let grids = [transfuse.h264.Grid.around(m, cur.near, 0), transfuse.h264.Grid.around(m, cur.near, 1)]
     let masks = [0xffffu32; 2]
     if !c.effort.all_refs { for l in 0..2u64 { masks[l] = 1u32 | (1u32 << std.num.max(one[l].ref[l], 0).to_u32()) } }
-    let quads = cur.search_b_quads(c, mut w, s, grids, d, errors, masks)
-    if quads.cost.to_u64() * 16 > least.to_u64() * c.effort.halves {
-        cur.try_divisions(c, mut w, mut m, [quads], least, mut k)
-        return
+    let quads = cur.division(.P8x8)
+    if s.quads_promise(c.effort.promise_b) {
+        quads = cur.search_b_quads(c, mut w, s, grids, d, errors, masks)
+        if quads.cost.to_u64() * 16 > least.to_u64() * c.effort.halves {
+            cur.try_divisions(c, mut w, mut m, [quads], least, mut k)
+            return
+        }
     }
     let across = cur.search_b_halves(c, mut w, s, grids, true, masks)
     let down = cur.search_b_halves(c, mut w, s, grids, false, masks)

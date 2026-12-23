@@ -35,6 +35,17 @@ struct Search {
     refs: [u64; 2]
     /// The least absolute differences and bits of a whole macroblock.
     rough: u32
+    /// The same for its quadrants in each list.
+    quad_rough: [[u32; 4]; 2]
+}
+
+/// Whether quadrants look worth a search of their own: the places for them that the whole macroblock's search came
+/// past cost at most `limit` 16ths of the best whole one.
+@overflow(wrap)
+fn Search.quads_promise(s: Search, limit: u64) -> bool {
+    let sum = 0u64
+    for q in 0..4u64 { sum += std.num.min(s.quad_rough[0][q], s.quad_rough[1][q]).to_u64() }
+    sum * 16 <= s.rough.to_u64() * limit
 }
 
 /// Both lists' vectors for the prediction of later parts.
@@ -69,7 +80,7 @@ fn Current.search_lists(
     let refs = if c.params.kind is .B { std.num.min(c.effort.pair_refs, MAX_REFS) } else { MAX_REFS }
     let s = Search {
         range: MvRange.of(c.sps.level, c.planes[c.plane_of[0][0]], from.x, from.y), seeds: [[PartSeeds.new(); 16]; 2],
-        whole: [[STILL; 16]; 2], ref_cost: [[0; 16]; 2], rough: 0xffff_ffff,
+        whole: [[STILL; 16]; 2], ref_cost: [[0; 16]; 2], rough: 0xffff_ffff, quad_rough: [[0xffff_ffff; 4]; 2],
         refs: [std.num.min(c.params.num_ref[0].to_u64(), refs), if c.params.kind is .B { std.num.min(c.params.num_ref[1].to_u64(), refs) } else { 0 }],
     }
     let addr = cur.y * c.sps.mbs_wide + cur.x
@@ -97,6 +108,8 @@ fn Current.search_lists(
             s.whole[l][r] = f.mv
             rough = std.num.min(rough, f.rough)
             s.rough = std.num.min(s.rough, f.rough + s.ref_cost[l][r])
+            let costs = s.seeds[l][r].costs()
+            for q in 0..4u64 { s.quad_rough[l][q] = std.num.min(s.quad_rough[l][q], costs[q].to_u32() + s.ref_cost[l][r]) }
             found[l].offer(l, r, f.mv, pred, f.cost + s.ref_cost[l][r])
         }
     }

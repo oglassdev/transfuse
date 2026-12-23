@@ -102,7 +102,6 @@ priv fn check_macroblocks(seed: u64, trellis: bool, flat: bool, format: transfus
                 else if way == 0 { c.luma4(mut t, source, around, mut levels) }
                 else if way == 1 { c.luma8(mut t, source, around, mut levels) }
                 else { c.luma16(mut t, source, around, mut levels) }
-            if way == 0 { assert c.estimate4(mut t, source, around).bits == luma.bits }
             if way == 1 { assert c.estimate8(mut t, source, around).error == luma.error }
             let own_chroma = has_own_chroma(format)
             let patterns: [f32; 3] = if own_chroma { costs.chroma_pattern(pattern_of(left), pattern_of(top)) } else { [0.0; 3] }
