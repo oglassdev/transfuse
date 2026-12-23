@@ -56,7 +56,8 @@ fn Trial.take(mut t: Trial, r: Residual) {
 
 /// Codes the residual of both chroma planes, whose prediction is in place.
 fn Current.code_chroma(cur: Current, c: PictureContext, q: Quantizer, mut scratch: QuantScratch, mut t: Trial) {
-    let qp = [transfuse.h264.chroma_qp(cur.qp, c.pps.chroma_qp_offset[0], 8), transfuse.h264.chroma_qp(cur.qp, c.pps.chroma_qp_offset[1], 8)]
+    let bits = c.shape.bits[1]
+    let qp = [transfuse.h264.chroma_qp(cur.qp, c.pps.chroma_qp_offset[0], bits), transfuse.h264.chroma_qp(cur.qp, c.pps.chroma_qp_offset[1], bits)]
     let own = q
     own.rule.lambda *= 256.0 / cur.lambda.chroma.to_f32()
     t.take(own.chroma(mut scratch, cur.source, t.s, qp, mut t.levels))

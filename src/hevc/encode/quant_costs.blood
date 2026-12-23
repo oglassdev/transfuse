@@ -127,7 +127,7 @@ fn ResidualCosts.measure(c: ResidualCosts, t: QuantScratch, b: BlockKind) -> f32
         let xy = transfuse.hevc.SCAN_BLOCKS[(order + i) & 1023].to_u64()
         let near = neighbours(coded, xy)
         let sig = t.sig[i & 63].to_u32()
-        if i < last && i > 0 { bits += c.bins[transfuse.hevc.CTX_CODED_SUB + 2 * b.chroma + one_if(near != 0)][one_if(sig != 0)] }
+        if i < last && i > 0 { bits += c.bins[transfuse.hevc.CTX_CODED_SUB + 2 * b.chroma + bit_of(near != 0)][bit_of(sig != 0)] }
         if sig == 0 && i > 0 { i -= 1; continue }
         coded |= 1u64 << xy
         let row = c.flags[b.chroma & 1][flag_row(b.log2, b.scan, i == 0, near)]
@@ -162,10 +162,10 @@ fn ResidualCosts.measure(c: ResidualCosts, t: QuantScratch, b: BlockKind) -> f32
             let v = m
             let escapes = seen >= 8
             if escapes { v -= 1 } else {
-                bits += c.bins[(greater1 + ctx1) & 255][one_if(m > 1)]
+                bits += c.bins[(greater1 + ctx1) & 255][bit_of(m > 1)]
                 if m > 1 {
                     if after_greater1 == 0 {
-                        bits += c.bins[(transfuse.hevc.CTX_GREATER2 + 4 * b.chroma + set) & 255][one_if(m > 2)]
+                        bits += c.bins[(transfuse.hevc.CTX_GREATER2 + 4 * b.chroma + set) & 255][bit_of(m > 2)]
                         escapes = m > 2
                         v -= 3
                     } else {
@@ -189,7 +189,7 @@ fn ResidualCosts.measure(c: ResidualCosts, t: QuantScratch, b: BlockKind) -> f32
 }
 
 @inline(always)
-priv fn one_if(c: bool) -> u64 { if c { 1 } else { 0 } }
+priv fn bit_of(c: bool) -> u64 { if c { 1 } else { 0 } }
 
 /// `right + 2 * below` of the coded sub-blocks next to `xy`, a bit each at `y << 3 | x`.
 @inline(always) @overflow(wrap)

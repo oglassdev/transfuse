@@ -125,7 +125,7 @@ priv fn ResidualCosts.search_sub(c: ResidualCosts, t: QuantScratch, s: SubBlock,
 @inline(always) @overflow(wrap)
 priv fn ResidualCosts.level_bits(c: ResidualCosts, s: SubBlock, state: u64, count: u32, m: u32) -> (f32, u64) {
     let rice = if state < 3 { 0u32 } else { (state - 3).to_u32() }
-    let more = 3 + rice.to_u64() + one_if(m > (3u32 << rice) && rice < 4)
+    let more = 3 + rice.to_u64() + bit_of(m > (3u32 << rice) && rice < 4)
     if count > 7 { return (remaining_bits(m - 1, rice), if m == 1 { state } else { more }) }
     let flag = c.bins[(s.greater1 + (if state < 3 { state + 1 } else { 0 })) & 255]
     if m == 1 { return (flag[0], if state < 2 { state + 1 } else { state }) }
@@ -154,7 +154,7 @@ fn ResidualCosts.search(c: ResidualCosts, mut t: QuantScratch, b: BlockKind, wei
         let xy = transfuse.hevc.SCAN_BLOCKS[(order + i) & 1023].to_u64()
         let near = neighbours(coded, xy)
         let flags = [0.0f32; 2]
-        if i > 0 { flags = c.bins[(transfuse.hevc.CTX_CODED_SUB + 2 * b.chroma + one_if(near != 0)) & 255] }
+        if i > 0 { flags = c.bins[(transfuse.hevc.CTX_CODED_SUB + 2 * b.chroma + bit_of(near != 0)) & 255] }
         let row = c.flags[b.chroma & 1][flag_row(b.log2, b.scan, i == 0, near)]
         if sig == 0 {
             best += if i == 0 { row.below[16] } else { flags[0] }
@@ -210,7 +210,7 @@ fn ResidualCosts.search(c: ResidualCosts, mut t: QuantScratch, b: BlockKind, wei
         best = with
         paths[i & 63] = path
         if path != 0 || i == 0 { coded |= 1u64 << xy }
-        if path != 0 { after_greater1 = one_if(t.has_greater1(s, path)) }
+        if path != 0 { after_greater1 = bit_of(t.has_greater1(s, path)) }
         none += lost
     }
     if coded == 0 { return false }

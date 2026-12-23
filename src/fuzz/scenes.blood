@@ -39,7 +39,7 @@ priv fn Scene.random(mut rng: std.rand.Rng) -> Scene {
 priv fn mix(seed: u64, a: u64, b: u64, c: u64) -> u64 { std.rand.splitmix_mix(seed + a * 0x9e37_79b9_7f4a_7c15 + b * 0xc2b2_ae3d_27d4_eb4f + c * 0x1656_67b1_9e37_79f9) }
 
 /// Sample `(x, y)` of a plane, in luma samples, `t` pictures into the scene.
-priv fn Scene.sample(s: Scene, plane: u64, x: u64, y: u64, t: u64) -> u8 {
+priv fn Scene.sample(s: Scene, bits: u32, plane: u64, x: u64, y: u64, t: u64) -> u64 {
     let time = t.to_i64()
     // Far enough from 0 for any pan.
     let u = (x.to_i64() + s.pan[0] * time + 1_000_000).to_u64()
@@ -58,20 +58,31 @@ priv fn Scene.sample(s: Scene, plane: u64, x: u64, y: u64, t: u64) -> u8 {
     let value = s.low + (if inside { 255 - bright } else { bright }).to_i64() * (s.high - s.low) / 255
     value = value * std.num.max(64 - s.fade * time, 0) / 64 + s.lift * time
     if s.grain > 0 { value += (mix(s.seed + 1, x, y, plane + 3 * t) % s.grain).to_i64() }
-    std.num.clamp(value, 0, 255).to_u8()
+    let byte = std.num.clamp(value, 0, 255).to_u64()
+    if bits == 8 { return byte }
+    // The whole range, with further bits that differ from sample to sample where the scene isn't flat.
+    let further = if s.look is .Flat { byte >> 6 } else { mix(s.seed + 2, u, v, plane) & 3 }
+    (byte << (bits - 8).to_u64()) | (if byte == 0 { 0 } else if byte == 255 { 3 } else { further })
 }
 
-priv fn Scene.picture(s: Scene, width: u64, height: u64, t: u64) -> Vec<u8> {
+priv fn Scene.picture(s: Scene, f: transfuse.h264.encode.VideoFormat, t: u64) -> Vec<u8> {
     let out: Vec<u8> = []
-    for plane in 0..3u64 {
-        let k = if plane == 0 { 1u64 } else { 2 }
-        for y in 0..(height + k - 1) / k { for x in 0..(width + k - 1) / k { out.push(s.sample(plane, x * k, y * k, t)) } }
+    for plane in 0..(if f.chroma is .Mono { 1u64 } else { 3 }) {
+        let kx = if plane == 0 { 1u64 } else { 1 << f.chroma.shift_x() }
+        let ky = if plane == 0 { 1u64 } else { 1 << f.chroma.shift_y() }
+        for y in 0..(f.height + ky - 1) / ky {
+            for x in 0..(f.width + kx - 1) / kx {
+                let v = s.sample(f.bits, plane, x * kx, y * ky, t)
+                out.push((v & 255).to_u8())
+                if f.bits > 8 { out.push((v >> 8).to_u8()) }
+            }
+        }
     }
     out
 }
 
-/// Planar 4:2:0 pictures with cuts, repeated pictures and single pictures from another scene.
-pub fn film(width: u64, height: u64, count: u64, mut rng: std.rand.Rng) -> Vec<Vec<u8>> {
+/// Planar pictures with cuts, repeated pictures and single pictures from another scene.
+pub fn film(f: transfuse.h264.encode.VideoFormat, count: u64, mut rng: std.rand.Rng) -> Vec<Vec<u8>> {
     let cuts = [0u64, 0, 4, 20][rng.below(4)]
     let repeats = [0u64, 0, 30, 80][rng.below(4)]
     let flashes = [0u64, 0, 0, 15][rng.below(4)]
@@ -90,7 +101,7 @@ pub fn film(width: u64, height: u64, count: u64, mut rng: std.rand.Rng) -> Vec<V
             scene = Scene.random(mut rng)
             t = 0
         }
-        out.push(if rng.below(100) < flashes { other.picture(width, height, t) } else { scene.picture(width, height, t) })
+        out.push(if rng.below(100) < flashes { other.picture(f, t) } else { scene.picture(f, t) })
         t += 1
     }
     out

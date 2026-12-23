@@ -1,10 +1,13 @@
 namespace transfuse.h264.encode
 
-/// The size, speed and look of 8-bit 4:2:0 progressive input video.
+/// The size, sample format, speed and look of progressive input video.
 @derive(Copy, Eq)
 pub struct VideoFormat {
     pub width: u64
     pub height: u64
+    pub chroma: transfuse.media.Chroma = .C420
+    /// Bits per sample: 8 or 10. Above 8, a sample takes two bytes, the lower one first.
+    pub bits: u32 = 8
     /// Frames per second, as a fraction.
     pub rate: [u32; 2]
     pub signal: transfuse.media.Signal = transfuse.media.Signal {}
@@ -38,10 +41,11 @@ pub fn VideoReader.open(fd: std.os.Fd, raw: Option<VideoFormat>) -> VideoReader 
         fail .Unsupported { what: "raw video without its size and frame rate" }
     }
     let f = r.format
-    if f.width == 0 || f.height == 0 || f.width % 2 != 0 || f.height % 2 != 0 || f.width > 16384 || f.height > 16384 {
+    let whole = f.width % (1 << f.chroma.shift_x()) == 0 && f.height % (1 << f.chroma.shift_y()) == 0
+    if f.width == 0 || f.height == 0 || !(whole || f.chroma is .Mono) || f.width > 16384 || f.height > 16384 {
         fail .Unsupported { what: "picture size" }
     }
-    let coded = coded_format(f.width, f.height)
+    let coded = coded_format(f)
     if coded.width * coded.height > 256 * MOST_MBS { fail .Unsupported { what: "picture size" } }
     // The stream counts fields, two for every frame, in 32 bits.
     if f.rate[0] == 0 || f.rate[1] == 0 || f.rate[0] > 0x7fff_ffff { fail .Unsupported { what: "frame rate" } }
@@ -90,12 +94,11 @@ priv fn parse_y4m(line: str) -> VideoFormat fails { transfuse.media.Error } {
                 if f.rate[0] == 0 || f.rate[1] == 0 { f.rate = [25, 1] }
             },
             73 => if value != "p" && value != "?" { fail .Unsupported { what: "interlaced input" } },
-            67 => f.signal.chroma_location = match value {
-                "420" => .None,
-                "420mpeg2" => .Some(0),
-                "420jpeg" => .Some(1),
-                "420paldv" => .Some(2),
-                _ => fail .Unsupported { what: "input that isn't 8-bit 4:2:0" },
+            67 => {
+                let .Some((chroma, bits)) = sample_format(value) else { fail .Unsupported { what: "sample format of the input" } }
+                f.chroma = chroma
+                f.bits = bits
+                f.signal.chroma_location = match value { "420mpeg2" => .Some(0), "420jpeg" => .Some(1), "420paldv" => .Some(2), _ => .None }
             },
             65 => {
                 let parts = value.split(":")
@@ -107,6 +110,15 @@ priv fn parse_y4m(line: str) -> VideoFormat fails { transfuse.media.Error } {
         }
     }
     f
+}
+
+/// Chroma format and bits per sample by their name in YUV4MPEG2 headers.
+pub fn sample_format(name: str) -> Option<(transfuse.media.Chroma, u32)> {
+    match name {
+        "420" | "420jpeg" | "420mpeg2" | "420paldv" => .Some((.C420, 8)),
+        "420p10" => .Some((.C420, 10)),
+        _ => .None,
+    }
 }
 
 priv fn number(s: str) -> u64 fails { transfuse.media.Error } {
@@ -128,7 +140,7 @@ pub fn VideoReader.next(mut r: VideoReader, fd: std.os.Fd) -> Option<transfuse.m
         let line = r.take_line(fd)?
         if !line.starts_with("FRAME") { fail .Malformed { what: "YUV4MPEG2 frame header" } }
     }
-    let bytes = f.width * f.height * 3 / 2
+    let bytes = f.frame_bytes()
     r.fill(fd, bytes)?
     let have = r.buffer.len() - r.at
     if have == 0 && !r.y4m { return .None }
@@ -138,28 +150,39 @@ pub fn VideoReader.next(mut r: VideoReader, fd: std.os.Fd) -> Option<transfuse.m
     .Some(p)
 }
 
-/// The coded format of pictures of `width` by `height`.
-pub fn coded_format(width: u64, height: u64) -> transfuse.media.Format {
+/// The format of the coded pictures, which are whole macroblocks.
+pub fn coded_format(f: VideoFormat) -> transfuse.media.Format {
     transfuse.media.Format {
-        width: (width + 15) / 16 * 16, height: (height + 15) / 16 * 16, chroma: .C420, luma_bits: 8, chroma_bits: 8,
+        width: (f.width + 15) / 16 * 16, height: (f.height + 15) / 16 * 16, chroma: f.chroma, luma_bits: f.bits, chroma_bits: f.bits,
     }
+}
+
+/// Width and height of plane `p` as shown.
+priv fn VideoFormat.plane_size(f: VideoFormat, p: u64) -> (u64, u64) {
+    if p == 0 { (f.width, f.height) } else if f.chroma is .Mono { (0, 0) } else { (f.width >> f.chroma.shift_x(), f.height >> f.chroma.shift_y()) }
+}
+
+pub fn VideoFormat.frame_bytes(f: VideoFormat) -> u64 {
+    let (w, h) = f.plane_size(1)
+    (f.width * f.height + 2 * w * h) * (if f.bits > 8 { 2 } else { 1 })
 }
 
 /// A picture from planar samples, Y then Cb then Cr.
 pub fn frame_from(data: [u8], f: VideoFormat) -> transfuse.media.Picture {
     let crop = transfuse.media.Crop { left: 0, top: 0, width: f.width, height: f.height }
-    let p = transfuse.media.Picture.new(coded_format(f.width, f.height), crop)
+    let p = transfuse.media.Picture.new(coded_format(f), crop)
     let from = 0u64
     for i in 0..3u64 {
         let plane = p.layout.planes[i]
-        let w = if i == 0 { f.width } else { f.width / 2 }
-        let h = if i == 0 { f.height } else { f.height / 2 }
+        let (w, h) = f.plane_size(i)
+        let bytes = if f.bits > 8 { 2 * w } else { w }
         for y in 0..plane.height {
-            let row = from + std.num.min(y, h - 1) * w
+            let row = from + std.num.min(y, h - 1) * bytes
             let at = plane.at + y * plane.stride
-            widen_row(data[row..row + w], mut p.samples.slice_mut(at, at + plane.width))
+            let samples = p.samples.slice_mut(at, at + plane.width)
+            if f.bits > 8 { join_row(data[row..row + bytes], ((1i32 << f.bits.to_i32()) - 1), mut samples) } else { widen_row(data[row..row + bytes], mut samples) }
         }
-        from += w * h
+        from += bytes * h
     }
     p
 }
@@ -169,4 +192,12 @@ priv fn widen_row(src: [u8], mut dst: [i16]) {
     let w = src.len()
     for x in 0..std.num.min(w, dst.len()) { dst[x] = src[x].to_i16() }
     for x in w..dst.len() { dst[x] = src[w - 1].to_i16() }
+}
+
+/// The same for two bytes per sample. Values over `max` have no meaning, and become `max`.
+@overflow(wrap)
+priv fn join_row(src: [u8], max: i32, mut dst: [i16]) {
+    let w = src.len() / 2
+    for x in 0..std.num.min(w, dst.len()) { dst[x] = std.num.min(src[2 * x].to_i32() | (src[2 * x + 1].to_i32() << 8), max).to_i16() }
+    for x in w..dst.len() { dst[x] = dst[w - 1] }
 }

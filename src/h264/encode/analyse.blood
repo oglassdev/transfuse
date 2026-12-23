@@ -15,11 +15,14 @@ struct PictureContext {
     source: view transfuse.media.Picture
     scales: view transfuse.h264.Scales
     quants: view Quants
-    lambdas: [Lambda; 52]
+    /// By `QP'Y`.
+    lambdas: [Lambda; 64]
     effort: Effort
     params: CodeParams
     shape: transfuse.h264.Shape
     motion: transfuse.h264.SliceMotion
+    /// `QpBdOffsetY`: what `QP'Y` is above `QPY`.
+    qp_lead: i32
     /// Contexts at the start of the slice.
     contexts: [u8; 1024]
     qp: i32
@@ -39,17 +42,22 @@ struct Lambda {
     chroma: u64
 }
 
-fn lambdas(pps: transfuse.h264.Pps) -> [Lambda; 52] {
-    let out = [Lambda { ssd: 0, sad: 0, chroma: 0 }; 52]
-    for qp in 0..52u64 {
+/// By `QP'Y`, which goes up to 63 with samples of 10 bits. Two more bits make squared errors 16 times as large, just as 12 more steps of QP do. So prices only depend on `QP'Y`.
+fn lambdas(pps: transfuse.h264.Pps, bits: u32) -> [Lambda; 64] {
+    let out = [Lambda { ssd: 0, sad: 0, chroma: 0 }; 64]
+    let lead = qp_lead(bits)
+    for qp in 0..(52 + lead).to_u64() {
         let l = 0.85 * std.f64.exp2((qp.to_f64() - 12.0) / 3.0)
-        let behind = qp.to_i32() - transfuse.h264.chroma_qp(qp.to_i32(), pps.chroma_qp_offset[0], 8).to_i32()
+        let behind = qp.to_i32() - transfuse.h264.chroma_qp(qp.to_i32() - lead, pps.chroma_qp_offset[0], bits).to_i32()
         out[qp] = Lambda {
             ssd: (l * 256.0 + 0.5).to_u64(), sad: (std.f64.sqrt(l) * 256.0 + 0.5).to_u32(), chroma: (256.0 * std.f64.exp2(behind.to_f64() / 3.0)).to_u64(),
         }
     }
     out
 }
+
+/// `QpBdOffset` (7-4).
+fn qp_lead(bits: u32) -> i32 { 6 * (bits.to_i32() - 8) }
 
 /// What analysing one macroblock row leaves. Rows keep their buffers from picture to picture.
 struct RowJob {
@@ -80,7 +88,9 @@ struct Workbench {
 struct Current {
     x: u64
     y: u64
+    /// `QPY`, and `QP'Y`, which selects steps and prices.
     qp: i32
+    full_qp: u64
     lambda: Lambda
     /// Source samples, laid out like `Trial.s`.
     source: [i16; 1632]
@@ -110,7 +120,7 @@ fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
     }
 
     let cur = Current {
-        x: 0, y, qp: c.qp, lambda: c.lambdas[0], source: [0; 1632], around: [128; 1632], sides: transfuse.h264.NO_SIDES,
+        x: 0, y, qp: c.qp, full_qp: 0, lambda: c.lambdas[0], source: [0; 1632], around: [128; 1632], sides: transfuse.h264.NO_SIDES,
         near: transfuse.h264.Around { a: transfuse.h264.NONE, b: transfuse.h264.NONE, c: transfuse.h264.NONE, d: transfuse.h264.NONE },
         left: MbBorder {}, top: MbBorder {}, run: QpRun { qp: c.qp },
     }
@@ -148,8 +158,9 @@ fn Current.enter(mut cur: Current, c: PictureContext, job: RowJob, above_left: M
     let x = cur.x
     let layout = c.source.layout
     let addr = cur.y * wide + x
-    cur.qp = std.num.clamp(c.qp + (if addr < c.qp_offsets.len() { c.qp_offsets[addr].to_i32() } else { 0 }), 0, 51)
-    cur.lambda = c.lambdas[cur.qp.to_u64()]
+    cur.qp = std.num.clamp(c.qp + (if addr < c.qp_offsets.len() { c.qp_offsets[addr].to_i32() } else { 0 }), -c.qp_lead, 51)
+    cur.full_qp = (cur.qp + c.qp_lead).to_u64()
+    cur.lambda = c.lambdas[cur.full_qp]
     cur.top = above.border
     let from = 0u64
     for p in 0..3u64 {
@@ -241,7 +252,7 @@ priv const INTRA_GAP_B: u64 = 18
 @overflow(wrap)
 priv fn Current.try_intra(cur: Current, c: PictureContext, mut w: Workbench, inter: bool, mut best: Trial) {
     let whole = cur.trial(.I16x16)
-    let error = cur.predict_whole(mut whole)
+    let error = cur.predict_whole(c.shape.bits[0], mut whole)
     let gap = if c.params.kind is .B { INTRA_GAP_B } else { INTRA_GAP_P }
     if inter && error.to_u64() * 16 > w.inter_cost.to_u64() * gap { return }
     cur.finish_whole(c, mut w, mut whole)

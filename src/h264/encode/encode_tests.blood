@@ -3,16 +3,22 @@ namespace transfuse.h264.encode
 /// Frame `t` of a textured scene that pans, with a square moving across it and noise in one corner.
 fn moving_scene(f: VideoFormat, t: u64) -> transfuse.media.Picture {
     let data: Vec<u8> = []
-    for plane in 0..3u64 {
-        let k = if plane == 0 { 1u64 } else { 2 }
-        for y in 0..f.height / k {
-            for x in 0..f.width / k {
-                let u = x * k + 3 * t
-                let v = y * k + t
+    for plane in 0..(if f.chroma is .Mono { 1u64 } else { 3 }) {
+        let kx = if plane == 0 { 1u64 } else { 1 << f.chroma.shift_x() }
+        let ky = if plane == 0 { 1u64 } else { 1 << f.chroma.shift_y() }
+        for y in 0..f.height / ky {
+            for x in 0..f.width / kx {
+                let u = x * kx + 3 * t
+                let v = y * ky + t
                 let base = 60 + (u * v / 16) % 40 + (u / 8 + v / 8) % 2 * 50 + plane * 10
-                let inside = x * k >= 20 + 5 * t && x * k < 44 + 5 * t && y * k >= 16 && y * k < 40
-                let noise = if x * k > f.width - 24 && y * k > f.height - 24 { (x * 7919 + y * 104_729 + t * 31) % 97 } else { 0 }
-                data.push((if inside { 200 - u % 32 } else { base + noise }).to_u8())
+                let inside = x * kx >= 20 + 5 * t && x * kx < 44 + 5 * t && y * ky >= 16 && y * ky < 40
+                let noise = if x * kx > f.width - 24 && y * ky > f.height - 24 { (x * 7919 + y * 104_729 + t * 31) % 97 } else { 0 }
+                let value = if inside { 200 - u % 32 } else { base + noise }
+                if f.bits == 8 { data.push(value.to_u8()) } else {
+                    let more = (value << (f.bits - 8).to_u64()) | ((u + v) & 3)
+                    data.push((more & 255).to_u8())
+                    data.push((more >> 8).to_u8())
+                }
             }
         }
     }
@@ -90,5 +96,19 @@ test "a target bitrate is met and quality costs bits" {
         assert coded_size(.Crf { crf: 20.0 }, pictures) > coded_size(.Crf { crf: 30.0 }, pictures)
         let bits = 8 * coded_size(.Bitrate { bits_per_second: 200_000.0 }, pictures)
         assert bits > 450_000 && bits < 750_000
+    }
+}
+
+test "every sample format decodes to what the encoder reconstructed" {
+    provide { std.tasks.PoolTasks } {
+        for name in ["420p10"] {
+            let .Some((chroma, bits)) = sample_format(name) else { assert false; return }
+            let format = VideoFormat { chroma, bits, ..FORMAT }
+            let pictures = [moving_scene(format, t) for t in 0..6u64]
+            for qp in [2i32, 27, 45] {
+                let stream = encode_and_check(EncodeOptions { format, rate: .Constant { qp }, max_b: .Some(2), effort: 2 }, pictures)
+                assert stream.len() > 100
+            }
+        }
     }
 }

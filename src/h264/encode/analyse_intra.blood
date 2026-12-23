@@ -9,13 +9,13 @@ priv fn Current.has_sides(cur: Current, vertical: bool, horizontal: bool) -> boo
 
 /// Intra 16x16 with the mode that predicts best. `cost` becomes the prediction's error and rough bits.
 @overflow(wrap)
-fn Current.predict_whole(cur: Current, mut t: Trial) -> u32 {
+fn Current.predict_whole(cur: Current, bits: u32, mut t: Trial) -> u32 {
     let best = 0xffff_ffffu32
     let at = transfuse.h264.PLANE_AT[0]
     for mode in 0..4u8 {
         if !cur.has_sides(mode == 0 || mode == 3, mode == 1 || mode == 3) { continue }
         let s = cur.around
-        transfuse.h264.predict16(mut s, at, mode, cur.sides.whole(), 8)
+        transfuse.h264.predict16(mut s, at, mode, cur.sides.whole(), bits)
         let cost = cur.satd_of(s, at, 16)
         if cost < best {
             best = cost
@@ -32,16 +32,16 @@ fn Current.bits_cost(cur: Current, bits: u32) -> u32 { (bits * cur.lambda.sad + 
 
 /// Finishes an Intra 16x16 trial that `predict_whole` started.
 fn Current.finish_whole(cur: Current, c: PictureContext, mut w: Workbench, mut t: Trial) {
-    t.mb.chroma_mode = cur.predict_chroma(mut t.s)
+    t.mb.chroma_mode = cur.predict_chroma(c.shape, mut t.s)
     let q = cur.quantizer(c, w.costs, false)
-    t.take(q.luma16(mut w.scratch, cur.source, t.s, cur.qp.to_u64(), mut t.levels))
+    t.take(q.luma16(mut w.scratch, cur.source, t.s, cur.full_qp, mut t.levels))
     cur.code_chroma(c, q, mut w.scratch, mut t)
     cur.finish(c, mut w, mut t)
 }
 
 /// Predicts both chroma planes in the mode that fits best and returns it.
 @overflow(wrap)
-priv fn Current.predict_chroma(cur: Current, mut out: [i16; 1632]) -> u8 {
+priv fn Current.predict_chroma(cur: Current, shape: transfuse.h264.Shape, mut out: [i16; 1632]) -> u8 {
     let best = 0xffff_ffffu32
     let chosen = 0u8
     for mode in 0..4u8 {
@@ -49,7 +49,7 @@ priv fn Current.predict_chroma(cur: Current, mut out: [i16; 1632]) -> u8 {
         let s = out
         let cost = cur.bits_cost(if mode == 0 { 128 } else if mode == 1 { 512 } else { 768 })
         for p in 1..3u64 {
-            transfuse.h264.predict_chroma(mut s, transfuse.h264.PLANE_AT[p], 8, mode, cur.sides, 8)
+            transfuse.h264.predict_chroma(mut s, transfuse.h264.PLANE_AT[p], 8, mode, cur.sides, shape.bits[p])
             cost += cur.satd_of(s, transfuse.h264.PLANE_AT[p], 8)
         }
         if cost < best {
@@ -114,7 +114,7 @@ fn Current.try_blocks(cur: Current, c: PictureContext, mut w: Workbench, eight: 
         let keep = std.num.min(tries, 4)
         for mode in 0..9u8 {
             if !has_edges(near, mode) { continue }
-            if eight { transfuse.h264.predict8(mut t.s, at, mode, near, 8) } else { transfuse.h264.predict4(mut t.s, at, mode, near, 8) }
+            if eight { transfuse.h264.predict8(mut t.s, at, mode, near, c.shape.bits[0]) } else { transfuse.h264.predict4(mut t.s, at, mode, near, c.shape.bits[0]) }
             let cost = cur.satd_of(t.s, at, size) + cur.bits_cost(mode_bits(w.frozen.ctx, mode.to_u32(), predicted))
             let to = keep
             while to > 0 && cost < costs[to - 1] {
@@ -138,9 +138,9 @@ fn Current.try_blocks(cur: Current, c: PictureContext, mut w: Workbench, eight: 
             if costs[k] == 0xffff_ffff || (k > 0 && costs[k] > costs[0] + costs[0] / 4 + 8) { break }
             let mode = order[k]
             t.levels.len = base
-            if eight { transfuse.h264.predict8(mut t.s, at, mode, near, 8) } else { transfuse.h264.predict4(mut t.s, at, mode, near, 8) }
-            let r = if eight { q.block8(mut w.scratch, c.scales, cur.source, mut t.s, i, t.mb.cbp, cur.qp.to_u64(), 255, mut t.levels) }
-                else { q.block4(mut w.scratch, c.scales, cur.source, mut t.s, n, flags.inc(n), cur.qp.to_u64(), 255, mut t.levels) }
+            if eight { transfuse.h264.predict8(mut t.s, at, mode, near, c.shape.bits[0]) } else { transfuse.h264.predict4(mut t.s, at, mode, near, c.shape.bits[0]) }
+            let r = if eight { q.block8(mut w.scratch, c.scales, cur.source, mut t.s, i, t.mb.cbp, cur.full_qp, c.shape.max[0], mut t.levels) }
+                else { q.block4(mut w.scratch, c.scales, cur.source, mut t.s, n, flags.inc(n), cur.full_qp, c.shape.max[0], mut t.levels) }
             let j = r.error + rate * (r.bits + mode_bits(w.frozen.ctx, mode.to_u32(), predicted).to_f32())
             tried = k
             if j < best {
@@ -167,7 +167,7 @@ fn Current.try_blocks(cur: Current, c: PictureContext, mut w: Workbench, eight: 
         if spent > budget { return t }
         if (eight || (n & 3) == 3) && spent * 64.0 > budget * (lead * ((n >> 2) + 1)).to_f32() { return t }
     }
-    t.mb.chroma_mode = cur.predict_chroma(mut t.s)
+    t.mb.chroma_mode = cur.predict_chroma(c.shape, mut t.s)
     let q = cur.quantizer(c, w.costs, false)
     cur.code_chroma(c, q, mut w.scratch, mut t)
     cur.finish(c, mut w, mut t)

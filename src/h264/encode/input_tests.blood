@@ -25,6 +25,24 @@ test "input frames are read from a pipe-like file and padded to whole macroblock
     }
 }
 
+test "samples of 10 bits are read as two bytes and never exceed the range" {
+    provide { std.sys.MemFs } {
+        let file = std.bytes.of_str("YUV4MPEG2 W2 H2 F25:1 Ip C420p10 XYSCSS=420P10\nFRAME\n")
+        file.push_bytes([1, 0, 0, 1, 255, 3, 255, 255, 7, 2, 0, 0])
+        std.sys.Fs.write("in.y4m", file)?
+        let fd = std.sys.Fs.open("in.y4m", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let r = VideoReader.open(fd, .None)?
+        assert r.format == VideoFormat { width: 2, height: 2, chroma: .C420, bits: 10, rate: [25, 1] }
+        let .Some(p) = r.next(fd)? else { assert false; return }
+        let l = p.layout
+        let below = l.planes[0].at + l.planes[0].stride
+        assert p.samples[l.planes[0].at..l.planes[0].at + 3] == [1, 256, 256]
+        assert p.samples[below..below + 3] == [1023, 1023, 1023]
+        assert p.samples[l.planes[1].at + 7] == 519
+    }
+}
+
 priv fn is_accepted(f: VideoFormat) -> bool needs { std.sys.Fs } {
     let fd = std.sys.Fs.open("in.yuv", .Read) ?? return false
     defer std.sys.Fs.close_quiet(move fd)

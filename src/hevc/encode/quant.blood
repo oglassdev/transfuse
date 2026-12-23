@@ -55,7 +55,7 @@ fn TbSpec.scan(b: TbSpec) -> u64 {
 }
 
 @inline(always)
-fn TbSpec.kind(b: TbSpec) -> BlockKind { BlockKind { log2: b.log2, chroma: one_if(b.plane > 0), scan: b.scan(), sign_hiding: b.sign_hiding } }
+fn TbSpec.kind(b: TbSpec) -> BlockKind { BlockKind { log2: b.log2, chroma: bit_of(b.plane > 0), scan: b.scan(), sign_hiding: b.sign_hiding } }
 
 /// Buffers for quantising. What they hold between calls has no meaning, so reuse one per thread.
 pub struct QuantScratch {
@@ -190,7 +190,9 @@ fn Quantizer.pick(q: Quantizer, mut t: QuantScratch, b: TbSpec, kind: BlockKind,
         per = (1u32 << (27 - b.bits + first_shift(b.log2, b.bits).to_u32())).to_f32() / b.scale()
         step = b.scale() * (1u32 << (12 + b.log2)).to_f32() / (1u32 << (27 - b.bits)).to_f32()
     }
-    let p = t.quantise(kind, norm, per, if q.rule.trellis { 0.5 } else { q.rule.keep })
+    // The search only lowers levels. Starting a little higher lets it fix a parity upwards too.
+    let keep = if !q.rule.trellis { q.rule.keep } else if b.sign_hiding { 0.6 } else { 0.5 }
+    let p = t.quantise(kind, norm, per, keep)
     if p.any {
         let weight = step * step * 256.0 / std.num.max(q.rule.lambda, 0.001)
         if q.rule.trellis { p.any = q.costs.search(mut t, kind, weight) } else if b.sign_hiding { t.hide_signs(kind, weight) }

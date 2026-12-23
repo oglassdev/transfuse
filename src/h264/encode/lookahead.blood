@@ -10,6 +10,8 @@ pub struct LookaheadOptions {
     pub window: u64 = 40
     /// Longest run of B pictures.
     pub max_b: u64 = 7
+    /// The lowest `QPY` there is: 0, or less above 8 bits.
+    pub least_qp: i32 = 0
     /// Choose run lengths by cost. Otherwise every run is as long as it can be.
     pub adaptive_b: bool = true
     /// Levels of B pictures that others refer to. Capped at `refs - 2`.
@@ -53,7 +55,7 @@ pub struct Plan {
     /// For P pictures, by list 0 entry, when the brightness changes. Offsets are on the 8-bit scale.
     pub weights: Option<transfuse.h264.WeightTable>
     pub qp: i32
-    /// To add to `qp`, by macroblock address, or empty when all are 0. Sums stay in 0..=51.
+    /// To add to `qp`, by macroblock address, or empty when all are 0. Sums stay between `least_qp` and 51.
     pub qp_offsets: Vec<i8>
     /// By list: every macroblock's estimated motion to the first reference, as a starting point.
     pub hints: [Vec<transfuse.h264.Mv>; 2]
@@ -483,8 +485,8 @@ priv fn Lookahead.emit(mut la: Lookahead, s: Step, offsets: Vec<f32>) -> Plan {
         .P => 0.0,
         .B => 6.0 * std.f64.log2(la.o.pb_ratio) * s.level,
     }
-    let qp = std.f64.clamp(std.f64.round(precise), 0.0, 51.0)
-    let rounded: Vec<i8> = [(std.f64.clamp(std.f64.round(precise + x.to_f64()), 0.0, 51.0) - qp).to_i32().to_i8() for x in offsets]
+    let qp = std.f64.clamp(std.f64.round(precise), la.o.least_qp.to_f64(), 51.0)
+    let rounded: Vec<i8> = [(std.f64.clamp(std.f64.round(precise + x.to_f64()), la.o.least_qp.to_f64(), 51.0) - qp).to_i32().to_i8() for x in offsets]
     if rounded.all({ v => v == 0 }) { rounded.clear() }
 
     if s.idr {

@@ -72,6 +72,15 @@ fn check_blocks(seed: u64, trellis: bool, sign_hiding: bool, skip_allowed: bool)
         // The integer matrices are only nearly orthogonal, and the first pass rounds.
         assert std.f32.abs(c.energy - squared_error(source, s, n)) <= 4.0 + 0.04 * (n * n).to_f32() + 0.012 * c.energy
 
+        if !(c.residual is .None) {
+            let cost = FrozenCost { ctx: states }
+            let skip = c.residual is .Skip
+            let chroma = b.plane > 0
+            transfuse.h264.encode.BinSink.bin(mut cost, b.cbf_ctx.to_u32(), 1)
+            if skip_allowed && b.log2 == 2 { transfuse.h264.encode.BinSink.bin(mut cost, (transfuse.hevc.CTX_TRANSFORM_SKIP + (if chroma { 1 } else { 0 })).to_u32(), if skip { 1 } else { 0 }) }
+            put_residual(mut cost, levels[1..], transfuse.hevc.Block { log2: b.log2, chroma, scan: b.scan(), sign_hiding, flat_context: false, rice_stat: .None, align: false })
+            assert std.f32.abs(c.bits - cost.bits.to_f32()) <= 0.5
+        }
         if sign_hiding { assert signs_hide(levels[1..], b) }
         t.reconstruct(b, c.residual, levels[1..], mut s, 0, 32)
         // Each sample rounds by up to a half, in the worst case all in step with the error.
@@ -86,9 +95,9 @@ fn check_blocks(seed: u64, trellis: bool, sign_hiding: bool, skip_allowed: bool)
     assert std.f32.abs(total / told - 1.0) < 0.01
 }
 
-test "dead-zone levels reconstruct with the error the quantiser says" { check_blocks(1, false, false, false) }
+test "dead-zone levels reconstruct with the error and bits the quantiser says" { check_blocks(1, false, false, false) }
 test "dead-zone levels can hide signs" { check_blocks(2, false, true, false) }
-test "searched levels reconstruct with the error the quantiser says" {
+test "searched levels reconstruct with the error and bits the quantiser says" {
     check_blocks(3, true, false, true)
     check_blocks(4, true, true, true)
 }

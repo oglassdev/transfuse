@@ -42,7 +42,7 @@ pub fn Encoder.new(options: EncodeOptions) -> Encoder {
     let scales = transfuse.h264.Scales.build(transfuse.h264.resolve_scaling(sps, pps))
     let quants = Quants.build(scales)
     let weighted = transfuse.h264.Pps { id: 1, weighted_pred: true, ..pps.clone() }
-    let none = transfuse.media.Format { width: 0, height: 0, ..coded_format(0, 0) }
+    let none = transfuse.media.Format { width: 0, height: 0, ..coded_format(options.format) }
     Encoder {
         options, lookahead: Lookahead.new(options.planning()), order: SliceOrder.new(sps.max_ref_frames),
         setup: Setup { sps: move sps, pps: [.Some(move pps), .Some(move weighted)], scales: move scales, quants: move quants, effort: Effort.of(options.effort) },
@@ -158,16 +158,18 @@ priv fn Encoder.apply_weights(mut e: Encoder, i: u64) needs { std.tasks.Tasks } 
 @overflow(wrap)
 priv fn weigh(p: transfuse.media.Picture, weight: transfuse.h264.Weight) -> transfuse.media.Picture {
     let out = p.clone()
+    let shape = transfuse.h264.Shape.of(p.layout.format)
     for i in 0..3u64 {
         let plane = p.layout.planes[i]
+        let offset = weight.o[i] << (shape.bits[i] - 8).to_i32()
         for y in 0..plane.height {
             let at = plane.at + y * plane.stride
-            weigh_row(mut out.samples.slice_mut(at, at + plane.width), weight.w[i], weight.o[i])
+            weigh_row(mut out.samples.slice_mut(at, at + plane.width), weight.w[i], offset, shape.max[i])
         }
     }
     out
 }
 @overflow(wrap)
-priv fn weigh_row(mut row: [i16], w: i32, o: i32) {
-    for v in mut row { v = std.num.clamp((v.to_i32() * w + 32 >> 6) + o, 0, 255).to_i16() }
+priv fn weigh_row(mut row: [i16], w: i32, o: i32, max: i32) {
+    for v in mut row { v = std.num.clamp((v.to_i32() * w + 32 >> 6) + o, 0, max).to_i16() }
 }

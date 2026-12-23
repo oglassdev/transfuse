@@ -24,6 +24,9 @@ pub struct Recipe {
 
 priv const NO_FORMAT: transfuse.h264.encode.VideoFormat = transfuse.h264.encode.VideoFormat { width: 0, height: 0, rate: [25, 1] }
 
+/// The names that YUV4MPEG2 headers and `--samples` have for sample formats.
+priv const SAMPLES: [str; 6] = ["420", "420jpeg", "420mpeg2", "420paldv", "420p10", "420p10"]
+
 /// A video file of a few pictures as a header and one part per picture, and how to encode it.
 pub fn make_clip(mut rng: std.rand.Rng) -> (Recipe, Vec<Vec<u8>>) {
     let (width, height) = clip_size(mut rng)
@@ -33,15 +36,17 @@ pub fn make_clip(mut rng: std.rand.Rng) -> (Recipe, Vec<Vec<u8>>) {
     // Enough pictures for the numbers in slice headers to wrap.
     if area <= 1024 && rng.below(8) == 0 { count = 130 + rng.below(170) }
     let rates: [[u32; 2]; 9] = [[25, 1], [25, 1], [30000, 1001], [60, 1], [1, 1], [1, 1000], [1000, 1], [0x7fff_ffff, 1], [1, 0xffff_ffff]]
-    let format = transfuse.h264.encode.VideoFormat { width, height, rate: if rng.below(50) == 0 { [0xffff_ffff, 1] } else { rates[rng.below(9)] } }
+    let samples = SAMPLES[rng.below(SAMPLES.len())]
+    let (chroma, bits) = transfuse.h264.encode.sample_format(samples) ?? (transfuse.media.Chroma.C420, 8u32)
+    let format = transfuse.h264.encode.VideoFormat { width, height, chroma, bits, rate: if rng.below(50) == 0 { [0xffff_ffff, 1] } else { rates[rng.below(9)] } }
     let options = random_options(mut rng)
-    let refused = format.rate[0] > 0x7fff_ffff || width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0
+    let refused = format.rate[0] > 0x7fff_ffff || width == 0 || height == 0 || (!(chroma is .Mono) && (width % (1 << chroma.shift_x()) != 0 || height % (1 << chroma.shift_y()) != 0))
     let expected: Expected = if refused { .Error } else { .Pictures { count } }
 
     let raw = rng.below(3) == 0
-    let parts: Vec<Vec<u8>> = [if raw { std.bytes.of_str("") } else { y4m_header(format, mut rng) }]
+    let parts: Vec<Vec<u8>> = [if raw { std.bytes.of_str("") } else { y4m_header(format, samples, mut rng) }]
     let mark = if raw { "" } else { ["FRAME\n", "FRAME\n", "FRAME Ip\n"][rng.below(3)] }
-    for p in film(width, height, count, mut rng) {
+    for p in film(format, count, mut rng) {
         let part = std.bytes.of_str(mark)
         part.push_bytes(p)
         parts.push(move part)
@@ -103,6 +108,11 @@ priv fn signal_arguments(s: transfuse.media.Signal) -> str {
     " --sar ${s.aspect[0]}:${s.aspect[1]}$range --colorprim ${s.primaries} --transfer ${s.transfer} --colormatrix ${s.matrix}$location"
 }
 
+priv fn samples_of(f: transfuse.h264.encode.VideoFormat) -> str {
+    let chroma = match f.chroma { .Mono => "mono", .C420 => "420", .C422 => "422", .C444 => "444" }
+    if f.bits > 8 { "${chroma}p${f.bits}" } else { chroma }
+}
+
 /// The arguments of `transfuse encode` for a recipe.
 pub fn Recipe.arguments(r: Recipe) -> str {
     let o = r.options
@@ -111,7 +121,7 @@ pub fn Recipe.arguments(r: Recipe) -> str {
         .Crf { crf } => "--crf $crf",
         .Bitrate { bits_per_second } => "--bitrate ${(bits_per_second / 1000.0).to_u64()}",
     }
-    let size = if r.raw is .Some(f) { "--size ${f.width}x${f.height} --rate ${f.rate[0]}/${f.rate[1]} " } else { "" }
+    let size = if r.raw is .Some(f) { "--size ${f.width}x${f.height} --rate ${f.rate[0]}/${f.rate[1]} --samples ${samples_of(f)} " } else { "" }
     let run = if o.max_b is .Some(n) { " --b-frames $n" } else { "" }
     let refs = if o.refs is .Some(n) { " --refs $n" } else { "" }
     let keys = " --keyint ${o.max_key}${if o.min_key is .Some(n) { " --min-keyint $n" } else { "" }}${if o.scene_cuts { "" } else { " --no-scenecut" }}"
@@ -119,8 +129,9 @@ pub fn Recipe.arguments(r: Recipe) -> str {
     "$size$rate --tune ${if o.tune is .Psnr { "psnr" } else { "ssim" }}$refs$run$keys$signal --effort ${o.effort}"
 }
 
-priv fn y4m_header(f: transfuse.h264.encode.VideoFormat, mut rng: std.rand.Rng) -> Vec<u8> {
-    let extra = ["", " Ip", " Ip A1:1 C420jpeg", " A0:0 C420mpeg2 XYSCSS=420MPEG2", " I? C420", " C420paldv XCOLORRANGE=LIMITED"][rng.below(6)]
+priv fn y4m_header(f: transfuse.h264.encode.VideoFormat, samples: str, mut rng: std.rand.Rng) -> Vec<u8> {
+    let format = if samples == "420" && rng.below(2) == 0 { "" } else { " C$samples" }
+    let extra = ["$format", " Ip$format", " Ip A1:1$format", " A0:0$format XYSCSS=420MPEG2", " I?$format", "$format XCOLORRANGE=LIMITED"][rng.below(6)]
     std.bytes.of_str("YUV4MPEG2 W${f.width} H${f.height} F${f.rate[0]}:${f.rate[1]}$extra\n")
 }
 

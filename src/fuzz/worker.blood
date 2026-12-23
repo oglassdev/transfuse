@@ -83,7 +83,7 @@ pub fn run_case(number: u64, c: Case, for_ffmpeg: Option<str>) -> u64 needs { st
     std.sys.write_text("/proc/self/clear_refs", "5") ?? ()
     let from = std.sys.Clock.now()
     let result = match c.job {
-        .Decode { codec } => Encoded { outcome: decode_outcome(codec, data), stream: [], shown: [], faults: [] },
+        .Decode { codec } => Encoded { outcome: decode_outcome(codec, data), stream: [], shown: [], faults: [], bits: 8 },
         .Encode { recipe } => encode_clip(recipe, c.parts),
     }
     let ms = (std.sys.Clock.now() - from) / 1_000_000

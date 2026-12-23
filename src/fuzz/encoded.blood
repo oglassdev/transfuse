@@ -11,6 +11,8 @@ pub struct Encoded {
     /// The pictures a decoder must show, as raw video.
     pub shown: Vec<std.bytes.Bytes>
     pub faults: Vec<Fault>
+    /// Bits per sample.
+    bits: u32
 }
 
 priv fn Encoded.wrong(mut e: Encoded, kind: str, details: str) { e.faults.push(Fault { kind: kind.clone(), details: details.clone() }) }
@@ -18,7 +20,7 @@ priv fn Encoded.wrong(mut e: Encoded, kind: str, details: str) { e.faults.push(F
 /// Encodes a clip like `transfuse encode` does, and checks the stream with our decoder. After an error in
 /// the file, the pictures before it must still make a good stream.
 pub fn encode_clip(r: Recipe, parts: [Vec<u8>]) -> Encoded needs { std.tasks.Tasks } {
-    let e = Encoded { outcome: "", stream: [], shown: [], faults: [] }
+    let e = Encoded { outcome: "", stream: [], shown: [], faults: [], bits: 8 }
     let (read, error) = e.encode(r, parts)
     e.outcome = "$read ${hash_bytes(0, e.stream)} ${error ?? "encoded"}"
     match r.expected {
@@ -44,14 +46,21 @@ priv fn Encoded.check_quality(mut e: Encoded, qp: i32, parts: [Vec<u8>]) {
         let source = parts[i + 1].view_of()
         // Behind the frame's header line.
         let source = source[source.len() - std.num.min(shown.len(), source.len())..]
-        let sum = 0u64
-        for k in 0..source.len() {
-            let d = shown[k].to_i64() - source[k].to_i64()
-            sum += (d * d).to_u64()
-        }
-        let error = sum.to_f64() / shown.len().to_f64()
+        let error = squared_error(shown, source, e.bits)
         if error > bound { e.wrong("a picture is far from its source", "picture $i: mean squared error $error at QP $qp") }
     }
+}
+
+/// The mean on an 8-bit scale.
+priv fn squared_error(a: [u8], b: [u8], bits: u32) -> f64 {
+    let bytes = if bits > 8 { 2u64 } else { 1 }
+    let sum = 0u64
+    let n = std.num.min(a.len(), b.len()) / bytes
+    for k in 0..n {
+        let d = if bits > 8 { a[2 * k].to_i64() + 256 * a[2 * k + 1].to_i64() - b[2 * k].to_i64() - 256 * b[2 * k + 1].to_i64() } else { a[k].to_i64() - b[k].to_i64() }
+        sum += (d * d).to_u64()
+    }
+    sum.to_f64() / n.to_f64() / (1u64 << (2 * (bits - 8)).to_u64()).to_f64()
 }
 
 /// Returns how many pictures the file has and the error in it, if any.
@@ -69,6 +78,7 @@ priv fn Encoded.encode(mut e: Encoded, r: Recipe, parts: [Vec<u8>]) -> (u64, Opt
             defer std.sys.Fs.close_quiet(move fd)
             let reader = transfuse.h264.encode.VideoReader.open(fd, r.raw)?
             let format = reader.format
+            e.bits = format.bits
             if r.signal is .Some(s) { format.signal = s }
             signal = format.signal
             let encoder = transfuse.h264.encode.Encoder.new(transfuse.h264.encode.EncodeOptions { format, ..r.options })

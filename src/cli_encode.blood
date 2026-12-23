@@ -6,7 +6,7 @@ pub enum SampleRange { Tv, Pc }
 /// The options of the `encode` command.
 @derive(cli.Command)
 pub struct EncodeRequest {
-    @cli.Command(positional: true, value_name: "FILE", help: "YUV4MPEG2 file, or raw 8-bit 4:2:0 video with --size and --rate")
+    @cli.Command(positional: true, value_name: "FILE", help: "YUV4MPEG2 file, or raw planar video with --size and --rate")
     file: str,
     @cli.Command(short: "o", value_name: "OUT", help: "Output file, or - for standard output")
     output: str,
@@ -16,6 +16,8 @@ pub struct EncodeRequest {
     size: Option<str>,
     @cli.Command(short: "r", value_name: "FPS", help: "Frame rate of raw video, such as 25 or 30000/1001")
     rate: Option<str>,
+    @cli.Command(default: "420", value_name: "NAME", help: "Sample format of raw video: 420 or 420p10. Samples of 10 bits take two bytes, the lower one first")
+    samples: str,
     @cli.Command(value_name: "CRF", help: "Constant quality, 0 (best) to 51, on libx264's scale (default: 23)")
     crf: Option<f64>,
     @cli.Command(short: "b", value_name: "KBIT/S", help: "Average bitrate, instead of constant quality")
@@ -115,7 +117,8 @@ priv fn raw_format(r: EncodeRequest) -> Option<transfuse.h264.encode.VideoFormat
     let .Some((width, height)) = pair_of(size, "x") else { fail .Unsupported { what: "--size that isn't WxH" } }
     let given = r.rate ?? "25"
     let .Some((num, den)) = pair_of(if given.contains("/") { given.clone() } else { "$given/1" }, "/") else { fail .Unsupported { what: "--rate" } }
-    .Some(transfuse.h264.encode.VideoFormat { width, height, rate: [num.to_u32(), den.to_u32()] })
+    let .Some((chroma, bits)) = transfuse.h264.encode.sample_format(r.samples) else { fail .Unsupported { what: "--samples" } }
+    .Some(transfuse.h264.encode.VideoFormat { width, height, chroma, bits, rate: [num.to_u32(), den.to_u32()] })
 }
 
 priv fn pair_of(s: str, mark: str) -> Option<(u64, u64)> {
