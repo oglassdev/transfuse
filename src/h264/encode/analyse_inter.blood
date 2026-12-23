@@ -253,6 +253,10 @@ fn Current.predict(cur: Current, c: PictureContext, mut m: transfuse.h264.Motion
     transfuse.h264.predict_inter(c.frames, c.slice, c.pps, m, c.target, t.mb, cur.x, cur.x, cur.y, mut t.s, transfuse.h264.PLANE_AT)
 }
 
+/// What a skipped macroblock would show.
+@derive(Copy)
+struct Skipped { motion: transfuse.h264.Direct, s: [i16; 1632] }
+
 /// P_Skip, into an empty trial.
 priv fn Current.try_skip(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, mut t: Trial) {
     t.mb.skip = true
@@ -267,7 +271,7 @@ priv fn Current.try_skip(cur: Current, c: PictureContext, mut w: Workbench, mut 
 
 /// Codes a division with the better transform. `skip` lends its prediction if it moves the same way.
 @overflow(wrap)
-priv fn Current.try_division(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, d: Division, skip: Trial) -> Trial {
+priv fn Current.try_division(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, d: Division, skip: Skipped) -> Trial {
     let t = cur.trial(.Inter)
     t.mb = d.mb
     for l in 0..2u64 {
@@ -285,22 +289,22 @@ priv fn Current.try_division(cur: Current, c: PictureContext, mut w: Workbench, 
     for i in 0..4u64 { if !(d.mb.sub[i] is .S8x8) && ((d.mb.direct >> i.to_u8()) & 1) == 0 { large = false } }
     if large {
         let inc = one_if(cur.left.available && cur.left.transform8) + one_if(cur.top.available && cur.top.transform8)
-        let r4 = q.luma4(mut w.scratch, cur.source, t.s, cur.full_qp, mut t.levels)
-        let levels = NO_LEVELS
-        let r8 = q.luma8(mut w.scratch, cur.source, t.s, cur.full_qp, mut levels)
+        let r4 = q.luma4(mut w.scratch, cur.source, t.s, mut t.levels)
+        let levels: Vec<i32> = Vec.with_capacity(MOST_LEVELS)
+        let r8 = q.luma8(mut w.scratch, cur.source, t.s, mut levels)
         let j4 = r4.error + rate * (r4.bits + (if r4.cbp != 0 { bin_cost(w.frozen.ctx, 399 + inc, 0).to_f32() } else { 0.0 }))
         let j8 = r8.error + rate * (r8.bits + (if r8.cbp != 0 { bin_cost(w.frozen.ctx, 399 + inc, 1).to_f32() } else { 0.0 }))
         if j8 < j4 {
-            t.levels = levels
+            t.levels = move levels
             t.mb.transform8 = r8.cbp != 0
             t.take(r8)
         } else { t.take(r4) }
     } else {
-        t.take(q.luma4(mut w.scratch, cur.source, t.s, cur.full_qp, mut t.levels))
+        t.take(q.luma4(mut w.scratch, cur.source, t.s, mut t.levels))
     }
     cur.code_chroma(c, q, mut w.scratch, mut t)
     cur.finish(c, mut w, mut t)
-    t
+    move t
 }
 
 priv fn moves_like(a: transfuse.h264.Direct, b: transfuse.h264.Direct) -> bool {
@@ -314,14 +318,14 @@ priv fn moves_like(a: transfuse.h264.Direct, b: transfuse.h264.Direct) -> bool {
 /// Codes the divisions whose predictions cost little more than the best, which costs `least` or less.
 /// Replaces `best` if one is cheaper.
 @overflow(wrap)
-fn Current.try_divisions(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, ways: [Division], skip: Trial, least: u32, mut best: Trial) {
+fn Current.try_divisions(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, ways: [Division], skip: Skipped, least: u32, mut best: Trial) {
     let floor = least
     for d in ways { floor = std.num.min(floor, d.cost) }
     w.inter_cost = floor
     for d in ways {
         if d.cost.to_u64() * 16 > floor.to_u64() * (16 + c.effort.margin) { continue }
         let t = cur.try_division(c, mut w, mut m, d, skip)
-        if t.cost < best.cost { best = t }
+        if t.cost < best.cost { best = move t }
     }
 }
 
@@ -330,21 +334,19 @@ fn Current.try_divisions(cur: Current, c: PictureContext, mut w: Workbench, mut 
 @overflow(wrap)
 fn Current.settles(cur: Current, c: PictureContext, mut w: Workbench, skip: Trial, errors: [u32; 4]) -> bool {
     if (errors[0] + errors[1] + errors[2] + errors[3]).to_u64() * 256 >= cur.lambda.sad.to_u64() * c.effort.skip_worth { return false }
-    let t = skip
     let q = cur.quantizer(c, w.costs, true)
-    if q.estimate8(mut w.scratch, cur.source, t.s, cur.full_qp).cbp != 0 { return false }
-    if q.estimate4(mut w.scratch, cur.source, t.s, cur.full_qp).cbp != 0 { return false }
-    t.mb.cbp = 0
-    cur.code_chroma(c, q, mut w.scratch, mut t)
-    t.mb.cbp == 0
+    if q.estimate8(mut w.scratch, cur.source, skip.s).cbp != 0 { return false }
+    if q.estimate4(mut w.scratch, cur.source, skip.s).cbp != 0 { return false }
+    let levels: Vec<i32> = []
+    !has_own_chroma(c.sps.chroma) || q.chroma_planes(mut w.scratch, cur.source, skip.s, mut levels).cbp == 0
 }
 
 /// Makes `best`, an empty trial, the best macroblock of a P slice that isn't intra.
 @overflow(wrap)
 fn Current.try_p(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, mut best: Trial) {
     cur.try_skip(c, mut w, mut m, mut best)
-    if cur.settles(c, mut w, best, quad_errors(cur, best.s, true)) { return }
-    let skip = best
+    if cur.settles(c, mut w, best, quad_errors(cur, best.s, c.shape, true)) { return }
+    let skip = Skipped { motion: best.motion, s: best.s }
     let before = c.frames[c.slice.refs.lists[0][0].slot.to_u64()].motion
     let at = (cur.y * c.sps.mbs_wide + cur.x) * 16
     let then = if at + 16 <= before.mvs[0].len() { [before.mvs[0][at + 5], before.mvs[0][at + 15]] } else { [STILL; 2] }

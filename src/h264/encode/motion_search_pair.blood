@@ -20,11 +20,11 @@ pub fn search_pair(
     effort: SearchEffort, start: [transfuse.h264.Mv; 2], refine_below: u32 = 4294967295,
 ) -> FoundPair {
     let p = PairHunt {
-        src, part, goals, weight: weight.second, chroma: effort.chroma && part.w >= 8 && part.h >= 8,
+        src, part, goals, weight: weight.second, chroma: effort.chroma && part.w >= 8 && part.h >= 8 && !(r0.chroma is .Mono),
         mv: [goals[0].range.clamp(start[0]), goals[1].range.clamp(start[1])], cost: 4294967295, error: 0,
         tried: [UNTRIED; 32],
     }
-    let held = [0i16; 768]
+    let held = [0i16; 1024]
     p.render(r1, p.mv[1], mut held)
     p.offer(r0, held, 0, p.mv[0], p.mv[1])
     if p.cost >= refine_below { return FoundPair { mv: p.mv, cost: p.cost, error: p.error } }
@@ -63,7 +63,7 @@ priv fn PairHunt.render(p: PairHunt, r: RefPlanes, mv: transfuse.h264.Mv, mut ou
     let x = p.src.x + p.part.x
     let y = p.src.y + p.part.y
     r.luma_to(r.spot((x * 4).to_i32() + mv.x.to_i32(), (y * 4).to_i32() + mv.y.to_i32()), p.part.w, p.part.h, mut out, 0)
-    if p.chroma { r.chroma_to(x, y, p.part.w >> 1, p.part.h >> 1, mv.x.to_i32(), mv.y.to_i32(), mut out, PAIR_CB, PAIR_CB + 16) }
+    if p.chroma { r.chroma_to(p.src.x, p.src.y, p.part, mv.x.to_i32(), mv.y.to_i32(), mut out, PAIR_CB, PAIR_CB + 16) }
 }
 
 /// Tries the neighbours of one list's vector at half, then quarter sample distance.
@@ -112,12 +112,19 @@ priv fn PairHunt.offer(mut p: PairHunt, r: RefPlanes, held: [i16], list: u64, v:
     let from = p.src.at[0] + p.part.y * transfuse.h264.PRED_STRIDE + p.part.x
     let blend = if list == 1 { p.weight } else { 64 - p.weight }
     let max = if r.deep { 1023i16 } else { 255 }
-    let error = blended_satd(p.src.samples, from, r.samples, r.spot((x * 4).to_i32() + vx, (y * 4).to_i32() + vy), r.row, held, 0, blend, max, p.part.w, p.part.h)
+    let at = r.spot((x * 4).to_i32() + vx, (y * 4).to_i32() + vy)
+    let error = blended_satd(p.src.samples, from, r.samples, at, r.row, held, 0, blend, max, p.part.w, p.part.h)
     if error + extra >= p.cost { return false }
     if p.chroma {
-        let c = (p.part.y >> 1) * transfuse.h264.PRED_STRIDE + (p.part.x >> 1)
-        let other = ChromaBlend { samples: held, at: PAIR_CB, weight: blend, max }
-        error += r.blended_chroma_error(p.src.samples, p.src.at[1] + c, p.src.at[2] + c, x, y, p.part, [vx, vy], other)
+        let c = r.chroma_offset(p.part)
+        if r.chroma is .C444 {
+            for k in 1..3u64 {
+                error += blended_satd(p.src.samples, p.src.at[k] + c, r.samples, at.in_plane(r, k), r.row, held, PAIR_CB + 16 * (k - 1), blend, max, p.part.w, p.part.h)
+            }
+        } else {
+            let other = ChromaBlend { samples: held, at: PAIR_CB, weight: blend, max }
+            error += r.blended_chroma_error(p.src.samples, p.src.at[1] + c, p.src.at[2] + c, r.chroma_spot(p.src.x, p.src.y, p.part, vx, vy), p.part.w >> 1, other)
+        }
         if error + extra >= p.cost { return false }
     }
     p.mv[list] = v

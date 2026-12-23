@@ -35,8 +35,7 @@ priv fn describe_h264(data: [u8], nals: [transfuse.bits.NalSpan]) -> str fails {
     let is_1b = s.level == 9 || (s.level == 11 && (s.constraints & 8) != 0 && s.profile < 100)
     let level = if is_1b { "1b" } else { "${s.level / 10}.${s.level % 10}" }
     let scan = if s.frame_mbs_only { "progressive" } else if s.mbaff { "interlaced, MBAFF" } else { "interlaced" }
-    let format = transfuse.media.Format { width: 16 * s.mbs_wide, height: 16 * s.mbs_high, chroma: if s.separate_planes { .C444 } else { s.chroma }, luma_bits: s.luma_bits, chroma_bits: if s.separate_planes { s.luma_bits } else { s.chroma_bits } }
-    "codec: H.264\nprofile: ${h264_profile(s.profile, s.constraints)}\nlevel: $level\nscan: $scan\n${format_lines(format, s.crop, s.frame_rate)}${signal_lines(s.signal)}${count_line(counts, .H264)}"
+    "codec: H.264\nprofile: ${h264_profile(s.profile, s.constraints)}\nlevel: $level\nscan: $scan\n${format_lines(s.shown_format(), s.crop, s.frame_rate)}${signal_lines(s.signal)}${count_line(counts, .H264)}"
 }
 
 priv fn describe_hevc(data: [u8], nals: [transfuse.bits.NalSpan]) -> str fails { transfuse.media.Error } {
@@ -48,8 +47,7 @@ priv fn describe_hevc(data: [u8], nals: [transfuse.bits.NalSpan]) -> str fails {
         counts[((data[n.from] >> 1) & 63).to_u64()] += 1
     }
     let s = first_hevc_sps(data, nals)?
-    let format = transfuse.media.Format { width: s.width, height: s.height, chroma: if s.separate_planes { .C444 } else { s.chroma }, luma_bits: s.luma_bits, chroma_bits: if s.separate_planes { s.luma_bits } else { s.chroma_bits } }
-    "codec: H.265\nprofile: ${hevc_profile(s.profile)}\nlevel: ${s.level / 30}.${s.level % 30 / 3}\nlayers: $layers\n${format_lines(format, s.crop, s.frame_rate)}${signal_lines(s.signal)}${count_line(counts, .Hevc)}"
+    "codec: H.265\nprofile: ${hevc_profile(s.profile)}\nlevel: ${s.level / 30}.${s.level % 30 / 3}\nlayers: $layers\n${format_lines(s.shown_format(), s.crop, s.frame_rate)}${signal_lines(s.signal)}${count_line(counts, .Hevc)}"
 }
 
 priv fn format_lines(f: transfuse.media.Format, crop: transfuse.media.Crop, rate: Option<[u32; 2]>) -> str {

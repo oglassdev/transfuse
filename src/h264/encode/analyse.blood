@@ -91,6 +91,10 @@ struct Current {
     /// `QPY`, and `QP'Y`, which selects steps and prices.
     qp: i32
     full_qp: u64
+    /// `full_qp`, and `QP'c` of both chroma planes.
+    plane_qp: [u64; 3]
+    /// Squared error of chroma worth one bit.
+    chroma_lambda: f32
     lambda: Lambda
     /// Source samples, laid out like `Trial.s`.
     source: [i16; 1632]
@@ -120,14 +124,14 @@ fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
     }
 
     let cur = Current {
-        x: 0, y, qp: c.qp, full_qp: 0, lambda: c.lambdas[0], source: [0; 1632], around: [128; 1632], sides: transfuse.h264.NO_SIDES,
+        x: 0, y, qp: c.qp, full_qp: 0, plane_qp: [0; 3], chroma_lambda: 0.0, lambda: c.lambdas[0], source: [0; 1632], around: [128; 1632], sides: transfuse.h264.NO_SIDES,
         near: transfuse.h264.Around { a: transfuse.h264.NONE, b: transfuse.h264.NONE, c: transfuse.h264.NONE, d: transfuse.h264.NONE },
         left: MbBorder {}, top: MbBorder {}, run: QpRun { qp: c.qp },
     }
     let start = if y > 0 { front.contexts_of(y - 1) } else { c.contexts }
     let kind = c.slice.header.kind
     let w = Workbench {
-        scratch: QuantScratch.new(), running: AdaptiveCost { ctx: start }, frozen: FrozenCost { ctx: start }, costs: ResidualCosts.build(start, kind), inter_cost: 0,
+        scratch: QuantScratch.new(), running: AdaptiveCost { ctx: start }, frozen: FrozenCost { ctx: start }, costs: ResidualCosts.build(start, kind, c.params.chroma), inter_cost: 0,
     }
     let above_left = NO_EDGE
     let best = cur.trial(.I16x16)
@@ -143,10 +147,10 @@ fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
         let run = cur.run
         let _ = put_macroblock(mut w.running, c.params, cur.left, cur.top, best.mb, best.levels.view_of(), best.mvds, mut run)
         w.frozen.ctx = w.running.ctx
-        if best.levels.len > 0 { w.costs = ResidualCosts.build(w.running.ctx, kind) }
+        if best.levels.len() > 0 { w.costs.rebuild(w.running.ctx, kind, c.params.chroma) }
         if x == std.num.min(1, wide - 1) { front.leave_contexts(y, w.running.ctx) }
-        cur.commit(best, mut job, rows)
-        front.put(x, y, edge_of(best, job.motion, x))
+        cur.commit(c.shape, best, mut job, rows)
+        front.put(x, y, edge_of(c.shape, best, job.motion, x))
         above_left = above
         above = above_right
     }
@@ -161,9 +165,12 @@ fn Current.enter(mut cur: Current, c: PictureContext, job: RowJob, above_left: M
     cur.qp = std.num.clamp(c.qp + (if addr < c.qp_offsets.len() { c.qp_offsets[addr].to_i32() } else { 0 }), -c.qp_lead, 51)
     cur.full_qp = (cur.qp + c.qp_lead).to_u64()
     cur.lambda = c.lambdas[cur.full_qp]
+    let bits = c.shape.bits[1]
+    cur.plane_qp = [cur.full_qp, transfuse.h264.chroma_qp(cur.qp, c.pps.chroma_qp_offset[0], bits), transfuse.h264.chroma_qp(cur.qp, c.pps.chroma_qp_offset[1], bits)]
+    cur.chroma_lambda = (cur.lambda.ssd.to_f32() / 256.0) * (256.0 / cur.lambda.chroma.to_f32())
     cur.top = above.border
     let from = 0u64
-    for p in 0..3u64 {
+    for p in 0..c.shape.planes {
         let to = transfuse.h264.PLANE_AT[p]
         let w = c.shape.width[p]
         let plane = layout.planes[p]
@@ -174,7 +181,7 @@ fn Current.enter(mut cur: Current, c: PictureContext, job: RowJob, above_left: M
         let line = to - transfuse.h264.STRIDE
         cur.around[line - 1] = above_left.samples[from + w - 1]
         for i in 0..w { cur.around[line + i] = above.samples[from + i] }
-        if p == 0 { for i in 0..8u64 { cur.around[line + 16 + i] = above_right.samples[i] } }
+        if w == 16 { for i in 0..8u64 { cur.around[line + 16 + i] = above_right.samples[from + i] } }
         from += w
     }
     let up = above.border.available
@@ -192,18 +199,18 @@ fn Current.enter(mut cur: Current, c: PictureContext, job: RowJob, above_left: M
 
 /// Stores the chosen macroblock and moves on.
 @overflow(wrap)
-fn Current.commit(mut cur: Current, best: Trial, mut job: RowJob, rows: transfuse.h264.RowGeometry) {
+fn Current.commit(mut cur: Current, shape: transfuse.h264.Shape, best: Trial, mut job: RowJob, rows: transfuse.h264.RowGeometry) {
     let mb = best.mb
     mb.levels_at = job.levels.len().to_u32()
-    mb.levels_len = best.levels.len.to_u32()
+    mb.levels_len = best.levels.len().to_u32()
     mb.mvds_at = job.mvds.len().to_u32()
-    for v in best.levels.view_of() { job.levels.push(v) }
+    job.levels.append_copy(best.levels)
     for v in best.mvds[0..best.mvd_count] { job.mvds.push(v) }
     job.mbs.push(mb)
-    for p in 0..3u64 {
-        let w = if p == 0 { 16u64 } else { 8 }
+    for p in 0..shape.planes {
+        let w = shape.width[p]
         let from = transfuse.h264.PLANE_AT[p]
-        for r in 0..w {
+        for r in 0..shape.height[p] {
             transfuse.h264.put_row(mut job.samples, rows.at[p] + r * rows.stride[p] + cur.x * w, best.s, from + r * transfuse.h264.STRIDE, w)
             cur.around[from + r * transfuse.h264.STRIDE - 1] = best.s[from + r * transfuse.h264.STRIDE + w - 1]
         }
@@ -213,14 +220,14 @@ fn Current.commit(mut cur: Current, best: Trial, mut job: RowJob, rows: transfus
 }
 
 @overflow(wrap)
-priv fn edge_of(best: Trial, m: transfuse.h264.Motion, at: u64) -> MbEdge {
+priv fn edge_of(shape: transfuse.h264.Shape, best: Trial, m: transfuse.h264.Motion, at: u64) -> MbEdge {
     let e = NO_EDGE
     e.border = best.bottom
     let to = 0u64
-    for p in 0..3u64 {
-        let w = if p == 0 { 16u64 } else { 8 }
-        let from = transfuse.h264.PLANE_AT[p] + (w - 1) * transfuse.h264.STRIDE
-        for i in 0..w { e.samples[to + i] = best.s[from + i] }
+    for p in 0..shape.planes {
+        let w = shape.width[p]
+        let from = transfuse.h264.PLANE_AT[p] + (shape.height[p] - 1) * transfuse.h264.STRIDE
+        transfuse.h264.put_row(mut e.samples, to, best.s, from, w)
         to += w
     }
     for l in 0..2u64 {
@@ -252,16 +259,16 @@ priv const INTRA_GAP_B: u64 = 18
 @overflow(wrap)
 priv fn Current.try_intra(cur: Current, c: PictureContext, mut w: Workbench, inter: bool, mut best: Trial) {
     let whole = cur.trial(.I16x16)
-    let error = cur.predict_whole(c.shape.bits[0], mut whole)
+    let error = cur.predict_whole(c.shape, mut whole)
     let gap = if c.params.kind is .B { INTRA_GAP_B } else { INTRA_GAP_P }
     if inter && error.to_u64() * 16 > w.inter_cost.to_u64() * gap { return }
     cur.finish_whole(c, mut w, mut whole)
-    if whole.cost < best.cost { best = whole }
+    if whole.cost < best.cost { best = move whole }
     let tries = if inter { c.effort.intra_tries } else { c.effort.still_tries }
     if tries == 0 { return }
     let lead = if inter { c.effort.intra_lead } else { ANY }
     let large = cur.try_blocks(c, mut w, true, best.cost, lead, tries)
-    if large.cost < best.cost { best = large }
+    if large.cost < best.cost { best = move large }
     let small = cur.try_blocks(c, mut w, false, best.cost, lead, tries)
-    if small.cost < best.cost { best = small }
+    if small.cost < best.cost { best = move small }
 }

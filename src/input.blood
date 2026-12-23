@@ -32,18 +32,18 @@ const DEFAULT_RATE: [u32; 2] = [25, 1]
 
 /// The format in the first sequence parameter set.
 pub fn stream_format(data: [u8], nals: [transfuse.bits.NalSpan], codec: Codec) -> transfuse.h264.encode.VideoFormat fails { transfuse.media.Error } {
-    let (crop, chroma, luma_bits, chroma_bits, rate, signal) = match codec {
+    let (crop, shown, rate, signal) = match codec {
         .H264 => {
             let s = first_h264_sps(data, nals)?
-            (s.crop, s.chroma, s.luma_bits, s.chroma_bits, s.frame_rate, s.signal)
+            (s.crop, s.shown_format(), s.frame_rate, s.signal)
         },
         .Hevc => {
             let s = first_hevc_sps(data, nals)?
-            (s.crop, s.chroma, s.luma_bits, s.chroma_bits, s.frame_rate, s.signal)
+            (s.crop, s.shown_format(), s.frame_rate, s.signal)
         },
     }
-    if luma_bits != chroma_bits && !(chroma is .Mono) { fail .Unsupported { what: "input with different depths for luma and chroma" } }
-    transfuse.h264.encode.VideoFormat { width: crop.width, height: crop.height, chroma, bits: luma_bits, rate: rate ?? DEFAULT_RATE, signal }
+    if shown.luma_bits != shown.chroma_bits && !(shown.chroma is .Mono) { fail .Unsupported { what: "input with different depths for luma and chroma" } }
+    transfuse.h264.encode.VideoFormat { width: crop.width, height: crop.height, chroma: shown.chroma, bits: shown.luma_bits, rate: rate ?? DEFAULT_RATE, signal }
 }
 
 /// Hands every picture to `each` in display order, as an encoder takes it. Pictures before an error in the
@@ -66,7 +66,7 @@ pub fn Input.pictures(mut i: Input, fd: std.os.Fd, each: |move transfuse.media.P
 /// Returns why the picture can't be encoded with the ones before it, if so.
 priv fn pass_on(p: transfuse.media.Picture, f: transfuse.h264.encode.VideoFormat, each: |move transfuse.media.Picture| -> () from {}) -> Option<transfuse.media.Error> {
     let have = p.layout.format
-    if p.crop.width != f.width || p.crop.height != f.height || have.chroma != f.chroma || have.luma_bits != f.bits {
+    if p.crop.width != f.width || p.crop.height != f.height || have.chroma != f.chroma || have.luma_bits != f.bits || (have.chroma_bits != f.bits && !(have.chroma is .Mono)) {
         return .Some(.Unsupported { what: "input whose picture format changes" })
     }
     each(transfuse.h264.encode.source_from(p))

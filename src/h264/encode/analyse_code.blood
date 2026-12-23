@@ -1,14 +1,14 @@
 namespace transfuse.h264.encode
 
 /// One way to code the current macroblock.
-@derive(Copy)
 struct Trial {
     mb: transfuse.h264.Mb
     mvds: [transfuse.h264.Mv; 32]
     mvd_count: u64
     /// Vectors and `ref_idx`, whatever they were derived from.
     motion: transfuse.h264.Direct
-    levels: Levels
+    /// Residual blocks as the decoder has them.
+    levels: Vec<i32>
     /// Prediction, then reconstruction, with the neighbouring samples around it.
     s: [i16; 1632]
     right: MbBorder
@@ -18,12 +18,15 @@ struct Trial {
     cost: u64
 }
 
+/// Room for a macroblock's levels in 4:2:0.
+priv const MOST_LEVELS: u64 = 448
+
 const NO_MOTION: transfuse.h264.Direct = transfuse.h264.Direct { refs: [[-1; 4]; 2], mvs: [[STILL; 16]; 2] }
 
 /// A trial of nothing yet.
 fn Current.trial(cur: Current, kind: transfuse.h264.MbKind) -> Trial {
     Trial {
-        mb: transfuse.h264.Mb { kind, qp: cur.qp.to_i8() }, mvds: [STILL; 32], mvd_count: 0, motion: NO_MOTION, levels: NO_LEVELS, s: cur.around,
+        mb: transfuse.h264.Mb { kind, qp: cur.qp.to_i8() }, mvds: [STILL; 32], mvd_count: 0, motion: NO_MOTION, levels: Vec.with_capacity(MOST_LEVELS), s: cur.around,
         right: MbBorder {}, bottom: MbBorder {}, run: cur.run, cost: 0xffff_ffff_ffff_ffff,
     }
 }
@@ -34,7 +37,7 @@ fn Current.restart(cur: Current, kind: transfuse.h264.MbKind, mut t: Trial) {
     t.mvds = [STILL; 32]
     t.mvd_count = 0
     t.motion = NO_MOTION
-    t.levels.len = 0
+    t.levels.clear()
     t.s = cur.around
     t.cost = 0xffff_ffff_ffff_ffff
 }
@@ -42,10 +45,16 @@ fn Current.restart(cur: Current, kind: transfuse.h264.MbKind, mut t: Trial) {
 /// Rounding when levels aren't searched for.
 priv const KEEP_INTRA: f32 = 0.33
 priv const KEEP_INTER: f32 = 0.17
+/// For lossless coding: any error costs more than its bits.
+priv const KEEP_ALL: QuantRule = QuantRule { lambda: 0.001, trellis: false, keep: 0.5 }
 
 fn Current.quantizer(cur: Current, c: PictureContext, costs: ResidualCosts, inter: bool) -> Quantizer from { cur, c, costs } {
-    let rule = QuantRule { lambda: cur.lambda.ssd.to_f32() / 256.0, trellis: true, keep: if inter { KEEP_INTER } else { KEEP_INTRA } }
-    Quantizer { quants: c.quants, costs, rule, inter, left: cur.left, top: cur.top }
+    let lambda = cur.lambda.ssd.to_f32() / 256.0
+    let rule = if c.sps.lossless { KEEP_ALL } else { QuantRule { lambda, trellis: true, keep: if inter { KEEP_INTER } else { KEEP_INTRA } } }
+    Quantizer {
+        quants: c.quants, costs, rule, chroma_lambda: if c.sps.lossless { KEEP_ALL.lambda } else { cur.chroma_lambda }, chroma: c.sps.chroma,
+        qp: cur.plane_qp, plain: c.sps.lossless, inter, left: cur.left, top: cur.top,
+    }
 }
 
 @inline
@@ -54,37 +63,32 @@ fn Trial.take(mut t: Trial, r: Residual) {
     t.mb.cbp |= r.cbp
 }
 
-/// Codes the residual of both chroma planes, whose prediction is in place.
+/// Codes the residual of chroma that isn't coded like luma. Its prediction is in place.
 fn Current.code_chroma(cur: Current, c: PictureContext, q: Quantizer, mut scratch: QuantScratch, mut t: Trial) {
-    let bits = c.shape.bits[1]
-    let qp = [transfuse.h264.chroma_qp(cur.qp, c.pps.chroma_qp_offset[0], bits), transfuse.h264.chroma_qp(cur.qp, c.pps.chroma_qp_offset[1], bits)]
-    let own = q
-    own.rule.lambda *= 256.0 / cur.lambda.chroma.to_f32()
-    t.take(own.chroma(mut scratch, cur.source, t.s, qp, mut t.levels))
+    if has_own_chroma(c.sps.chroma) { t.take(q.chroma_planes(mut scratch, cur.source, t.s, mut t.levels)) }
 }
 
-/// Squared error of a square plane of the macroblock.
+/// Squared error of a plane of the macroblock.
 @inline
-priv fn Current.error_of(cur: Current, s: [i16], plane: u64, size: u64) -> u64 {
-    let at = transfuse.h264.PLANE_AT[plane]
-    block_ssd(cur.source, at, s, Spot { a: at, b: at }, transfuse.h264.STRIDE, size, size).to_u64()
+priv fn Current.error_of(cur: Current, s: [i16], shape: transfuse.h264.Shape, p: u64) -> u64 {
+    block_ssd(cur.source, s, transfuse.h264.PLANE_AT[p], shape.width[p], shape.height[p]).to_u64()
 }
 
-/// The error's size in the transform domain, half the sum of 4x4 Hadamard coefficients, of a square of
+/// The error's size in the transform domain, half the sum of 4x4 Hadamard coefficients, of the `w` by `h`
 /// samples at `at`.
 @inline
-fn Current.satd_of(cur: Current, s: [i16], at: u64, size: u64) -> u32 {
-    block_satd(cur.source, at, s, Spot { a: at, b: at }, transfuse.h264.STRIDE, size, size)
+fn Current.satd_of(cur: Current, s: [i16], at: u64, w: u64, h: u64) -> u32 {
+    block_satd(cur.source, at, s, Spot { a: at, b: at }, transfuse.h264.STRIDE, w, h)
 }
 
 /// Reconstructs a trial from its prediction and levels, and works out its cost.
 @overflow(wrap)
 fn Current.finish(cur: Current, c: PictureContext, mut w: Workbench, mut t: Trial) {
-    t.mb.levels_len = t.levels.len.to_u32()
+    t.mb.levels_len = t.levels.len().to_u32()
     transfuse.h264.recon_mb(mut t.s, t.mb, t.levels.view_of(), c.scales, c.pps, c.shape, cur.sides)
     let error = 0u64
-    for p in 1..3u64 { error += cur.error_of(t.s, p, c.shape.width[p]) }
-    error = cur.error_of(t.s, 0, 16) + ((error * cur.lambda.chroma) >> 8)
+    for p in 1..c.shape.planes { error += cur.error_of(t.s, c.shape, p) }
+    error = cur.error_of(t.s, c.shape, 0) + ((error * cur.lambda.chroma) >> 8)
     w.frozen.bits = 0
     t.run = cur.run
     let (right, bottom) = put_macroblock(mut w.frozen, c.params, cur.left, cur.top, t.mb, t.levels.view_of(), t.mvds, mut t.run)

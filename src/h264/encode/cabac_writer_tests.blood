@@ -35,6 +35,8 @@ fn Dice.block(mut d: Dice, mut levels: Vec<i32>, block: u32, scan: [u8], first: 
 }
 
 const TOP_LEFT: [u8; 4] = [0, 1, 2, 3]
+/// Equation 8-305.
+const TOP_LEFT_422: [u8; 8] = [0, 2, 1, 4, 6, 3, 5, 7]
 
 /// A random picture of two slices that `put_macroblock` accepts and the parser would produce.
 fn random_picture(mut d: Dice, sps: transfuse.h264.Sps, h: transfuse.h264.SliceHeader, second: u64) -> transfuse.h264.PictureSyntax {
@@ -61,13 +63,14 @@ fn random_picture(mut d: Dice, sps: transfuse.h264.Sps, h: transfuse.h264.SliceH
             mb.kind = .Pcm
             mb.coded = 0xffff
             mb.cbp = 0x2f
-            for _ in 0..384u32 { p.levels.push(d.roll(256).to_i32()) }
-            mb.levels_len = 384
+            let samples = 256 + (match sps.chroma { .Mono => 0u32, .C420 => 128, .C422 => 256, .C444 => 512 })
+            for _ in 0..samples { p.levels.push(d.roll(256).to_i32()) }
+            mb.levels_len = samples
             p.mbs[addr] = mb
             continue
         } else {
             mb.kind = if pick == 6 { .I4x4 } else if pick == 7 { .I8x8 } else { .I16x16 }
-            if inside { mb.chroma_mode = d.roll(4).to_u8() }
+            if inside && has_own_chroma(sps.chroma) { mb.chroma_mode = d.roll(4).to_u8() }
             if pick == 8 {
                 mb.luma16_mode = if inside { d.roll(4).to_u8() } else { 2 }
             } else {
@@ -80,7 +83,7 @@ fn random_picture(mut d: Dice, sps: transfuse.h264.Sps, h: transfuse.h264.SliceH
                 }
             }
         }
-        if !mb.skip { random_residual(mut d, mut p.levels, mut mb, h, mut run) }
+        if !mb.skip { random_residual(mut d, mut p.levels, mut mb, sps.chroma, mut run) }
         mb.levels_len = p.levels.len().to_u32() - mb.levels_at
         mb.qp = run.to_i8()
         p.mbs[addr] = mb
@@ -124,9 +127,9 @@ fn random_motion(mut d: Dice, mut mvds: Vec<transfuse.h264.Mv>, mut mb: transfus
     }
 }
 
-fn random_residual(mut d: Dice, mut levels: Vec<i32>, mut mb: transfuse.h264.Mb, h: transfuse.h264.SliceHeader, mut run: i32) {
+fn random_residual(mut d: Dice, mut levels: Vec<i32>, mut mb: transfuse.h264.Mb, chroma: transfuse.media.Chroma, mut run: i32) {
     let sixteen = mb.kind is .I16x16
-    let cbp = d.roll(48)
+    let cbp = d.roll(if has_own_chroma(chroma) { 48 } else { 16 })
     if sixteen && (cbp & 15) != 0 { cbp |= 15 }
     if d.roll(4) == 0 { cbp = 0 }
     if mb.kind is .Inter && (cbp & 15) != 0 {
@@ -134,30 +137,44 @@ fn random_residual(mut d: Dice, mut levels: Vec<i32>, mut mb: transfuse.h264.Mb,
         for q in 0..4u64 { whole = whole && (mb.sub[q] is .S8x8 || ((mb.direct >> q.to_u8()) & 1) != 0) }
         mb.transform8 = whole && d.roll(2) == 0
     }
+    for plane in 0..planes_like_luma(chroma).to_u32() { d.luma_blocks(mut levels, mut mb, plane, mut cbp, chroma is .C444) }
+    let tall = chroma is .C422
+    let scan: [u8] = if tall { TOP_LEFT_422[0..8] } else { TOP_LEFT[0..4] }
+    if cbp > 15 { for plane in 1..3u32 { d.block(mut levels, plane * 32 + 16, scan, 0) } }
+    if cbp > 31 { for plane in 1..3u32 { for n in 0..(if tall { 8u32 } else { 4 }) { d.block(mut levels, plane * 32 + n, transfuse.h264.ZIGZAG_4, 1) } } }
+    mb.cbp = cbp.to_u8()
+    if mb.kind is .Inter && (cbp & 15) == 0 { mb.transform8 = false }
+    if (cbp != 0 || sixteen) && d.roll(3) == 0 { run = d.roll(52).to_i32() }
+}
+
+/// The blocks of luma or a 4:4:4 chroma plane. Only there may a coded 8x8 block be empty.
+fn Dice.luma_blocks(mut d: Dice, mut levels: Vec<i32>, mut mb: transfuse.h264.Mb, plane: u32, mut cbp: u32, may_be_empty: bool) {
+    let sixteen = mb.kind is .I16x16
+    let coded = 0u16
     if sixteen {
         let at = levels.len()
-        if d.block(mut levels, 16, transfuse.h264.ZIGZAG_4, 0) > 0 {
-            for c in levels[at + 1..] { mb.coded |= 1u16 << transfuse.h264.position_of(c).to_u16() }
+        if d.block(mut levels, plane * 32 + 16, transfuse.h264.ZIGZAG_4, 0) > 0 {
+            for c in levels[at + 1..] { coded |= 1u16 << transfuse.h264.position_of(c).to_u16() }
         }
     }
     for q in 0..4u32 {
         if ((cbp >> q) & 1) == 0 { continue }
         if mb.transform8 {
-            if d.block(mut levels, q * 4, transfuse.h264.ZIGZAG_8, 0) == 0 { cbp ^= 1 << q; continue }
-            for n in q * 4..q * 4 + 4 { mb.coded |= 1u16 << transfuse.h264.Z_TO_RASTER[n.to_u64()].to_u16() }
+            if d.block(mut levels, plane * 32 + q * 4, transfuse.h264.ZIGZAG_8, 0) == 0 {
+                if !may_be_empty { cbp ^= 1 << q }
+                continue
+            }
+            for n in q * 4..q * 4 + 4 { coded |= 1u16 << transfuse.h264.Z_TO_RASTER[n.to_u64()].to_u16() }
         } else {
             for n in q * 4..q * 4 + 4 {
-                if d.block(mut levels, n, transfuse.h264.ZIGZAG_4, if sixteen { 1 } else { 0 }) > 0 {
-                    mb.coded |= 1u16 << transfuse.h264.Z_TO_RASTER[n.to_u64()].to_u16()
+                if d.block(mut levels, plane * 32 + n, transfuse.h264.ZIGZAG_4, if sixteen { 1 } else { 0 }) > 0 {
+                    coded |= 1u16 << transfuse.h264.Z_TO_RASTER[n.to_u64()].to_u16()
                 }
             }
         }
     }
-    if cbp > 15 { for plane in 1..3u32 { d.block(mut levels, plane * 32 + 16, TOP_LEFT, 0) } }
-    if cbp > 31 { for n in 0..8u32 { d.block(mut levels, 32 + (n >> 2) * 32 + (n & 3), transfuse.h264.ZIGZAG_4, 1) } }
-    mb.cbp = cbp.to_u8()
-    if mb.kind is .Inter && (cbp & 15) == 0 { mb.transform8 = false }
-    if (cbp != 0 || sixteen) && d.roll(3) == 0 { run = d.roll(52).to_i32() }
+    // Deblocking only looks at luma.
+    if plane == 0 { mb.coded = coded }
 }
 
 /// Parses both slices, which start at macroblocks 0 and `second`.
@@ -181,7 +198,9 @@ test "written slices parse to the same syntax" {
     sps.crop = transfuse.media.Crop { left: 0, top: 0, width: 112, height: 80 }
     let pps = plain_pps()
     let d = Dice { state: 1 }
-    for round in 0..12u32 {
+    for round in 0..36u32 {
+        sps.chroma = [transfuse.media.Chroma.C420, .C422, .C444, .Mono][(round / 9).to_u64()]
+        sps.profile = 244
         let h = plain_header()
         h.kind = match round % 3 { 0 => .I, 1 => .P, _ => .B }
         h.num_ref = match round % 3 { 0 => [0, 0], 1 => [3, 0], _ => [2, 1 + round % 2] }

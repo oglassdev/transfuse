@@ -403,7 +403,7 @@ priv fn run_search(
         .Exhaustive => t.exhaustive(src.samples, r, effort.reach),
     }
     seeds = t.seeds
-    let f = Fine { src, part, goal, chroma: effort.chroma && part.w >= 8 && part.h >= 8, x: 0, y: 0, cost: 4294967295, error: 0 }
+    let f = Fine { src, part, goal, chroma: effort.chroma && part.w >= 8 && part.h >= 8 && !(r.chroma is .Mono), x: 0, y: 0, cost: 4294967295, error: 0 }
     if effort.plain_halves && t.cost < goal.refine_below {
         let rough = t.cost
         let v = t.halves(src, part, r, starts[0..std.num.min(n, effort.exact)], effort.half_steps)
@@ -512,6 +512,11 @@ priv fn Fine.offer(mut f: Fine, r: RefPlanes, x: i32, y: i32) -> bool {
 /// Error of both chroma planes. The part is at least 8x8.
 @overflow(wrap)
 priv fn chroma_satd(src: SearchSource, r: RefPlanes, part: SearchPart, x: i32, y: i32) -> u32 {
-    let from = (part.y >> 1) * transfuse.h264.PRED_STRIDE + (part.x >> 1)
-    r.chroma_error(src.samples, src.at[1] + from, src.at[2] + from, src.x + part.x, src.y + part.y, part, [x, y])
+    let from = r.chroma_offset(part)
+    if r.chroma is .C444 {
+        let s = r.spot(((src.x + part.x) * 4).to_i32() + x, ((src.y + part.y) * 4).to_i32() + y)
+        return block_satd(src.samples, src.at[1] + from, r.samples, s.in_plane(r, 1), r.row, part.w, part.h)
+            + block_satd(src.samples, src.at[2] + from, r.samples, s.in_plane(r, 2), r.row, part.w, part.h)
+    }
+    r.chroma_error(src.samples, src.at[1] + from, src.at[2] + from, r.chroma_spot(src.x, src.y, part, x, y), part.w >> 1)
 }

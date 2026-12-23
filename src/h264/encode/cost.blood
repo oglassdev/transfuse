@@ -135,11 +135,11 @@ priv fn rest_cost(m: u32, step: u32, stop: u32) -> u32 {
 }
 
 /// Highest level list index of a block by ctxBlockCat.
-priv const LAST_INDEX: [u8; 8] = [15, 14, 15, 3, 14, 63, 0, 0]
+priv const LAST_INDEX: [u8; 16] = [15, 14, 15, 3, 14, 63, 15, 14, 15, 63, 15, 14, 15, 63, 7, 0]
 
 /// The costs of everything in the residual blocks of one ctxBlockCat, with the contexts as they were. For
 /// estimating many blocks and for trellis quantisation. Levels sit at their level list index: the scan
-/// position, less one in the AC categories 1 and 4, which leave out the DC coefficient.
+/// position, less one in the AC categories, which leave out the DC coefficient.
 @derive(Copy)
 pub struct BlockCosts {
     cat: u32
@@ -163,7 +163,7 @@ pub fn BlockCosts.of(ctx: [u8; 1024], cat: u32) -> BlockCosts {
     let c = BlockCosts {
         cat, zero: [0; 64], inner: [0; 64], last: [0; 64], zeros: [0; 128], ones: [0; 8], larger: [0; 8], step: [0; 16], stop: [0; 16],
     }
-    let end = LAST_INDEX[(cat & 7).to_u64()].to_u32()
+    let end = LAST_INDEX[(cat & 15).to_u64()].to_u32()
     for i in 0..end {
         let at = (i & 63).to_u64()
         let sig = significant_ctx(cat, i)
@@ -181,7 +181,7 @@ pub fn BlockCosts.of(ctx: [u8; 1024], cat: u32) -> BlockCosts {
         c.ones[at] = (bin_cost(ctx, base + t, 0) + BYPASS_COST).to_u16()
         c.larger[at] = (bin_cost(ctx, base + t, 1) + BYPASS_COST).to_u16()
     }
-    for t in 5..(if cat == 3 { 9u32 } else { 10 }) {
+    for t in 5..(if cat == 3 || cat == DC_422 { 9u32 } else { 10 }) {
         let at = (t & 15).to_u64()
         c.step[at] = bin_cost(ctx, base + t, 1).to_u16()
         c.stop[at] = bin_cost(ctx, base + t, 0).to_u16()

@@ -143,7 +143,7 @@ priv fn RateControl.average_qp(r: RateControl, ahead: RateWindow) -> f64 {
     if ahead.last || !r.known.is_empty() {
         // What is left of the budget must be spent on the pictures left.
         let exact = 6.0 * std.f64.log2(std.f64.max(rest / std.f64.max(budget - spent, 1.0), 1.0))
-        let change = if r.known.is_empty() { LAST_CHANGE } else { LAST_CHANGE + 0.5 * (r.known.len().to_f64() - planned) }
+        let change = if r.known.is_empty() { LAST_CHANGE } else { LAST_CHANGE + 0.5 * r.known.len().saturating_sub(r.planned_count()).to_f64() }
         qp = std.f64.clamp(exact, qp - change, qp + change)
     }
     std.f64.clamp(qp, 0.0, 51.0)

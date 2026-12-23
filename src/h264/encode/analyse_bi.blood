@@ -96,13 +96,12 @@ priv fn Current.search_b_quads(
 
 /// The error of a prediction by quadrant, measured like the searches do.
 @overflow(wrap)
-priv fn quad_errors(cur: Current, s: [i16], chroma: bool) -> [u32; 4] {
+priv fn quad_errors(cur: Current, s: [i16], shape: transfuse.h264.Shape, chroma: bool) -> [u32; 4] {
     let out = [0u32; 4]
-    for q in 0..4u64 {
-        let x = (q & 1) * 8
-        let y = (q >> 1) * 8 * transfuse.h264.STRIDE
-        out[q] = cur.satd_of(s, transfuse.h264.PLANE_AT[0] + y + x, 8)
-        if chroma { for p in 1..3u64 { out[q] += cur.satd_of(s, transfuse.h264.PLANE_AT[p] + (y >> 1) + (x >> 1), 4) } }
+    for p in 0..(if chroma { shape.planes } else { 1 }) {
+        let w = shape.width[p] >> 1
+        let h = shape.height[p] >> 1
+        for q in 0..4u64 { out[q] += cur.satd_of(s, transfuse.h264.PLANE_AT[p] + (q >> 1) * h * transfuse.h264.STRIDE + (q & 1) * w, w, h) }
     }
     out
 }
@@ -118,10 +117,10 @@ fn Current.try_b(cur: Current, c: PictureContext, mut w: Workbench, mut m: trans
     best.mb.skip = true
     best.motion = direct.motion
     cur.predict(c, mut m, mut best)
-    let errors = quad_errors(cur, best.s, c.effort.search.chroma)
+    let errors = quad_errors(cur, best.s, c.shape, c.effort.search.chroma)
     cur.finish(c, mut w, mut best)
     if cur.settles(c, mut w, best, errors) { return }
-    let skip = best
+    let skip = Skipped { motion: best.motion, s: best.s }
     let inc = direct_inc(cur.left, cur.top)
     direct.cost = errors[0] + errors[1] + errors[2] + errors[3] + cur.bins_cost(mut w) { mut b => put_mb_type_b(mut b, inc, 0) }
 

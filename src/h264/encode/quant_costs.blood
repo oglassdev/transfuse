@@ -45,7 +45,7 @@ fn LevelCosts.build(ctx: [u8; 1024], cat: u32, count: u32) -> LevelCosts {
     for state in 0..8u32 {
         let at = state.to_u64()
         let t = LevelState {
-            one: if state > 3 { 0 } else { 1 + state }, more: std.num.min(if state > 3 { 2 + state } else { 5 }, if cat == 3 { 8 } else { 9 }),
+            one: if state > 3 { 0 } else { 1 + state }, more: std.num.min(if state > 3 { 2 + state } else { 5 }, if cat == 3 || cat == DC_422 { 8 } else { 9 }),
         }
         c.level[8 + at] = from.level(t, 1).to_f32()
         row[at] = from.level(t, 2).to_f32()
@@ -57,18 +57,16 @@ fn LevelCosts.build(ctx: [u8; 1024], cat: u32, count: u32) -> LevelCosts {
         std.simd.f32x8.store_slice(v, mut c.level, m * 8)
         v = v + std.simd.f32x8.from_array(step)
     }
-    if cat < 5 {
-        let first = transfuse.h264.CODED_BLOCK_FLAG[cat.to_u64()].to_u32()
-        for inc in 0..4u32 { c.flag[inc.to_u64()] = [bin_cost(ctx, first + inc, 0).to_f32(), bin_cost(ctx, first + inc, 1).to_f32()] }
-    }
+    let first = transfuse.h264.CODED_BLOCK_FLAG[(cat & 15).to_u64()].to_u32()
+    for inc in 0..4u32 { c.flag[inc.to_u64()] = [bin_cost(ctx, first + inc, 0).to_f32(), bin_cost(ctx, first + inc, 1).to_f32()] }
     c
 }
 
 /// What residuals cost with some state of a slice's contexts. Building one takes about a microsecond, so
 /// one per slice or per macroblock row will do.
 pub struct ResidualCosts {
-    /// By ctxBlockCat.
-    priv blocks: [LevelCosts; 6]
+    /// By ctxBlockCat, from 6 only for 4:4:4. Number 3 is that of chroma DC blocks in 4:2:2 as well.
+    priv blocks: Vec<LevelCosts>
     /// By context (from 73) and value: `coded_block_pattern`.
     priv pattern: [[f32; 2]; 12]
     /// The bin of `mb_type` that says whether an Intra 16x16 macroblock has luma AC levels.
@@ -76,18 +74,22 @@ pub struct ResidualCosts {
 }
 
 @overflow(wrap)
-pub fn ResidualCosts.build(ctx: [u8; 1024], kind: transfuse.h264.SliceKind) -> ResidualCosts {
-    let c = ResidualCosts {
-        blocks: [
-            LevelCosts.build(ctx, 0, 16), LevelCosts.build(ctx, 1, 15), LevelCosts.build(ctx, 2, 16),
-            LevelCosts.build(ctx, 3, 4), LevelCosts.build(ctx, 4, 15), LevelCosts.build(ctx, 5, 64),
-        ],
-        pattern: [[0.0; 2]; 12], luma16: [0.0; 2],
+pub fn ResidualCosts.build(ctx: [u8; 1024], kind: transfuse.h264.SliceKind, chroma: transfuse.media.Chroma) -> ResidualCosts {
+    let c = ResidualCosts { blocks: [], pattern: [[0.0; 2]; 12], luma16: [0.0; 2] }
+    c.rebuild(ctx, kind, chroma)
+    c
+}
+
+/// Makes `c` what `build` would return.
+@overflow(wrap)
+pub fn ResidualCosts.rebuild(mut c: ResidualCosts, ctx: [u8; 1024], kind: transfuse.h264.SliceKind, chroma: transfuse.media.Chroma) {
+    c.blocks.clear()
+    for cat in 0..(if chroma is .C444 { 14u64 } else { 6 }) {
+        c.blocks.push(if cat == 3 && chroma is .C422 { LevelCosts.build(ctx, DC_422, 8) } else { LevelCosts.build(ctx, cat.to_u32(), LAST_INDEX[cat].to_u32() + 1) })
     }
     for i in 0..12u32 { c.pattern[i.to_u64()] = [bin_cost(ctx, 73 + i, 0).to_f32(), bin_cost(ctx, 73 + i, 1).to_f32()] }
     let idx = if kind is .I { 6u32 } else if kind is .B { 33 } else { 18 }
     c.luma16 = [bin_cost(ctx, idx, 0).to_f32(), bin_cost(ctx, idx, 1).to_f32()]
-    c
 }
 
 /// The bit of 8x8 block `i` in `coded_block_pattern`, if `cbp` has the bits before it.

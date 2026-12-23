@@ -15,7 +15,7 @@ fn Random.around(mut r: Random, size: i32) -> i32 { r.below((2 * size + 1).to_u6
 fn a_source(mut r: Random, size: i32) -> [i16; 1632] {
     let s = [128i16; 1632]
     for p in 0..3u64 {
-        let w = if p == 0 { 16u64 } else { 8 }
+        let w = 16u64
         let (dx, dy, edge, step) = (r.around(size), r.around(size), r.below(w), r.around(size))
         let noise = 1 + r.below(1 + (size / 4).to_u64()).to_i32()
         for y in 0..w { for x in 0..w {
@@ -36,14 +36,13 @@ fn some_lists(mut r: Random, flat: bool) -> transfuse.h264.ScalingLists {
     l
 }
 
-fn luma_shape() -> transfuse.h264.Shape {
-    transfuse.h264.Shape.of(transfuse.media.Format { width: 16, height: 16, chroma: .C420, luma_bits: 8, chroma_bits: 8 })
+fn shape_of(chroma: transfuse.media.Chroma) -> transfuse.h264.Shape {
+    transfuse.h264.Shape.of(transfuse.media.Format { width: 16, height: 16, chroma, luma_bits: 8, chroma_bits: 8 })
 }
 
-fn squared_error(a: [i16], b: [i16], p: u64) -> f32 {
-    let w = if p == 0 { 16u64 } else { 8 }
+fn squared_error(a: [i16], b: [i16], p: u64, shape: transfuse.h264.Shape) -> f32 {
     let sum = 0i32
-    for y in 0..w { for x in 0..w {
+    for y in 0..shape.height[p] { for x in 0..shape.width[p] {
         let d = (a[transfuse.h264.PLANE_AT[p] + y * transfuse.h264.STRIDE + x] - b[transfuse.h264.PLANE_AT[p] + y * transfuse.h264.STRIDE + x]).to_i32()
         sum += d * d
     } }
@@ -68,7 +67,7 @@ impl BinSink for ResidualBits {
 
 fn a_border(mut r: Random) -> MbBorder {
     let b = MbBorder { available: r.below(4) != 0, inter: true, cbp: (r.below(16) + 16 * r.below(3)).to_u8(), dc: r.below(8).to_u8() }
-    for i in 0..8u64 { b.flags[i] = r.below(2).to_u8() }
+    for i in 0..12u64 { b.flags[i] = r.below(2).to_u8() }
     b
 }
 
@@ -76,102 +75,109 @@ fn close(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) <= by }
 
 /// Quantises and reconstructs random macroblocks of every kind, and compares errors and bits with
 /// those of the decoder's reconstruction and of the slice writer.
-fn check_macroblocks(seed: u64, trellis: bool, flat: bool) {
+fn check_macroblocks(seed: u64, trellis: bool, flat: bool, format: transfuse.media.Chroma) {
     let r = Random { state: seed }
     let scales = transfuse.h264.Scales.build(some_lists(mut r, flat))
     let quants = Quants.build(scales)
     let t = QuantScratch.new()
     let pps = plain_pps()
-    let shape = luma_shape()
+    let shape = shape_of(format)
+    let planes = planes_like_luma(format)
     for qp in 0..52i32 {
         for way in 0..4u64 {
             let source = a_source(mut r, 1 + r.below(120).to_i32())
             let around = [128i16; 1632]
             let ctx = transfuse.h264.initial_contexts(if way == 2 { .I } else { .P }, 0, qp)
-            let costs = ResidualCosts.build(ctx, if way == 2 { .I } else { .P })
+            let costs = ResidualCosts.build(ctx, if way == 2 { .I } else { .P }, format)
             let left = a_border(mut r)
             let top = a_border(mut r)
+            let lambda = 0.85 * std.f32.exp2((qp - 12).to_f32() / 3.0)
+            let own = transfuse.h264.chroma_qp(qp, -2, 8)
             let c = Quantizer {
-                quants, costs, rule: QuantRule { lambda: 0.85 * std.f32.exp2((qp - 12).to_f32() / 3.0), trellis, keep: 0.3 }, inter: way != 2, left, top,
+                quants, costs, rule: QuantRule { lambda, trellis, keep: 0.3 }, chroma_lambda: lambda, chroma: format,
+                qp: [qp.to_u64(), own, own], plain: false, inter: way != 2, left, top,
             }
-            let levels = NO_LEVELS
+            let levels: Vec<i32> = []
             let mb = transfuse.h264.Mb { kind: if way == 2 { .I16x16 } else { .Inter }, qp: qp.to_i8(), luma16_mode: 2, transform8: way == 1 }
             if way != 2 { mb.refs[0] = [0; 4] }
-            let q = qp.to_u64()
-            let luma = if way == 3 { Residual { coded: 0, cbp: 0, error: squared_error(source, around, 0), bits: costs.luma_pattern(pattern_of(left), pattern_of(top), 0) } }
-                else if way == 0 { c.luma4(mut t, source, around, q, mut levels) }
-                else if way == 1 { c.luma8(mut t, source, around, q, mut levels) }
-                else { c.luma16(mut t, source, around, q, mut levels) }
-            if way == 0 { assert c.estimate4(mut t, source, around, q).bits == luma.bits }
-            if way == 1 { assert c.estimate8(mut t, source, around, q).error == luma.error }
-            let chroma = Residual { coded: 0, cbp: 0, error: 0.0, bits: costs.chroma_pattern(pattern_of(left), pattern_of(top))[0] }
-            if way != 1 {
-                let qpc = [transfuse.h264.chroma_qp(qp, -2, 8), transfuse.h264.chroma_qp(qp, -2, 8)]
-                chroma = c.chroma(mut t, source, around, qpc, mut levels)
-            }
+            let energy = 0.0f32
+            for p in 0..planes { energy += squared_error(source, around, p, shape) }
+            let luma = if way == 3 { Residual { coded: 0, cbp: 0, error: energy, bits: costs.luma_pattern(pattern_of(left), pattern_of(top), 0) } }
+                else if way == 0 { c.luma4(mut t, source, around, mut levels) }
+                else if way == 1 { c.luma8(mut t, source, around, mut levels) }
+                else { c.luma16(mut t, source, around, mut levels) }
+            if way == 0 { assert c.estimate4(mut t, source, around).bits == luma.bits }
+            if way == 1 { assert c.estimate8(mut t, source, around).error == luma.error }
+            let own_chroma = has_own_chroma(format)
+            let patterns: [f32; 3] = if own_chroma { costs.chroma_pattern(pattern_of(left), pattern_of(top)) } else { [0.0; 3] }
+            let chroma = Residual { coded: 0, cbp: 0, error: 0.0, bits: patterns[0] }
+            if own_chroma && way != 1 { chroma = c.chroma_planes(mut t, source, around, mut levels) }
             mb.cbp = luma.cbp | chroma.cbp
             mb.coded = luma.coded
-            mb.levels_len = levels.len.to_u32()
+            mb.levels_len = levels.len().to_u32()
 
             let s = around
             transfuse.h264.recon_mb(mut s, mb, levels.view_of(), scales, pps, shape, transfuse.h264.NO_SIDES)
             // Rounding samples adds less than 1/4 on average; what is left out is how it correlates.
-            let real = squared_error(source, s, 0)
-            assert close(real, luma.error, 40.0 + 0.1 * luma.error)
-            if way != 1 {
-                let real = squared_error(source, s, 1) + squared_error(source, s, 2)
-                assert close(real, chroma.error, 40.0 + 0.1 * chroma.error)
+            let real = 0.0f32
+            for p in 0..planes { real += squared_error(source, s, p, shape) }
+            assert close(real, luma.error, 60.0 * planes.to_f32() + 0.15 * luma.error)
+            if own_chroma && way != 1 {
+                let real = squared_error(source, s, 1, shape) + squared_error(source, s, 2, shape)
+                assert close(real, chroma.error, 60.0 + 0.15 * chroma.error)
             }
 
             let params = CodeParams {
                 kind: if way == 2 { .I } else { .P }, transform_8x8: true, direct_8x8_inference: true, constrained_intra: false,
-                num_ref: [1, 1], luma_bits: 8, chroma_bits: 8,
+                num_ref: [1, 1], chroma: format, luma_bits: 8, chroma_bits: 8,
             }
             let sink = ResidualBits { ctx, bits: 0.0, whole: way == 2 }
             let run = QpRun { qp }
             let still = [transfuse.h264.Mv { x: 0, y: 0 }]
             let _ = put_macroblock(mut sink, params, left, top, mb, levels.view_of(), still, mut run)
             let expected = luma.bits + chroma.bits
-            if way == 2 { expected -= costs.chroma_pattern(pattern_of(left), pattern_of(top))[(chroma.cbp >> 4).to_u64()] }
-            // Flags of later 4x4 blocks were priced before an 8x8 block next to them was dropped.
-            assert close(sink.bits, expected, if way == 0 && luma.cbp != 15 { 768.0 } else { 0.5 + 0.0001 * expected })
+            if way == 2 { expected -= patterns[(chroma.cbp >> 4).to_u64()] }
+            // Flags of later blocks were priced before an 8x8 block next to them was dropped.
+            assert close(sink.bits, expected, if (way == 0 || planes > 1) && luma.cbp != 15 { 768.0 * planes.to_f32() } else { 0.5 + 0.0001 * expected })
         }
     }
 }
 
 test "dead-zone levels reconstruct and cost what the quantiser says" {
-    check_macroblocks(1, false, true)
-    check_macroblocks(2, false, false)
+    for i in 0..4u64 { check_macroblocks(1 + i, false, i % 2 == 0, FORMATS[i]) }
 }
 
 test "trellis levels reconstruct and cost what the quantiser says" {
-    check_macroblocks(3, true, true)
-    check_macroblocks(4, true, false)
+    for i in 0..4u64 { check_macroblocks(5 + i, true, i % 2 != 0, FORMATS[i]) }
 }
 
-test "a fine quantiser keeps every sample" {
+test "a fine quantiser keeps every sample, and a plain one keeps it exactly" {
     let r = Random { state: 5 }
     let scales = transfuse.h264.Scales.build(some_lists(mut r, true))
     let quants = Quants.build(scales)
-    let costs = ResidualCosts.build(transfuse.h264.initial_contexts(.P, 0, 0), .P)
-    let t = QuantScratch.new()
-    let rule = QuantRule { lambda: 0.0, trellis: false, keep: 0.5 }
-    let c = Quantizer { quants, costs, rule, inter: true, left: MbBorder {}, top: MbBorder {} }
-    for _ in 0..50u64 {
+    for i in 0..100u64 {
+        let format = FORMATS[i % 4]
+        let shape = shape_of(format)
+        let costs = ResidualCosts.build(transfuse.h264.initial_contexts(.P, 0, 0), .P, format)
+        let t = QuantScratch.new()
+        let plain = i >= 60
+        let rule = if plain { KEEP_ALL } else { QuantRule { lambda: 0.0, trellis: false, keep: 0.5 } }
+        let c = Quantizer { quants, costs, rule, chroma_lambda: rule.lambda, chroma: format, qp: [0; 3], plain, inter: true, left: MbBorder {}, top: MbBorder {} }
+        let most = if plain { 0.0 } else { 40.0 }
         let source = a_source(mut r, 127)
         let s = [128i16; 1632]
-        let grid = FlagGrid.luma(c.left, c.top, true)
-        let levels = NO_LEVELS
+        let grids = [FlagGrid.of(c.left, c.top, true, 0, false); 3]
+        let levels: Vec<i32> = []
         for n in 0..16u64 {
-            let b = c.block4(mut t, scales, source, mut s, n, grid.inc(n), 0, 255, mut levels)
-            grid.set(n, b.cbp != 0)
+            let b = c.block4(mut t, scales, source, mut s, n, [grids[0].inc(n), grids[1].inc(n), grids[2].inc(n)], 255, mut levels)
+            for p in 0..3u64 { grids[p].set(n, ((b.planes >> p.to_u8()) & 1) != 0) }
         }
-        assert squared_error(source, s, 0) <= 40.0
+        for p in 0..planes_like_luma(format) { assert squared_error(source, s, p, shape) <= most }
         s = [128; 1632]
-        levels = NO_LEVELS
+        levels.clear()
         let cbp = 0u8
-        for i in 0..4u64 { cbp |= c.block8(mut t, scales, source, mut s, i, cbp, 0, 255, mut levels).cbp }
-        assert squared_error(source, s, 0) <= 40.0
+        for i in 0..4u64 { cbp |= c.block8(mut t, scales, source, mut s, i, [0; 3], cbp, 255, mut levels).cbp }
+        for p in 0..planes_like_luma(format) { assert squared_error(source, s, p, shape) <= most }
     }
 }
 

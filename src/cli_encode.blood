@@ -16,7 +16,7 @@ pub struct EncodeRequest {
     size: Option<str>,
     @cli.Command(short: "r", value_name: "FPS", help: "Frame rate, such as 25 or 30000/1001, instead of the input's; without either, 25")
     rate: Option<str>,
-    @cli.Command(default: "420", value_name: "NAME", help: "Sample format of raw video: 420 or 420p10. Samples of 10 bits take two bytes, the lower one first")
+    @cli.Command(default: "420", value_name: "NAME", help: "Sample format of raw video: 420, 422, 444 or mono, or with 10 bits 420p10, 422p10, 444p10 or mono10. Samples of 10 bits take two bytes, the lower one first")
     samples: str,
     @cli.Command(value_name: "CRF", help: "Constant quality, 0 (best) to 51, on libx264's scale (default: 23)")
     crf: Option<f64>,

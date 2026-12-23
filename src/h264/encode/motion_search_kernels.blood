@@ -10,13 +10,13 @@ struct Compared { src: [i16], a: [i16], b: [i16], stride: u64 }
 
 @inline(always) @overflow(wrap)
 fn Compared.at(src: [i16], from: u64, ref: [i16], s: Spot, distance: u64, w: u64, h: u64) -> Compared {
-    let stride = distance & 65535
+    let stride = distance & 0xfffff
     let len = (h - 1) * stride + w
     Compared { src: src[from..from + (h - 1) * transfuse.h264.PRED_STRIDE + w], a: ref[s.a..s.a + len], b: ref[s.b..s.b + len], stride }
 }
 
 @derive(Copy, Eq)
-priv enum Metric { Sad, Satd, Ssd }
+priv enum Metric { Sad, Satd }
 
 /// Sum of absolute differences.
 pub fn block_sad(src: [i16], from: u64, ref: [i16], s: Spot, stride: u64, w: u64, h: u64) -> u32 {
@@ -28,9 +28,27 @@ pub fn block_satd(src: [i16], from: u64, ref: [i16], s: Spot, stride: u64, w: u6
     measure_sized(src, from, ref, s, stride, w, h, .Satd)
 }
 
-/// Sum of squared differences.
-pub fn block_ssd(src: [i16], from: u64, ref: [i16], s: Spot, stride: u64, w: u64, h: u64) -> u32 {
-    measure_sized(src, from, ref, s, stride, w, h, .Ssd)
+/// Sum of squared differences between blocks at the same place in two buffers of rows `PRED_STRIDE` apart, 8 or
+/// 16 samples wide and a multiple of 4 high.
+@overflow(wrap)
+pub fn block_ssd(a: [i16], b: [i16], at: u64, w: u64, h: u64) -> u32 {
+    let len = (h - 1) * transfuse.h264.PRED_STRIDE + w
+    let p = a[at..at + len]
+    let q = b[at..at + len]
+    let sum = std.simd.i32x8.splat(0)
+    if w == 16 {
+        for y in 0..h {
+            let d = row16(p, y * transfuse.h264.PRED_STRIDE) - row16(q, y * transfuse.h264.PRED_STRIDE)
+            sum = sum + std.simd.i16x16.madd(d, d)
+        }
+    } else {
+        for y in 0..h / 2 {
+            let i = 2 * y * transfuse.h264.PRED_STRIDE
+            let d = narrow_rows(p, i, transfuse.h264.PRED_STRIDE, 8, true) - narrow_rows(q, i, transfuse.h264.PRED_STRIDE, 8, true)
+            sum = sum + std.simd.i16x16.madd(d, d)
+        }
+    }
+    std.simd.i32x8.reduce_add(sum).to_u32()
 }
 
 /// A quarter of the sum of absolute 8x8 Hadamard coefficients. Both sides are multiples of 8.
@@ -61,12 +79,6 @@ priv fn measure_sized(src: [i16], from: u64, ref: [i16], s: Spot, stride: u64, w
 priv fn measure(c: Compared, w: u64, h: u64, m: Metric) -> u32 {
     let step = if w == 16 { 4u64 } else { 8 }
     // Written out so that every row has a constant number, which lets the compiler drop bounds checks.
-    if m is .Ssd {
-        let sum = squares_of(c, 0, w, h)
-        if h > step { sum = sum + squares_of(c, step, w, h) }
-        if h > 2 * step { sum = sum + squares_of(c, 2 * step, w, h) + squares_of(c, 3 * step, w, h) }
-        return std.simd.i32x8.reduce_add(sum).to_u32()
-    }
     // Lanes of a whole block stay below 65536 with 10 bits.
     let sum = sizes_of(c, 0, w, h, m)
     if h > step { sum = sum + sizes_of(c, step, w, h, m) }
@@ -79,12 +91,6 @@ priv fn sizes_of(c: Compared, y: u64, w: u64, h: u64, m: Metric) -> simd<i16, 16
     let d = c.strip(y, w, h)
     if m is .Sad { return size16(d[0]) + size16(d[1]) + size16(d[2]) + size16(d[3]) }
     transformed4(d[0], d[1], d[2], d[3])
-}
-
-@inline(always) @overflow(wrap)
-priv fn squares_of(c: Compared, y: u64, w: u64, h: u64) -> simd<i32, 8> {
-    let d = c.strip(y, w, h)
-    std.simd.i16x16.madd(d[0], d[0]) + std.simd.i16x16.madd(d[1], d[1]) + std.simd.i16x16.madd(d[2], d[2]) + std.simd.i16x16.madd(d[3], d[3])
 }
 
 @inline(always) @overflow(wrap)
@@ -240,7 +246,7 @@ priv struct FourPlaces { src: [i16], r0: [i16], r1: [i16], r2: [i16], r3: [i16],
 
 @inline(always) @overflow(wrap)
 priv fn FourPlaces.at(src: [i16], from: u64, ref: [i16], at: [u64; 4], distance: u64, w: u64, h: u64) -> FourPlaces {
-    let stride = distance & 65535
+    let stride = distance & 0xfffff
     let len = (h - 1) * stride + w
     FourPlaces {
         src: src[from..from + (h - 1) * transfuse.h264.PRED_STRIDE + w], stride,

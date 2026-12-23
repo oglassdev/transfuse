@@ -161,7 +161,7 @@ test "a second pass meets the bitrate" {
 
 test "every sample format decodes to what the encoder reconstructed" {
     provide { std.tasks.PoolTasks } {
-        for name in ["420p10"] {
+        for name in ["420p10", "422", "422p10", "444", "444p10", "mono", "mono10"] {
             let .Some((chroma, bits)) = sample_format(name) else { assert false; return }
             let format = VideoFormat { chroma, bits, ..FORMAT }
             let pictures = [moving_scene(format, t) for t in 0..6u64]

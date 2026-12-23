@@ -43,8 +43,8 @@ fn LevelCosts.search(c: LevelCosts, mut t: QuantScratch, at: u64, cells: [u8], f
         let k = 63 - left.leading_zeros()
         left ^= 1u64 << k
         let cell = cells[k + first].to_u64()
-        let u = std.f32.abs(t.x[(at + cell) & 255])
-        let n = t.l[(at + cell) & 255].to_i32()
+        let u = std.f32.abs(t.x[(at + cell) & 1023])
+        let n = t.l[(at + cell) & 1023].to_i32()
         let w = square[cell] * scale
         let lost = w * u * u
         energy += lost
@@ -85,8 +85,8 @@ fn LevelCosts.search(c: LevelCosts, mut t: QuantScratch, at: u64, cells: [u8], f
         left &= left - 1
         row -= 32
         let cell = cells[k + first].to_u64()
-        let u = std.f32.abs(t.x[(at + cell) & 255])
-        let n = t.l[(at + cell) & 255].to_i32()
+        let u = std.f32.abs(t.x[(at + cell) & 1023])
+        let n = t.l[(at + cell) & 1023].to_i32()
         let chosen = 0i32
         let cost = none
         let from = state
@@ -111,7 +111,7 @@ fn LevelCosts.search(c: LevelCosts, mut t: QuantScratch, at: u64, cells: [u8], f
         }
         let d = u - chosen.to_f32()
         error += square[cell] * scale * d * d
-        t.l[(at + cell) & 255] = chosen.to_f32()
+        t.l[(at + cell) & 1023] = chosen.to_f32()
         if chosen != 0 { kept |= 1u64 << k }
         state = from
     }
@@ -132,7 +132,7 @@ fn LevelCosts.search_ones(c: LevelCosts, mut t: QuantScratch, at: u64, cells: [u
         let k = 63 - left.leading_zeros()
         left ^= 1u64 << k
         let cell = cells[k + first].to_u64()
-        let u = std.f32.abs(t.x[(at + cell) & 255])
+        let u = std.f32.abs(t.x[(at + cell) & 1023])
         let w = square[cell] * scale
         let d = u - 1.0
         let lost = w * u * u
@@ -166,7 +166,7 @@ fn LevelCosts.search_ones(c: LevelCosts, mut t: QuantScratch, at: u64, cells: [u
         let step = t.steps[row & 63].to_u32()
         let coded = (step >> state) & 1
         error += t.trace[(2 * row + coded.to_u64()) & 2047]
-        t.l[(at + cells[k + first].to_u64()) & 255] = coded.to_f32()
+        t.l[(at + cells[k + first].to_u64()) & 1023] = coded.to_f32()
         kept |= coded.to_u64() << k
         state -= coded & ~(one_if(state == 3) & (step >> 4))
     }
@@ -176,8 +176,8 @@ fn LevelCosts.search_ones(c: LevelCosts, mut t: QuantScratch, at: u64, cells: [u
 /// `search` for a single coefficient, in cell `cell` of the scratch.
 @inline(always) @overflow(wrap)
 priv fn LevelCosts.search_one(c: LevelCosts, mut t: QuantScratch, cell: u64, w: f32, map: u64) -> Picked {
-    let u = std.f32.abs(t.x[cell & 255])
-    let n = t.l[cell & 255].to_i32()
+    let u = std.f32.abs(t.x[cell & 1023])
+    let n = t.l[cell & 1023].to_i32()
     let p = Picked { map, bits: 0.0, error: std.f32.INFINITY, energy: w * u * u }
     for m in std.num.max(n - 1, 1)..n + 1 {
         let bits = c.enter[map.trailing_zeros() & 63] + c.level[(std.num.min(m, 15) * 8).to_u64() & 127] + (if m >= 15 { escape(m) } else { 0.0 })
@@ -185,7 +185,7 @@ priv fn LevelCosts.search_one(c: LevelCosts, mut t: QuantScratch, cell: u64, w: 
         if w * d * d + bits < p.error + p.bits {
             p.error = w * d * d
             p.bits = bits
-            t.l[cell & 255] = m.to_f32()
+            t.l[cell & 1023] = m.to_f32()
         }
     }
     p

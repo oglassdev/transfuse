@@ -8,34 +8,28 @@ namespace transfuse.h264.encode
 @derive(Copy)
 struct ChromaBlend { samples: [i16], at: u64, weight: i32, max: i16 }
 
-/// `block_satd` of both chroma planes for a part of at least 8x8 at `(x, y)` in the picture and at `cb` and
-/// `cr` in the source.
-fn RefPlanes.chroma_error(r: RefPlanes, src: [i16], cb: u64, cr: u64, x: u64, y: u64, part: SearchPart, mv: [i32; 2]) -> u32 {
-    r.chroma_rows(src, cb, cr, x, y, part, mv, .None)
-}
+/// `block_satd` of both chroma planes for a prediction `w` samples wide, 4 or 8, from `at`. `cb` and `cr` are the
+/// part's in the source.
+fn RefPlanes.chroma_error(r: RefPlanes, src: [i16], cb: u64, cr: u64, at: ChromaSpot, w: u64) -> u32 { r.chroma_rows(src, cb, cr, at, w, .None) }
 
 /// The same for the prediction blended with another.
-fn RefPlanes.blended_chroma_error(r: RefPlanes, src: [i16], cb: u64, cr: u64, x: u64, y: u64, part: SearchPart, mv: [i32; 2], other: ChromaBlend) -> u32 {
-    r.chroma_rows(src, cb, cr, x, y, part, mv, .Some(other))
+fn RefPlanes.blended_chroma_error(r: RefPlanes, src: [i16], cb: u64, cr: u64, at: ChromaSpot, w: u64, other: ChromaBlend) -> u32 {
+    r.chroma_rows(src, cb, cr, at, w, .Some(other))
 }
 
 /// (8-266), with the sum over `x` first.
 @inline(always) @overflow(wrap)
-priv fn RefPlanes.chroma_rows(r: RefPlanes, src: [i16], cb: u64, cr: u64, x: u64, y: u64, part: SearchPart, mv: [i32; 2], other: Option<ChromaBlend>) -> u32 {
-    let cx = (x * 4).to_i32() + mv[0]
-    let cy = (y * 4).to_i32() + mv[1]
-    let pad = (REF_PAD >> 1).to_i32()
-    let stride = (2 * r.row) & 65535
-    let from = ((cy >> 3) + pad).to_u64() * 2 * r.row + 4 * r.plane + ((cx >> 3) + pad).to_u64()
-    let fx = (cx & 7).to_i16()
-    let fy = (cy & 7).to_i16()
-    let h = if part.h == 16 { 8u64 } else { 4 }
-    let a = r.samples[from..from + h * stride + 9]
-    let b = r.samples[from + r.row..from + r.row + h * stride + 9]
+priv fn RefPlanes.chroma_rows(r: RefPlanes, src: [i16], cb: u64, cr: u64, at: ChromaSpot, w: u64, other: Option<ChromaBlend>) -> u32 {
+    let stride = at.stride & 0xfffff
+    let fx = at.fx
+    let fy = at.fy
+    let h = if at.h == 16 { 16u64 } else if at.h == 8 { 8 } else { 4 }
+    let a = r.samples[at.cb..at.cb + h * stride + 9]
+    let b = r.samples[at.cr..at.cr + h * stride + 9]
     let p = src[cb..cb + (h - 1) * transfuse.h264.PRED_STRIDE + 8]
     let q = src[cr..cr + (h - 1) * transfuse.h264.PRED_STRIDE + 8]
     // Columns past a narrow part count as equal.
-    let own = std.simd.i16x8.from_array(if part.w == 16 { [-1; 8] } else { [-1, -1, -1, -1, 0, 0, 0, 0] })
+    let own = std.simd.i16x8.from_array(if w == 8 { [-1; 8] } else { [-1, -1, -1, -1, 0, 0, 0, 0] })
     let mask = join(own, own)
     let near = transfuse.mc.splat16(8 - fx)
     let far = transfuse.mc.splat16(fx)

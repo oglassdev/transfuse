@@ -129,9 +129,9 @@ pub fn put_intra4_mode<S: BinSink>(mut s: S, predicted: u32, mode: u32) {
 }
 
 /// `left` and `top` are the neighbours' coded block patterns: 0x0f if unavailable, 0x2f for PCM and
-/// 0 if skipped.
+/// 0 if skipped. Only 4:2:0 and 4:2:2 have the part for chroma.
 @overflow(wrap)
-pub fn put_coded_block_pattern<S: BinSink>(mut s: S, left: u32, top: u32, v: u32) {
+pub fn put_coded_block_pattern<S: BinSink>(mut s: S, left: u32, top: u32, v: u32, chroma: bool) {
     let l = left ^ 15
     let t = top ^ 15
     let own = v ^ 15
@@ -139,11 +139,12 @@ pub fn put_coded_block_pattern<S: BinSink>(mut s: S, left: u32, top: u32, v: u32
     s.bin(73 + (own & 1) + ((t >> 2) & 2), (v >> 1) & 1)
     s.bin(73 + ((l >> 3) & 1) + (own & 1) * 2, (v >> 2) & 1)
     s.bin(73 + ((own >> 2) & 1) + (own & 2), (v >> 3) & 1)
+    if !chroma { return }
     let lc = left >> 4
     let tc = top >> 4
-    let chroma = v >> 4
-    s.bin(77 + one_if(lc > 0) + one_if(tc > 0) * 2, one_if(chroma > 0))
-    if chroma > 0 { s.bin(81 + (lc >> 1) + (tc >> 1) * 2, chroma >> 1) }
+    let own = v >> 4
+    s.bin(77 + one_if(lc > 0) + one_if(tc > 0) * 2, one_if(own > 0))
+    if own > 0 { s.bin(81 + (lc >> 1) + (tc >> 1) * 2, own >> 1) }
 }
 
 @overflow(wrap)
@@ -180,23 +181,33 @@ pub fn put_mvd<S: BinSink>(mut s: S, vertical: bool, abs_sum: u32, v: i32) {
     if m < 9 { s.bypass(one_if(v < 0), 1) } else { put_golomb_sign(mut s, 3, m - 9, v < 0) }
 }
 
-/// `cat` is ctxBlockCat, 0 to 5.
+/// Stands for ctxBlockCat 3 in blocks of 4:2:2, which count their contexts differently.
+const DC_422: u32 = 14
+
+@inline(always)
+priv fn is_8x8(cat: u32) -> bool { cat == 5 || cat == 9 || cat == 13 }
+
+/// `cat` is ctxBlockCat, 0 to 13, here and below.
 @inline
 pub fn put_coded_block_flag<S: BinSink>(mut s: S, cat: u32, inc: u32, coded: bool) {
     s.bin(transfuse.h264.CODED_BLOCK_FLAG[(cat & 15).to_u64()].to_u32() + inc, one_if(coded))
 }
 
+/// ctxIdxInc of the significance flags of blocks other than 8x8 (9.3.3.1.3).
+@inline(always) @overflow(wrap)
+priv fn chroma_ctx(cat: u32, i: u32) -> u32 { if cat == 3 { std.num.min(i, 2) } else if cat == DC_422 { std.num.min(i >> 1, 2) } else { i } }
+
 /// ctxIdx of `significant_coeff_flag` at level list index `i` of a frame macroblock's block. The
 /// context of `last_significant_coeff_flag` there is `last_ctx`.
 @inline(always) @overflow(wrap)
 pub fn significant_ctx(cat: u32, i: u32) -> u32 {
-    let at = if cat == 5 { transfuse.h264.SIG_8X8_FRAME[(i & 63).to_u64()].to_u32() } else if cat == 3 { std.num.min(i, 2) } else { i }
+    let at = if is_8x8(cat) { transfuse.h264.SIG_8X8_FRAME[(i & 63).to_u64()].to_u32() } else { chroma_ctx(cat, i) }
     transfuse.h264.SIGNIFICANT[0][(cat & 15).to_u64()].to_u32() + at
 }
 
 @inline(always) @overflow(wrap)
 pub fn last_ctx(cat: u32, i: u32) -> u32 {
-    let at = if cat == 5 { transfuse.h264.LAST_8X8[(i & 63).to_u64()].to_u32() } else if cat == 3 { std.num.min(i, 2) } else { i }
+    let at = if is_8x8(cat) { transfuse.h264.LAST_8X8[(i & 63).to_u64()].to_u32() } else { chroma_ctx(cat, i) }
     transfuse.h264.LAST[0][(cat & 15).to_u64()].to_u32() + at
 }
 
@@ -214,7 +225,7 @@ pub struct LevelState {
 @inline(always) @overflow(wrap)
 pub fn LevelState.after(t: LevelState, cat: u32, m: u32) -> LevelState {
     if m > 1 {
-        LevelState { one: 0, more: std.num.min(t.more + 1, if cat == 3 { 8 } else { 9 }) }
+        LevelState { one: 0, more: std.num.min(t.more + 1, if cat == 3 || cat == DC_422 { 8 } else { 9 }) }
     } else {
         LevelState { one: if t.one == 0 { 0 } else { std.num.min(t.one + 1, 4) }, more: t.more }
     }

@@ -109,6 +109,12 @@ pub fn Sps.format(s: Sps) -> transfuse.media.Format {
     transfuse.media.Format { width: s.width, height: s.height, chroma: s.chroma, luma_bits: s.luma_bits, chroma_bits: s.chroma_bits }
 }
 
+/// The format of the pictures that decoding gives. Separate colour planes come together as 4:4:4.
+pub fn Sps.shown_format(s: Sps) -> transfuse.media.Format {
+    let chroma: transfuse.media.Chroma = if s.separate_planes { .C444 } else { s.chroma }
+    transfuse.media.Format { width: s.width, height: s.height, chroma, luma_bits: s.luma_bits, chroma_bits: if s.separate_planes { s.luma_bits } else { s.chroma_bits } }
+}
+
 @derive(Copy, Eq)
 pub struct Pcm {
     pub luma_bits: u32

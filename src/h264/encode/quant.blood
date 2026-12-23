@@ -13,6 +13,7 @@ pub struct Quants {
     /// For DC coefficients that went through a transform of their own: the values of cell 0 all over.
     priv per_dc: Vec<f32>
     priv square_dc: Vec<f32>
+    priv ones: Vec<f32>
 }
 
 /// Squared norm of the forward transform's row for frequency `i`.
@@ -24,7 +25,7 @@ priv fn norm8(i: u64) -> f32 { if i % 2 == 1 { 9.03125 } else if i % 4 == 0 { 8.
 priv fn inverse_norm4(i: u64) -> f32 { if i % 2 == 0 { 4.0 } else { 2.5 } }
 
 pub fn Quants.build(s: transfuse.h264.Scales) -> Quants {
-    let q = Quants { per4: [], per8: [], square4: [], square8: [], per_dc: [], square_dc: [] }
+    let q = Quants { per4: [], per8: [], square4: [], square8: [], per_dc: [], square_dc: [], ones: Vec.filled(64, 1.0f32) }
     for table in 0..36u64 {
         // Level scales have 4 fractional bits from the lists and 6 from the inverse transform.
         let scales4: [i32] = s.s4[table * 16..table * 16 + 16]
@@ -71,6 +72,17 @@ fn Quants.for8(q: Quants, list: u64, qp: u64) -> Steps { Steps.of(q.per8, q.squa
 /// For the results of `forward_dc16`, and twice those of `forward_dc4`.
 @inline
 fn Quants.for_dc(q: Quants, list: u64, qp: u64) -> Steps { Steps.of(q.per_dc, q.square_dc, 16, list, qp) }
+/// For twice the results of `forward_dc8`, given the plane's own `qp`.
+@inline
+fn Quants.for_dc422(q: Quants, list: u64, qp: u64) -> Steps {
+    let s = Steps.of(q.per_dc, q.square_dc, 16, list, qp + 3)
+    s.up *= 0.5
+    s
+}
+
+/// Steps of 1, for residuals that aren't transformed.
+@inline
+fn Quants.whole(q: Quants) -> Steps { Steps { per: q.ones, square: q.ones, down: 1.0, up: 1.0 } }
 
 /// How to choose levels.
 @derive(Copy)
@@ -83,33 +95,36 @@ pub struct QuantRule {
     pub keep: f32
 }
 
-/// Residual blocks of one macroblock in the decoder's `levels` format.
-@derive(Copy)
-pub struct Levels { pub len: u64, pub items: [i32; 448] }
-
-pub const NO_LEVELS: Levels = Levels { len: 0, items: [0; 448] }
-
-pub fn Levels.view_of(l: Levels) -> [i32] from { l } { l.items[0..l.len] }
-
-@inline(always) @overflow(wrap)
-fn Levels.push(mut l: Levels, v: i32) {
-    l.items[l.len & 511] = v
-    l.len += 1
+/// Puts all blocks of a plane before those of the next one, which is the coding order.
+@overflow(wrap)
+fn group_planes(mut levels: Vec<i32>) {
+    let from = levels.clone()
+    levels.clear()
+    for plane in 0..3u32 {
+        let at = 0u64
+        while at < from.len() {
+            let header = from[at].to_u32()
+            let end = at + 1 + (header >> 8).to_u64()
+            if ((header & 255) >> 5) == plane { for i in at..end { levels.push(from[i]) } }
+            at = end
+        }
+    }
 }
 
 /// Buffers for quantising. What they hold between calls has no meaning, so reuse one per thread.
 pub struct QuantScratch {
-    /// Coefficients, then in units of steps. A 4x4 block takes 16 cells and an 8x8 block 64, in decoding order.
-    priv x: [f32; 256]
+    /// Coefficients, then in units of steps. A 4x4 block takes 16 cells and an 8x8 block 64, in decoding order,
+    /// and a plane 256.
+    priv x: [f32; 1024]
     /// Magnitudes of the levels, by cell: whole numbers.
-    priv l: [f32; 256]
+    priv l: [f32; 1024]
     /// Costs along the way of `LevelCosts.search`: four vectors for each step.
     priv trace: [f32; 2048]
     /// What `LevelCosts.search_ones` chose in each step, by state.
     priv steps: [u8; 64]
 }
 
-pub fn QuantScratch.new() -> QuantScratch { QuantScratch { x: [0.0; 256], l: [0.0; 256], trace: [0.0; 2048], steps: [0; 64] } }
+pub fn QuantScratch.new() -> QuantScratch { QuantScratch { x: [0.0; 1024], l: [0.0; 1024], trace: [0.0; 2048], steps: [0; 64] } }
 
 /// The levels chosen for one block. Errors are in 1/256 bit too, at the rate of `lambda`.
 @derive(Copy)
@@ -174,8 +189,8 @@ fn LevelCosts.measure(c: LevelCosts, t: QuantScratch, at: u64, cells: [u8], firs
         let k = 63 - left.leading_zeros()
         left ^= 1u64 << k
         let cell = cells[k + first].to_u64()
-        let u = std.f32.abs(t.x[(at + cell) & 255])
-        let m = t.l[(at + cell) & 255].to_i32()
+        let u = std.f32.abs(t.x[(at + cell) & 1023])
+        let m = t.l[(at + cell) & 1023].to_i32()
         let w = square[cell]
         let d = u - m.to_f32()
         error += w * d * d
@@ -187,17 +202,17 @@ fn LevelCosts.measure(c: LevelCosts, t: QuantScratch, at: u64, cells: [u8], firs
     Picked { map, bits, error: error * scale, energy: energy * scale }
 }
 
-/// Appends block `block` with the levels of `map`, which isn't 0.
+/// Appends block `block` with the levels of `map`, which isn't 0, in the decoder's `levels` format.
 @inline(always) @overflow(wrap)
-fn Levels.put(mut l: Levels, t: QuantScratch, block: u32, at: u64, size_log2: u64, cells: [u8], first: u64, map: u64) {
+fn QuantScratch.put(t: QuantScratch, mut l: Vec<i32>, block: u32, at: u64, size_log2: u64, cells: [u8], first: u64, map: u64) {
     l.push(transfuse.h264.block_header(block, map.popcount().to_u32()))
     let left = map
     while left != 0 {
         let k = 63 - left.leading_zeros()
         left ^= 1u64 << k
         let cell = cells[k + first].to_u64()
-        let m = t.l[(at + cell) & 255].to_i32()
+        let m = t.l[(at + cell) & 1023].to_i32()
         let raster = ((cell & ((1u64 << size_log2) - 1)) << size_log2) | (cell >> size_log2)
-        l.push(transfuse.h264.pack_level(if t.x[(at + cell) & 255] < 0.0 { -m } else { m }, raster.to_u32()))
+        l.push(transfuse.h264.pack_level(if t.x[(at + cell) & 1023] < 0.0 { -m } else { m }, raster.to_u32()))
     }
 }

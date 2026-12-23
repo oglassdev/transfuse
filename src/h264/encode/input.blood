@@ -58,7 +58,7 @@ pub fn VideoReader.rest(mut r: VideoReader, fd: std.os.Fd) -> std.bytes.Bytes ne
 
 /// Fails unless the encoder has room for such video.
 pub fn VideoFormat.check(f: VideoFormat) fails { transfuse.media.Error } {
-    if !(f.chroma is .C420) || !(f.bits is 8 | 10) { fail .Unsupported { what: "sample format of the input" } }
+    if !(f.bits is 8 | 10) { fail .Unsupported { what: "sample format of the input" } }
     let whole = f.width % (1 << f.chroma.shift_x()) == 0 && f.height % (1 << f.chroma.shift_y()) == 0
     if f.width == 0 || f.height == 0 || !(whole || f.chroma is .Mono) || f.width > 16384 || f.height > 16384 {
         fail .Unsupported { what: "picture size" }
@@ -134,6 +134,12 @@ pub fn sample_format(name: str) -> Option<(transfuse.media.Chroma, u32)> {
     match name {
         "420" | "420jpeg" | "420mpeg2" | "420paldv" => .Some((.C420, 8)),
         "420p10" => .Some((.C420, 10)),
+        "422" => .Some((.C422, 8)),
+        "422p10" => .Some((.C422, 10)),
+        "444" => .Some((.C444, 8)),
+        "444p10" => .Some((.C444, 10)),
+        "mono" => .Some((.Mono, 8)),
+        "mono10" => .Some((.Mono, 10)),
         _ => .None,
     }
 }

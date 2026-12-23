@@ -58,13 +58,19 @@ test "a second pass spends the same quality on every picture and meets the bitra
     let first = RateControl.new(.Bitrate { bits_per_second: 500000.0 }, 25.0, 0.0, .None)
     let _ = pretend_pass(mut first, 500, 1.4, 3.0)
     let second = RateControl.new(.Bitrate { bits_per_second: 500000.0 }, 25.0, 0.0, .None)
-    second.follow(first.learned)
+    second.follow(first.learned.clone())
     let sizes = pretend_pass(mut second, 500, 1.4, 3.0)
     let total = sizes.fold(0.0) { a, v => a + v }
     assert total > 9900000.0 && total < 10100000.0
     // The same type of picture before and after the material gets harder.
     let ratio = sizes[401] / sizes[101]
     assert ratio > 2.9 && ratio < 3.1
+    // A video that has changed in between is still encoded.
+    for n in [300u64, 700] {
+        let other = RateControl.new(.Bitrate { bits_per_second: 500000.0 }, 25.0, 0.0, .None)
+        other.follow(first.learned.clone())
+        assert pretend_pass(mut other, n, 1.4, 0.5).len() == n
+    }
 }
 
 test "a buffer never runs empty" {

@@ -46,3 +46,39 @@ test "a stream is read like a video file, with its frame rate and colour" {
         }
     }
 }
+
+/// A stream of nothing but a sequence parameter set.
+priv fn lone_sps(change: |mut transfuse.h264.Sps| -> () from {}) -> Vec<u8> {
+    let (sps, _) = transfuse.h264.encode.EncodeOptions { format: transfuse.h264.encode.VideoFormat { width: 34, height: 18, rate: [25, 1] } }.sets()
+    change(mut sps)
+    transfuse.h264.encode.write_sps(sps)
+}
+
+test "separate colour planes are 4:4:4" {
+    let stream = lone_sps { mut s =>
+        s.profile = 244
+        s.chroma = .Mono
+        s.separate_planes = true
+        s.luma_bits = 10
+    }
+    let format = stream_format(stream, transfuse.bits.split_annexb(stream), .H264)?
+    assert format.chroma is .C444 && format.bits == 10
+    assert [format.width, format.height] == [34, 18]
+}
+
+test "sample formats that can't be encoded are refused" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for depths in [[12u32, 12], [8, 10]] {
+            let stream = lone_sps { mut s =>
+                s.profile = 244
+                s.luma_bits = depths[0]
+                s.chroma_bits = depths[1]
+            }
+            std.sys.Fs.write("in.264", stream)?
+            let fd = std.sys.Fs.open("in.264", .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let refused = try { let _ = Input.open(fd, .None, .None)?; false } catch { transfuse.media.Error.Unsupported { .. } => true, _ => false }
+            assert refused
+        }
+    }
+}
