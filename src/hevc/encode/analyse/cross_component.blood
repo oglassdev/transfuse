@@ -3,12 +3,12 @@ namespace transfuse.hevc.encode
 /// Codes a chroma block of 4:4:4, whose prediction is in place, with or without cross-component prediction (7.3.8.12)
 /// from the residual of the luma block `luma` at the same place, whichever costs less, and reconstructs it.
 @overflow(wrap)
-fn code_crossed(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, price: Price, b: PlaneSpot, intra: u8, luma: transfuse.hevc.Tb) -> Coded {
+fn Workbench.code_crossed(mut w: Workbench, c: PictureContext, price: Price, b: PlaneSpot, intra: u8, luma: transfuse.hevc.Tb) -> Coded {
     let n = 1u64 << b.log2.to_u64()
     let at = canvas_at(b.plane, b.x, b.y)
-    w.scratch.recover(luma, c.sps.luma_bits, job.levels, mut w.crossing)
+    w.scratch.recover(luma, c.sps.luma_bits, w.job.levels, mut w.crossing)
     let scale = w.likely_scale(at, n)
-    if scale == 0 { return code_block(c, cur, mut job, mut w, price, b, intra) }
+    if scale == 0 { return w.code_block(c, price, b, intra) }
 
     let flags = [0.0f32; 2]
     for i in 0..2u64 {
@@ -17,23 +17,23 @@ fn code_crossed(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workben
         flags[i] = cost.bits.to_f32()
     }
     let lambda = price.lambda.ssd / price.lambda.chroma
-    for y in 0..n { copy_row(mut w.plain[y * n..y * n + n], w.s[at + y * CANVAS_ROW..at + y * CANVAS_ROW + n]) }
-    let base = job.marks()
-    let plain = code_levels(c, cur, mut job, mut w, price, b, intra)
-    let single = job.marks()
+    copy_rows(w.s, at, CANVAS_ROW, mut w.plain, 0, n, n)
+    let base = w.job.marks()
+    let plain = w.code_levels(c, price, b, intra)
+    let single = w.job.marks()
     w.add_crossed(at, n, scale)
-    let crossed = code_levels(c, cur, mut job, mut w, price, b, intra)
+    let crossed = w.code_levels(c, price, b, intra)
     if crossed.error / lambda + (crossed.bits + flags[1]) / 256.0 < plain.error / lambda + (plain.bits + flags[0]) / 256.0 {
-        job.splice(base, single)
+        w.job.splice(base, single)
         // An inter block without levels has no record yet.
-        if job.tbs.len() == base.tbs { job.tbs.push(c.record_of(cur, price, b, intra)) }
-        job.tbs[job.tbs.len() - 1].cross = scale
-        if crossed.residual is .None { w.clip(at, n, (1i16 << c.sps.chroma_bits.to_i16()) - 1) } else { reconstruct(c, cur, mut w, job.tbs[job.tbs.len() - 1], job.levels) }
+        if w.job.tbs.len() == base.tbs { w.job.tbs.push(c.record_of(w.cur, price, b, intra)) }
+        w.job.tbs[w.job.tbs.len() - 1].cross = scale
+        if crossed.residual is .None { w.clip(at, n, (1i16 << c.sps.chroma_bits.to_i16()) - 1) } else { w.reconstruct(c, w.job.tbs.len() - 1) }
         return Coded { bits: crossed.bits + flags[1], ..crossed }
     }
-    job.cut(single)
-    for y in 0..n { copy_row(mut w.s[at + y * CANVAS_ROW..at + y * CANVAS_ROW + n], w.plain[y * n..y * n + n]) }
-    if !(plain.residual is .None) { reconstruct(c, cur, mut w, job.tbs[job.tbs.len() - 1], job.levels) }
+    w.job.cut(single)
+    copy_rows(w.plain, 0, n, mut w.s, at, CANVAS_ROW, n)
+    if !(plain.residual is .None) { w.reconstruct(c, w.job.tbs.len() - 1) }
     Coded { bits: plain.bits + flags[0], ..plain }
 }
 

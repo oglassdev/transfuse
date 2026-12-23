@@ -52,7 +52,7 @@ priv fn half_row(s: [i16], at: u64, stride: u64, fx: i32, fy: i32) -> simd<i16, 
 
 /// `std.num.clamp`, which isn't inlined.
 @inline(always)
-priv fn within(v: i32, least: i32, most: i32) -> i32 { std.num.min(std.num.max(v, least), most) }
+fn within(v: i32, least: i32, most: i32) -> i32 { std.num.min(std.num.max(v, least), most) }
 
 /// The sample a block shifted by `s` starts at, kept inside the padding.
 @inline(always) @overflow(wrap)

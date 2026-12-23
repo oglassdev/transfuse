@@ -1,0 +1,111 @@
+namespace transfuse.encode
+
+// The patterns in which both encoders look for motion among full samples.
+
+/// A search that remembers the best place it has tried.
+trait PlaceSearch {
+    fn best(s: Self) -> (i32, i32)
+    /// Tries four places. They come as vectors, since lanes stored one by one would stall the loads.
+    fn try4(mut s: Self, xs: simd<i32, 4>, ys: simd<i32, 4>)
+}
+
+/// The distinct places that a search starts from.
+struct StartPlaces { x: [i32; 16], y: [i32; 16], count: u64 }
+
+fn StartPlaces.new() -> StartPlaces { StartPlaces { x: [0; 16], y: [0; 16], count: 0 } }
+
+/// Adds a place, at most 16 times.
+@inline(always) @overflow(wrap)
+fn StartPlaces.add(mut p: StartPlaces, x: i32, y: i32) {
+    for k in 0..p.count { if p.x[k & 15] == x && p.y[k & 15] == y { return } }
+    p.x[p.count & 15] = x
+    p.y[p.count & 15] = y
+    p.count += 1
+}
+
+/// Tries all starting places, four at a time.
+@inline(always) @overflow(wrap)
+fn visit<S: PlaceSearch + ?Discard>(mut s: S, p: StartPlaces) {
+    let i = 0u64
+    while i < p.count {
+        // The first of a group fills it up.
+        let k = [i & 15, (if i + 1 < p.count { i + 1 } else { i }) & 15, (if i + 2 < p.count { i + 2 } else { i }) & 15, (if i + 3 < p.count { i + 3 } else { i }) & 15]
+        s.try4(std.simd.i32x4.from_array([p.x[k[0]], p.x[k[1]], p.x[k[2]], p.x[k[3]]]), std.simd.i32x4.from_array([p.y[k[0]], p.y[k[1]], p.y[k[2]], p.y[k[3]]]))
+        i += 4
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn around<S: PlaceSearch + ?Discard>(mut s: S, x: i32, y: i32, dx: [i32; 4], dy: [i32; 4]) {
+    s.try4(std.simd.i32x4.splat(x) + std.simd.i32x4.from_array(dx), std.simd.i32x4.splat(y) + std.simd.i32x4.from_array(dy))
+}
+
+@overflow(wrap)
+fn diamond<S: PlaceSearch + ?Discard>(mut s: S, steps: i32) {
+    for _ in 0..steps {
+        let (x, y) = s.best()
+        around(mut s, x, y, [-1, 1, 0, 0], [0, 0, -1, 1])
+        if s.best() == (x, y) { return }
+    }
+}
+
+/// Corners of a hexagon in order around it.
+priv const HEX_X: [i32; 6] = [-2, -1, 1, 2, 1, -1]
+priv const HEX_Y: [i32; 6] = [0, -2, -2, 0, 2, 2]
+
+/// Moves a hexagon of radius 2 to its best corner until its middle is best, then tries all 8 neighbours.
+/// Returns whether none of those was better.
+@overflow(wrap)
+fn hexagon<S: PlaceSearch + ?Discard>(mut s: S, steps: i32) -> bool {
+    let (x, y) = s.best()
+    around(mut s, x, y, [-2, -1, 1, 2], [0, -2, -2, 0])
+    around(mut s, x, y, [1, -1, 0, 0], [2, 2, -1, 1])
+    for _ in 1..steps {
+        let to = s.best()
+        let corner = 6u64
+        for i in 0..6u64 { if to.0 == x + HEX_X[i] && to.1 == y + HEX_Y[i] { corner = i } }
+        if corner == 6 { break }
+        x = to.0
+        y = to.1
+        // Only the three corners ahead are new. The fourth place looks one step further.
+        let a = (corner + 5) % 6
+        let b = (corner + 1) % 6
+        around(mut s, x, y, [HEX_X[a], HEX_X[corner], HEX_X[b], 2 * HEX_X[corner]], [HEX_Y[a], HEX_Y[corner], HEX_Y[b], 2 * HEX_Y[corner]])
+    }
+    square(mut s)
+}
+@overflow(wrap)
+priv fn square<S: PlaceSearch + ?Discard>(mut s: S) -> bool {
+    let (x, y) = s.best()
+    around(mut s, x, y, [-1, 0, 1, -1], [-1, -1, -1, 0])
+    around(mut s, x, y, [1, -1, 0, 1], [0, 1, 1, 1])
+    s.best() == (x, y)
+}
+
+/// Every other place along both axes, half as far down and up as across, as motion mostly is.
+@overflow(wrap)
+fn cross<S: PlaceSearch + ?Discard>(mut s: S, reach: i32) {
+    let (x, y) = s.best()
+    let d = 1i32
+    while d < reach {
+        around(mut s, x, y, [-d, d, -d - 2, d + 2], [0, 0, 0, 0])
+        if d < reach / 2 { around(mut s, x, y, [0, 0, 0, 0], [-d, d, -d - 2, d + 2]) }
+        d += 4
+    }
+}
+
+/// Quarter of a ring of 16 places, stretched along x; the other quarters mirror it.
+priv const RING_X: [i32; 3] = [4, 4, 2]
+priv const RING_Y: [i32; 3] = [1, 2, 3]
+
+/// Widening rings of places.
+@overflow(wrap)
+fn rings<S: PlaceSearch + ?Discard>(mut s: S, x: i32, y: i32, reach: i32) {
+    for k in 1..reach / 4 + 1 {
+        for i in 0..3u64 {
+            let (a, b) = (k * RING_X[i], k * RING_Y[i])
+            around(mut s, x, y, [a, -a, a, -a], [b, b, -b, -b])
+        }
+        around(mut s, x, y, [0, 0, 4 * k, -4 * k], [4 * k, -4 * k, 0, 0])
+    }
+}

@@ -53,6 +53,7 @@ fn a_record(b: TbSpec, c: Coded, levels_at: u32) -> transfuse.hevc.Tb {
 
 test "searched levels reconstruct with the error and bits the quantiser says" {
     let r = Random { state: 3 }
+    let plain = CodeParams.of(small_sps(8), plain_pps(), plain_header())
     let t = QuantScratch.new()
     let total = 0.0f32
     let told = 0.0f32
@@ -61,7 +62,7 @@ test "searched levels reconstruct with the error and bits the quantiser says" {
         let bits = if round % 5 == 4 { 10u32 } else { 8 }
         let qp = r.below(52 + 6 * (bits - 8).to_u64()).to_i32()
         let states = transfuse.hevc.Contexts.new(round % 3, qp).states
-        let costs = ResidualCosts.build(states)
+        let costs = ResidualCosts.of(plain, states)
         let b = TbSpec { sign_hiding, skip_allowed: true, ..a_block(mut r, round / 2, qp, bits) }
         let n = 1u64 << b.log2
         let source = a_source(mut r, bits, 1 + r.below(100u64 << (bits - 8)).to_i32())
@@ -178,10 +179,11 @@ fn least_cost(costs: ResidualCosts, mut t: QuantScratch, b: BlockKind, weight: f
 
 test "the search finds the cheapest levels of a 4x4 block" {
     let r = Random { state: 9 }
+    let plain = CodeParams.of(small_sps(8), plain_pps(), plain_header())
     let t = QuantScratch.new()
     for round in 0..600u64 {
         let qp = r.below(52).to_i32()
-        let costs = ResidualCosts.build(transfuse.hevc.Contexts.new(round % 3, qp).states)
+        let costs = ResidualCosts.of(plain, transfuse.hevc.Contexts.new(round % 3, qp).states)
         let b = BlockKind { log2: 2, chroma: round / 3 % 2, scan: r.below(3), sign_hiding: round % 4 > 1 }
         let weight = 256.0 * (4.0 + r.below(16).to_f32())
         let sig = 0u32
@@ -205,8 +207,9 @@ test "the search finds the cheapest levels of a 4x4 block" {
 }
 
 test "the transform of a basis function is one coefficient" {
+    let plain = CodeParams.of(small_sps(8), plain_pps(), plain_header())
     let t = QuantScratch.new()
-    let costs = ResidualCosts.build(transfuse.hevc.Contexts.new(1, 30).states)
+    let costs = ResidualCosts.of(plain, transfuse.hevc.Contexts.new(1, 30).states)
     let r = Random { state: 4 }
     for round in 0..1200u64 {
         let bits = if round % 2 == 0 { 8u32 } else { 10 }

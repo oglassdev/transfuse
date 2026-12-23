@@ -28,6 +28,12 @@ fn defined_satd(a: [i16], a_at: u64, a_stride: u64, b: [i16], b_at: u64, b_strid
     (if n == 8 { (sum / 2 + 1) / 2 } else { sum / 2 }).to_u32()
 }
 
+fn defined_sad(a: [i16], b: [i16], b_stride: u64, w: u64, h: u64) -> i32 {
+    let sum = 0i32
+    for y in 0..h { for x in 0..w { let d = a[y * 64 + x].to_i32() - b[y * b_stride + x].to_i32(); sum += std.num.max(d, -d) } }
+    sum
+}
+
 fn random_samples(mut r: std.rand.Rng, n: u64, max: u64) -> Vec<i16> {
     let out: Vec<i16> = []
     let harsh = r.below(2) == 0
@@ -45,27 +51,19 @@ test "distances match their definitions for every block size and depth" (seed: u
             let from = r.below(200)
             let stride = 64 + r.below(60)
             let at = [r.below(3000), r.below(3000), r.below(3000), r.below(3000)]
-            let sad = 0u32
-            let ssd = 0u64
-            for y in 0..h {
-                for x in 0..w {
-                    let d = a[from + y * 64 + x].to_i32() - b[at[0] + y * stride + x].to_i32()
-                    sad += (if d < 0 { -d } else { d }).to_u32()
-                    ssd += (d * d).to_u64()
-                }
-            }
-            assert block_sad(a, from, 64, b, at[0], stride, w, h) == sad
-            assert block_ssd(a, from, 64, b, at[0], stride, w, h).to_u64() == ssd
+            let ssd = 0u32
+            for y in 0..h { for x in 0..w { let d = a[from + y * 64 + x].to_i32() - b[at[0] + y * stride + x].to_i32(); ssd += (d * d).to_u32() } }
+            assert block_ssd(a, from, 64, b, at[0], stride, w, h) == ssd
             assert block_satd(a, from, 64, b, at[0], stride, w, h) == defined_satd(a, from, 64, b, at[0], stride, w, h)
             let four = block_sads(a, from, b, at, stride, w, h).to_array()
-            for i in 0..4u64 { assert four[i].to_u32() == block_sad(a, from, 64, b, at[i], stride, w, h) }
+            for i in 0..4u64 { assert four[i] == defined_sad(a[from..], b[at[i]..], stride, w, h) }
             if w != h || w < 16 { continue }
             let cells = cell_sads(a, from, b, at, stride, w)
             let n = w / 4
             for i in 0..16u64 {
                 let (x, y) = (i % 4 * n, i / 4 * n)
                 for p in 0..4u64 {
-                    assert cells[p][i / 4].to_array()[i % 4].to_u32() == block_sad(a, from + y * 64 + x, 64, b, at[p] + y * stride + x, stride, n, n)
+                    assert cells[p][i / 4].to_array()[i % 4] == defined_sad(a[from + y * 64 + x..], b[at[p] + y * stride + x..], stride, n, n)
                 }
             }
         }
@@ -162,9 +160,8 @@ test "errors are those of the decoder's prediction at every fraction, inside and
                     seeds[1].clear()
                     pairs.clear()
                     let want = defined_errors(src, b, decoded_block(mut c, b, u))
-                    assert motion_error(src, planes, slots, b, u, false, 4294967295, mut seeds, mut pairs, mut work) == want[0]
-                    assert motion_error(src, planes, slots, b, u, true, 4294967295, mut seeds, mut pairs, mut work) == want[0] + want[1]
-                    assert motion_error(src, planes, slots, b, u, true, want[0], mut seeds, mut pairs, mut work) >= want[0]
+                    assert motion_error(src, planes, slots, b, u, false, mut seeds, mut pairs, mut work) == want[0]
+                    assert motion_error(src, planes, slots, b, u, true, mut seeds, mut pairs, mut work) == want[0] + want[1]
                 }
             }
         }
@@ -182,9 +179,8 @@ test "a search reports its true cost and never loses to its candidates" (seed: u
         for i in 0..cur.samples.len() { cur.samples[i] = std.num.clamp(c.frames[0].samples[i].to_i32() + r.range_i32(-9, 9), 0, 255).to_i16() }
         let work = SearchWork.new()
         let src = CtuSource.new()
-        for level in 3..6u32 {
-            let effort = SearchEffort.of(level)
-            effort.reach = std.num.min(effort.reach, 8)
+        let effort = SearchEffort.of(3)
+        for _ in 0..3 {
             let seeds = SearchSeeds.new()
             src.load(cur, 0, r.below(2) * 64)
             for size in [[64u64, 64], [32, 32], [16, 16], [8, 8], [32, 16], [48, 64], [4, 8], [16, 12]] {
@@ -192,17 +188,15 @@ test "a search reports its true cost and never loses to its candidates" (seed: u
                 b.y = b.y % 64 + src.y
                 let goal = SearchGoal { preds: [short_vector(mut r), short_vector(mut r)], lambda: r.below(4000).to_u32() }
                 let candidates = [short_vector(mut r), short_vector(mut r), vector(-32768, 32767)]
-                let f = if b.w == b.h && b.w > 8 { search_square(src, planes, b, goal, effort, candidates, mut seeds, mut work) }
-                    else { search_part(src, planes, b, goal, effort, candidates, mut seeds, mut work) }
+                let f = search(src, planes, b, goal, effort, candidates, mut seeds, mut work)
                 let both = defined_errors(src, b, decoded_block(mut c, b, one_vector(f.mv)))
                 let error = both[0] + both[1]
-                assert f.error == error && f.chroma == both[1]
-                assert f.cost == error + goal.vector_cost(f.mv.x.to_i32(), f.mv.y.to_i32())
+                assert f.cost == error + goal.cost_of(f.mv)
                 let alone = SearchGoal { preds: [goal.preds[f.mvp.to_u64()]; 2], ..goal }
-                assert alone.vector_cost(f.mv.x.to_i32(), f.mv.y.to_i32()) == f.cost - error
+                assert alone.cost_of(f.mv) == f.cost - error
                 for v in [candidates[0], candidates[1], candidates[2], goal.preds[0], goal.preds[1], vector(0, 0)] {
                     let other = defined_errors(src, b, decoded_block(mut c, b, one_vector(v)))
-                    assert f.cost <= other[0] + other[1] + goal.vector_cost(v.x.to_i32(), v.y.to_i32())
+                    assert f.cost <= other[0] + other[1] + goal.cost_of(v)
                 }
             }
         }
@@ -228,22 +222,17 @@ test "a pair search reports the true cost of the mean and never loses to its sta
             let goals = [SearchGoal { preds: [short_vector(mut r), short_vector(mut r)], lambda: r.below(2000).to_u32() }; 2]
             goals[1].preds[0] = short_vector(mut r)
             let start = [vector(truth[0].x.to_i32() + 2, truth[0].y.to_i32() - 1), vector(truth[1].x.to_i32(), truth[1].y.to_i32() + 3)]
-            let effort = SearchEffort.of((i % 6).to_u32())
+            let effort = SearchEffort.of((i % 4).to_u32())
             let pairs = PairErrors.new()
             let f = search_pair(src, planes, [0, 1], b, goals, effort, start, 4294967295, mut pairs, mut work)
             let cost = [0u32; 2]
-            let error = [0u32; 2]
             let ends = [start, f.mvs]
             for k in 0..2u64 {
                 u.mvs = ends[k]
                 let both = defined_errors(src, b, decoded_block(mut c, b, u))
-                error[k] = both[0] + (if effort.chroma { both[1] } else { 0 })
-                cost[k] = error[k]
-                for l in 0..2u64 { cost[k] += goals[l].vector_cost(u.mvs[l].x.to_i32(), u.mvs[l].y.to_i32()) }
-                if k == 1 && effort.chroma { assert f.chroma == both[1] }
+                cost[k] = both[0] + (if effort.chroma { both[1] } else { 0 }) + goals[0].cost_of(u.mvs[0]) + goals[1].cost_of(u.mvs[1])
             }
-            assert f.error == error[1] && f.cost == cost[1]
-            assert f.cost <= cost[0]
+            assert f.cost == cost[1] && f.cost <= cost[0]
         }
     }
 }
@@ -253,7 +242,7 @@ test "searches of large blocks tell smaller ones where they moved" {
         // The left half moves in one way and the quarters on the right in two others.
         let p = transfuse.encode.textured_picture(192, 192)
         let planes = planes_from(p)
-        let moves = [vector(12, -8), vector(-16, 12), vector(12, -8), vector(20, 24)]
+        let moves = [vector(8, 0), vector(24, 8), vector(8, 0), vector(-8, -4)]
         let cur = transfuse.media.Picture.new(p.layout.format, p.crop)
         let luma = p.layout.planes[0]
         for y in 64..128u64 {
@@ -267,21 +256,20 @@ test "searches of large blocks tell smaller ones where they moved" {
         src.load(cur, 64, 64)
         let work = SearchWork.new()
         let goal = SearchGoal { preds: [vector(0, 0); 2], lambda: 64 }
-        let effort = SearchEffort.of(5)
-        effort.reach = 12
+        let effort = SearchEffort.of(3)
         effort.chroma = false
         let seeds = SearchSeeds.new()
-        let _ = search_square(src, planes, SearchBlock { x: 64, y: 64, w: 64, h: 64 }, goal, effort, [], mut seeds, mut work)
+        let _ = search(src, planes, SearchBlock { x: 64, y: 64, w: 64, h: 64 }, goal, effort, [], mut seeds, mut work)
         // Even without steps of its own, each part finds its motion.
         effort.pattern = .Diamond
         effort.reach = 1
         for q in 0..4u64 {
-            let f = search_square(src, planes, SearchBlock { x: 64 + q % 2 * 32, y: 64 + q / 2 * 32, w: 32, h: 32 }, goal, effort, [], mut seeds, mut work)
-            assert f.mv == moves[q] && f.error == 0
-            let small = search_part(src, planes, SearchBlock { x: 72 + q % 2 * 32, y: 72 + q / 2 * 32, w: 8, h: 8 }, goal, effort, [], mut seeds, mut work)
+            let f = search(src, planes, SearchBlock { x: 64 + q % 2 * 32, y: 64 + q / 2 * 32, w: 32, h: 32 }, goal, effort, [], mut seeds, mut work)
+            assert f.mv == moves[q] && f.cost == goal.cost_of(f.mv)
+            let small = search(src, planes, SearchBlock { x: 72 + q % 2 * 32, y: 72 + q / 2 * 32, w: 8, h: 8 }, goal, effort, [], mut seeds, mut work)
             assert small.mv == moves[q]
         }
-        let left = search_part(src, planes, SearchBlock { x: 64, y: 64, w: 32, h: 64 }, goal, effort, [], mut seeds, mut work)
-        assert left.mv == moves[0] && left.error == 0
+        let left = search(src, planes, SearchBlock { x: 64, y: 64, w: 32, h: 64 }, goal, effort, [], mut seeds, mut work)
+        assert left.mv == moves[0]
     }
 }

@@ -133,7 +133,7 @@ priv fn half_plane(full: [i16], stride: u64, rows: u64, bits: u32, fx: u64, fy: 
 /// prediction stays the same.
 @inline(always) @overflow(wrap)
 fn RefPlanes.hold(r: RefPlanes, x: i32, y: i32, w: u64, h: u64) -> (i32, i32) {
-    (within(x, -4 * (w.to_i32() + 4), 4 * (r.width.to_i32() + 3)), within(y, -4 * (h.to_i32() + 4), 4 * (r.height.to_i32() + 3)))
+    (transfuse.encode.within(x, -4 * (w.to_i32() + 4), 4 * (r.width.to_i32() + 3)), transfuse.encode.within(y, -4 * (h.to_i32() + 4), 4 * (r.height.to_i32() + 3)))
 }
 
 /// Where a vector takes a block, in quarter samples, moved in reach of the planes.

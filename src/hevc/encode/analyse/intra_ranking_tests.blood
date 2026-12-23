@@ -37,7 +37,7 @@ test "lines smoothed once predict what the decoder does in every mode" {
 
 /// What the best of all 35 modes costs.
 priv fn least_of_all(l: IntraLines, source: Samples, candidates: [u8; 3], lambda: u32) -> u32 {
-    let least = 0xffff_ffffu32
+    let least = NEVER
     let n = 1u64 << l.block.log2.to_u64()
     for mode in 0..35u8 {
         let p = [0i16; 1024]
@@ -80,6 +80,6 @@ test "intra blocks are given up only beside better inter prediction" {
     for b in [false, true] {
         assert l.rank(source, [0, 1, 26], 1000, IntraLimit.beside(own, b), mut work) is .Some(_)
         assert l.rank(source, [0, 1, 26], 1000, IntraLimit.beside(own / 2, b), mut work) is .None
-        assert l.rank(source, [0, 1, 26], 1000, IntraLimit.beside(0xffff_ffff, b), mut work) is .Some(_)
+        assert l.rank(source, [0, 1, 26], 1000, IntraLimit.beside(NEVER, b), mut work) is .Some(_)
     }
 }

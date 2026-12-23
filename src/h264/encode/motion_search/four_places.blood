@@ -30,7 +30,8 @@ priv fn sad4_kernel(src: [i16], from: u64, ref: [i16], at: [u64; 4], stride: u64
     p.add_rows(0, w, mut v)
     if h >= 8 { p.add_rows(4, w, mut v) }
     if h == 16 { p.add_rows(8, w, mut v); p.add_rows(12, w, mut v) }
-    totals4(transfuse.encode.spread16(v[0]), transfuse.encode.spread16(v[1]), transfuse.encode.spread16(v[2]), transfuse.encode.spread16(v[3]))
+    let s = transfuse.encode.totals4(v).to_array()
+    [s[0].to_u32(), s[1].to_u32(), s[2].to_u32(), s[3].to_u32()]
 }
 
 /// Adds the differences of rows `y` to `y + 3`.
@@ -59,20 +60,6 @@ priv fn FourPlaces.add_row(p: FourPlaces, y: u64, w: u64, mut sum: [simd<i16, 16
     sum[1] = sum[1] + transfuse.encode.size16(v - transfuse.encode.narrow_rows(p.r1, k, p.stride, w, true))
     sum[2] = sum[2] + transfuse.encode.size16(v - transfuse.encode.narrow_rows(p.r2, k, p.stride, w, true))
     sum[3] = sum[3] + transfuse.encode.size16(v - transfuse.encode.narrow_rows(p.r3, k, p.stride, w, true))
-}
-
-/// Four sums over all lanes.
-@inline(always) @overflow(wrap)
-priv fn totals4(a: simd<i32, 8>, b: simd<i32, 8>, c: simd<i32, 8>, d: simd<i32, 8>) -> [u32; 4] {
-    let v = pair_sums(pair_sums(a, b), pair_sums(c, d)).to_array()
-    [(v[0] + v[4]).to_u32(), (v[1] + v[5]).to_u32(), (v[2] + v[6]).to_u32(), (v[3] + v[7]).to_u32()]
-}
-/// Sums of lanes 0-1 and 2-3 of each half of `a`, then of `b`.
-@inline(always) @overflow(wrap)
-priv fn pair_sums(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> {
-    let x = a.to_array()
-    let y = b.to_array()
-    std.simd.i32x8.from_array([x[0], x[2], y[0], y[2], x[4], x[6], y[4], y[6]]) + std.simd.i32x8.from_array([x[1], x[3], y[1], y[3], x[5], x[7], y[5], y[7]])
 }
 
 /// For four places of a 16x16 block, the sums of its 8x8 quadrants, in raster order.

@@ -14,12 +14,26 @@ struct RowJob {
     units: Vec<u8>
     /// The reconstruction before the in-loop filters: a chunk of the picture's buffer.
     samples: Vec<i16>
-    /// Ways to code a block that wait for better ones, by depth.
+    /// The best way so far to code a block, by depth.
     saved: Vec<[i16; 28128]>
 }
 
 fn RowJob.new() -> RowJob {
-    RowJob { ctbs: [], cus: [], pus: [], tbs: [], levels: [], motion: [], units: [], samples: [], saved: [[0i16; 28128] for _ in 0..5u64] }
+    RowJob { ctbs: [], cus: [], pus: [], tbs: [], levels: [], motion: [], units: [], samples: [], saved: [] }
+}
+
+/// Empties the job and sizes its buffers for row `y` of a picture. `line` is the length of its rows of samples.
+@overflow(wrap)
+fn RowJob.reset(mut j: RowJob, sps: transfuse.hevc.Sps, y: u64, line: u64) {
+    let size = 1u64 << sps.log2_ctb.to_u64()
+    let rows = std.num.min(size, sps.height - y * size)
+    let wide = sps.width / 4
+    j.ctbs.clear()
+    j.cut(Marks { cus: 0, pus: 0, tbs: 0, levels: 0 })
+    transfuse.h264.refill(mut j.motion, (size / 4 + 1) * wide, transfuse.hevc.NO_MOTION)
+    transfuse.h264.refill(mut j.units, rows / 4 * wide, 0)
+    if j.samples.len() != rows * line { j.samples = std.Vec.filled(rows * line, 0i16) }
+    while j.saved.len() < 5 { j.saved.push([0; 28128]) }
 }
 
 /// How much of a row's syntax there is.

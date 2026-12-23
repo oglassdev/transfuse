@@ -1,8 +1,5 @@
 namespace transfuse.hevc.encode
 
-/// Row distance of predictions that are only compared.
-priv const PROBE_ROW: u64 = 64
-
 /// `IntraPredModeC` for `intra_chroma_pred_mode` (8.4.3).
 fn chroma_mode_of(coded: u8, luma: u8, chroma: transfuse.media.Chroma) -> u8 {
     let m = if coded == 4 { luma } else { [0u8, 26, 10, 1][(coded & 3).to_u64()] }
@@ -12,7 +9,7 @@ fn chroma_mode_of(coded: u8, luma: u8, chroma: transfuse.media.Chroma) -> u8 {
 
 /// Chooses `intra_chroma_pred_mode` of a unit, or a quarter of one, by the error of predicting its chroma at once.
 @overflow(wrap)
-priv fn choose_chroma(c: PictureContext, cur: Current, mut w: Workbench, price: Price, n: Quad, luma: u8) -> u8 {
+priv fn Workbench.choose_chroma(mut w: Workbench, c: PictureContext, price: Price, n: Quad, luma: u8) -> u8 {
     let f = c.shape
     let (x, y, size, log2) = (n.x >> f.x[1], n.y >> f.y[1], n.size >> f.x[1], n.log2 - f.x[1].to_u32())
     let lines = [[0i16; 160]; 4]
@@ -23,9 +20,9 @@ priv fn choose_chroma(c: PictureContext, cur: Current, mut w: Workbench, price: 
             let above = canvas_at(p, x, top - 1)
             copy_row(mut w.s[above..above + size], w.source[above..above + size])
         }
-        lines[2 * i + p - 1] = neighbour_line(w.s, cur.sides, f, cur.size, p, x, top, size, c.sps.chroma_bits)
+        lines[2 * i + p - 1] = neighbour_line(w.s, w.cur.sides, f, w.cur.size, p, x, top, size, c.sps.chroma_bits)
     } }
-    let best = 0xffff_ffffu32
+    let best = NEVER
     let choice = 4u8
     for coded in [4u8, 0, 1, 2, 3] {
         let mode = chroma_mode_of(coded, luma, c.params.chroma)
@@ -44,46 +41,52 @@ priv fn choose_chroma(c: PictureContext, cur: Current, mut w: Workbench, price: 
 
 /// Chooses modes for the chroma that goes with the luma blocks from `from` on, codes it, and puts the records in coding order.
 @overflow(wrap)
-priv fn code_chroma(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, price: Price, n: Quad, from: u64, mut cu: CodingUnit) {
-    let f = c.shape
-    if f.count == 1 { return }
+fn Workbench.code_chroma(mut w: Workbench, c: PictureContext, price: Price, n: Quad, from: u64, mut cu: CodingUnit) {
+    if c.shape.count == 1 { return }
     let apart = c.params.chroma is .C444
     // In 4:4:4 every quarter has a mode of its own, which needs the reconstruction of those before.
     let quartered = apart && cu.part is .PNxN
-    if !quartered { cu.chroma_modes = [choose_chroma(c, cur, mut w, price, n, cu.luma_modes[0]); 4] }
+    if !quartered { cu.chroma_modes = [w.choose_chroma(c, price, n, cu.luma_modes[0]); 4] }
     w.order.clear()
-    let end = job.tbs.len()
+    let end = w.job.tbs.len()
     let quarters = 0u64
     for i in from..end {
-        let luma = job.tbs[i]
+        let luma = w.job.tbs[i]
         w.order.push(luma)
-        let (x, y) = (luma.x.to_u64() - cur.x, luma.y.to_u64() - cur.y)
-        // Four 4x4 luma blocks share their chroma, which comes after the last.
-        let log2 = if apart { luma.log2.to_u32() } else { std.num.max(luma.log2.to_u32(), 3) }
-        let q = 0u64
+        let (x, y, log2) = (luma.x.to_u64() - w.cur.x, luma.y.to_u64() - w.cur.y, luma.log2.to_u32())
+        let q = if quartered { i - from } else { 0 }
         if quartered {
-            q = i - from
-            cu.chroma_modes[q & 3] = choose_chroma(c, cur, mut w, price, Quad { x, y, size: 4, log2: 2, ..n }, cu.luma_modes[q & 3])
-        } else if luma.log2 == 2 && !apart {
+            cu.chroma_modes[q & 3] = w.choose_chroma(c, price, Quad { x, y, size: 4, log2: 2, ..n }, cu.luma_modes[q & 3])
+        } else if log2 == 2 && !apart {
+            // Four 4x4 luma blocks share their chroma, which comes after the last.
             quarters += 1
             if quarters % 4 != 0 { continue }
             x &= 0xfff8
             y &= 0xfff8
+            log2 = 3
         }
         let mode = chroma_mode_of(cu.chroma_modes[q & 3], cu.luma_modes[q & 3], c.params.chroma)
-        for p in 1..f.count {
-            let spot = PlaneSpot { plane: p, x: x >> f.x[p], y: y >> f.y[p], log2: log2 - f.x[p].to_u32(), depth: n.log2 - log2 }
-            let size = 1u64 << spot.log2.to_u64()
-            for k in 0..f.stacked {
-                let b = PlaneSpot { y: spot.y + k * size, ..spot }
-                let line = neighbour_line(w.s, cur.sides, f, cur.size, p, b.x, b.y, size, c.sps.chroma_bits)
-                transfuse.hevc.predict_intra(intra_block(c, p, b.log2, mode), line, mut w.s, canvas_at(p, b.x, b.y), CANVAS_ROW)
-                let crossing = c.pps.cross_component && !(luma.residual is .None) && cu.chroma_modes[q & 3] == 4
-                let _ = if crossing { code_crossed(c, cur, mut job, mut w, price, b, mode, luma) } else { code_block(c, cur, mut job, mut w, price, b, mode) }
-                w.order.push(job.tbs[job.tbs.len() - 1])
-            }
+        let crossed: Option<transfuse.hevc.Tb> = if c.pps.cross_component && !(luma.residual is .None) && cu.chroma_modes[q & 3] == 4 { .Some(luma) } else { .None }
+        w.code_chroma_of(c, price, PlaneSpot { plane: 0, x, y, log2, depth: n.log2 - log2 }, mode, crossed)
+    }
+    w.job.tbs.truncate(from)
+    w.job.tbs.append_copy(w.order)
+}
+
+/// Predicts and codes the chroma of a luma block of at least 8x8 samples, or 4x4 in 4:4:4. `crossed` is the record of the
+/// luma block if its residual may predict that of chroma.
+@inline(always) @overflow(wrap)
+priv fn Workbench.code_chroma_of(mut w: Workbench, c: PictureContext, price: Price, luma: PlaneSpot, mode: u8, crossed: Option<transfuse.hevc.Tb>) {
+    let f = c.shape
+    for p in 1..f.count {
+        let log2 = luma.log2 - f.x[p].to_u32()
+        let size = 1u64 << log2.to_u64()
+        for k in 0..f.stacked {
+            let b = PlaneSpot { plane: p, x: luma.x >> f.x[p], y: (luma.y >> f.y[p]) + k * size, log2, depth: luma.depth }
+            let line = neighbour_line(w.s, w.cur.sides, f, w.cur.size, p, b.x, b.y, size, c.sps.chroma_bits)
+            transfuse.hevc.predict_intra(intra_block(c, p, log2, mode), line, mut w.s, canvas_at(p, b.x, b.y), CANVAS_ROW)
+            let _ = if crossed is .Some(t) { w.code_crossed(c, price, b, mode, t) } else { w.code_block(c, price, b, mode) }
+            w.order.push(w.job.tbs[w.job.tbs.len() - 1])
         }
     }
-    job.tbs.truncate(from)
-    job.tbs.append_copy(w.order)
 }

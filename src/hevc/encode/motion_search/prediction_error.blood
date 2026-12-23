@@ -141,11 +141,10 @@ priv fn chroma_satd(src: CtuSource, b: SearchBlock, plane: u64, mut pred: [i16],
 }
 
 /// Error of a whole prediction unit's motion, one-sided or a pair, for judging merge candidates.
-/// `slots[X][refIdxLX]` is the index in `planes` and `seeds` of each reference. Stops early with some value
-/// of `limit` or more once the error gets there.
+/// `slots[X][refIdxLX]` is the index in `planes` and `seeds` of each reference.
 @overflow(wrap)
 pub fn motion_error(
-    src: CtuSource, planes: [RefPlanes], slots: [[u8; 16]; 2], b: SearchBlock, unit: transfuse.hevc.MotionUnit, chroma: bool, limit: u32,
+    src: CtuSource, planes: [RefPlanes], slots: [[u8; 16]; 2], b: SearchBlock, unit: transfuse.hevc.MotionUnit, chroma: bool,
     mut seeds: [SearchSeeds], mut pairs: PairErrors, mut work: SearchWork,
 ) -> u32 {
     let sides = [Side { slot: 0, mv: unit.mvs[0] }, Side { slot: 0, mv: unit.mvs[1] }]
@@ -153,11 +152,11 @@ pub fn motion_error(
     if unit.refs[0] >= 0 && unit.refs[1] >= 0 {
         let kept = Kept { luma: false, chroma: false }
         let error = double_luma(src, planes, b, sides, mut kept, mut pairs.luma, mut work)
-        if !chroma || error >= limit || planes[sides[0].slot].cb.len() == 0 { return error }
+        if !chroma || planes[sides[0].slot].cb.len() == 0 { return error }
         return error + double_chroma(src, planes, b, sides, mut kept, mut pairs.chroma, mut work)
     }
     let s = if unit.refs[0] >= 0 { sides[0] } else { sides[1] }
     let error = single_luma(src, planes[s.slot], b, s.mv, mut seeds[s.slot].luma, mut work)
-    if !chroma || error >= limit || planes[s.slot].cb.len() == 0 { return error }
+    if !chroma || planes[s.slot].cb.len() == 0 { return error }
     error + single_chroma(src, planes[s.slot], b, s.mv, mut seeds[s.slot].chroma, mut work)
 }

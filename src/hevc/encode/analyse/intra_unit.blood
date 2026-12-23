@@ -18,87 +18,91 @@ priv fn mode_bits(candidates: [u8; 3], mode: u8) -> u32 {
 /// Predicts and codes the luma block `b`, trying the likeliest modes in full, then the best of them with smaller transforms.
 /// Returns the mode and its cost in bits, or nothing if estimates put it beyond `limit`.
 @overflow(wrap)
-priv fn choose_luma(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, price: Price, b: PlaneSpot, candidates: [u8; 3], limit: IntraLimit) -> Option<(u8, f32)> {
+priv fn Workbench.choose_luma(mut w: Workbench, c: PictureContext, price: Price, b: PlaneSpot, candidates: [u8; 3], limit: IntraLimit) -> Option<(u8, f32)> {
     let n = 1u64 << b.log2.to_u64()
     let at = canvas_at(0, b.x, b.y)
-    let lines = IntraLines.of(intra_block(c, 0, b.log2, 0), neighbour_line(w.s, cur.sides, c.shape, cur.size, 0, b.x, b.y, n, c.sps.luma_bits))
+    let lines = IntraLines.of(intra_block(c, 0, b.log2, 0), neighbour_line(w.s, w.cur.sides, c.shape, w.cur.size, 0, b.x, b.y, n, c.sps.luma_bits))
     let l = lines.rank(Samples { data: w.source, at, stride: CANVAS_ROW }, candidates, price.lambda.sad, limit, mut w.probe) ?? return .None
-    let base = job.marks()
+    let base = w.job.marks()
     let best = HUGE
     let mode = l.modes[0]
     for i in 0..std.num.min(c.effort.intra_tries, 4) {
-        if l.costs[i] == 0xffff_ffff || l.costs[i].to_u64() * 16 > l.costs[0].to_u64() * c.effort.intra_margin { break }
+        if l.costs[i] == NEVER || l.costs[i].to_u64() * 16 > l.costs[0].to_u64() * c.effort.intra_margin { break }
         lines.predict(l.modes[i], mut w.s, at, CANVAS_ROW)
-        let cost = cost_of(code_block(c, cur, mut job, mut w, price, b, l.modes[i]), price) + mode_bits(candidates, l.modes[i]).to_f32()
-        job.cut(base)
+        let cost = price.of(w.code_block(c, price, b, l.modes[i])) + mode_bits(candidates, l.modes[i]).to_f32()
+        w.job.cut(base)
         if cost < best {
             best = cost
             mode = l.modes[i]
         }
     }
-    .Some((mode, code_luma(c, cur, mut job, mut w, price, b, mode) + mode_bits(candidates, mode).to_f32()))
+    .Some((mode, w.code_luma(c, price, b, mode) + mode_bits(candidates, mode).to_f32()))
 }
 
 /// Predicts and codes a luma block with one mode, whole or as four, whichever costs less.
 @overflow(wrap)
-priv fn code_luma(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, price: Price, b: PlaneSpot, mode: u8) -> f32 {
+priv fn Workbench.code_luma(mut w: Workbench, c: PictureContext, price: Price, b: PlaneSpot, mode: u8) -> f32 {
     let n = 1u64 << b.log2.to_u64()
     let at = canvas_at(0, b.x, b.y)
-    let base = job.marks()
-    let line = neighbour_line(w.s, cur.sides, c.shape, cur.size, 0, b.x, b.y, n, c.sps.luma_bits)
+    let base = w.job.marks()
+    let line = neighbour_line(w.s, w.cur.sides, c.shape, w.cur.size, 0, b.x, b.y, n, c.sps.luma_bits)
     transfuse.hevc.predict_intra(intra_block(c, 0, b.log2, mode), line, mut w.s, at, CANVAS_ROW)
-    let coded = code_block(c, cur, mut job, mut w, price, b, mode)
-    let whole = cost_of(coded, price)
+    let coded = w.code_block(c, price, b, mode)
+    let whole = price.of(coded)
     if coded.residual is .None || b.log2 == c.sps.log2_min_tb || b.depth >= c.sps.max_transform_depth_intra { return whole }
 
     let held = (b.log2 - 2).to_u64() & 3
-    for y in 0..n { copy_row(mut w.held[held][y * n..y * n + n], w.s[at + y * CANVAS_ROW..at + y * CANVAS_ROW + n]) }
-    let single = job.marks()
+    copy_rows(w.s, at, CANVAS_ROW, mut w.held[held], 0, n, n)
+    let single = w.job.marks()
     let flag = w.costs.bins[(transfuse.hevc.CTX_SPLIT_TU + 5 - b.log2.to_u64()) & 255]
     let parts = (flag[1] - flag[0]) / 256.0
-    let half = n / 2
     for i in 0..4u64 {
-        parts += code_luma(c, cur, mut job, mut w, price, PlaneSpot { x: b.x + (i & 1) * half, y: b.y + (i >> 1) * half, log2: b.log2 - 1, depth: b.depth + 1, ..b }, mode)
+        parts += w.code_luma(c, price, b.quarter(i), mode)
         if parts >= whole { break }
     }
     if parts < whole {
-        job.splice(base, single)
+        w.job.splice(base, single)
         return parts
     }
-    job.cut(single)
-    for y in 0..n { copy_row(mut w.s[at + y * CANVAS_ROW..at + y * CANVAS_ROW + n], w.held[held][y * n..y * n + n]) }
+    w.job.cut(single)
+    copy_rows(w.held[held], 0, n, mut w.s, at, CANVAS_ROW, n)
     whole
 }
 
 /// Tries a node as an intra unit with one mode, and the smallest units also with four.
 @overflow(wrap)
-fn try_intra(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad, base: Marks, mut best: Best) {
+fn Workbench.try_intra(mut w: Workbench, c: PictureContext, n: Quad, mut best: Best) {
     let price = c.price(n.qp)
-    let none = [transfuse.hevc.NO_MOTION; 2]
-    let from = job.marks()
-    let cu = new_unit(cur, n, true)
-    let candidates = w.near.luma_candidates(cur.x + n.x, cur.y + n.y)
-    let limit = if best.estimate == 0xffff_ffff { NO_LIMIT } else { IntraLimit.beside(best.estimate, c.slice.header.kind is .B && !c.mirrored) }
-    let .Some((mode, whole)) = choose_luma(c, cur, mut job, mut w, price, PlaneSpot { plane: 0, x: n.x, y: n.y, log2: n.log2, depth: 0 }, candidates, limit) else { return }
+    let from = w.job.marks()
+    let cu = new_unit(w.cur, n, true)
+    let candidates = w.near.luma_candidates(w.cur.x + n.x, w.cur.y + n.y)
+    let limit = if best.estimate == NEVER { NO_LIMIT } else { IntraLimit.beside(best.estimate, c.slice.header.kind is .B && !c.mirrored) }
+    let .Some((mode, whole)) = w.choose_luma(c, price, PlaneSpot { plane: 0, x: n.x, y: n.y, log2: n.log2, depth: 0 }, candidates, limit) else { return }
     cu.luma_modes = [mode; 4]
-    code_chroma(c, cur, mut job, mut w, price, n, from.tbs, mut cu)
+    w.code_chroma(c, price, n, from.tbs, mut cu)
     let before = best.cost
-    consider(c, cur, mut job, mut w, n, base, from, cu, none, mut best)
-    if n.log2 != c.sps.log2_min_cb || n.log2 != 3 || (best.cost == before && !c.effort.doubt_inter) { return }
+    w.consider(c, n, from, cu, [transfuse.hevc.NO_MOTION; 2], mut best)
+    if n.log2 == 3 && c.sps.log2_min_cb == 3 && (best.cost != before || c.effort.doubt_inter) { w.try_four_modes(c, n, whole, mut best) }
+}
 
-    let from = job.marks()
+/// Tries an 8x8 node with a luma mode for each quarter. `whole` is what its luma costs with one.
+@overflow(wrap)
+priv fn Workbench.try_four_modes(mut w: Workbench, c: PictureContext, n: Quad, whole: f32, mut best: Best) {
+    let price = c.price(n.qp)
+    let from = w.job.marks()
     let near = w.near
+    let cu = CodingUnit { part: .PNxN, ..new_unit(w.cur, n, true) }
     let parts = 0.0f32
-    cu.part = .PNxN
     for i in 0..4u64 {
-        let (x, y) = (n.x + (i & 1) * 4, n.y + (i >> 1) * 4)
-        let .Some((m, cost)) = choose_luma(c, cur, mut job, mut w, price, PlaneSpot { plane: 0, x, y, log2: 2, depth: 1 }, near.luma_candidates(cur.x + x, cur.y + y), NO_LIMIT) else { return }
-        cu.luma_modes[i] = m
-        near.left_mode[((cur.y + y) >> 2) & 15] = m
-        near.top_mode[((cur.x + x) >> 2) & 15] = m
+        let b = PlaneSpot { plane: 0, x: n.x, y: n.y, log2: n.log2, depth: 0 }.quarter(i)
+        let (x, y) = (w.cur.x + b.x, w.cur.y + b.y)
+        let .Some((mode, cost)) = w.choose_luma(c, price, b, near.luma_candidates(x, y), NO_LIMIT) else { return }
+        cu.luma_modes[i] = mode
+        near.left_mode[(y >> 2) & 15] = mode
+        near.top_mode[(x >> 2) & 15] = mode
         parts += cost
-        if parts > whole + 8.0 { job.cut(from); return }
+        if parts > whole + 8.0 { w.job.cut(from); return }
     }
-    code_chroma(c, cur, mut job, mut w, price, n, from.tbs, mut cu)
-    consider(c, cur, mut job, mut w, n, base, from, cu, none, mut best)
+    w.code_chroma(c, price, n, from.tbs, mut cu)
+    w.consider(c, n, from, cu, [transfuse.hevc.NO_MOTION; 2], mut best)
 }

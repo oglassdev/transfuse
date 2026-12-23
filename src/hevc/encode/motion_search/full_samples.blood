@@ -2,6 +2,14 @@ namespace transfuse.hevc.encode
 
 /// The state of a full-sample search.
 struct Hunt {
+    /// The source block, from `from` on in rows of `WORK_ROW`.
+    src: view [i16; 4096]
+    from: u64
+    w: u64
+    h: u64
+    /// The reference, whose sample `origin` vector 0 leads to.
+    r: view RefPlanes
+    origin: u64
     /// Full samples, as are the bounds.
     x: i32
     y: i32
@@ -10,146 +18,83 @@ struct Hunt {
     max_x: i32
     min_y: i32
     max_y: i32
-    /// Index of the reference sample for vector 0, and of the source block.
-    origin: u64
-    from: u64
-    w: u64
-    h: u64
     goal: SearchGoal
     /// Note the best vectors for the parts of a square block.
     track: bool
     parts: PartBests
 }
 
-/// `from` is the index of the source block.
+/// `src` holds the source block from `from` on.
 @overflow(wrap)
-fn Hunt.of(r: RefPlanes, block: SearchBlock, from: u64, goal: SearchGoal, track: bool) -> Hunt {
+fn Hunt.of(src: [i16; 4096], from: u64, r: RefPlanes, block: SearchBlock, goal: SearchGoal, track: bool) -> Hunt {
     let (px, py) = (block.x.to_i32(), block.y.to_i32())
     // As far as `hold` leaves a block in place.
     Hunt {
-        x: 0, y: 0, cost: 2147483647,
+        src, from, w: block.w, h: block.h, r, origin: r.at(px, py), x: 0, y: 0, cost: 2147483647,
         min_x: std.num.max(-(px + block.w.to_i32() + 4), -8192), max_x: std.num.min(r.width.to_i32() + 3 - px, 8191),
         min_y: std.num.max(-(py + block.h.to_i32() + 4), -8192), max_y: std.num.min(r.height.to_i32() + 3 - py, 8191),
-        origin: r.at(px, py), from, w: block.w, h: block.h, goal, track, parts: PartBests.new(),
+        goal, track, parts: PartBests.new(),
     }
 }
 
-/// Tries four places, moved into range.
-@overflow(wrap)
-fn Hunt.try4(mut t: Hunt, src: [i16], r: RefPlanes, xs: simd<i32, 4>, ys: simd<i32, 4>) {
-    let x4 = std.simd.i32x4.min(std.simd.i32x4.max(xs, std.simd.i32x4.splat(t.min_x)), std.simd.i32x4.splat(t.max_x))
-    let y4 = std.simd.i32x4.min(std.simd.i32x4.max(ys, std.simd.i32x4.splat(t.min_y)), std.simd.i32x4.splat(t.max_y))
-    let px = x4.to_array()
-    let py = y4.to_array()
-    let offset = (y4 * std.simd.i32x4.splat(r.stride.to_i32()) + x4).to_array()
-    let at = [0u64; 4]
-    let extra = [0i32; 4]
-    for i in 0..4u64 {
-        at[i] = (t.origin.to_i64() + offset[i].to_i64()).to_u64()
-        extra[i] = t.goal.vector_cost(px[i] * 4, py[i] * 4).to_i32()
-    }
-    if t.track {
-        let cells = cell_sads(src, t.from, r.full, at, r.stride, t.w)
+impl transfuse.encode.PlaceSearch for Hunt {
+    @inline(always)
+    fn best(t: Hunt) -> (i32, i32) { (t.x, t.y) }
+
+    /// Places out of range are moved into it.
+    @overflow(wrap)
+    fn try4(mut t: Hunt, xs: simd<i32, 4>, ys: simd<i32, 4>) {
+        let x4 = std.simd.i32x4.min(std.simd.i32x4.max(xs, std.simd.i32x4.splat(t.min_x)), std.simd.i32x4.splat(t.max_x))
+        let y4 = std.simd.i32x4.min(std.simd.i32x4.max(ys, std.simd.i32x4.splat(t.min_y)), std.simd.i32x4.splat(t.max_y))
+        let px = x4.to_array()
+        let py = y4.to_array()
+        let offset = (y4 * std.simd.i32x4.splat(t.r.stride.to_i32()) + x4).to_array()
+        let at = [0u64; 4]
+        let extra = [0i32; 4]
         for i in 0..4u64 {
-            let sum = t.parts.offer(cells[i], extra[i], px[i], py[i])
-            t.offer(px[i], py[i], sum + extra[i])
+            at[i] = (t.origin.to_i64() + offset[i].to_i64()).to_u64()
+            extra[i] = t.goal.vector_cost(px[i] * 4, py[i] * 4).to_i32()
         }
-        return
+        if t.track {
+            let cells = cell_sads(t.src[..], t.from, t.r.full, at, t.r.stride, t.w)
+            for i in 0..4u64 {
+                let sum = t.parts.offer(cells[i], extra[i], px[i], py[i])
+                t.offer(px[i], py[i], sum + extra[i])
+            }
+            return
+        }
+        let sads = block_sads(t.src[..], t.from, t.r.full, at, t.r.stride, t.w, t.h).to_array()
+        for i in 0..4u64 { t.offer(px[i], py[i], sads[i] + extra[i]) }
     }
-    let sads = block_sads(src, t.from, r.full, at, r.stride, t.w, t.h).to_array()
-    for i in 0..4u64 { t.offer(px[i], py[i], sads[i] + extra[i]) }
 }
 
 @inline(always)
-fn Hunt.offer(mut t: Hunt, x: i32, y: i32, cost: i32) {
+priv fn Hunt.offer(mut t: Hunt, x: i32, y: i32, cost: i32) {
     if cost < t.cost { t.cost = cost; t.x = x; t.y = y }
 }
 
-@inline(always) @overflow(wrap)
-fn Hunt.around(mut t: Hunt, src: [i16], r: RefPlanes, x: i32, y: i32, dx: [i32; 4], dy: [i32; 4]) {
-    t.try4(src, r, std.simd.i32x4.splat(x) + std.simd.i32x4.from_array(dx), std.simd.i32x4.splat(y) + std.simd.i32x4.from_array(dy))
-}
-
-@overflow(wrap)
-fn Hunt.diamond(mut t: Hunt, src: [i16], r: RefPlanes, steps: i32) {
-    for _ in 0..steps {
-        let (x, y) = (t.x, t.y)
-        t.around(src, r, x, y, [-1, 1, 0, 0], [0, 0, -1, 1])
-        if t.x == x && t.y == y { return }
+/// Follows a pattern from the best place so far.
+fn Hunt.follow(mut t: Hunt, effort: SearchEffort) {
+    match effort.pattern {
+        .Diamond => transfuse.encode.diamond(mut t, effort.reach),
+        .MultiHexagon { wide_from } => {
+            if std.num.min(t.w, t.h) >= wide_from { t.multi_hexagon(effort.reach) } else { let _ = transfuse.encode.hexagon(mut t, effort.reach) }
+        }
     }
 }
-
-/// Corners of a hexagon in order around it.
-priv const HEX_X: [i32; 6] = [-2, -1, 1, 2, 1, -1]
-priv const HEX_Y: [i32; 6] = [0, -2, -2, 0, 2, 2]
-
-/// Moves a hexagon of radius 2 to its best corner until its middle is best, then tries all 8 neighbours.
-/// Returns whether none of those was better.
-@overflow(wrap)
-fn Hunt.hexagon(mut t: Hunt, src: [i16], r: RefPlanes, steps: i32) -> bool {
-    let (x, y) = (t.x, t.y)
-    t.around(src, r, x, y, [-2, -1, 1, 2], [0, -2, -2, 0])
-    t.around(src, r, x, y, [1, -1, 0, 0], [2, 2, -1, 1])
-    for _ in 1..steps {
-        let corner = 6u64
-        for i in 0..6u64 { if t.x == x + HEX_X[i] && t.y == y + HEX_Y[i] { corner = i } }
-        if corner == 6 { break }
-        x = t.x
-        y = t.y
-        // Only the three corners ahead are new. The fourth place looks one step further.
-        let a = (corner + 5) % 6
-        let b = (corner + 1) % 6
-        t.around(src, r, x, y, [HEX_X[a], HEX_X[corner], HEX_X[b], 2 * HEX_X[corner]], [HEX_Y[a], HEX_Y[corner], HEX_Y[b], 2 * HEX_Y[corner]])
-    }
-    x = t.x
-    y = t.y
-    t.around(src, r, x, y, [-1, 0, 1, -1], [-1, -1, -1, 0])
-    t.around(src, r, x, y, [1, -1, 0, 1], [0, 1, 1, 1])
-    t.x == x && t.y == y
-}
-
-/// Quarter of a ring of 16 places, which is stretched along x as motion mostly is; the other quarters mirror it.
-priv const RING_X: [i32; 4] = [4, 4, 2, 0]
-priv const RING_Y: [i32; 4] = [1, 2, 3, 4]
 
 /// A hexagon, then unless that matched well the unsymmetrical cross and widening rings of the UMHexagonS
 /// method, and a hexagon again if they moved.
 @overflow(wrap)
-fn Hunt.multi_hexagon(mut t: Hunt, src: [i16], r: RefPlanes, reach: i32) {
+priv fn Hunt.multi_hexagon(mut t: Hunt, reach: i32) {
     let start = (t.x, t.y)
-    let _ = t.hexagon(src, r, reach)
+    let _ = transfuse.encode.hexagon(mut t, reach)
     // A part starts from the best place for it that the larger block's search tried, so only one that moves
     // differently needs a wide search of its own.
-    if !t.track && t.x == start.0 && t.y == start.1 { return }
+    if !t.track && (t.x, t.y) == start { return }
     // An error worth a bit per two samples leaves little to gain.
     if (t.cost.to_u64() << 9) < t.w * t.h * t.goal.lambda.to_u64() { return }
-    let (x, y) = (t.x, t.y)
-    let d = 1i32
-    while d < reach {
-        t.around(src, r, x, y, [-d, d, -d - 2, d + 2], [0, 0, 0, 0])
-        if d < reach / 2 { t.around(src, r, x, y, [0, 0, 0, 0], [-d, d, -d - 2, d + 2]) }
-        d += 4
-    }
-    x = t.x
-    y = t.y
-    for k in 1..reach / 4 + 1 {
-        for i in 0..3u64 {
-            let (a, b) = (k * RING_X[i], k * RING_Y[i])
-            t.around(src, r, x, y, [a, -a, a, -a], [b, b, -b, -b])
-        }
-        t.around(src, r, x, y, [0, 0, 4 * k, -4 * k], [4 * k, -4 * k, 0, 0])
-    }
-    if t.x != start.0 || t.y != start.1 { let _ = t.hexagon(src, r, reach) }
-}
-
-@overflow(wrap)
-fn Hunt.exhaustive(mut t: Hunt, src: [i16], r: RefPlanes, reach: i32) {
-    let (x, y) = (t.x, t.y)
-    for dy in -reach..reach + 1 {
-        let dx = -reach
-        while dx <= reach {
-            t.around(src, r, x, y, [dx, dx + 1, dx + 2, dx + 3], [dy, dy, dy, dy])
-            dx += 4
-        }
-    }
+    transfuse.encode.cross(mut t, reach)
+    transfuse.encode.rings(mut t, t.x, t.y, reach)
+    if (t.x, t.y) != start { let _ = transfuse.encode.hexagon(mut t, reach) }
 }

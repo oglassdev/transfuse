@@ -113,17 +113,17 @@ priv fn PairHunt.offer(mut p: PairHunt, r: RefPlanes, held: [i16], list: u64, v:
     let blend = if list == 1 { p.weight } else { 64 - p.weight }
     let max = if r.deep { 1023i16 } else { 255 }
     let at = r.spot((x * 4).to_i32() + vx, (y * 4).to_i32() + vy)
-    let error = blended_satd(p.src.samples, from, r.samples, at, r.row, held, 0, blend, max, p.part.w, p.part.h)
+    let error = blended_satd(p.src.samples[..], from, r.samples, at, r.row, held, 0, blend, max, p.part.w, p.part.h)
     if error + extra >= p.cost { return false }
     if p.chroma {
         let c = r.chroma_offset(p.part)
         if r.chroma is .C444 {
             for k in 1..3u64 {
-                error += blended_satd(p.src.samples, p.src.at[k] + c, r.samples, at.in_plane(r, k), r.row, held, PAIR_CB + 16 * (k - 1), blend, max, p.part.w, p.part.h)
+                error += blended_satd(p.src.samples[..], p.src.at[k] + c, r.samples, at.in_plane(r, k), r.row, held, PAIR_CB + 16 * (k - 1), blend, max, p.part.w, p.part.h)
             }
         } else {
             let blended = ChromaBlend { samples: held, at: PAIR_CB, weight: blend, max }
-            error += r.blended_chroma_error(p.src.samples, p.src.at[1] + c, p.src.at[2] + c, r.chroma_spot(p.src.x, p.src.y, p.part, vx, vy), p.part.w >> 1, blended)
+            error += r.blended_chroma_error(p.src.samples[..], p.src.at[1] + c, p.src.at[2] + c, r.chroma_spot(p.src.x, p.src.y, p.part, vx, vy), p.part.w >> 1, blended)
         }
         if error + extra >= p.cost { return false }
     }

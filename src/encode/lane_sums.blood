@@ -1,0 +1,40 @@
+namespace transfuse.encode
+
+@inline(always) @overflow(wrap)
+fn size16(v: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.max(v, transfuse.mc.splat16(0) - v) }
+
+@inline(always) @overflow(wrap)
+fn positive(v: i16) -> i32 { v.to_i32() & 65535 }
+
+/// The sum of all lanes, which count as unsigned.
+@inline(always) @overflow(wrap)
+fn total_of(v: simd<i16, 16>) -> u32 { std.simd.i32x8.reduce_add(spread16(v)).to_u32() }
+
+/// Sums of a lower and an upper lane each, which count as unsigned.
+@inline(always) @overflow(wrap)
+fn spread16(v: simd<i16, 16>) -> simd<i32, 8> {
+    let a = v.to_array()
+    std.simd.i32x8.from_array([positive(a[0]), positive(a[1]), positive(a[2]), positive(a[3]), positive(a[4]), positive(a[5]), positive(a[6]), positive(a[7])])
+        + std.simd.i32x8.from_array([positive(a[8]), positive(a[9]), positive(a[10]), positive(a[11]), positive(a[12]), positive(a[13]), positive(a[14]), positive(a[15])])
+}
+/// Sums of neighbouring lanes, which count as unsigned.
+@inline(always) @overflow(wrap)
+fn spread_beside(v: simd<i16, 16>) -> simd<i32, 8> {
+    let a = v.to_array()
+    std.simd.i32x8.from_array([positive(a[0]), positive(a[2]), positive(a[4]), positive(a[6]), positive(a[8]), positive(a[10]), positive(a[12]), positive(a[14])])
+        + std.simd.i32x8.from_array([positive(a[1]), positive(a[3]), positive(a[5]), positive(a[7]), positive(a[9]), positive(a[11]), positive(a[13]), positive(a[15])])
+}
+
+/// The sums of all lanes of each vector, which count as unsigned.
+@inline(always) @overflow(wrap)
+fn totals4(v: [simd<i16, 16>; 4]) -> simd<i32, 4> {
+    let s = pair_sums(pair_sums(spread16(v[0]), spread16(v[1])), pair_sums(spread16(v[2]), spread16(v[3]))).to_array()
+    std.simd.i32x4.from_array([s[0], s[1], s[2], s[3]]) + std.simd.i32x4.from_array([s[4], s[5], s[6], s[7]])
+}
+/// Sums of lanes 0-1 and 2-3 of each half of `a`, then of `b`.
+@inline(always) @overflow(wrap)
+priv fn pair_sums(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i32x8.from_array([x[0], x[2], y[0], y[2], x[4], x[6], y[4], y[6]]) + std.simd.i32x8.from_array([x[1], x[3], y[1], y[3], x[5], x[7], y[5], y[7]])
+}

@@ -4,7 +4,7 @@ namespace transfuse.h264.encode
 /// like the output of `predict_inter`.
 @derive(Copy)
 pub struct SearchSource {
-    pub samples: [i16]
+    pub samples: view [i16; 1632]
     pub at: [u64; 3]
     /// Its luma position in the picture.
     pub x: u64
@@ -127,15 +127,13 @@ struct Starts {
     /// The first `count` are distinct vectors, the predicted one first.
     mvs: [transfuse.h264.Mv; 16]
     count: u64
-    /// The first `whole` are the distinct full samples nearest to them.
-    x: [i32; 16]
-    y: [i32; 16]
-    whole: u64
+    /// The full samples nearest to them.
+    places: transfuse.encode.StartPlaces
 }
 
 @inline(always) @overflow(wrap)
 priv fn Starts.of(goal: SearchGoal, candidates: [transfuse.h264.Mv]) -> Starts {
-    let s = Starts { mvs: [transfuse.h264.Mv { x: 0, y: 0 }; 16], count: 0, x: [0; 16], y: [0; 16], whole: 0 }
+    let s = Starts { mvs: [transfuse.h264.Mv { x: 0, y: 0 }; 16], count: 0, places: transfuse.encode.StartPlaces.new() }
     for i in 0..std.num.min(candidates.len(), 14) + 2 {
         let v = goal.range.clamp(if i == 0 { goal.pred } else if i == 1 { transfuse.h264.Mv { x: 0, y: 0 } } else { candidates[i - 2] })
         let known = false
@@ -143,13 +141,7 @@ priv fn Starts.of(goal: SearchGoal, candidates: [transfuse.h264.Mv]) -> Starts {
         if known { continue }
         s.mvs[s.count & 15] = v
         s.count += 1
-        let x = (v.x.to_i32() + 2) >> 2
-        let y = (v.y.to_i32() + 2) >> 2
-        for k in 0..s.whole { if s.x[k & 15] == x && s.y[k & 15] == y { known = true } }
-        if known { continue }
-        s.x[s.whole & 15] = x
-        s.y[s.whole & 15] = y
-        s.whole += 1
+        s.places.add((v.x.to_i32() + 2) >> 2, (v.y.to_i32() + 2) >> 2)
     }
     s
 }
@@ -161,22 +153,22 @@ priv fn run_search(
 ) -> Found {
     let starts = Starts.of(goal, candidates)
     let t = Hunt {
-        x: starts.x[0], y: starts.y[0], cost: 4294967295,
+        src, r, x: starts.places.x[0], y: starts.places.y[0], cost: 4294967295,
         min_x: (goal.range.min_x + 3) >> 2, max_x: goal.range.max_x >> 2, min_y: (goal.range.min_y + 3) >> 2, max_y: goal.range.max_y >> 2,
         origin: r.full_at((src.x + part.x).to_i32(), (src.y + part.y).to_i32()),
         from: src.at[0] + part.y * transfuse.h264.PRED_STRIDE + part.x, w: part.w, h: part.h, goal, track, seeds,
     }
-    t.visit(src.samples, r, starts)
+    transfuse.encode.visit(mut t, starts.places)
     match effort.pattern {
-        .Diamond => t.diamond(src.samples, r, effort.reach),
-        .Hexagon => { let _ = t.hexagon(src.samples, r, effort.reach) }
-        .MultiHexagon => t.multi_hexagon(src.samples, r, effort.reach),
+        .Diamond => transfuse.encode.diamond(mut t, effort.reach),
+        .Hexagon => { let _ = transfuse.encode.hexagon(mut t, effort.reach) }
+        .MultiHexagon => t.multi_hexagon(effort.reach),
     }
     seeds = t.seeds
     let f = Fine { src, part, goal, chroma: effort.chroma && part.w >= 8 && part.h >= 8 && !(r.chroma is .Mono), x: 0, y: 0, cost: 4294967295, error: 0 }
     if effort.plain_halves && t.cost < goal.refine_below {
         let rough = t.cost
-        let v = t.halves(src, part, r, starts.mvs[0..std.num.min(starts.count, effort.exact)], effort.half_steps)
+        let v = t.halves(part, starts.mvs[0..std.num.min(starts.count, effort.exact)], effort.half_steps)
         f.offer(r, v.x.to_i32(), v.y.to_i32())
         f.refine(r, 1, effort.quarter_steps, effort.square)
         return Found { mv: vector(f.x, f.y), cost: f.cost, error: f.error, rough }

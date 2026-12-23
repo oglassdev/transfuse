@@ -100,17 +100,16 @@ test "distances match their definitions for every size and depth" (seed: u64) {
 }
 
 /// The decoder's prediction of a macroblock that has the given vectors into the first reference of each list.
-fn decoder_prediction(mut c: transfuse.h264.Scene, mvs: [Option<transfuse.h264.Mv>; 2]) -> Vec<i16> {
+fn decoder_prediction(mut c: transfuse.h264.Scene, mvs: [Option<transfuse.h264.Mv>; 2]) -> [i16; 1632] {
     for l in 0..2u64 {
         for q in 0..4u64 { c.motion.refs[l][q] = if mvs[l].is_some() { 0 } else { -1 } }
         for b in 0..16u64 { c.motion.mvs[l][b] = mvs[l] ?? transfuse.h264.Mv { x: 0, y: 0 } }
     }
-    let out: Vec<i16> = Vec.filled(PREDICTED, 0i16)
+    let out = [0i16; 1632]
     let pad = [0i16; 1760]
     transfuse.h264.predict_inter(c.canvases, c.slice, c.pps, c.motion, c.target, c.mb, 0, c.mb_x, c.mb_y, mut out, SCRATCH_AT, mut pad)
     out
 }
-const PREDICTED: u64 = 32 * 32
 const SCRATCH_AT: [u64; 3] = [0, 512, 528]
 
 const FORMATS: [transfuse.media.Chroma; 4] = [.C420, .C422, .C444, .Mono]
@@ -149,7 +148,7 @@ test "planes give the decoder's prediction at every fraction, inside and across 
                 mv = range.clamp(vector((mv.x.to_i32() & -4) + (i % 4).to_i32(), (mv.y.to_i32() & -4) + (i / 4 % 4).to_i32()))
                 let want = decoder_prediction(mut c, [.Some(mv), .None])
                 for size in PART_SIZES {
-                    let got: Vec<i16> = Vec.filled(PREDICTED, 0i16)
+                    let got = [0i16; 1632]
                     for y in 0..16 / size[1] {
                         for x in 0..16 / size[0] {
                             planes.predict(c.mb_x * 16, c.mb_y * 16, SearchPart { x: x * size[0], y: y * size[1], w: size[0], h: size[1] }, mv, mut got)
@@ -263,7 +262,7 @@ test "every effort finds a whole-sample shift of a textured picture, and the tho
                 let truth = vector(4 * r.range_i32(-reach, reach), 4 * r.range_i32(-reach, reach))
                 let whole = !effort.square || i % 2 == 0
                 if !whole { truth = vector(r.range_i32(-28, 28), r.range_i32(-28, 28)) }
-                let source: Vec<i16> = Vec.filled(PREDICTED, 0i16)
+                let source = [0i16; 1632]
                 planes.predict(48, 48, WHOLE_PART, truth, mut source)
                 let src = SearchSource { samples: source, at: SCRATCH_AT, x: 48, y: 48 }
                 let goal = SearchGoal { pred: vector(0, 0), lambda: 16, range: MvRange.of(31, planes, 48, 48) }

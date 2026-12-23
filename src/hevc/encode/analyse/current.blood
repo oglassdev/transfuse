@@ -1,0 +1,56 @@
+namespace transfuse.hevc.encode
+
+/// The coding tree block being analysed.
+@derive(Copy)
+struct Current {
+    /// Luma position in the picture.
+    x: u64
+    y: u64
+    size: u64
+    sides: Sides
+    scope: transfuse.hevc.MotionScope
+}
+
+/// Block `x` of row `y`.
+@overflow(wrap)
+fn Current.of(sps: transfuse.hevc.Sps, x: u64, y: u64) -> Current {
+    let size = 1u64 << sps.log2_ctb.to_u64()
+    let units_wide = (sps.width / 4).to_i32()
+    let sides = Sides {
+        left: x > 0, up: y > 0, up_right: y > 0 && x + 1 < sps.ctbs_wide, up_left: y > 0 && x > 0, wide: sps.width - x * size, high: sps.height - y * size,
+    }
+    Current {
+        x: x * size, y: y * size, size, sides,
+        scope: transfuse.hevc.MotionScope {
+            wide: units_wide, high: (sps.height / 4).to_i32(), ctb_x: x.to_i32(), ctb_y: y.to_i32(), shift: (sps.log2_ctb - 2).to_i32(),
+            // Neighbouring blocks that can be seen, as a 3x3 grid with this one in the middle.
+            open: 16 | (if sides.left { 8u32 } else { 0 }) | (if sides.up { 2 } else { 0 }) | (if sides.up_left { 1 } else { 0 }) | (if sides.up_right { 4 } else { 0 }),
+            first: (y * size / 4).to_i32() * units_wide - units_wide,
+        },
+    }
+}
+
+/// The luma samples of a node.
+@inline @overflow(wrap)
+fn whole_of(cur: Current, n: Quad) -> SearchBlock { SearchBlock { x: cur.x + n.x, y: cur.y + n.y, w: n.size, h: n.size } }
+
+fn fill_motion(mut m: Vec<transfuse.hevc.MotionUnit>, cur: Current, b: SearchBlock, unit: transfuse.hevc.MotionUnit) {
+    let wide = cur.scope.wide.to_u64()
+    for r in 0..b.h / 4 {
+        let at = ((b.y - cur.y) / 4 + r + 1) * wide + b.x / 4
+        let row = m.slice_mut(at, at + b.w / 4)
+        for u in mut row { u = unit }
+    }
+}
+
+/// The prediction units of a node: how many, and where they are.
+@overflow(wrap)
+fn blocks_of(cur: Current, n: Quad, part: transfuse.hevc.PartMode) -> (u64, [SearchBlock; 2]) {
+    let b = whole_of(cur, n)
+    let first = match part { .P2NxnU | .PnLx2N => n.size / 4, .P2NxnD | .PnRx2N => n.size * 3 / 4, _ => n.size / 2 }
+    match part {
+        .P2Nx2N | .PNxN => (1, [b, b]),
+        .P2NxN | .P2NxnU | .P2NxnD => (2, [SearchBlock { h: first, ..b }, SearchBlock { y: b.y + first, h: n.size - first, ..b }]),
+        _ => (2, [SearchBlock { w: first, ..b }, SearchBlock { x: b.x + first, w: n.size - first, ..b }]),
+    }
+}

@@ -1,8 +1,5 @@
 namespace transfuse.hevc.encode
 
-@inline(always)
-priv fn within(v: i32, low: i32, high: i32) -> i32 { if v < low { low } else if v > high { high } else { v } }
-
 /// Index of the full sample at `(x, y)`, the same in all planes.
 @inline(always) @overflow(wrap)
 fn RefPlanes.at(r: RefPlanes, x: i32, y: i32) -> u64 { (y + PAD_SIDE).to_u64() * r.stride + (x + PAD_SIDE).to_u64() }

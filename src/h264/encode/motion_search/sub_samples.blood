@@ -3,14 +3,14 @@ namespace transfuse.h264.encode
 /// The best by absolute differences of the search so far, the `starts` and up to `steps` rounds of half
 /// samples around whichever of these is best.
 @overflow(wrap)
-fn Hunt.halves(mut t: Hunt, src: SearchSource, part: SearchPart, r: RefPlanes, starts: [transfuse.h264.Mv], steps: u32) -> transfuse.h264.Mv {
+fn Hunt.halves(mut t: Hunt, part: SearchPart, starts: [transfuse.h264.Mv], steps: u32) -> transfuse.h264.Mv {
     let best = vector(t.x * 4, t.y * 4)
-    let px = ((src.x + part.x) * 4).to_i32()
-    let py = ((src.y + part.y) * 4).to_i32()
+    let px = ((t.src.x + part.x) * 4).to_i32()
+    let py = ((t.src.y + part.y) * 4).to_i32()
     for v in starts {
         if (v.x | v.y) & 3 == 0 { continue }
-        let s = r.spot(px + v.x.to_i32(), py + v.y.to_i32())
-        let cost = block_sad(src.samples, t.from, r.samples, s, r.row, t.w, t.h) + t.goal.vector_cost(v.x.to_i32(), v.y.to_i32())
+        let s = t.r.spot(px + v.x.to_i32(), py + v.y.to_i32())
+        let cost = block_sad(t.src.samples[..], t.from, t.r.samples, s, t.r.row, t.w, t.h) + t.goal.vector_cost(v.x.to_i32(), v.y.to_i32())
         if cost < t.cost { t.cost = cost; best = v }
     }
     if (best.x | best.y) & 1 != 0 { return best }
@@ -21,9 +21,9 @@ fn Hunt.halves(mut t: Hunt, src: SearchSource, part: SearchPart, r: RefPlanes, s
         for i in 0..4u64 {
             let (x, y) = (from.x.to_i32() + 2 * NEAR_X[i], from.y.to_i32() + 2 * NEAR_Y[i])
             if t.goal.range.has(x, y) { near[i] = vector(x, y) }
-            at[i] = r.spot(px + near[i].x.to_i32(), py + near[i].y.to_i32()).a
+            at[i] = t.r.spot(px + near[i].x.to_i32(), py + near[i].y.to_i32()).a
         }
-        let sads = block_sad4(src.samples, t.from, r.samples, at, r.row, t.w, t.h)
+        let sads = block_sad4(t.src.samples[..], t.from, t.r.samples, at, t.r.row, t.w, t.h)
         for i in 0..4u64 {
             let cost = sads[i] + t.goal.vector_cost(near[i].x.to_i32(), near[i].y.to_i32())
             if cost < t.cost { t.cost = cost; best = near[i] }
@@ -74,7 +74,7 @@ fn Fine.offer(mut f: Fine, r: RefPlanes, x: i32, y: i32) -> bool {
     let px = f.src.x + f.part.x
     let py = f.src.y + f.part.y
     let from = f.src.at[0] + f.part.y * transfuse.h264.PRED_STRIDE + f.part.x
-    let error = block_satd(f.src.samples, from, r.samples, r.spot(px.to_i32() * 4 + x, py.to_i32() * 4 + y), r.row, f.part.w, f.part.h)
+    let error = block_satd(f.src.samples[..], from, r.samples, r.spot(px.to_i32() * 4 + x, py.to_i32() * 4 + y), r.row, f.part.w, f.part.h)
     if error + extra >= f.cost { return false }
     if f.chroma {
         error += chroma_satd(f.src, r, f.part, x, y)
@@ -93,8 +93,8 @@ priv fn chroma_satd(src: SearchSource, r: RefPlanes, part: SearchPart, x: i32, y
     let from = r.chroma_offset(part)
     if r.chroma is .C444 {
         let s = r.spot(((src.x + part.x) * 4).to_i32() + x, ((src.y + part.y) * 4).to_i32() + y)
-        return block_satd(src.samples, src.at[1] + from, r.samples, s.in_plane(r, 1), r.row, part.w, part.h)
-            + block_satd(src.samples, src.at[2] + from, r.samples, s.in_plane(r, 2), r.row, part.w, part.h)
+        return block_satd(src.samples[..], src.at[1] + from, r.samples, s.in_plane(r, 1), r.row, part.w, part.h)
+            + block_satd(src.samples[..], src.at[2] + from, r.samples, s.in_plane(r, 2), r.row, part.w, part.h)
     }
-    r.chroma_error(src.samples, src.at[1] + from, src.at[2] + from, r.chroma_spot(src.x, src.y, part, x, y), part.w >> 1)
+    r.chroma_error(src.samples[..], src.at[1] + from, src.at[2] + from, r.chroma_spot(src.x, src.y, part, x, y), part.w >> 1)
 }

@@ -1,10 +1,10 @@
 namespace transfuse.hevc.encode
 
-/// The samples of one coding tree block and those around it: per plane a row above, which goes on over the
-/// next block, and the block's rows, each with spare samples to the left. Prediction may run over to the right.
-const CANVAS: u64 = 28128
+// A canvas has 28128 samples, those of one coding tree block and around it: per plane a row above, which goes on over
+// the next block, and the block's rows, each with spare samples to the left. Prediction may run over to the right.
+
 /// Where the block starts by plane, and how far rows are apart.
-const CANVAS_AT: [u64; 3] = [160, 9536, 18912]
+priv const CANVAS_AT: [u64; 3] = [160, 9536, 18912]
 const CANVAS_ROW: u64 = 144
 
 /// Index of the sample at `(x, y)`, which count in the plane's samples from the coding tree block's corner.
@@ -38,6 +38,12 @@ fn copy_square(from: [i16; 28128], mut to: [i16; 28128], f: PlaneShape, x: u64, 
             copy_row(mut to[at..at + n], from[at..at + n])
         }
     }
+}
+
+/// Copies `n` rows of `n` samples.
+@inline(always) @overflow(wrap)
+fn copy_rows(from: [i16], at: u64, stride: u64, mut to: [i16], to_at: u64, to_stride: u64, n: u64) {
+    for y in 0..n { copy_row(mut to[to_at + y * to_stride..to_at + y * to_stride + n], from[at + y * stride..at + y * stride + n]) }
 }
 
 @inline @overflow(wrap)

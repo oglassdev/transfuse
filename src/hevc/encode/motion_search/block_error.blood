@@ -1,14 +1,5 @@
 namespace transfuse.hevc.encode
 
-// Distances between two blocks of samples with up to 10 bits. Sides are multiples of 4 up to 64. Blocks
-// are measured in tiles of 16, 8 or 4 columns, whose rows get constant numbers so that a tile needs one
-// bounds check for each block.
-
-/// Sum of absolute differences.
-pub fn block_sad(a: [i16], a_at: u64, a_stride: u64, b: [i16], b_at: u64, b_stride: u64, w: u64, h: u64) -> u32 {
-    measure(Blocks { a: a[a_at..], b: b[b_at..], a_step: a_stride & 65535, b_step: b_stride & 65535 }, w, h, .Sad)
-}
-
 /// Sum of squared differences.
 pub fn block_ssd(a: [i16], a_at: u64, a_stride: u64, b: [i16], b_at: u64, b_stride: u64, w: u64, h: u64) -> u32 {
     measure(Blocks { a: a[a_at..], b: b[b_at..], a_step: a_stride & 65535, b_step: b_stride & 65535 }, w, h, .Ssd)
@@ -86,7 +77,7 @@ priv fn Blocks.fours(k: Blocks, x: u64, y: u64, w: u64) -> simd<i16, 16> {
 }
 
 @derive(Copy, Eq)
-priv enum Measure { Sad, Ssd, Satd4, Satd8 }
+priv enum Measure { Ssd, Satd4, Satd8 }
 
 @derive(Copy)
 priv struct Blocks { a: [i16], b: [i16], a_step: u64, b_step: u64 }
@@ -123,20 +114,16 @@ priv fn Blocks.tile(k: Blocks, x: u64, y: u64, w: u64, h: u64, m: Measure) -> si
     let d3 = t.difference(3, w)
     if m is .Satd4 { return transfuse.encode.spread16(transfuse.encode.transformed4(d0, d1, d2, d3)) }
     if h == 4 {
-        if m is .Ssd { return square(d0) + square(d1) + square(d2) + square(d3) }
-        return transfuse.encode.spread16(size(d0) + size(d1) + size(d2) + size(d3))
+        return square(d0) + square(d1) + square(d2) + square(d3)
     }
     let d4 = t.difference(4, w)
     let d5 = t.difference(5, w)
     let d6 = t.difference(6, w)
     let d7 = t.difference(7, w)
     if m is .Satd8 { return transfuse.encode.transformed8([d0, d1, d2, d3, d4, d5, d6, d7]) }
-    if m is .Ssd { return square(d0) + square(d1) + square(d2) + square(d3) + square(d4) + square(d5) + square(d6) + square(d7) }
-    transfuse.encode.spread16(size(d0) + size(d1) + size(d2) + size(d3) + size(d4) + size(d5) + size(d6) + size(d7))
+    square(d0) + square(d1) + square(d2) + square(d3) + square(d4) + square(d5) + square(d6) + square(d7)
 }
 
-@inline(always)
-priv fn size(v: simd<i16, 16>) -> simd<i16, 16> { transfuse.encode.size16(v) }
 @inline(always)
 priv fn square(v: simd<i16, 16>) -> simd<i32, 8> { std.simd.i16x16.madd(v, v) }
 

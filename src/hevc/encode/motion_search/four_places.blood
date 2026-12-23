@@ -2,34 +2,34 @@ namespace transfuse.hevc.encode
 
 /// Four places in one plane and the source block they are compared with, whose rows are `WORK_ROW` apart.
 @derive(Copy)
-priv struct Places { src: [i16], r0: [i16], r1: [i16], r2: [i16], r3: [i16], stride: u64 }
+priv struct FourPlaces { src: [i16], r0: [i16], r1: [i16], r2: [i16], r3: [i16], stride: u64 }
 
 @inline(always) @overflow(wrap)
-priv fn Places.of(src: [i16], from: u64, ref: [i16], at: [u64; 4], stride: u64) -> Places {
-    Places { src: src[from..], r0: ref[at[0]..], r1: ref[at[1]..], r2: ref[at[2]..], r3: ref[at[3]..], stride: stride & 65535 }
+priv fn FourPlaces.of(src: [i16], from: u64, ref: [i16], at: [u64; 4], stride: u64) -> FourPlaces {
+    FourPlaces { src: src[from..], r0: ref[at[0]..], r1: ref[at[1]..], r2: ref[at[2]..], r3: ref[at[3]..], stride: stride & 65535 }
 }
 
 @inline(always) @overflow(wrap)
-priv fn Places.tile(p: Places, x: u64, y: u64, w: u64, h: u64) -> Places {
+priv fn FourPlaces.tile(p: FourPlaces, x: u64, y: u64, w: u64, h: u64) -> FourPlaces {
     let i = y * WORK_ROW + x
     let j = y * p.stride + x
     let len = (h - 1) * p.stride + w
-    Places { src: p.src[i..i + (h - 1) * WORK_ROW + w], r0: p.r0[j..j + len], r1: p.r1[j..j + len], r2: p.r2[j..j + len], r3: p.r3[j..j + len], stride: p.stride }
+    FourPlaces { src: p.src[i..i + (h - 1) * WORK_ROW + w], r0: p.r0[j..j + len], r1: p.r1[j..j + len], r2: p.r2[j..j + len], r3: p.r3[j..j + len], stride: p.stride }
 }
 
 @inline(always) @overflow(wrap)
-priv fn Places.add_row(p: Places, y: u64, w: u64, mut sum: [simd<i16, 16>; 4]) {
+priv fn FourPlaces.add_row(p: FourPlaces, y: u64, w: u64, mut sum: [simd<i16, 16>; 4]) {
     let v = lanes(p.src, y * WORK_ROW, w)
     let k = y * p.stride
-    sum[0] = sum[0] + size(v - lanes(p.r0, k, w))
-    sum[1] = sum[1] + size(v - lanes(p.r1, k, w))
-    sum[2] = sum[2] + size(v - lanes(p.r2, k, w))
-    sum[3] = sum[3] + size(v - lanes(p.r3, k, w))
+    sum[0] = sum[0] + transfuse.encode.size16(v - lanes(p.r0, k, w))
+    sum[1] = sum[1] + transfuse.encode.size16(v - lanes(p.r1, k, w))
+    sum[2] = sum[2] + transfuse.encode.size16(v - lanes(p.r2, k, w))
+    sum[3] = sum[3] + transfuse.encode.size16(v - lanes(p.r3, k, w))
 }
 
 /// Absolute differences of a tile, by column, for each place. At most 16 rows, so that lanes stay below 16384.
 @inline(always)
-priv fn Places.columns(p: Places, x: u64, y: u64, w: u64, h: u64) -> [simd<i16, 16>; 4] {
+priv fn FourPlaces.columns(p: FourPlaces, x: u64, y: u64, w: u64, h: u64) -> [simd<i16, 16>; 4] {
     let t = p.tile(x, y, w, h)
     let sum = [transfuse.mc.splat16(0); 4]
     t.add_row(0, w, mut sum); t.add_row(1, w, mut sum); t.add_row(2, w, mut sum); t.add_row(3, w, mut sum)
@@ -43,21 +43,21 @@ priv fn Places.columns(p: Places, x: u64, y: u64, w: u64, h: u64) -> [simd<i16, 
 
 /// Sums of absolute differences for four places in one plane.
 fn block_sads(src: [i16], from: u64, ref: [i16], at: [u64; 4], stride: u64, w: u64, h: u64) -> simd<i32, 4> {
-    let p = Places.of(src, from, ref, at, stride)
+    let p = FourPlaces.of(src, from, ref, at, stride)
     let sum = std.simd.i32x4.splat(0)
     let y = 0u64
     while y < h {
         let rows = if h - y >= 16 { 16u64 } else if h - y >= 8 { 8 } else { 4 }
         let x = 0u64
         while w - x >= 16 {
-            sum = sum + (if rows == 16 { place_sums(p.columns(x, y, 16, 16)) } else if rows == 8 { place_sums(p.columns(x, y, 16, 8)) } else { place_sums(p.columns(x, y, 16, 4)) })
+            sum = sum + (if rows == 16 { transfuse.encode.totals4(p.columns(x, y, 16, 16)) } else if rows == 8 { transfuse.encode.totals4(p.columns(x, y, 16, 8)) } else { transfuse.encode.totals4(p.columns(x, y, 16, 4)) })
             x += 16
         }
         if w - x >= 8 {
-            sum = sum + (if rows == 16 { place_sums(p.columns(x, y, 8, 16)) } else if rows == 8 { place_sums(p.columns(x, y, 8, 8)) } else { place_sums(p.columns(x, y, 8, 4)) })
+            sum = sum + (if rows == 16 { transfuse.encode.totals4(p.columns(x, y, 8, 16)) } else if rows == 8 { transfuse.encode.totals4(p.columns(x, y, 8, 8)) } else { transfuse.encode.totals4(p.columns(x, y, 8, 4)) })
             x += 8
         }
-        if x < w { sum = sum + (if rows == 16 { place_sums(p.columns(x, y, 4, 16)) } else if rows == 8 { place_sums(p.columns(x, y, 4, 8)) } else { place_sums(p.columns(x, y, 4, 4)) }) }
+        if x < w { sum = sum + (if rows == 16 { transfuse.encode.totals4(p.columns(x, y, 4, 16)) } else if rows == 8 { transfuse.encode.totals4(p.columns(x, y, 4, 8)) } else { transfuse.encode.totals4(p.columns(x, y, 4, 4)) }) }
         y += rows
     }
     sum
@@ -66,15 +66,15 @@ fn block_sads(src: [i16], from: u64, ref: [i16], at: [u64; 4], stride: u64, w: u
 /// Absolute differences of 4x4 equal parts of a square block of 16, 32 or 64 at four places, by place and
 /// row of parts.
 fn cell_sads(src: [i16], from: u64, ref: [i16], at: [u64; 4], stride: u64, side: u64) -> [[simd<i32, 4>; 4]; 4] {
-    let p = Places.of(src, from, ref, at, stride)
+    let p = FourPlaces.of(src, from, ref, at, stride)
     let out = [[std.simd.i32x4.splat(0); 4]; 4]
     if side == 64 {
         for row in 0..4u64 {
             let y = row * 16
-            let c0 = place_sums(p.columns(0, y, 16, 16)).to_array()
-            let c1 = place_sums(p.columns(16, y, 16, 16)).to_array()
-            let c2 = place_sums(p.columns(32, y, 16, 16)).to_array()
-            let c3 = place_sums(p.columns(48, y, 16, 16)).to_array()
+            let c0 = transfuse.encode.totals4(p.columns(0, y, 16, 16)).to_array()
+            let c1 = transfuse.encode.totals4(p.columns(16, y, 16, 16)).to_array()
+            let c2 = transfuse.encode.totals4(p.columns(32, y, 16, 16)).to_array()
+            let c3 = transfuse.encode.totals4(p.columns(48, y, 16, 16)).to_array()
             for i in 0..4u64 { out[i][row] = std.simd.i32x4.from_array([c0[i], c1[i], c2[i], c3[i]]) }
         }
     } else if side == 32 {
@@ -116,22 +116,4 @@ priv fn eights(v: [simd<i16, 16>; 4]) -> simd<i32, 8> {
         s[0].to_i32() & 65535, s[1].to_i32() & 65535, s[2].to_i32() & 65535, s[3].to_i32() & 65535,
         s[8].to_i32() & 65535, s[9].to_i32() & 65535, s[10].to_i32() & 65535, s[11].to_i32() & 65535,
     ])
-}
-
-/// Sums of all lanes for each place.
-@inline(always) @overflow(wrap)
-priv fn place_sums(v: [simd<i16, 16>; 4]) -> simd<i32, 4> {
-    let a = halves_added(v[0], v[1])
-    let b = halves_added(v[2], v[3])
-    let x = a.to_array()
-    let y = b.to_array()
-    let s = (std.simd.i32x8.from_array([x[0], x[2], y[0], y[2], x[4], x[6], y[4], y[6]]) + std.simd.i32x8.from_array([x[1], x[3], y[1], y[3], x[5], x[7], y[5], y[7]])).to_array()
-    std.simd.i32x4.from_array([s[0], s[1], s[2], s[3]]) + std.simd.i32x4.from_array([s[4], s[5], s[6], s[7]])
-}
-/// Four sums of four lanes each from both.
-@inline(always) @overflow(wrap)
-priv fn halves_added(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i32, 8> {
-    let x = transfuse.encode.spread16(a).to_array()
-    let y = transfuse.encode.spread16(b).to_array()
-    std.simd.i32x8.from_array([x[0], x[2], y[0], y[2], x[4], x[6], y[4], y[6]]) + std.simd.i32x8.from_array([x[1], x[3], y[1], y[3], x[5], x[7], y[5], y[7]])
 }

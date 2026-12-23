@@ -32,16 +32,32 @@ priv fn flag_row(log2: u32, scan: u64, first: bool, near: u64) -> u64 {
     (if log2 == 3 { 3 + scan * 8 } else { 27 }) + (if first { 0 } else { 4 }) + near
 }
 
-/// For contexts laid out like the decoder's `Contexts.states`. Takes about a microsecond.
-@overflow(wrap)
-pub fn ResidualCosts.build(states: [u8; 256]) -> ResidualCosts {
+/// For contexts laid out like the decoder's `Contexts.states`.
+fn ResidualCosts.of(p: CodeParams, states: [u8; 256]) -> ResidualCosts {
     let c = ResidualCosts { bins: [[0.0; 2]; 256], flags: [[FlagRow { below: [0.0; 17], more: [0.0; 16] }; 35]; 2], last: [[0.0; 10]; 16] }
+    c.rebuild(p, states)
+    c
+}
+
+/// Makes `c` what `of` would return. Takes about a microsecond.
+@overflow(wrap)
+fn ResidualCosts.rebuild(mut c: ResidualCosts, p: CodeParams, states: [u8; 256]) {
     for i in 0..256u64 {
         let s = (states[i] & 127).to_u64()
         c.bins[i] = [transfuse.bits.COST[s].to_f32(), transfuse.bits.COST[s ^ 1].to_f32()]
     }
-    for plane in 0..2u64 { c.price_flags(plane); c.price_last(plane) }
-    c
+    for plane in 0..2u64 {
+        c.price_flags(plane)
+        c.price_last(plane)
+    }
+    let at = RICE_STATS.to_u64()
+    c.stats = if p.lossless && p.persistent_rice { .Some([states[at + 3], states[at + 1]]) } else { .None }
+    if p.lossless && p.skip_context {
+        for plane in 0..2u64 {
+            let ctx = transfuse.hevc.CTX_SIG + 42 + plane
+            c.flags[plane] = [c.row(240, ctx, ctx); 35]
+        }
+    }
 }
 
 /// Fills `flags` of a plane kind.
@@ -82,20 +98,6 @@ priv fn ResidualCosts.price_last(mut c: ResidualCosts, plane: u64) {
             }
         }
     }
-}
-
-/// The same for a picture's parameters.
-fn ResidualCosts.of(p: CodeParams, states: [u8; 256]) -> ResidualCosts {
-    let c = ResidualCosts.build(states)
-    let at = RICE_STATS.to_u64()
-    if p.lossless && p.persistent_rice { c.stats = .Some([states[at + 3], states[at + 1]]) }
-    if p.lossless && p.skip_context {
-        for plane in 0..2u64 {
-            let ctx = transfuse.hevc.CTX_SIG + 42 + plane
-            c.flags[plane] = [c.row(240, ctx, ctx); 35]
-        }
-    }
-    c
 }
 
 /// A row of `SIG_ROWS` with its contexts from `from`, except that position 0 has context `dc`.
