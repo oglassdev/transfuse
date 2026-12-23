@@ -36,10 +36,10 @@ fn Units.role(u: Units, i: u64) -> Role {
 
 fn header_len(codec: transfuse.Codec) -> u64 { match codec { .H264 => 1, .Hevc => 2 } }
 
-/// Keeps a part short enough to decode in some milliseconds: the parameter sets and slices of a
+/// Keeps a part short enough to decode in some milliseconds, or a second if it is `large`: the parameter sets and slices of a
 /// random length, usually from the start.
-fn Units.shorten(mut u: Units, mut rng: std.rand.Rng) {
-    let budget = [6_000u64, 25_000, 100_000, 250_000][rng.below(4)]
+fn Units.shorten(mut u: Units, large: bool, mut rng: std.rand.Rng) {
+    let budget = [6_000u64, 25_000, 100_000, 250_000][rng.below(4)] * (if large { 10 } else { 1 })
     let skip = if rng.below(8) == 0 { rng.below(u.list.len()) } else { 0 }
     let kept: Vec<Vec<u8>> = []
     let slices = 0u64

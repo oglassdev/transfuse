@@ -7,15 +7,22 @@ fn add_sets(mut to: Vec<Vec<u8>>, sps: transfuse.hevc.Sps, pps: transfuse.hevc.P
     to.push(transfuse.hevc.encode.write_pps(pps)[4..].to_vec())
 }
 
-fn random_sps(separate: bool, mut rng: std.rand.Rng) -> transfuse.hevc.Sps {
+fn random_size(large: bool, mut rng: std.rand.Rng) -> (u64, u64) {
+    if large { return pick([(1920u64, 1080u64), (1920, 1080), (1088, 1920), (2560, 1440), (3840, 2160), (4096, 2160)], mut rng) }
+    if rng.below(4) == 0 { return (8 * (1 + rng.below(40)), 8 * (1 + rng.below(12))) }
+    // Rows of blocks wait for lines of other pictures, so there should be many.
+    (8 * (1 + rng.below(16)), 8 * (8 + rng.below(120)))
+}
+
+fn random_sps(separate: bool, width: u64, height: u64, mut rng: std.rand.Rng) -> transfuse.hevc.Sps {
     let chroma: transfuse.media.Chroma = if separate { .Mono } else { pick([transfuse.media.Chroma.C420, .C420, .C422, .C444, .Mono], mut rng) }
     let bits = pick([8u32, 8, 10, 12], mut rng)
     let log2_ctb = 4 + rng.below(3).to_u32()
-    // Rows of blocks wait for lines of other pictures, so there should be many.
-    let (width, height) = if rng.below(4) == 0 { (8 * (1 + rng.below(40)), 8 * (1 + rng.below(12))) } else { (8 * (1 + rng.below(16)), 8 * (8 + rng.below(120))) }
     let size = 1u64 << log2_ctb.to_u64()
     transfuse.hevc.Sps {
-        id: rng.below(16).to_u32(), profile: if chroma is .C420 && bits == 8 { 1 } else if chroma is .C420 && bits == 10 { 2 } else { 4 }, level: 153, chroma,
+        id: rng.below(16).to_u32(), profile: if chroma is .C420 && bits == 8 { 1 } else if chroma is .C420 && bits == 10 { 2 } else { 4 },
+        // Pictures of all sizes may have 16 buffers at level 6.2.
+        level: 186, chroma,
         separate_planes: separate, width, height, crop: transfuse.media.Crop { left: 0, top: 0, width, height }, luma_bits: bits, chroma_bits: bits,
         // Counts of two pictures in a row can lie almost two groups apart, which has to be less than half a cycle.
         poc_lsb_bits: 7 + rng.below(10).to_u32(), max_dec_buffering: (MOST_REFS + MOST_REORDERED).to_u32() + 1, max_reorder: MOST_REORDERED.to_u32() - 1, max_latency_plus1: 0,

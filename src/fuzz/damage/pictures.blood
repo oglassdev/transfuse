@@ -17,7 +17,7 @@ priv fn Units.pictures(u: Units) -> Vec<Span> {
 
 /// Loses, repeats or swaps whole pictures, so that references are missing or come twice, or goes on with another
 /// stream for a while.
-fn Units.damage_pictures(mut u: Units, donor: Units, mut rng: std.rand.Rng) {
+fn Units.damage_pictures(mut u: Units, donor: Units, large: bool, mut rng: std.rand.Rng) {
     let all = u.pictures()
     if all.is_empty() { return }
     let one = all[rng.below(all.len())]
@@ -38,8 +38,8 @@ fn Units.damage_pictures(mut u: Units, donor: Units, mut rng: std.rand.Rng) {
         _ => {
             // The donor's start, then this stream again from its own start.
             let part = Units { codec: donor.codec, list: [n.clone() for n in donor.list] }
-            part.shorten(mut rng)
-            if part.list.any({ n => n.len() > 300_000 }) { return }
+            part.shorten(large, mut rng)
+            if part.list.any({ n => n.len() > (if large { 3_000_000 } else { 300_000 }) }) { return }
             part.list.truncate(60)
             let again = [n.clone() for n in u.list]
             u.list.truncate(one.to)

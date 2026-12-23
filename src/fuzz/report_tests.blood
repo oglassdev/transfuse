@@ -1,0 +1,12 @@
+namespace transfuse.fuzz
+
+test "a result is compared with that of any other thread count" {
+    let logs = [Log.new(), Log.new(), Log.new()]
+    logs[0].outcomes = [(1, "a")]
+    // The first thread count hasn't got to case 2.
+    logs[1].outcomes = [(1, "a"), (2, "b")]
+    logs[2].outcomes = [(1, "a"), (2, "c")]
+    let found = collect(logs, [1, 8, 24])
+    assert found.len() == 1
+    assert found[0].number == 2 && found[0].others == .Some(8) && found[0].threads == 24
+}

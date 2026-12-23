@@ -2,13 +2,21 @@ namespace transfuse.fuzz
 
 /// FFmpeg must show what `r` says, and have no complaints. Uses the file `path` for a moment.
 fn check_with_ffmpeg(r: Reference, path: str) -> Vec<Fault> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let faults = ask_ffmpeg(r, path, "all")?
+    // Its code for the newest processors sometimes differs from the rest.
+    if faults.is_empty() { [] } else { ask_ffmpeg(r, path, "0")? }
+}
+
+/// `processor`: what `-cpuflags` allows.
+priv fn ask_ffmpeg(r: Reference, path: str, processor: str) -> Vec<Fault> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     if r.stream.is_empty() { return [] }
     std.sys.Fs.write(path, r.stream)?
     defer std.sys.Fs.remove(path) ?? ()
     let format = match r.codec { .H264 => "h264", .Hevc => "hevc" }
     let cmd = std.sys.command("ffmpeg")
+    if processor != "all" { cmd.args.push("-cpuflags"); cmd.args.push(processor.clone()) }
     for a in ["-nostdin", "-v", "warning", "-threads", "1", "-probesize", "100M", "-analyzeduration", "100M", "-f", format.clone(), "-i", path.clone(), "-fps_mode", "passthrough", "-noautoscale", "-f", "rawvideo", "-"] { cmd.args.push(a.clone()) }
-    let run = std.sys.run_bytes(cmd, 0)?
+    let run = std.sys.run_bytes(cmd, 1 << 30)?
     let faults: Vec<Fault> = []
     // Other parts of FFmpeg warn of things like low frame rates.
     let log = [l.clone() for l in std.text.from_utf8_lossy(run.stderr).lines() if l.starts_with("[$format @")]

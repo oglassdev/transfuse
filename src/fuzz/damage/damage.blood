@@ -1,7 +1,7 @@
 namespace transfuse.fuzz
 
 /// Damages the stream in one to four ways. `donor` is another stream of the same codec.
-fn Units.damage(mut u: Units, donor: Units, mut rng: std.rand.Rng) {
+fn Units.damage(mut u: Units, donor: Units, large: bool, mut rng: std.rand.Rng) {
     for _ in 0..1 + std.num.min(rng.below(4), rng.below(4)) {
         if u.list.is_empty() { return }
         match rng.below(24) {
@@ -23,7 +23,7 @@ fn Units.damage(mut u: Units, donor: Units, mut rng: std.rand.Rng) {
             13 => u.resize_picture(mut rng),
             14 => u.borrow_sets(donor, mut rng),
             15 | 16 => u.lose_partitions(mut rng),
-            17 | 18 | 19 => u.damage_pictures(donor, mut rng),
+            17 | 18 | 19 => u.damage_pictures(donor, large, mut rng),
             20 | 21 | 22 => u.mislead(mut rng),
             _ => u.borrow_unit(donor, mut rng),
         }

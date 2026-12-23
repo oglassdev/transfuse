@@ -24,23 +24,25 @@ fn Made.units(m: Made) -> Units {
     u
 }
 
-fn make_hevc(mut rng: std.rand.Rng) -> Made {
+/// `large`: pictures of 1080p to 4K.
+fn make_hevc(large: bool, mut rng: std.rand.Rng) -> Made {
     let made = Made { sequences: [], planes: [], beyond_ffmpeg: false }
     let separate = rng.below(8) == 0
     if separate { made.planes = [[], [], []] }
     let count = if separate || rng.below(3) > 0 { 1u64 } else { 2 + rng.below(3) }
-    let budget = [300_000u64, 1_000_000, 2_500_000][rng.below(3)] / count
+    let budget = (if large { [10_000_000u64, 25_000_000, 45_000_000] } else { [300_000u64, 1_000_000, 2_500_000] })[rng.below(3)] / count
     for _ in 0..count {
         let units: Vec<Vec<u8>> = []
-        if make_sequence(separate, budget, mut units, mut made.planes, mut rng) { made.beyond_ffmpeg = true }
+        if make_sequence(separate, large, budget, mut units, mut made.planes, mut rng) { made.beyond_ffmpeg = true }
         made.sequences.push(move units)
     }
     made
 }
 
 /// Returns whether it is beyond FFmpeg.
-priv fn make_sequence(separate: bool, budget: u64, mut units: Vec<Vec<u8>>, mut planes: Vec<Vec<Vec<u8>>>, mut rng: std.rand.Rng) -> bool {
-    let sps = random_sps(separate, mut rng)
+priv fn make_sequence(separate: bool, large: bool, budget: u64, mut units: Vec<Vec<u8>>, mut planes: Vec<Vec<Vec<u8>>>, mut rng: std.rand.Rng) -> bool {
+    let (width, height) = random_size(large, mut rng)
+    let sps = random_sps(separate, width, height, mut rng)
     let pps = random_pps(sps, mut rng)
     // What a stream of one plane has.
     let single = sps.clone()

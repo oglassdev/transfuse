@@ -3,53 +3,59 @@ namespace transfuse.fuzz
 const DEPENDS: str = "result depends on the number of threads"
 
 /// Failures with the same cause.
-struct Found { kind: str, text: str, number: u64, threads: u64, count: u64 }
+struct Found {
+    kind: str
+    text: str
+    number: u64
+    threads: u64
+    /// With which the result differs, if that is what's wrong.
+    others: Option<u64>
+    count: u64
+}
 
 /// Groups the failures of all logs by cause, and adds the cases whose result depends on the thread count.
 fn collect(logs: [Log], threads: [u64]) -> Vec<Found> {
     let found: Vec<Found> = []
-    for i in 0..logs.len() { for f in logs[i].failures { note(mut found, f, threads[i % threads.len()]) } }
+    for i in 0..logs.len() { for f in logs[i].failures { note(mut found, f, threads[i % threads.len()], .None) } }
+    // What came of every case the first time, and in which log. Some thread counts get further than others.
+    let known: std.Map<u64, (u64, str)> = std.Map.new()
     for i in 0..logs.len() {
-        let first = i / threads.len() * threads.len()
-        if i == first { continue }
-        let (a, b) = (0u64, 0u64)
-        // Both are in ascending order, with gaps where a case failed.
-        while a < logs[first].outcomes.len() && b < logs[i].outcomes.len() {
-            let x = logs[first].outcomes[a]
-            let y = logs[i].outcomes[b]
-            if x.0 == y.0 && x.1 != y.1 {
-                let text = "${threads[0]} thread(s): ${x.1}\n${threads[i - first]} thread(s): ${y.1}"
-                note(mut found, Failure { kind: DEPENDS, text, number: x.0 }, threads[i - first])
-            }
-            if x.0 <= y.0 { a += 1 }
-            if y.0 <= x.0 { b += 1 }
+        for (number, outcome) in logs[i].outcomes {
+            let seen: Option<(u64, str)> = try { .Some(known.get(number)?) } catch { std.NotFound { .. } => .None }
+            let .Some((from, first)) = seen else { known.insert(number, (i, outcome.clone())); continue }
+            if first == outcome { continue }
+            let text = "${threads[from % threads.len()]} thread(s): $first\n${threads[i % threads.len()]} thread(s): $outcome"
+            note(mut found, Failure { kind: DEPENDS, text, number }, threads[i % threads.len()], .Some(threads[from % threads.len()]))
         }
     }
     found
 }
 
-priv fn note(mut found: Vec<Found>, f: Failure, threads: u64) {
+priv fn note(mut found: Vec<Found>, f: Failure, threads: u64, others: Option<u64>) {
     for i in 0..found.len() {
         if found[i].kind == f.kind {
             found[i].count += 1
             return
         }
     }
-    found.push(Found { kind: f.kind.clone(), text: f.text.clone(), number: f.number, threads, count: 1 })
+    found.push(Found { kind: f.kind.clone(), text: f.text.clone(), number: f.number, threads, others, count: 1 })
 }
 
-fn summary(logs: [Log], seconds: u64) -> str {
+fn summary(logs: [Log], threads: [u64], seconds: u64) -> str {
     let (cases, pictures, fine, errors, failures) = (0u64, 0u64, 0u64, 0u64, 0u64)
     let slowest = (0u64, 0u64)
-    let largest = (0u64, 0u64)
-    for l in logs {
+    let largest: Vec<(u64, u64)> = [(0, 0) for _ in threads]
+    for i in 0..logs.len() {
+        let l = logs[i]
+        let k = i % threads.len()
         cases += l.cases
         pictures += l.pictures
         fine += l.fine
         errors += l.errors
         failures += l.failures.len()
         if l.slowest.0 > slowest.0 { slowest = l.slowest }
-        if l.largest.0 > largest.0 { largest = l.largest }
+        if l.largest.0 > largest[k].0 { largest[k] = l.largest }
     }
-    "$cases cases in $seconds s: $fine went through, $errors ended in an error, $failures failed; $pictures pictures came out\nslowest ${slowest.0} ms (case ${slowest.1}), most memory ${largest.0 / 1024} MB (case ${largest.1})\n"
+    let memory = std.text.join(["${largest[k].0 / 1024} MB with ${threads[k]} thread(s) (case ${largest[k].1})" for k in 0..threads.len()], ", ")
+    "$cases cases in $seconds s: $fine went through, $errors ended in an error, $failures failed; $pictures pictures came out\nslowest ${slowest.0} ms (case ${slowest.1}), most memory: $memory\n"
 }

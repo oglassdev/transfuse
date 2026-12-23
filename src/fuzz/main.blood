@@ -29,7 +29,7 @@ pub struct Cli {
     pub out: str
     @cli.Command(default: "1", value_name: "N", help: "Let FFmpeg check one in N encoded streams, or 0 for none")
     pub ffmpeg: u64
-    @cli.Command(help: "Encode pictures of 1080p to 4K instead of small ones, which takes seconds per case")
+    @cli.Command(help: "Pictures of 1080p to 4K instead of small ones, which takes seconds per case. Damages the streams in the folder large beside the other sets, which end in .264 or .265")
     pub large: bool
     @cli.Command(value_name: "OLD,NEW", help: "Also decode every damaged stream with two transfuse programs, which must give the same frames and both succeed or both fail")
     pub against: Option<str>
@@ -77,10 +77,20 @@ priv fn Cli.supply(c: Cli) -> Supply needs { std.sys.Fs } fails { std.sys.IoErro
         }
     }
     let filters = [std.text.lower(f) for f in c.filters]
+    if c.large { everything = large_streams(c.official) }
     let streams = [s.clone() for s in everything if is_wanted(s, filters)]
     let s = Supply { encoders: encoders_in(filters), makes: filters.is_empty() || filters.any({ f => MADE.contains(f) }), streams: move streams, everything: move everything, seed: c.seed, large: c.large }
     if s.streams.is_empty() && s.encoders.is_empty() && !s.makes { fail std.sys.io(.Invalid, "no stream matches") }
     s
+}
+
+priv fn large_streams(official: str) -> Vec<transfuse.conform.Stream> needs { std.sys.Fs } {
+    let out: Vec<transfuse.conform.Stream> = []
+    for e in std.sys.Fs.list("$official/large") ?? [] {
+        if !(e.name.ends_with(".264") || e.name.ends_with(".265")) { continue }
+        out.push(transfuse.conform.Stream { codec: if e.name.ends_with(".264") { .H264 } else { .Hevc }, path: "$official/large/${e.name}", name: "large/${e.name}" })
+    }
+    out
 }
 
 priv fn encoders_in(filters: [str]) -> Vec<transfuse.Codec> {
@@ -138,13 +148,13 @@ priv fn Cli.run_children(c: Cli, supply: Supply) -> u8 needs { std.sys.Fs, std.s
         watch(Lane { first: c.case_number ?? k, step: lanes, count, threads: threads[i % threads.len()], ffmpeg: if i % threads.len() == 0 { c.ffmpeg } else { 0 } }, setup, stop)
     })
     let found = collect(logs, threads)
-    std.sys.Stdio.write_out(summary(logs, (std.sys.Clock.now() - from) / 1_000_000_000))?
-    for f in found { c.report(supply, f, threads[0], setup)? }
+    std.sys.Stdio.write_out(summary(logs, threads, (std.sys.Clock.now() - from) / 1_000_000_000))?
+    for f in found { c.report(supply, f, setup)? }
     if found.is_empty() { 0 } else { 1 }
 }
 
 /// Prints a failure and how to see it again, with the smallest file that still has it.
-priv fn Cli.report(c: Cli, supply: Supply, f: Found, first_threads: u64, setup: Setup) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+priv fn Cli.report(c: Cli, supply: Supply, f: Found, setup: Setup) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let one = supply.case(f.number)?
     let source = one.source.clone()
     let kind = one.kind()
@@ -154,7 +164,7 @@ priv fn Cli.report(c: Cli, supply: Supply, f: Found, first_threads: u64, setup: 
         .Check { .. } => "decode $path -o /dev/null -t ${f.threads} --strict",
         .Encode { recipe } => "encode $path -o $path.stream ${recipe.arguments()} -t ${f.threads}",
     }
-    let counts = if f.kind == DEPENDS { [first_threads, f.threads].to_vec() } else { [f.threads].to_vec() }
+    let counts = if f.others is .Some(n) { [n, f.threads].to_vec() } else { [f.threads].to_vec() }
     let again = shrink(move one, f.number, f.kind, counts, path, setup, 20_000_000_000)
     let chosen = std.text.join([" $a" for a in c.filters], "")
     let runs = std.text.join(["$t" for t in counts], ",")
