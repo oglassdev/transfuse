@@ -1,0 +1,16 @@
+namespace transfuse.h264.encode
+
+test "references left to the effort do not raise the level" {
+    // Width, height, rate, then the level and references expected at the default effort.
+    let cases: [[u32; 5]; 6] = [
+        [352, 288, 30, 21, 8], [1280, 720, 30, 31, 5], [1280, 720, 60, 32, 5], [1920, 1080, 24, 40, 4], [1920, 1080, 60, 42, 4],
+        [3840, 2160, 30, 51, 5],
+    ]
+    for c in cases {
+        let format = VideoFormat { width: c[0].to_u64(), height: c[1].to_u64(), rate: [c[2], 1] }
+        let (sps, _) = EncodeOptions { format }.sets()
+        assert [sps.level, sps.max_ref_frames] == [c[3], c[4]]
+    }
+    let (asked, _) = EncodeOptions { format: VideoFormat { width: 1920, height: 1080, rate: [24, 1] }, refs: .Some(16) }.sets()
+    assert [asked.level, asked.max_ref_frames] == [51, 16]
+}

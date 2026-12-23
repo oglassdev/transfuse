@@ -43,15 +43,15 @@ priv fn emit(v: simd<i16, 16>, mut dst: [i16], at: u64, w: u64, mix: bool) {
     if w == 16 { std.simd.i16x16.store_slice(out, mut dst, at) } else { transfuse.mc.store_part(out, mut dst[at..at + w], w) }
 }
 
-/// What a luma kernel is asked for. `mix` averages the result into `dst` for bi-prediction.
+/// What a luma kernel is asked for. Rows of `dst` are `row` apart, and `mix` averages the result into `dst` for bi-prediction.
 @derive(Copy)
-priv struct LumaJob { at: u64, stride: u64, fx: u64, fy: u64, h: u64, max: i16, to: u64, mix: bool }
+priv struct LumaJob { at: u64, stride: u64, fx: u64, fy: u64, h: u64, max: i16, to: u64, row: u64, mix: bool }
 
 /// The luma positions of table 8-12 for up to 10 bits; `deep` means more than 8.
 @overflow(wrap)
 priv fn luma_fast(src: [i16], j: LumaJob, w: u64, deep: bool, mut dst: [i16]) {
     // A window that ends with the block makes the checks of its rows cheap.
-    let span = (j.h - 1) * PRED_STRIDE
+    let span = (j.h - 1) * j.row
     if deep {
         if w == 16 { luma_kernel(src, j, 16, true, mut dst[j.to..j.to + span + 16]) }
         else if w == 8 { luma_kernel(src, j, 8, true, mut dst[j.to..j.to + span + 8]) }
@@ -65,7 +65,7 @@ priv fn luma_fast(src: [i16], j: LumaJob, w: u64, deep: bool, mut dst: [i16]) {
 
 @inline(always)
 priv fn luma_kernel(src: [i16], j: LumaJob, w: u64, deep: bool, mut dst: [i16]) {
-    if j.fx == 0 && j.fy == 0 { copy_block(src, j.at, j.stride, w, j.h, mut dst, j.mix) }
+    if j.fx == 0 && j.fy == 0 { copy_block(src, j.at, j.stride, w, j.h, mut dst, j.row, j.mix) }
     else if j.fy == 0 { line_block(src, j, 1, j.fx, w, deep, mut dst) }
     else if j.fx == 0 { line_block(src, j, j.stride, j.fy, w, deep, mut dst) }
     else if j.fx == 2 { centre_across(src, j, w, deep, mut dst) }
@@ -74,9 +74,9 @@ priv fn luma_kernel(src: [i16], j: LumaJob, w: u64, deep: bool, mut dst: [i16]) 
 }
 
 @inline(always) @overflow(wrap)
-priv fn copy_block(src: [i16], at: u64, stride: u64, w: u64, h: u64, mut dst: [i16], mix: bool) {
+priv fn copy_block(src: [i16], at: u64, stride: u64, w: u64, h: u64, mut dst: [i16], row: u64, mix: bool) {
     let s = src[at..at + (h - 1) * stride + 16]
-    for y in 0..h { emit(transfuse.mc.load16(s, y * stride), mut dst, y * PRED_STRIDE, w, mix) }
+    for y in 0..h { emit(transfuse.mc.load16(s, y * stride), mut dst, y * row, w, mix) }
 }
 
 /// `a`, `b`, `c` for a `step` of 1; `d`, `h`, `n` for a step of one row.
@@ -88,7 +88,7 @@ priv fn line_block(src: [i16], j: LumaJob, step: u64, frac: u64, w: u64, deep: b
         let i = y * j.stride
         let v = round5(t.sum(i, deep), deep, j.max)
         if frac != 2 { v = transfuse.mc.mean16(v, transfuse.mc.load16(near, i)) }
-        emit(v, mut dst, y * PRED_STRIDE, w, j.mix)
+        emit(v, mut dst, y * j.row, w, j.mix)
     }
 }
 
@@ -100,7 +100,7 @@ priv fn diagonal_block(src: [i16], j: LumaJob, w: u64, deep: bool, mut dst: [i16
     for y in 0..j.h {
         let i = y * j.stride
         let v = transfuse.mc.mean16(round5(across.sum(i, deep), deep, j.max), round5(down.sum(i, deep), deep, j.max))
-        emit(v, mut dst, y * PRED_STRIDE, w, j.mix)
+        emit(v, mut dst, y * j.row, w, j.mix)
     }
 }
 
@@ -139,7 +139,7 @@ priv fn centre_rows(m: Taps, row: u64, j: LumaJob, frac: u64, w: u64, deep: bool
         let i = y * row
         let v = if deep { centre_deep(m, i, j.max) } else { centre8(m, i) }
         if frac != 2 { v = transfuse.mc.mean16(v, round5(transfuse.mc.load16(near, i), deep, j.max)) }
-        emit(v, mut dst, y * PRED_STRIDE, w, j.mix)
+        emit(v, mut dst, y * j.row, w, j.mix)
     }
 }
 
@@ -185,7 +185,7 @@ priv fn chroma_pair(cb: [i16], cr: [i16], at_cb: u64, at_cr: u64, j: ChromaJob, 
 /// `chroma_pair` for a single plane.
 @overflow(wrap)
 fn chroma_fast(src: [i16], at: u64, stride: u64, fx: i16, fy: i16, w: u64, h: u64, mut dst: [i16], to: u64, mix: bool) {
-    let j = ChromaJob { stride, fx, fy, h, mix }
+    let j = ChromaJob { stride, fx, fy, h, row: PRED_STRIDE, mix }
     if w == 8 { bilinear_kernel(src, at, j, 8, mut dst, to) }
     else if w == 4 { bilinear_kernel(src, at, j, 4, mut dst, to) }
     else { bilinear_kernel(src, at, j, 2, mut dst, to) }
@@ -193,8 +193,8 @@ fn chroma_fast(src: [i16], at: u64, stride: u64, fx: i16, fy: i16, w: u64, h: u6
 
 @inline(always) @overflow(wrap)
 priv fn bilinear_kernel(src: [i16], at: u64, j: ChromaJob, w: u64, mut dst: [i16], to: u64) {
-    let end = to + (j.h - 1) * PRED_STRIDE + w
-    if j.fx == 0 && j.fy == 0 { return copy_block(src, at, j.stride, w, j.h, mut dst[to..end], j.mix) }
+    let end = to + (j.h - 1) * j.row + w
+    if j.fx == 0 && j.fy == 0 { return copy_block(src, at, j.stride, w, j.h, mut dst[to..end], j.row, j.mix) }
     if j.fx == 0 || j.fy == 0 {
         let frac = j.fx + j.fy
         return chroma_line(src, at, j, if j.fx == 0 { j.stride } else { 1 }, transfuse.mc.splat16(8 * (8 - frac)), transfuse.mc.splat16(8 * frac), w, mut dst[to..end])
@@ -223,7 +223,7 @@ priv fn chroma_line(src: [i16], at: u64, j: ChromaJob, step: u64, wa: simd<i16, 
     let b = src[at + step..at + step + len]
     for y in 0..j.h {
         let i = y * j.stride
-        emit(round6(transfuse.mc.load16(a, i) * wa + transfuse.mc.load16(b, i) * wb), mut dst, y * PRED_STRIDE, w, j.mix)
+        emit(round6(transfuse.mc.load16(a, i) * wa + transfuse.mc.load16(b, i) * wb), mut dst, y * j.row, w, j.mix)
     }
 }
 
@@ -237,7 +237,7 @@ priv fn chroma_square(src: [i16], at: u64, j: ChromaJob, k: Corners, w: u64, mut
     for y in 0..j.h {
         let i = y * j.stride
         let v = transfuse.mc.load16(a, i) * k.a + transfuse.mc.load16(b, i) * k.b + transfuse.mc.load16(c, i) * k.c + transfuse.mc.load16(d, i) * k.d
-        emit(round6(v), mut dst, y * PRED_STRIDE, w, j.mix)
+        emit(round6(v), mut dst, y * j.row, w, j.mix)
     }
 }
 
@@ -245,22 +245,23 @@ priv fn chroma_square(src: [i16], at: u64, j: ChromaJob, k: Corners, w: u64, mut
 @derive(Copy)
 priv struct Blend { w0: i16, w1: i16, round: i32, shift: i32, offset: i32, max: i16 }
 
-/// (8-274) to (8-276). `other` has rows `PRED_STRIDE` apart, and is unused if `w1` is 0.
+/// (8-274) to (8-276). `dst` has rows `row` apart and `other` `PRED_STRIDE`, which is unused if
+/// `w1` is 0.
 @overflow(wrap)
-priv fn weight_block(mut dst: [i16], to: u64, other: [i16], w: u64, h: u64, k: Blend) {
-    if w == 16 { weight_kernel(mut dst, to, other, 16, h, k) }
-    else if w == 8 { weight_kernel(mut dst, to, other, 8, h, k) }
-    else if w == 4 { weight_kernel(mut dst, to, other, 4, h, k) }
-    else { weight_kernel(mut dst, to, other, 2, h, k) }
+priv fn weight_block(mut dst: [i16], to: u64, row: u64, other: [i16], w: u64, h: u64, k: Blend) {
+    if w == 16 { weight_kernel(mut dst, to, row, other, 16, h, k) }
+    else if w == 8 { weight_kernel(mut dst, to, row, other, 8, h, k) }
+    else if w == 4 { weight_kernel(mut dst, to, row, other, 4, h, k) }
+    else { weight_kernel(mut dst, to, row, other, 2, h, k) }
 }
 
 @inline(always) @overflow(wrap)
-priv fn weight_kernel(mut dst: [i16], to: u64, other: [i16], w: u64, h: u64, k: Blend) {
+priv fn weight_kernel(mut dst: [i16], to: u64, row: u64, other: [i16], w: u64, h: u64, k: Blend) {
     let weights = transfuse.mc.pairs(k.w0, k.w1)
     let round = std.simd.i32x8.splat(k.round + (k.offset << k.shift))
     let shift = std.simd.i32x8.splat(k.shift)
     for y in 0..h {
-        let at = to + y * PRED_STRIDE
+        let at = to + y * row
         let a = transfuse.mc.fetch_part(dst[at..at + w], w)
         let b = transfuse.mc.load16(other, y * PRED_STRIDE)
         let low = (std.simd.i16x16.madd(transfuse.mc.zip_low(a, b), weights) + round) >> shift

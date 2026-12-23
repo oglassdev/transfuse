@@ -1,16 +1,16 @@
 namespace transfuse.h264
 
 /// What the chroma kernels need to know about a block, the same for Cb and Cr. The position is in
-/// eighths of a sample.
+/// eighths of a sample, and rows of the prediction `row` apart.
 @derive(Copy)
-priv struct ChromaJob { stride: u64, fx: i16, fy: i16, h: u64, mix: bool }
+priv struct ChromaJob { stride: u64, fx: i16, fy: i16, h: u64, row: u64, mix: bool }
 
 /// Writes the predictions of a `w` by `h` Cb and Cr block at eighth-sample position `(x, y)` to
 /// `dst[to_cb..]` and `dst[to_cr..]`, or averages them with what is there if `mix` (8.4.2.2.2).
 @inline(always) @overflow(wrap)
-priv fn chroma_blocks(pic: transfuse.media.Picture, s: Structure, x: i32, y: i32, w: u64, h: u64, mut dst: [i16], to_cb: u64, to_cr: u64, mix: bool) {
+priv fn chroma_blocks(pic: transfuse.media.Picture, s: Structure, x: i32, y: i32, w: u64, h: u64, mut dst: [i16], to_cb: u64, to_cr: u64, row: u64, mix: bool) {
     let p = field_plane(pic.layout.planes[1], s)
-    let j = ChromaJob { stride: p.stride, fx: (x & 7).to_i16(), fy: (y & 7).to_i16(), h, mix }
+    let j = ChromaJob { stride: p.stride, fx: (x & 7).to_i16(), fy: (y & 7).to_i16(), h, row, mix }
     let bits = pic.layout.format.chroma_bits
     if transfuse.mc.is_inside(p, x >> 3, y >> 3, w + (if j.fx == 0 { 0 } else { 1 }), h + (if j.fy == 0 { 0 } else { 1 })) {
         let at = p.at + (y >> 3).to_u64() * p.stride + (x >> 3).to_u64()
@@ -45,7 +45,7 @@ priv fn chroma_wide(src: [i16], at: u64, j: ChromaJob, w: u64, mut dst: [i16], t
     let below = if j.fy == 0 { 0 } else { j.stride }
     for y in 0..j.h {
         let row = at + y * j.stride
-        let d = to + y * PRED_STRIDE
+        let d = to + y * j.row
         chroma_row(src[row..row + w + right], src[row + below..row + below + w + right], right, j.fx.to_i32(), j.fy.to_i32(), j.mix, mut dst[d..d + w])
     }
 }

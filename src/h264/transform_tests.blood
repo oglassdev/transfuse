@@ -101,8 +101,8 @@ priv fn check_blocks(n: u64, bits: u32, mut noise: Noise) needs { std.test.Asser
         let before = s
         let at = 3 * STRIDE + 5
         let d8 = [0i32; 64]
-        if n == 4 { add4(mut s, at, scales.dequant4(list, qp).block4(packed, 0), max) }
-        else { scales.dequant8(list, qp).block8(packed, mut d8); add8(mut s, at, d8, max) }
+        if n == 4 { add4(mut s, at, STRIDE, scales.dequant4(list, qp).block4(packed, 0), max) }
+        else { scales.dequant8(list, qp).block8(packed, mut d8); add8(mut s, at, STRIDE, d8, max) }
         let same = true
         for i in 0..1632u64 {
             let (dy, dx) = (i / STRIDE, i % STRIDE)
@@ -114,7 +114,7 @@ priv fn check_blocks(n: u64, bits: u32, mut noise: Noise) needs { std.test.Asser
         if packed.len() == 1 && c[0] != 0 {
             let t = before
             let q = if n == 4 { scales.dequant4(list, qp) } else { scales.dequant8(list, qp) }
-            add_dc(mut t, at, n, q.apply(c[0], 0), max)
+            add_dc(mut t, at, STRIDE, n, q.apply(c[0], 0), max)
             for i in 0..1632u64 { if s[i] != t[i] { same = false } }
             assert same
         }
@@ -188,8 +188,8 @@ test "lossless residuals accumulate along the prediction direction" {
     let r = [0i32; 256]
     for y in 0..4u64 { for x in 0..4u64 { r[y * 16 + x] = 1 } }
     let t = r
-    add_bypass(mut s, 40, 4, 4, mut r, .Vertical, 255)
+    add_bypass(mut s, 40, STRIDE, 4, 4, mut r, .Vertical, 255)
     assert s[40] == 101 && s[43] == 101 && s[40 + 3 * STRIDE] == 104
-    add_bypass(mut s, 40, 4, 4, mut t, .Horizontal, 255)
+    add_bypass(mut s, 40, STRIDE, 4, 4, mut t, .Horizontal, 255)
     assert s[40] == 102 && s[43] == 105 && s[40 + 3 * STRIDE] == 105
 }

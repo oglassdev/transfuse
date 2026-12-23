@@ -51,12 +51,12 @@ test "a decoder shows exactly what the encoder reconstructed" {
             assert stream.len() > 100
         }
         for effort in [0u32, 1, 5] {
-            let stream = encode_and_check(EncodeOptions { format: FORMAT, effort, refs: 1 + effort }, pictures[0..5])
+            let stream = encode_and_check(EncodeOptions { format: FORMAT, effort, refs: .Some(1 + effort) }, pictures[0..5])
             assert stream.len() > 100
         }
         // Reordered pictures, some of them references and some coded together.
         for refs in [2u32, 4] {
-            let stream = encode_and_check(EncodeOptions { format: FORMAT, refs, max_b: .Some(5), max_key: 20 }, moving_scenes(24))
+            let stream = encode_and_check(EncodeOptions { format: FORMAT, refs: .Some(refs), max_b: .Some(5), max_key: 20 }, moving_scenes(24))
             assert stream.len() > 100
         }
     }
@@ -74,7 +74,7 @@ test "fading pictures are predicted with weights that decoders apply the same wa
             fading.push(p)
         }
         let still = [fading[0].clone() for _ in 0..10u64]
-        let o = EncodeOptions { format: FORMAT, rate: .Constant { qp: 24 }, refs: 2 }
+        let o = EncodeOptions { format: FORMAT, rate: .Constant { qp: 24 }, refs: .Some(2) }
         // Without weights, the change in brightness would cost far more than the first picture.
         assert encode_and_check(o, fading).len() < 2 * encode_and_check(o, still).len()
     }

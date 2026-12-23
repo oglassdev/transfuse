@@ -8,7 +8,7 @@ priv struct EncodeRequest {
     crf: Option<f64>
     bitrate: Option<u64>
     tune: transfuse.h264.encode.Tune
-    refs: u64
+    refs: Option<u64>
     b_frames: Option<u64>
     effort: u64
     recon: Option<str>
@@ -28,7 +28,7 @@ priv fn encode_file(file: str, output: str, r: EncodeRequest) needs { std.sys.Fs
     let keep = !r.recon.is_none()
 
     let encoder = transfuse.h264.encode.Encoder.new(transfuse.h264.encode.EncodeOptions {
-        format: reader.format, rate: rate_mode(r)?, tune: r.tune, refs: std.num.clamp(r.refs, 1, 16).to_u32(), max_b: r.b_frames,
+        format: reader.format, rate: rate_mode(r)?, tune: r.tune, refs: r.refs.map({ move n => std.num.clamp(n, 1, 16).to_u32() }), max_b: r.b_frames,
         effort: std.num.min(r.effort, 5).to_u32(),
     })
     let out: Vec<u8> = []
