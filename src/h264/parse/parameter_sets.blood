@@ -1,0 +1,190 @@
+namespace transfuse.h264
+
+/// The largest picture any level allows (table A-1), and the longest side that goes with it (A.3.1).
+priv const MAX_FRAME_MBS: u32 = 139264
+/// `MaxDpbMbs` of level 6.2.
+pub const MAX_DPB_MBS: u32 = 696320
+priv const MAX_SIDE_MBS: u32 = 1055
+
+/// Parses `seq_parameter_set_data` (7.3.2.1.1).
+pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
+    let r = transfuse.bits.Reader.new(payload)
+    let profile = r.u(8)?
+    let constraints = 0u32
+    for i in 0..6u32 { if r.flag()? { constraints |= 1 << i } }
+    r.u(2)?
+    let level = r.u(8)?
+    let id = r.ue_max(31, "seq_parameter_set_id")?
+
+    let format = 1u32
+    let separate_planes = false
+    let luma_bits = 8u32
+    let chroma_bits = 8u32
+    let lossless = false
+    let scaling: Vec<ListSyntax> = []
+    if has_chroma_format(profile) {
+        format = r.ue_max(3, "chroma_format_idc")?
+        if format == 3 { separate_planes = r.flag()? }
+        luma_bits = 8 + r.ue_max(6, "bit_depth_luma_minus8")?
+        chroma_bits = 8 + r.ue_max(6, "bit_depth_chroma_minus8")?
+        lossless = r.flag()?
+        if r.flag()? { scaling = scaling_lists(mut r, if format == 3 { 12 } else { 8 })? }
+    }
+
+    let frame_num_bits = 4 + r.ue_max(12, "log2_max_frame_num_minus4")?
+    let poc_type = r.ue_max(2, "pic_order_cnt_type")?
+    let poc_lsb_bits = 4u32
+    let delta_poc_always_zero = false
+    let offset_non_ref = 0i32
+    let offset_top_to_bottom = 0i32
+    let poc_cycle: Vec<i32> = []
+    if poc_type == 0 {
+        poc_lsb_bits = 4 + r.ue_max(12, "log2_max_pic_order_cnt_lsb_minus4")?
+    } else if poc_type == 1 {
+        delta_poc_always_zero = r.flag()?
+        offset_non_ref = r.se()?
+        offset_top_to_bottom = r.se()?
+        for _ in 0..r.ue_max(255, "num_ref_frames_in_pic_order_cnt_cycle")? { poc_cycle.push(r.se()?) }
+    }
+
+    let max_ref_frames = r.ue_max(16, "max_num_ref_frames")?
+    let gaps_allowed = r.flag()?
+    let wide = r.ue_max(MAX_SIDE_MBS - 1, "pic_width_in_mbs_minus1")? + 1
+    let map_high = r.ue_max(MAX_SIDE_MBS - 1, "pic_height_in_map_units_minus1")? + 1
+    let frame_mbs_only = r.flag()?
+    let mbaff = if frame_mbs_only { false } else { r.flag()? }
+    let high = if frame_mbs_only { map_high } else { 2 * map_high }
+    if high > MAX_SIDE_MBS || wide * high > MAX_FRAME_MBS { fail .Malformed { what: "picture size" } }
+    if max_ref_frames > MAX_DPB_MBS / (wide * high) { fail .Malformed { what: "max_num_ref_frames" } }
+    let direct_8x8_inference = r.flag()?
+    if !frame_mbs_only && !direct_8x8_inference { fail .Malformed { what: "direct_8x8_inference_flag" } }
+
+    let chroma: transfuse.media.Chroma = if separate_planes || format == 0 { .Mono } else if format == 1 { .C420 } else if format == 2 { .C422 } else { .C444 }
+    let width = wide.to_u64() * 16
+    let height = high.to_u64() * 16
+    let crop = transfuse.media.Crop { left: 0, top: 0, width, height }
+    if r.flag()? {
+        let mono = chroma is .Mono
+        let unit_x = if mono { 1u64 } else { 1u64 << chroma.shift_x() }
+        let unit_y = (if mono { 1u64 } else { 1u64 << chroma.shift_y() }) * (if frame_mbs_only { 1 } else { 2 })
+        let left = r.ue()?.to_u64() * unit_x
+        let right = r.ue()?.to_u64() * unit_x
+        let top = r.ue()?.to_u64() * unit_y
+        let bottom = r.ue()?.to_u64() * unit_y
+        if left + right >= width || top + bottom >= height { fail .Malformed { what: "frame cropping" } }
+        crop = transfuse.media.Crop { left, top, width: width - left - right, height: height - top - bottom }
+    }
+
+    let reorder_frames: Option<u32> = .None
+    let max_dec_buffering: Option<u32> = .None
+    let frame_rate: Option<[u32; 2]> = .None
+    let signal = transfuse.media.Signal {}
+    let hrd: Option<transfuse.media.Hrd> = .None
+    if r.flag()? && parse_vui(mut r, mut frame_rate, mut signal, mut hrd)? {
+        reorder_frames = .Some(r.ue()?)
+        max_dec_buffering = .Some(r.ue()?)
+    }
+
+    Sps {
+        id, profile, constraints, level, chroma, separate_planes, luma_bits, chroma_bits, lossless, scaling, frame_num_bits,
+        poc_type, poc_lsb_bits, delta_poc_always_zero, offset_non_ref, offset_top_to_bottom, poc_cycle, max_ref_frames,
+        gaps_allowed, mbs_wide: wide.to_u64(), mbs_high: high.to_u64(), frame_mbs_only, mbaff, direct_8x8_inference, crop,
+        reorder_frames, max_dec_buffering, frame_rate, signal, hrd,
+    }
+}
+
+/// The profiles whose sequence parameter sets carry the chroma format, bit depths and scaling lists.
+fn has_chroma_format(profile: u32) -> bool {
+    let high = profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44
+    high || profile == 83 || profile == 86 || profile == 118 || profile == 128 || profile == 134 || profile == 135 || profile == 138 || profile == 139
+}
+
+/// Reads `vui_parameters` (E.1.1) up to `max_num_reorder_frames`. Returns
+/// whether that element is present.
+priv fn parse_vui(mut r: transfuse.bits.Reader, mut frame_rate: Option<[u32; 2]>, mut signal: transfuse.media.Signal, mut hrd: Option<transfuse.media.Hrd>) -> bool fails { transfuse.media.Error } {
+    signal = transfuse.media.Signal.parse(mut r)?
+    if r.flag()? {
+        // A tick is one field.
+        let field_ticks = r.u(32)?
+        let scale = r.u(32)?
+        if field_ticks > 0 && scale > 0 && field_ticks < 1 << 31 { frame_rate = .Some([scale, 2 * field_ticks]) }
+        r.flag()?
+    }
+    let nal_hrd = r.flag()?
+    if nal_hrd { hrd = .Some(parse_hrd(mut r)?) }
+    let vcl_hrd = r.flag()?
+    if vcl_hrd {
+        let h = parse_hrd(mut r)?
+        if !nal_hrd { hrd = .Some(h) }
+    }
+    if nal_hrd || vcl_hrd { r.flag()? }
+    r.flag()?
+    if !r.flag()? { return false }
+    r.flag()?
+    for _ in 0..4u32 { r.ue()? }
+    true
+}
+
+/// `hrd_parameters` (E.1.2).
+priv fn parse_hrd(mut r: transfuse.bits.Reader) -> transfuse.media.Hrd fails { transfuse.media.Error } {
+    let count = r.ue_max(31, "cpb_cnt_minus1")? + 1
+    let rate_shift = 6 + r.u(4)?.to_u64()
+    let size_shift = 4 + r.u(4)?.to_u64()
+    let h = transfuse.media.Hrd { bits_per_second: 0, bits: 0, initial_delay_len: 0, removal_delay_len: 0, output_delay_len: 0 }
+    for i in 0..count {
+        let rate = (r.ue()?.to_u64() + 1) << rate_shift
+        let size = (r.ue()?.to_u64() + 1) << size_shift
+        r.flag()?
+        if i == 0 { h.bits_per_second = rate; h.bits = size }
+    }
+    h.initial_delay_len = r.u(5)? + 1
+    h.removal_delay_len = r.u(5)? + 1
+    h.output_delay_len = r.u(5)? + 1
+    let _ = r.u(5)?
+    h
+}
+
+/// The entry of a parameter set table, or `None` when `id` was never sent.
+priv fn find_sps(sps: [Option<Sps>], id: u32) -> Option<view Sps> {
+    if id.to_u64() >= sps.len() { return .None }
+    if sps[id.to_u64()] is .Some(s) { .Some(s) } else { .None }
+}
+
+/// Parses `pic_parameter_set_rbsp` (7.3.2.2). The number of 8x8 scaling lists depends on the
+/// sequence parameter set it names; without one the stream is taken not to be 4:4:4.
+pub fn parse_pps(payload: [u8], sps: [Option<Sps>]) -> Pps fails { transfuse.media.Error } {
+    let r = transfuse.bits.Reader.new(payload)
+    let id = r.ue_max(255, "pic_parameter_set_id")?
+    let sps_id = r.ue_max(31, "seq_parameter_set_id")?
+    let cabac = r.flag()?
+    let bottom_poc = r.flag()?
+    let slice_groups = 1 + r.ue_max(7, "num_slice_groups_minus1")?
+    let group_map = if slice_groups > 1 { parse_group_map(mut r, slice_groups)? } else { SliceGroupMap.Single }
+    let l0 = 1 + r.ue_max(31, "num_ref_idx_l0_default_active_minus1")?
+    let l1 = 1 + r.ue_max(31, "num_ref_idx_l1_default_active_minus1")?
+    let weighted_pred = r.flag()?
+    let weighted_bipred = r.u(2)?
+    if weighted_bipred > 2 { fail .Malformed { what: "weighted_bipred_idc" } }
+    // Down to -(26 + QpBdOffsetY); the slice header checks the sum against the real bit depth.
+    let qp = 26 + r.se_in(-62, 25, "pic_init_qp_minus26")?
+    let qs = 26 + r.se_in(-26, 25, "pic_init_qs_minus26")?
+    let cb = r.se_in(-12, 12, "chroma_qp_index_offset")?
+    let deblocking_control = r.flag()?
+    let constrained_intra = r.flag()?
+    let redundant_pic_cnt = r.flag()?
+    let cr = cb
+    let transform_8x8 = false
+    let scaling: Vec<ListSyntax> = []
+    if r.more_rbsp_data() {
+        transform_8x8 = r.flag()?
+        if r.flag()? {
+            let full = if find_sps(sps, sps_id) is .Some(s) { s.chroma is .C444 || s.separate_planes } else { false }
+            scaling = scaling_lists(mut r, 6 + (if !transform_8x8 { 0 } else if full { 6 } else { 2 }))?
+        }
+        cr = r.se_in(-12, 12, "second_chroma_qp_index_offset")?
+    }
+    Pps {
+        id, sps_id, cabac, bottom_poc, slice_groups, group_map, num_ref: [l0, l1], weighted_pred, weighted_bipred, qp, qs,
+        chroma_qp_offset: [cb, cr], deblocking_control, constrained_intra, redundant_pic_cnt, transform_8x8, scaling,
+    }
+}

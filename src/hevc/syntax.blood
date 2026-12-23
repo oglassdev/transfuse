@@ -22,6 +22,32 @@ pub struct PictureSyntax {
     pub pu_tbs: Vec<u32> = []
 }
 
+pub fn PictureSyntax.new() -> PictureSyntax {
+    PictureSyntax { ctbs: [], pus: [], tbs: [], levels: [], units: [], qps: [], units_wide: 0, units_high: 0, pu_tbs: [] }
+}
+
+/// Empties `p` for a new picture, keeping its memory.
+pub fn PictureSyntax.reset(mut p: PictureSyntax, sps: Sps, g: Geometry) {
+    p.ctbs.clear()
+    for rs in 0..g.rs_to_ts.len() {
+        let ts = g.rs_to_ts[rs]
+        p.ctbs.push(Ctb { ts_addr: ts, tile: g.tile_id[ts.to_u64()].to_u16() })
+    }
+    p.pus.clear()
+    p.tbs.clear()
+    p.pu_tbs.clear()
+    p.units_wide = sps.width / 4
+    p.units_high = sps.height / 4
+    let units = p.units_wide * p.units_high
+    if p.units.len() == units {
+        std.slice.fill(mut p.units, 0)
+        std.slice.fill(mut p.qps, 0)
+    } else {
+        p.units = std.Vec.filled(units, 0)
+        p.qps = std.Vec.filled(units, 0)
+    }
+}
+
 @derive(Copy, Eq)
 pub struct Ctb {
     /// Index into the picture's slices (dependent segments share their slice's entry). `NO_SLICE`

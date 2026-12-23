@@ -1,0 +1,187 @@
+namespace transfuse.h264
+
+/// Parses `slice_header` (7.3.3) of a NAL unit of type 1 or 5.
+pub fn parse_slice_header(payload: [u8], nal_type: u32, nal_ref_idc: u32, sps: [Option<Sps>], pps: [Option<Pps>]) -> SliceHeader fails { transfuse.media.Error } {
+    let r = transfuse.bits.Reader.new(payload)
+    let idr = nal_type == 5
+    if idr && nal_ref_idc == 0 { fail .Malformed { what: "nal_ref_idc of an IDR picture" } }
+    let first = r.ue()?
+    let slice_type = r.ue_max(9, "slice_type")? % 5
+    let kind: SliceKind = match slice_type {
+        0 | 3 => .P,
+        1 => .B,
+        _ => .I,
+    }
+    let pps_id = r.ue_max(255, "pic_parameter_set_id")?
+    if pps_id.to_u64() >= pps.len() { fail .Malformed { what: "missing picture parameter set" } }
+    let .Some(p) = pps[pps_id.to_u64()] else { fail .Malformed { what: "missing picture parameter set" } }
+    let .Some(s) = find_sps(sps, p.sps_id) else { fail .Malformed { what: "missing sequence parameter set" } }
+    let is_switching = slice_type > 2
+    // SP and SI slices only exist in the Extended profile, which has none of these.
+    if is_switching && (p.cabac || p.transform_8x8 || s.lossless || !(s.chroma is .C420) || s.luma_bits != 8 || s.chroma_bits != 8) {
+        fail .Unsupported { what: "SP and SI slices outside the Extended profile" }
+    }
+
+    let colour_plane = if s.separate_planes { r.u(2)? } else { 0 }
+    if colour_plane > 2 { fail .Malformed { what: "colour_plane_id" } }
+    let frame_num = r.u(s.frame_num_bits)?
+    let structure: Structure = .Frame
+    if !s.frame_mbs_only && r.flag()? { structure = if r.flag()? { .Bottom } else { .Top } }
+    let is_frame = structure is .Frame
+    let mbaff = s.mbaff && is_frame
+    let pic_mbs = s.mbs_wide * (if is_frame { s.mbs_high } else { s.mbs_high / 2 })
+    let first_mb = if mbaff { first.to_u64() * 2 } else { first.to_u64() }
+    if first_mb >= pic_mbs { fail .Malformed { what: "first_mb_in_slice" } }
+    let idr_pic_id = if idr { r.ue_max(65535, "idr_pic_id")? } else { 0 }
+
+    let poc_lsb = 0u32
+    let delta_poc_bottom = 0i32
+    let delta_poc: [i32; 2] = [0, 0]
+    if s.poc_type == 0 {
+        poc_lsb = r.u(s.poc_lsb_bits)?
+        if p.bottom_poc && is_frame { delta_poc_bottom = r.se()? }
+    } else if s.poc_type == 1 && !s.delta_poc_always_zero {
+        delta_poc[0] = r.se()?
+        if p.bottom_poc && is_frame { delta_poc[1] = r.se()? }
+    }
+    let redundant_pic_cnt = if p.redundant_pic_cnt { r.ue_max(127, "redundant_pic_cnt")? } else { 0 }
+
+    let is_b = kind is .B
+    let direct_spatial = if is_b { r.flag()? } else { false }
+    let num_ref: [u32; 2] = [0, 0]
+    if !(kind is .I) {
+        num_ref = [p.num_ref[0], if is_b { p.num_ref[1] } else { 0 }]
+        if r.flag()? {
+            num_ref[0] = 1 + r.ue_max(31, "num_ref_idx_l0_active_minus1")?
+            if is_b { num_ref[1] = 1 + r.ue_max(31, "num_ref_idx_l1_active_minus1")? }
+        }
+        let most = if is_frame { 16u32 } else { 32 }
+        if num_ref[0] > most || num_ref[1] > most { fail .Malformed { what: "active reference count" } }
+    }
+    let ref_changes: [Vec<RefChange>; 2] = [[], []]
+    if num_ref[0] > 0 { ref_changes[0] = parse_ref_changes(mut r, num_ref[0])? }
+    if num_ref[1] > 0 { ref_changes[1] = parse_ref_changes(mut r, num_ref[1])? }
+    let weights: Option<WeightTable> = .None
+    if (p.weighted_pred && kind is .P) || (p.weighted_bipred == 1 && is_b) {
+        weights = .Some(parse_weights(mut r, num_ref, !(s.chroma is .Mono))?)
+    }
+
+    let no_output_of_prior_pics = false
+    let long_term_idr = false
+    let adaptive_marking = false
+    let mmco: Vec<Mmco> = []
+    if nal_ref_idc != 0 {
+        if idr {
+            no_output_of_prior_pics = r.flag()?
+            long_term_idr = r.flag()?
+        } else {
+            adaptive_marking = r.flag()?
+            if adaptive_marking { mmco = parse_mmco(mut r)? }
+        }
+    }
+
+    let cabac_init_idc = if p.cabac && !(kind is .I) { r.ue_max(2, "cabac_init_idc")? } else { 0 }
+    let qp = p.qp + r.se_in(-200, 200, "slice_qp_delta")?
+    if qp < -6 * (s.luma_bits.to_i32() - 8) || qp > 51 { fail .Malformed { what: "slice_qp_delta" } }
+    let switching: Option<Switching> = .None
+    if is_switching {
+        let quantized = slice_type == 4 || r.flag()?
+        let qs = p.qs + r.se_in(-51, 51, "slice_qs_delta")?
+        if qs < 0 || qs > 51 { fail .Malformed { what: "slice_qs_delta" } }
+        switching = .Some(Switching { qs, quantized })
+    }
+    let deblock_mode = 0u32
+    let alpha_offset = 0i32
+    let beta_offset = 0i32
+    if p.deblocking_control {
+        deblock_mode = r.ue_max(2, "disable_deblocking_filter_idc")?
+        if deblock_mode != 1 {
+            alpha_offset = 2 * r.se_in(-6, 6, "slice_alpha_c0_offset_div2")?
+            beta_offset = 2 * r.se_in(-6, 6, "slice_beta_offset_div2")?
+        }
+    }
+    let group_change_cycle = parse_change_cycle(mut r, s, p)?
+    SliceHeader {
+        nal_ref_idc, idr, first_mb: first_mb.to_u32(), kind, switching, pps_id, colour_plane, frame_num, structure, mbaff, idr_pic_id, poc_lsb,
+        delta_poc_bottom, delta_poc, redundant_pic_cnt, direct_spatial, num_ref, ref_changes, weights, no_output_of_prior_pics,
+        long_term_idr, adaptive_marking, mmco, cabac_init_idc, qp, deblock_mode, alpha_offset, beta_offset, group_change_cycle, data_pos: r.pos,
+    }
+}
+
+/// `ref_pic_list_modification` for one list (7.3.3.1).
+priv fn parse_ref_changes(mut r: transfuse.bits.Reader, active: u32) -> Vec<RefChange> fails { transfuse.media.Error } {
+    let changes: Vec<RefChange> = []
+    if !r.flag()? { return changes }
+    // One more pass than there can be commands reads the end marker.
+    for _ in 0..=active {
+        let op = r.ue_max(3, "modification_of_pic_nums_idc")?
+        if op == 3 { return changes }
+        if op == 2 {
+            changes.push(.LongTerm { pic_num: r.ue_max(65535, "long_term_pic_num")? })
+        } else {
+            let diff = 1 + r.ue_max((1 << 17) - 1, "abs_diff_pic_num_minus1")?
+            changes.push(if op == 0 { .Sub { diff } } else { .Add { diff } })
+        }
+    }
+    fail .Malformed { what: "too many reference list modifications" }
+}
+
+/// `pred_weight_table` (7.3.3.2).
+priv fn parse_weights(mut r: transfuse.bits.Reader, num_ref: [u32; 2], has_chroma: bool) -> WeightTable fails { transfuse.media.Error } {
+    let luma_denom = r.ue_max(7, "luma_log2_weight_denom")?
+    let chroma_denom = if has_chroma { r.ue_max(7, "chroma_log2_weight_denom")? } else { 0 }
+    let lists: [Vec<Weight>; 2] = [[], []]
+    for list in 0..2u64 {
+        for _ in 0..num_ref[list] {
+            let c = (1u32 << chroma_denom).to_i32()
+            let w = Weight { w: [(1u32 << luma_denom).to_i32(), c, c], o: [0, 0, 0] }
+            if r.flag()? {
+                w.w[0] = r.se_in(-128, 127, "luma_weight")?
+                w.o[0] = r.se_in(-128, 127, "luma_offset")?
+            }
+            if has_chroma && r.flag()? {
+                for j in 1..3u64 {
+                    w.w[j] = r.se_in(-128, 127, "chroma_weight")?
+                    w.o[j] = r.se_in(-128, 127, "chroma_offset")?
+                }
+            }
+            lists[list].push(w)
+        }
+    }
+    WeightTable { luma_denom, chroma_denom, lists }
+}
+
+/// The memory management control operations of `dec_ref_pic_marking` (7.3.3.3).
+priv fn parse_mmco(mut r: transfuse.bits.Reader) -> Vec<Mmco> fails { transfuse.media.Error } {
+    let ops: Vec<Mmco> = []
+    // Every field of a full buffer can be named twice, plus operations 4 to 6.
+    for _ in 0..70u32 {
+        let op = r.ue_max(6, "memory_management_control_operation")?
+        if op == 0 { return ops }
+        ops.push(match op {
+            1 => .UnmarkShort { diff: mmco_diff(mut r)? },
+            2 => .UnmarkLong { pic_num: r.ue_max(31, "long_term_pic_num")? },
+            3 => {
+                let diff = mmco_diff(mut r)?
+                .ShortToLong { diff, idx: r.ue_max(15, "long_term_frame_idx")? }
+            },
+            4 => .MaxLongIdx { plus1: r.ue_max(16, "max_long_term_frame_idx_plus1")? },
+            5 => .UnmarkAll,
+            _ => .CurrentToLong { idx: r.ue_max(15, "long_term_frame_idx")? },
+        })
+    }
+    fail .Malformed { what: "too many memory management control operations" }
+}
+
+priv fn mmco_diff(mut r: transfuse.bits.Reader) -> u32 fails { transfuse.media.Error } {
+    1 + r.ue_max((1 << 17) - 1, "difference_of_pic_nums_minus1")?
+}
+
+/// Whether two slices belong to the same primary coded picture (7.4.1.2.4).
+pub fn same_picture(a: SliceHeader, b: SliceHeader, sps: Sps) -> bool {
+    if a.frame_num != b.frame_num || a.pps_id != b.pps_id || a.structure != b.structure || a.idr != b.idr { return false }
+    if a.nal_ref_idc != b.nal_ref_idc && (a.nal_ref_idc == 0 || b.nal_ref_idc == 0) { return false }
+    if a.idr && a.idr_pic_id != b.idr_pic_id { return false }
+    if sps.poc_type == 0 { return a.poc_lsb == b.poc_lsb && a.delta_poc_bottom == b.delta_poc_bottom }
+    sps.poc_type == 2 || a.delta_poc == b.delta_poc
+}

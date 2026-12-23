@@ -1,0 +1,148 @@
+namespace transfuse.h264
+
+/// What a macroblock leaves for the ones to its right or below: its last column or row of 4x4 blocks.
+@derive(Copy)
+struct BorderSyntax {
+    /// `[plane * 4 + block]`: TotalCoeff in CAVLC slices, `coded_block_flag` in CABAC slices, plus
+    /// `SMALL_BLOCK` for 4:4:4 blocks of the 4x4 transform.
+    counts: [u8; 12] = [0; 12]
+    /// `coded_block_flag` of the DC blocks of Y, Cb and Cr, from bit 0.
+    dc: u32 = 0
+    /// B_Skip or B_Direct_16x16.
+    direct: bool = false
+    /// `[list * 4 + block]`: absolute `mvd`, capped at 255, as `x | y << 16`.
+    mvd: [u32; 8] = [0; 8]
+}
+
+/// Neighbour data kept between the macroblocks of a picture.
+pub struct ParseState {
+    /// The bottom borders of the row above, by macroblock column.
+    priv top: Vec<BorderSyntax>
+    priv left: BorderSyntax
+    // MBAFF frames keep the borders of whole pairs, top macroblock first, and fill the current column
+    // of `top` and `left` from them.
+    /// Bottom borders, two per column.
+    priv above_pairs: Vec<BorderSyntax>
+    /// Right borders of the pair to the left and of the current one.
+    priv left_pair: [BorderSyntax; 2]
+    priv pair: [BorderSyntax; 2]
+    /// `next_in_group` of the picture, or empty with a single slice group.
+    priv next: Vec<u32>
+    /// Macroblocks of the picture whose levels were in a missing slice data partition.
+    lost: u64
+}
+
+pub fn ParseState.new() -> ParseState {
+    let none = BorderSyntax {}
+    ParseState { top: [], left: none, above_pairs: [], left_pair: [none; 2], pair: [none; 2], next: [], lost: 0 }
+}
+
+pub fn ParseState.reset(mut st: ParseState, sps: Sps) {
+    st.next = []
+    st.lost = 0
+    st.top = [BorderSyntax {} for _ in 0..sps.mbs_wide]
+    st.above_pairs = [BorderSyntax {} for _ in 0..(if sps.mbaff { 2 * sps.mbs_wide } else { 0 })]
+}
+
+/// Neighbouring macroblocks and their availability (6.4.9).
+@inline @overflow(wrap)
+fn SliceWalk.locate(mut w: SliceWalk, p: PictureSyntax) {
+    w.left_at = w.addr - 1
+    w.top_at = w.addr - w.wide
+    w.left = w.x > 0 && w.same_slice(p, w.left_at)
+    w.top = w.addr >= w.wide && w.same_slice(p, w.top_at)
+    w.corner = w.x > 0 && w.addr >= w.wide && w.same_slice(p, w.top_at - 1)
+}
+
+@inline(always)
+fn SliceWalk.same_slice(w: SliceWalk, p: PictureSyntax, at: u64) -> bool {
+    let mb = p.mbs[at]
+    mb.slice == w.slice && !(mb.kind is .Missing)
+}
+
+/// Neighbouring macroblocks in an MBAFF frame. The borders of the ones beside and above the current
+/// macroblock are put together in `st.left` and `st.top[w.x]`.
+@overflow(wrap)
+fn SliceWalk.locate_pairs(mut w: SliceWalk, p: PictureSyntax, mut st: ParseState) {
+    let n = PairNeighbours.of(p.mbs, w.wide, w.addr, w.field, .Some(w.slice))
+    let above = n.at(0, -1, 16, 16)
+    w.top = above.mb != NO_MB
+    w.top_at = above.mb
+    w.corner = n.at(-1, -1, 16, 16).mb != NO_MB
+    if w.top {
+        // The top macroblock of the current pair has replaced the one above it here.
+        st.top[w.x] = st.above_pairs[w.x * 2 + (above.mb & 1)]
+        st.top[w.x].mvd = w.scaled(st.top[w.x].mvd, p.mbs[above.mb].field)
+    }
+    w.left = n.left.top != NO_MB
+    if !w.left { return }
+    let chroma_high = 4 * w.chroma_rows.to_i32()
+    for k in 0..4u64 {
+        let y = 4 * k.to_i32()
+        let place = n.at(-1, y, 16, 16)
+        let row = place.y >> 2
+        w.left_mbs[k] = place.mb
+        w.left_rows[k] = row.to_u8()
+        let from = st.left_pair[place.mb & 1]
+        st.left.counts[k] = from.counts[row]
+        for l in 0..2u64 { st.left.mvd[l * 4 + k] = from.mvd[l * 4 + row] }
+        for plane in 1..3u64 {
+            if w.chroma is .C444 {
+                st.left.counts[plane * 4 + k] = from.counts[plane * 4 + row]
+            } else if y < chroma_high {
+                let c = n.at(-1, y, 8, chroma_high)
+                st.left.counts[plane * 4 + k] = st.left_pair[c.mb & 1].counts[plane * 4 + (c.y >> 2)]
+            }
+        }
+    }
+    w.left_at = w.left_mbs[0]
+    st.left.mvd = w.scaled(st.left.mvd, n.left.field)
+    st.left.dc = st.left_pair[w.left_at & 1].dc
+    st.left.direct = st.left_pair[w.left_at & 1].direct
+}
+
+/// Scales the vertical vector differences of a neighbour to the current macroblock's rows (9-15, 9-16).
+@overflow(wrap)
+fn SliceWalk.scaled(w: SliceWalk, mvd: [u32; 8], field: bool) -> [u32; 8] {
+    if field == w.field { return mvd }
+    let out = mvd
+    for i in 0..8u64 {
+        let x = mvd[i] & 0xffff
+        let y = mvd[i] >> 16
+        out[i] = x | ((if field { y << 1 } else { y >> 1 }) << 16)
+    }
+    out
+}
+
+/// Whether the samples to the left of each half of the current macroblock are available for intra
+/// prediction under `constrained_intra_pred_flag`. Between field and frame pairs a half can touch both
+/// macroblocks of the pair.
+@overflow(wrap)
+fn SliceWalk.find_intra_left(mut w: SliceWalk, p: PictureSyntax, mb: Mb) {
+    let usable = [w.left; 2]
+    if w.left && w.constrained_intra {
+        if w.mbaff {
+            let n = PairNeighbours.of(p.mbs, w.wide, w.addr, w.field, .Some(w.slice))
+            for y in 0..16u64 {
+                if !p.mbs[n.at(-1, y.to_i32(), 16, 16).mb].serves_constrained(mb) { usable[y >> 3] = false }
+            }
+        } else {
+            usable = [p.mbs[w.left_at].serves_constrained(mb); 2]
+        }
+    }
+    w.intra_left = usable
+}
+
+/// Whether the above-left macroblock is available for intra prediction.
+@overflow(wrap)
+fn SliceWalk.find_intra_corner(mut w: SliceWalk, p: PictureSyntax, mb: Mb) {
+    w.intra_corner = w.corner
+    if w.corner && w.constrained_intra {
+        let at = if w.mbaff {
+            PairNeighbours.of(p.mbs, w.wide, w.addr, w.field, .Some(w.slice)).at(-1, -1, 16, 16).mb
+        } else {
+            w.top_at - 1
+        }
+        w.intra_corner = p.mbs[at].serves_constrained(mb)
+    }
+}

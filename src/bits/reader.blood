@@ -80,7 +80,12 @@ pub fn Reader.ue_max(mut r: Reader, max: u32, what: str) -> u32 fails { transfus
     v
 }
 
-pub fn Reader.is_aligned(r: Reader) -> bool { (r.pos & 7) == 0 }
+/// `se(v)` in `low..=high`.
+pub fn Reader.se_in(mut r: Reader, low: i32, high: i32, what: str) -> i32 fails { transfuse.media.Error } {
+    let v = r.se()?
+    if v < low || v > high { fail .Malformed { what: what.clone() } }
+    v
+}
 
 /// `more_rbsp_data()`: whether anything is left before the stop bit.
 @overflow(wrap)

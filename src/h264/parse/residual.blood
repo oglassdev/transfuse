@@ -1,0 +1,231 @@
+namespace transfuse.h264
+
+/// The grid cell of 4x4 block `n` in decoding order.
+priv const CELL: [u8; 16] = [9, 10, 17, 18, 11, 12, 19, 20, 25, 26, 33, 34, 27, 28, 35, 36]
+/// Raster bits of the 4x4 blocks in each quadrant.
+priv const QUADRANT_BLOCKS: [u16; 4] = [0x0033, 0x00cc, 0x3300, 0xcc00]
+
+/// Columns and rows of 4x4 blocks in `plane`; none in the chroma planes of monochrome pictures.
+@inline(always)
+fn SliceWalk.blocks(w: SliceWalk, plane: u64) -> (u64, u64) {
+    if plane == 0 || w.chroma is .C444 { (4, 4) } else if w.chroma_rows > 0 { (2, w.chroma_rows) } else { (0, 0) }
+}
+
+/// Fills the borders of `counts` and clears the rest. An unavailable neighbour is `COUNT_ABSENT` in CAVLC
+/// slices, and 1 for intra and 0 for inter macroblocks in CABAC slices (9.3.3.1.1.9).
+@overflow(wrap)
+fn SliceWalk.load_counts(mut w: SliceWalk, st: ParseState, mb: Mb) {
+    let absent = if !w.cabac { COUNT_ABSENT } else if mb.kind is .Inter { 0u8 } else { 1u8 }
+    let left = if w.left { st.left.counts } else { [absent; 12] }
+    let top = if w.top { st.top[w.x].counts } else { [absent; 12] }
+    if w.cabac && w.chroma is .C444 {
+        // Blocks of the 4x4 transform don't count as neighbours of 8x8 blocks.
+        for k in 0..12u64 {
+            left[k] = if mb.transform8 && left[k] > 1 { 0 } else { left[k] & 1 }
+            top[k] = if mb.transform8 && top[k] > 1 { 0 } else { top[k] & 1 }
+        }
+    }
+    for plane in 0..3u64 {
+        let (cols, rows) = w.blocks(plane)
+        for k in 0..cols { w.counts[plane * 64 + 1 + k] = top[plane * 4 + k] }
+        for k in 0..rows {
+            let row = plane * 64 + 8 + 8 * k
+            w.counts[row] = left[plane * 4 + k]
+            for i in 1..5u64 { w.counts[row + i] = 0 }
+        }
+    }
+}
+
+/// Added to a stored `coded_block_flag` of 1.
+priv const SMALL_BLOCK: u8 = 2
+
+@overflow(wrap)
+fn SliceWalk.store_counts(w: SliceWalk, mb: Mb, mut right: BorderSyntax, mut bottom: BorderSyntax) {
+    for plane in 0..3u64 {
+        let (cols, rows) = w.blocks(plane)
+        for k in 0..rows { right.counts[plane * 4 + k] = w.counts[plane * 64 + 8 + 8 * k + cols] }
+        for k in 0..cols { bottom.counts[plane * 4 + k] = w.counts[plane * 64 + 8 * rows + 1 + k] }
+    }
+    if w.cabac && w.chroma is .C444 && !mb.transform8 {
+        for k in 0..12u64 {
+            if right.counts[k] != 0 { right.counts[k] = 1 + SMALL_BLOCK }
+            if bottom.counts[k] != 0 { bottom.counts[k] = 1 + SMALL_BLOCK }
+        }
+    }
+}
+
+priv const DC_SCAN_420: [u8; 4] = [0, 1, 2, 3]
+/// Equation 8-305.
+priv const DC_SCAN_422: [u8; 8] = [0, 2, 1, 4, 6, 3, 5, 7]
+
+/// `residual()` with CAVLC.
+@overflow(wrap)
+fn SliceWalk.residual_cavlc(mut w: SliceWalk, mut levels: Vec<i32>, mut mb: Mb) fails { transfuse.media.Error } {
+    let planes = if w.chroma is .C444 { 3u64 } else { 1 }
+    for plane in 0..planes { w.luma_cavlc(mut levels, mut mb, plane)? }
+    if mb.cbp < 16 { return }
+    let scan: [u8] = if w.field { FIELD_4 } else { ZIGZAG_4 }
+    for plane in 1..3u64 {
+        let block = (plane * 32 + 16).to_i32()
+        if w.chroma_rows == 2 {
+            cavlc_block(mut w.r, mut levels, COLUMN_DC_420, block, DC_SCAN_420)?
+        } else {
+            cavlc_block(mut w.r, mut levels, COLUMN_DC_422, block, DC_SCAN_422)?
+        }
+    }
+    if mb.cbp < 32 { return }
+    for plane in 1..3u64 {
+        for n in 0..2 * w.chroma_rows {
+            w.count_block(mut levels, plane * 64 + 9 + (n & 1) + 8 * (n >> 1), (plane * 32 + n).to_i32(), scan[1..16])?
+        }
+    }
+}
+
+/// Parses the block at `cell` with nC from its neighbours, and records its coefficient count.
+@inline(always) @overflow(wrap)
+fn SliceWalk.count_block(mut w: SliceWalk, mut levels: Vec<i32>, cell: u64, block: i32, scan: [u8]) -> u32 fails { transfuse.media.Error } {
+    let column = cavlc_column(w.counts[cell - 1], w.counts[cell - 8])
+    let count = cavlc_block(mut w.r, mut levels, column, block, scan)?
+    w.counts[cell] = count.to_u8()
+    count
+}
+
+/// `residual_luma()` with CAVLC, for luma or a 4:4:4 chroma plane.
+@overflow(wrap)
+fn SliceWalk.luma_cavlc(mut w: SliceWalk, mut levels: Vec<i32>, mut mb: Mb, plane: u64) fails { transfuse.media.Error } {
+    let scan: [u8] = if w.field { FIELD_4 } else { ZIGZAG_4 }
+    let base = plane * 64
+    let block = (plane * 32).to_i32()
+    let ac_only = mb.kind is .I16x16
+    if ac_only {
+        let column = cavlc_column(w.counts[base + 8], w.counts[base + 1])
+        let count = cavlc_block(mut w.r, mut levels, column, block + 16, scan)?
+        if plane == 0 { mark_dc(levels, mut mb, count) }
+        scan = scan[1..16]
+    }
+    for q in 0..4u64 {
+        if ((mb.cbp >> q.to_u8()) & 1) == 0 { continue }
+        if mb.transform8 {
+            // Four interleaved blocks share the coefficients of the 8x8 block (7.3.5.3.1).
+            let split: [u8] = if w.field { FIELD_8_SPLIT } else { ZIGZAG_8_SPLIT }
+            let head = levels.len()
+            levels.push(0)
+            let sum = 0u32
+            for i in 0..4u64 {
+                sum += w.count_block(mut levels, base + CELL[q * 4 + i].to_u64(), -1, split[i * 16..i * 16 + 16])?
+            }
+            if sum == 0 {
+                levels.truncate(head)
+            } else {
+                levels[head] = block_header((plane * 32 + q * 4).to_u32(), sum)
+                if plane == 0 { mb.coded |= QUADRANT_BLOCKS[q] }
+            }
+        } else {
+            for n in q * 4..q * 4 + 4 {
+                let count = w.count_block(mut levels, base + CELL[n & 15].to_u64(), block + n.to_i32(), scan)?
+                if count > 0 && plane == 0 { mb.coded |= 1u16 << Z_TO_RASTER[n & 15].to_u16() }
+            }
+        }
+    }
+}
+
+/// Marks the blocks whose DC coefficient is among the last `count` levels.
+@overflow(wrap)
+priv fn mark_dc(levels: Vec<i32>, mut mb: Mb, count: u32) {
+    for i in levels.len() - count.to_u64()..levels.len() {
+        mb.coded |= 1u16 << (position_of(levels[i]) & 15).to_u16()
+    }
+}
+
+/// ctxBlockCat of table 9-42 for the DC, AC, 4x4 and 8x8 blocks of plane 0; Cb is 6 to 9 and Cr 10 to 13.
+priv const CAT_DC: [u8; 3] = [0, 6, 10]
+priv const CAT_AC: [u8; 3] = [1, 7, 11]
+priv const CAT_4X4: [u8; 3] = [2, 8, 12]
+priv const CAT_8X8: [u8; 3] = [5, 9, 13]
+
+/// `residual()` with CABAC.
+@overflow(wrap)
+fn SliceWalk.residual_cabac(mut w: SliceWalk, mut levels: Vec<i32>, mut mb: Mb, st: ParseState, mut right: BorderSyntax, mut bottom: BorderSyntax) {
+    let absent = if mb.kind is .Inter { 0u32 } else { 7 }
+    let near_left = if w.left { st.left.dc } else { absent }
+    let near_top = if w.top { st.top[w.x].dc } else { absent }
+    let near = near_left | (near_top << 8)
+    let dc = 0u32
+    let planes = if w.chroma is .C444 { 3u64 } else { 1 }
+    for plane in 0..planes { w.luma_cabac(mut levels, mut mb, plane, near, mut dc) }
+    if mb.cbp > 15 {
+        for plane in 1..3u64 {
+            if !w.s.coded_block_flag(3, dc_inc(near, plane)) { continue }
+            dc |= 1 << plane.to_u32()
+            let block = (plane * 32 + 16).to_u32()
+            if w.chroma_rows == 2 {
+                w.s.residual(3, w.field, block, DC_SCAN_420, 0, 3, mut levels)
+            } else {
+                w.s.residual(3, w.field, block, DC_SCAN_422, 0, 7, mut levels)
+            }
+        }
+    }
+    right.dc = dc
+    bottom.dc = dc
+    if mb.cbp < 32 { return }
+    let scan: [u8] = if w.field { FIELD_4 } else { ZIGZAG_4 }
+    for plane in 1..3u64 {
+        for n in 0..2 * w.chroma_rows {
+            w.flag_block(mut levels, plane * 64 + 9 + (n & 1) + 8 * (n >> 1), 4, (plane * 32 + n).to_u32(), scan, 1)
+        }
+    }
+}
+
+/// ctxIdxInc of a DC block's `coded_block_flag`, from the left flags with the top ones from bit 8.
+@inline(always) @overflow(wrap)
+priv fn dc_inc(near: u32, plane: u64) -> u32 {
+    let v = near >> plane.to_u32()
+    (v & 1) + ((v >> 7) & 2)
+}
+
+/// Parses the 4x4 block at `cell` from scan position `first`, and records its `coded_block_flag`.
+@inline(always) @overflow(wrap)
+fn SliceWalk.flag_block(mut w: SliceWalk, mut levels: Vec<i32>, cell: u64, cat: u32, block: u32, scan: [u8], first: u32) -> bool {
+    let inc = w.counts[cell - 1] + 2 * w.counts[cell - 8]
+    if !w.s.coded_block_flag(cat, inc.to_u32()) { return false }
+    w.counts[cell] = 1
+    w.s.residual(cat, w.field, block, scan, first, 15, mut levels)
+    true
+}
+
+/// `residual_luma()` with CABAC, for luma or a 4:4:4 chroma plane.
+@overflow(wrap)
+fn SliceWalk.luma_cabac(mut w: SliceWalk, mut levels: Vec<i32>, mut mb: Mb, plane: u64, near: u32, mut dc: u32) {
+    let scan: [u8] = if w.field { FIELD_4 } else { ZIGZAG_4 }
+    let base = plane * 64
+    let block = (plane * 32).to_u32()
+    let cat = CAT_4X4[plane].to_u32()
+    let first = 0u32
+    if mb.kind is .I16x16 {
+        let cat_dc = CAT_DC[plane].to_u32()
+        if w.s.coded_block_flag(cat_dc, dc_inc(near, plane)) {
+            dc |= 1 << plane.to_u32()
+            let count = w.s.residual(cat_dc, w.field, block + 16, scan, 0, 15, mut levels)
+            if plane == 0 { mark_dc(levels, mut mb, count) }
+        }
+        cat = CAT_AC[plane].to_u32()
+        first = 1
+    }
+    for q in 0..4u64 {
+        if ((mb.cbp >> q.to_u8()) & 1) == 0 { continue }
+        if mb.transform8 {
+            let cell = base + CELL[q * 4].to_u64()
+            let cat8 = CAT_8X8[plane].to_u32()
+            // Only 4:4:4 codes the flag; it is 1 otherwise.
+            if w.chroma is .C444 && !w.s.coded_block_flag(cat8, (w.counts[cell - 1] + 2 * w.counts[cell - 8]).to_u32()) { continue }
+            for k in [0u64, 1, 8, 9] { w.counts[cell + k] = 1 }
+            w.s.residual(cat8, w.field, block + (q * 4).to_u32(), if w.field { FIELD_8 } else { ZIGZAG_8 }, 0, 63, mut levels)
+            if plane == 0 { mb.coded |= QUADRANT_BLOCKS[q] }
+        } else {
+            for n in q * 4..q * 4 + 4 {
+                let coded = w.flag_block(mut levels, base + CELL[n & 15].to_u64(), cat, block + n.to_u32(), scan, first)
+                if coded && plane == 0 { mb.coded |= 1u16 << Z_TO_RASTER[n & 15].to_u16() }
+            }
+        }
+    }
+}

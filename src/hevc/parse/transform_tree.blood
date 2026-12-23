@@ -1,0 +1,150 @@
+namespace transfuse.hevc
+
+/// `transform_tree()` (7.3.8.8). `(xb, yb)` is the parent's position and `parent` its chroma flags:
+/// bits 0 and 1 for the upper and lower Cb block, 2 and 3 for Cr.
+@overflow(wrap)
+priv fn parse_transform_tree(
+    mut w: Walk, k: SliceConfig, cu: CodingUnit, mut p: PictureSyntax, mut st: ParseState, pps: Pps,
+    x: u64, y: u64, xb: u64, yb: u64, log2: u32, depth: u32, index: u32, parent: u32,
+) fails { transfuse.media.Error } {
+    let intra_split = cu.intra && cu.part is .PNxN && depth == 0
+    let split = if log2 <= k.log2_max_tb && log2 > k.log2_min_tb && depth < cu.max_depth && !intra_split {
+        w.e.bin(CTX_SPLIT_TU + (5 - log2).to_u64())
+    } else {
+        log2 > k.log2_max_tb || intra_split || (k.depth_inter == 0 && !cu.intra && !(cu.part is .P2Nx2N) && depth == 0)
+    }
+    let coded = 0u32
+    if !k.has_chroma {}
+    else if log2 > 2 || k.chroma is .C444 {
+        let two = k.chroma is .C422 && (!split || log2 == 3)
+        for c in 0..2u32 {
+            if ((parent >> (2 * c)) & 3) == 0 { continue }
+            if w.e.bin(CTX_CBF_CHROMA + depth.to_u64()) { coded |= 1 << (2 * c) }
+            if two && w.e.bin(CTX_CBF_CHROMA + depth.to_u64()) { coded |= 2 << (2 * c) }
+        }
+    } else { coded = parent }
+    if split {
+        let half = (1u64 << log2.to_u64()) >> 1
+        for i in 0..4u32 {
+            parse_transform_tree(
+                mut w, k, cu, mut p, mut st, pps, x + (if (i & 1) != 0 { half } else { 0 }), y + (if i >= 2 { half } else { 0 }), x, y,
+                log2 - 1, depth + 1, i, coded,
+            )?
+        }
+        return
+    }
+    let luma = if cu.intra || depth != 0 || coded != 0 { w.e.bin(CTX_CBF_LUMA + bit(depth == 0)) } else { true }
+    parse_transform_unit(mut w, k, cu, mut p, mut st, pps, x, y, xb, yb, log2, index, luma, coded)?
+}
+
+/// `transform_unit()` (7.3.8.10).
+@overflow(wrap)
+priv fn parse_transform_unit(
+    mut w: Walk, k: SliceConfig, cu: CodingUnit, mut p: PictureSyntax, mut st: ParseState, pps: Pps,
+    x: u64, y: u64, xb: u64, yb: u64, log2: u32, index: u32, luma: bool, chroma: u32,
+) fails { transfuse.media.Error } {
+    let act = false
+    if luma || chroma != 0 {
+        if k.act is .Some(_) { act = (!cu.intra || (cu.derived[0] && cu.derived[1] && cu.derived[2] && cu.derived[3])) && w.e.bin(CTX_ACT) }
+        parse_qp_changes(mut w, k, pps, chroma != 0 && !cu.bypass)?
+    }
+    let size = 1u64 << log2.to_u64()
+    if k.deblock {
+        if x != cu.x && (x & 7) == 0 { mark(mut p, k.units_wide, x, y, 4, size, UNIT_TB_LEFT) }
+        if y != cu.y && (y & 7) == 0 { mark(mut p, k.units_wide, x, y, size, 4, UNIT_TB_TOP) }
+    }
+    if luma { mark(mut p, k.units_wide, x, y, size, size, UNIT_CODED) }
+
+    let half = 1u64 << (cu.log2 - 1).to_u64()
+    let quadrant = (bit(x - cu.x >= half) + 2 * bit(y - cu.y >= half)) & 3
+    if act { return parse_act_blocks(mut w, k, cu, mut p, mut st, x, y, log2, quadrant, luma, chroma) }
+    if luma || cu.intra { parse_transform_block(mut w, k, cu, mut p, mut st, x, y, 0, log2, luma, cu.luma_modes[quadrant], 0) }
+    if !k.has_chroma { return }
+    let cx = x
+    let cy = y
+    let clog2 = log2
+    if !(k.chroma is .C444) {
+        if log2 == 2 {
+            if index != 3 { return }
+            cx = xb
+            cy = yb
+            quadrant = 0
+        } else { clog2 -= 1 }
+        cx = cx >> 1
+        cy = cy >> k.chroma.shift_y()
+    }
+    let blocks = if k.chroma is .C422 { 2u64 } else { 1 }
+    let mode = cu.chroma_modes[quadrant]
+    for plane in 0..2u64 {
+        let cross = if k.cross_component && luma && (!cu.intra || cu.derived[quadrant]) { w.e.res_scale(plane) } else { 0 }
+        for i in 0..blocks {
+            let coded = ((chroma >> (2 * plane + i).to_u32()) & 1) != 0
+            if coded || cu.intra || cross != 0 {
+                parse_transform_block(mut w, k, cu, mut p, mut st, cx, cy + (i << clog2.to_u64()), plane + 1, clog2, coded, mode, cross)
+            }
+        }
+    }
+}
+
+/// The blocks of a 4:4:4 transform unit with `tu_residual_act_flag`: all three get a record.
+@overflow(wrap)
+priv fn parse_act_blocks(
+    mut w: Walk, k: SliceConfig, cu: CodingUnit, mut p: PictureSyntax, mut st: ParseState, x: u64, y: u64, log2: u32, quadrant: u64, luma: bool, chroma: u32,
+) {
+    let .Some(offsets) = k.act else { return }
+    let usual = w.tb_qps
+    // (8-287), (8-288), (8-291)
+    w.tb_qps = [
+        std.num.clamp(w.qp + k.qp_bd[0] + offsets[0], 0, 51 + k.qp_bd[0]).to_i8(),
+        k.tb_chroma_qp(w.qp + offsets[1] + w.cu_offsets[0]), k.tb_chroma_qp(w.qp + offsets[2] + w.cu_offsets[1]),
+    ]
+    for plane in 0..3u64 {
+        let coded = if plane == 0 { luma } else { ((chroma >> (2 * plane - 2).to_u32()) & 1) != 0 }
+        let cross = if plane > 0 && k.cross_component && luma { w.e.res_scale(plane - 1) } else { 0 }
+        parse_transform_block(mut w, k, cu, mut p, mut st, x, y, plane, log2, coded, if plane == 0 { cu.luma_modes[quadrant] } else { cu.chroma_modes[quadrant] }, cross)
+        p.tbs[p.tbs.len() - 1].act = true
+    }
+    w.tb_qps = usual
+}
+
+/// `residual_coding()` when `coded`, and the block's `Tb` record. Position in the plane's samples.
+@overflow(wrap)
+priv fn parse_transform_block(
+    mut w: Walk, k: SliceConfig, cu: CodingUnit, mut p: PictureSyntax, mut st: ParseState, x: u64, y: u64, plane: u64, log2: u32, coded: bool, mode: u8, cross: i8,
+) {
+    let tb = Tb {
+        x: x.to_u16(), y: y.to_u16(), plane: plane.to_u8(), log2: log2.to_u8(), intra: if cu.intra { mode } else { INTER },
+        residual: .None, qp: w.tb_qps[plane], cross,
+    }
+    if coded {
+        let chroma = plane > 0
+        let skip = k.transform_skip && !cu.bypass && log2 <= k.log2_max_skip && w.e.bin(CTX_TRANSFORM_SKIP + bit(chroma))
+        let raw = skip || cu.bypass
+        if raw {
+            if cu.intra {
+                if k.implicit_rdpcm && (mode == 10 || mode == 26) { tb.rdpcm = if mode == 10 { .Horizontal } else { .Vertical } }
+            } else if k.explicit_rdpcm && w.e.bin(CTX_RDPCM + bit(chroma)) {
+                tb.rdpcm = if w.e.bin(CTX_RDPCM_DIR + bit(chroma)) { .Vertical } else { .Horizontal }
+            }
+        }
+        let scan = if cu.intra && (log2 == 2 || (log2 == 3 && (!chroma || k.chroma is .C444))) {
+            if mode >= 6 && mode <= 14 { 2u64 } else if mode >= 22 && mode <= 30 { 1 } else { 0 }
+        } else { 0 }
+        let block = Block {
+            log2, chroma, scan, sign_hiding: k.sign_hiding && !cu.bypass && tb.rdpcm is .None,
+            flat_context: k.skip_context && raw,
+            rice_stat: if k.persistent_rice { .Some((if chroma { 0u64 } else { 2 }) + bit(raw)) } else { .None },
+            align: k.bypass_alignment,
+        }
+        let at = st.levels_used
+        let room = k.level_entries << (2 * log2.to_u64())
+        let n = if k.wide_levels {
+            wide_residual(mut w.e, mut p.levels.slice_mut(at, at + room), block, WideLevels { limited: k.extended_precision, range: k.coefficient_bits[bit(chroma)], pairs: k.level_entries == 2 })
+        } else { residual(mut w.e, mut p.levels.slice_mut(at, at + room), block) }
+        st.levels_used = at + n
+        tb.residual = if cu.bypass { .Bypass } else if skip { .Skip } else { .Transform }
+        tb.levels_at = at.to_u32()
+        tb.levels_len = n.to_u32()
+    }
+    p.tbs.push(tb)
+}

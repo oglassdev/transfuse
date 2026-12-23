@@ -1,0 +1,227 @@
+namespace transfuse.hevc
+
+@derive(Copy)
+struct CodingUnit {
+    x: u64
+    y: u64
+    log2: u32
+    intra: bool
+    bypass: bool
+    part: PartMode
+    max_depth: u32
+    /// Per quadrant for `PART_NxN`, else all the same: `IntraPredModeY`, `IntraPredModeC`, and
+    /// whether `intra_chroma_pred_mode` is 4.
+    luma_modes: [u8; 4]
+    chroma_modes: [u8; 4]
+    derived: [bool; 4]
+}
+
+/// `coding_quadtree()` (7.3.8.4).
+@overflow(wrap)
+priv fn parse_coding_quadtree(
+    mut w: Walk, k: SliceConfig, mut p: PictureSyntax, mut st: ParseState, pps: Pps, x: u64, y: u64, log2: u32, depth: u32,
+) fails { transfuse.media.Error } {
+    let size = 1u64 << log2.to_u64()
+    let split = if log2 <= k.log2_min_cb { false }
+        else if x + size <= k.width && y + size <= k.height {
+            let row = ((y & ((1 << k.log2_ctb.to_u64()) - 1)) >> 3) & 7
+            let inc = bit(st.left_depth[row].to_u32() > depth) + bit(st.top_depth[x >> 3].to_u32() > depth)
+            w.e.bin(CTX_SPLIT_CU + inc)
+        } else { true }
+    if k.qp_delta && log2 >= k.log2_qp_group { start_qp_group(mut w, k, p, x, y) }
+    if k.qp_offsets && log2 >= k.log2_offset_group { w.offset_coded = false }
+    if !split { return parse_coding_unit(mut w, k, mut p, mut st, pps, x, y, log2, depth)? }
+    let half = size >> 1
+    let right = x + half < k.width
+    let below = y + half < k.height
+    parse_coding_quadtree(mut w, k, mut p, mut st, pps, x, y, log2 - 1, depth + 1)?
+    if right { parse_coding_quadtree(mut w, k, mut p, mut st, pps, x + half, y, log2 - 1, depth + 1)? }
+    if below { parse_coding_quadtree(mut w, k, mut p, mut st, pps, x, y + half, log2 - 1, depth + 1)? }
+    if right && below { parse_coding_quadtree(mut w, k, mut p, mut st, pps, x + half, y + half, log2 - 1, depth + 1)? }
+}
+
+/// Predicts the luma QP of the quantization group at `(x, y)` (8.6.1). Neighbours count only inside
+/// the same coding tree block, where they are always available.
+@overflow(wrap)
+priv fn start_qp_group(mut w: Walk, k: SliceConfig, p: PictureSyntax, x: u64, y: u64) {
+    let mask = (1u64 << k.log2_ctb.to_u64()) - 1
+    let at = (y >> 2) * k.units_wide + (x >> 2)
+    let a = if (x & mask) != 0 { p.qps[at - 1].to_i32() } else { w.qp_last }
+    let b = if (y & mask) != 0 { p.qps[at - k.units_wide].to_i32() } else { w.qp_last }
+    w.qp_pred = (a + b + 1) >> 1
+    w.delta_coded = false
+    w.set_qp(k, w.qp_pred)
+}
+
+/// Sets the luma QP and the scaling QPs that follow from it (8-283 to 8-290).
+@overflow(wrap)
+fn Walk.set_qp(mut w: Walk, k: SliceConfig, qp: i32) {
+    w.qp = qp
+    w.tb_qps = [
+        (qp + k.qp_bd[0]).to_i8(), k.tb_chroma_qp(qp + k.cb_offset + w.cu_offsets[0]), k.tb_chroma_qp(qp + k.cr_offset + w.cu_offsets[1]),
+    ]
+}
+
+@overflow(wrap)
+fn SliceConfig.tb_chroma_qp(k: SliceConfig, sum: i32) -> i8 {
+    let i = std.num.clamp(sum, -k.qp_bd[1], 57)
+    let qp = if !(k.chroma is .C420) { std.num.min(i, 51) }
+        else { chroma_qp(i) }
+    (qp + k.qp_bd[1]).to_i8()
+}
+
+/// Ors `flags` into the units of a block of luma samples.
+@inline @overflow(wrap)
+priv fn mark(mut p: PictureSyntax, wide: u64, x: u64, y: u64, w: u64, h: u64, flags: u8) {
+    let at = (y >> 2) * wide + (x >> 2)
+    for _ in 0..h >> 2 {
+        let row = p.units.slice_mut(at, at + (w >> 2))
+        for u in mut row { u |= flags }
+        at += wide
+    }
+}
+
+/// `coding_unit()` (7.3.8.5).
+@overflow(wrap)
+priv fn parse_coding_unit(
+    mut w: Walk, k: SliceConfig, mut p: PictureSyntax, mut st: ParseState, pps: Pps, x: u64, y: u64, log2: u32, depth: u32,
+) fails { transfuse.media.Error } {
+    let size = 1u64 << log2.to_u64()
+    let mask = (1u64 << k.log2_ctb.to_u64()) - 1
+    let x8 = x >> 3
+    let y8 = (y & mask) >> 3
+    let n8 = size >> 3
+
+    let bypass = k.transquant_bypass && w.e.bin(CTX_BYPASS)
+    let skip = !k.intra_only && w.e.bin(CTX_SKIP + st.left_skip[y8 & 7].to_u64() + st.top_skip[x8].to_u64())
+    let intra = !skip && (k.intra_only || w.e.bin(CTX_PRED_MODE))
+    let palette = if k.palette is .Some(_) { intra && log2 <= k.log2_max_tb && w.e.bin(CTX_PALETTE) } else { false }
+    let part: PartMode = if skip || palette || (intra && log2 != k.log2_min_cb) { .P2Nx2N }
+        else { w.e.part_mode(intra, log2, log2 == k.log2_min_cb, k.amp) }
+    let cu = CodingUnit {
+        x, y, log2, intra, bypass, part, luma_modes: [1; 4], chroma_modes: [1; 4], derived: [false; 4],
+        max_depth: if intra { k.depth_intra + (if part is .PNxN { 1 } else { 0 }) } else { k.depth_inter },
+    }
+
+    for i in 0..n8 {
+        st.top_depth[x8 + i] = depth.to_u8()
+        st.top_skip[x8 + i] = bit(skip).to_u8()
+        st.left_depth[(y8 + i) & 7] = depth.to_u8()
+        st.left_skip[(y8 + i) & 7] = bit(skip).to_u8()
+    }
+    let is_pcm = false
+    if k.pcm is .Some(pcm) {
+        is_pcm = intra && !palette && part is .P2Nx2N && log2 >= pcm.log2_min && log2 <= pcm.log2_max && w.e.c.terminate()
+    }
+    let flags = (if palette { UNIT_PALETTE } else if intra { UNIT_INTRA } else { 0 }) | (if skip { UNIT_SKIP } else { 0 })
+        | (if bypass || (is_pcm && (k.pcm is .Some(pcm) && pcm.loop_filter_disabled)) { UNIT_NO_FILTER } else { 0 })
+    if flags != 0 { mark(mut p, k.units_wide, x, y, size, size, flags) }
+    if if (x & mask) == 0 { w.edge_left } else { k.deblock } { mark(mut p, k.units_wide, x, y, 4, size, UNIT_TB_LEFT | UNIT_PB_LEFT) }
+    if if (y & mask) == 0 { w.edge_top } else { k.deblock } { mark(mut p, k.units_wide, x, y, size, 4, UNIT_TB_TOP | UNIT_PB_TOP) }
+
+    if is_pcm || palette || !intra {
+        for i in 0..2 * n8 {
+            st.top_mode[(((x & mask) >> 2) + i) & 15] = 1
+            st.left_mode[(2 * y8 + i) & 15] = 1
+        }
+    }
+    if is_pcm {
+        pcm_samples(mut w, k, cu, mut p, mut st)?
+    } else if palette {
+        palette_samples(mut w, k, cu, mut p, mut st, pps)?
+    } else if intra {
+        intra_modes(mut w, k, mut cu, mut st)
+        parse_transform_tree(mut w, k, cu, mut p, mut st, pps, x, y, x, y, log2, 0, 0, 15)?
+    } else {
+        parse_prediction_units(mut w, k, cu, mut p, skip, depth)
+        let merged = part is .P2Nx2N && p.pus[p.pus.len() - 1].merge
+        if !skip && (merged || w.e.bin(CTX_ROOT_CBF)) { parse_transform_tree(mut w, k, cu, mut p, mut st, pps, x, y, x, y, log2, 0, 0, 15)? }
+    }
+    if w.e.bad { fail .Malformed { what: "motion vector difference, coefficient or QP delta out of range" } }
+
+    let at = (y >> 2) * k.units_wide + (x >> 2)
+    for _ in 0..size >> 2 {
+        let row = p.qps.slice_mut(at, at + (size >> 2))
+        for q in mut row { q = w.qp.to_i8() }
+        at += k.units_wide
+    }
+    w.qp_last = w.qp
+}
+
+/// `pcm_sample()` (7.3.8.7).
+@overflow(wrap)
+priv fn pcm_samples(mut w: Walk, k: SliceConfig, cu: CodingUnit, mut p: PictureSyntax, mut st: ParseState) fails { transfuse.media.Error } {
+    let .Some(pcm) = k.pcm else { return }
+    let r = transfuse.bits.Reader.new(w.e.c.data)
+    r.pos = (w.e.c.bit_pos() + 7) / 8 * 8
+    let sx = k.chroma.shift_x()
+    let sy = k.chroma.shift_y()
+    let luma = 1u64 << (2 * cu.log2.to_u64())
+    let samples = if k.has_chroma { (luma * 2) >> (sx + sy) } else { 0 }
+    if r.overrun() || luma * pcm.luma_bits.to_u64() + samples * pcm.chroma_bits.to_u64() > r.remaining() {
+        fail .Truncated { what: "pcm_sample" }
+    }
+    for plane in 0..(if k.has_chroma { 3u64 } else { 1 }) {
+        let bits = if plane == 0 { pcm.luma_bits } else { pcm.chroma_bits }
+        let log2 = if plane == 0 { cu.log2 } else { cu.log2 - sx.to_u32() }
+        let n = 1u64 << (2 * log2.to_u64())
+        let x = if plane == 0 { cu.x } else { cu.x >> sx }
+        let y = if plane == 0 { cu.y } else { cu.y >> sy }
+        for half in 0..(if plane > 0 && k.chroma is .C422 { 2u64 } else { 1 }) {
+            let at = st.levels_used
+            for i in at..at + n {
+                p.levels[i] = (r.peek32() >> (32 - bits)).to_i32()
+                r.skip(bits)
+            }
+            st.levels_used += n
+            p.tbs.push(Tb {
+                x: x.to_u16(), y: (y + (half << log2.to_u64())).to_u16(), plane: plane.to_u8(), log2: log2.to_u8(), intra: 1,
+                residual: .Pcm, qp: w.tb_qps[plane], levels_at: at.to_u32(), levels_len: n.to_u32(),
+            })
+        }
+    }
+    let next = (r.pos + 7) / 8
+    w.e.c.restart(next)
+}
+
+/// `palette_coding()` (7.3.8.13), as blocks of finished samples.
+@overflow(wrap)
+priv fn palette_samples(mut w: Walk, k: SliceConfig, cu: CodingUnit, mut p: PictureSyntax, mut st: ParseState, pps: Pps) fails { transfuse.media.Error } {
+    let .Some(f) = k.palette else { return }
+    let (u, indices) = PaletteUnit.begin(mut w.e, mut w.palette, f, cu.log2)?
+    if u.escapes { parse_qp_changes(mut w, k, pps, !cu.bypass)? }
+    let samples = [[0u16; 1024]; 3]
+    u.finish(mut w.e, indices, f, if cu.bypass { .None } else { .Some(w.tb_qps) }, mut samples)?
+    for plane in 0..(if k.has_chroma { 3u64 } else { 1 }) {
+        let sx = if plane == 0 { 0 } else { f.shift_x }
+        let sy = if plane == 0 { 0 } else { f.shift_y }
+        let log2 = cu.log2 - sx.to_u32()
+        let n = 1u64 << (2 * log2.to_u64())
+        for half in 0..(if sx > sy { 2u64 } else { 1 }) {
+            let at = st.levels_used
+            for i in 0..n { p.levels[at + i] = samples[plane][(half * n + i) & 1023].to_i32() }
+            st.levels_used += n
+            p.tbs.push(Tb {
+                x: (cu.x >> sx).to_u16(), y: ((cu.y >> sy) + (half << log2.to_u64())).to_u16(), plane: plane.to_u8(), log2: log2.to_u8(), intra: 1,
+                residual: .Palette, qp: w.tb_qps[plane], levels_at: at.to_u32(), levels_len: n.to_u32(),
+            })
+        }
+    }
+}
+
+/// `delta_qp()`, and `chroma_qp_offset()` if `chroma` (7.3.8.14, 7.3.8.15).
+@inline(always) @overflow(wrap)
+priv fn parse_qp_changes(mut w: Walk, k: SliceConfig, pps: Pps, chroma: bool) fails { transfuse.media.Error } {
+    if k.qp_delta && !w.delta_coded {
+        w.delta_coded = true
+        let delta = w.e.qp_delta()
+        let half = k.qp_bd[0] / 2
+        if delta < -(26 + half) || delta > 25 + half { fail .Malformed { what: "cu_qp_delta_abs" } }
+        w.set_qp(k, (w.qp_pred + delta + 52 + 2 * k.qp_bd[0]) % (52 + k.qp_bd[0]) - k.qp_bd[0])
+    }
+    if k.qp_offsets && chroma && !w.offset_coded {
+        w.offset_coded = true
+        w.cu_offsets = if w.e.bin(CTX_QP_OFFSET) { pps.chroma_qp_offsets[w.e.qp_offset_idx(pps.chroma_qp_offsets.len())] } else { [0, 0] }
+        w.set_qp(k, w.qp)
+    }
+}

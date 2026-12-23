@@ -1,0 +1,206 @@
+namespace transfuse.h264
+
+/// Prediction lists of the two partitions of `B_*` types 4 to 21 by `(mb_type - 4) / 2`: bit 0 for list
+/// 0, bit 1 for list 1, the second partition from bit 2.
+priv const B_LISTS: [u8; 9] = [0b0101, 0b1010, 0b1001, 0b0110, 0b1101, 0b1110, 0b0111, 0b1011, 0b1111]
+/// Lists of the sub-macroblock types of table 7-18, and their shapes. Type 0 is direct.
+priv const B_SUB_LISTS: [u8; 16] = [0, 1, 2, 3, 1, 1, 2, 2, 3, 3, 1, 2, 3, 0, 0, 0]
+priv const B_SUB_SHAPES: [SubPart; 16] = [
+    .S4x4, .S8x8, .S8x8, .S8x8, .S8x4, .S4x8, .S8x4, .S4x8, .S8x4, .S4x8, .S4x4, .S4x4, .S4x4, .S8x8, .S8x8, .S8x8,
+]
+priv const P_SUB_SHAPES: [SubPart; 4] = [.S8x8, .S8x4, .S4x8, .S4x4]
+
+/// `mb_pred()` or `sub_mb_pred()` of an inter macroblock (7.3.5.1, 7.3.5.2). Returns whether the
+/// macroblock may use the 8x8 transform.
+@overflow(wrap)
+fn SliceWalk.inter(mut w: SliceWalk, mut p: PictureSyntax, st: ParseState, mut mb: Mb, mut right: BorderSyntax, mut bottom: BorderSyntax, kind: u32) -> bool fails { transfuse.media.Error } {
+    // Lists used by each quadrant.
+    let lists: [u8; 4] = [1; 4]
+    let whole = true
+    let one_ref = false
+    if w.kind is .P {
+        mb.part = if kind == 0 { .P16x16 } else if kind == 1 { .P16x8 } else if kind == 2 { .P8x16 } else { .P8x8 }
+        one_ref = kind == 4
+    } else if kind == 0 {
+        set_direct(mut mb)
+        right.direct = true
+        bottom.direct = true
+        return w.direct_8x8_inference
+    } else if kind < 4 {
+        lists = [kind.to_u8(); 4]
+    } else if kind < 22 {
+        let both = B_LISTS[((kind - 4) >> 1).to_u64()]
+        let first = both & 3
+        let second = both >> 2
+        let rows = (kind & 1) == 0
+        mb.part = if rows { .P16x8 } else { .P8x16 }
+        lists = if rows { [first, first, second, second] } else { [first, second, first, second] }
+    } else {
+        mb.part = .P8x8
+    }
+    if mb.part is .P8x8 {
+        for q in 0..4u64 {
+            if w.kind is .P {
+                let sub = if w.cabac { w.s.sub_type_p() } else { w.ue() }
+                if sub > 3 { fail .Malformed { what: "sub_mb_type" } }
+                mb.sub[q] = P_SUB_SHAPES[(sub & 3).to_u64()]
+            } else {
+                let sub = if w.cabac { w.s.sub_type_b() } else { w.ue() }
+                if sub > 12 { fail .Malformed { what: "sub_mb_type" } }
+                mb.sub[q] = B_SUB_SHAPES[(sub & 15).to_u64()]
+                lists[q] = B_SUB_LISTS[(sub & 15).to_u64()]
+                if sub == 0 { mb.direct |= (1u32 << q.to_u32()).to_u8() }
+            }
+            let direct = lists[q] == 0
+            whole = whole && (if direct { w.direct_8x8_inference } else { mb.sub[q] is .S8x8 })
+        }
+    }
+    let count = if w.kind is .B { 2u64 } else { 1 }
+    if w.cabac { w.load_motion(p, st, count) }
+    // Field macroblocks of MBAFF frames refer to the fields of each listed frame.
+    let fields = one_if(w.mbaff && w.field)
+    for l in 0..count {
+        for part in 0..part_count(mb.part) {
+            let q = first_quadrant(mb.part, part)
+            if ((lists[q & 3] >> l.to_u8()) & 1) == 0 { continue }
+            let active = w.num_ref[l] << fields
+            let ref = if one_ref || active == 1 { 0u32 } else { w.ref_idx(l, q, active) }
+            if ref >= active { fail .Malformed { what: "ref_idx" } }
+            w.set_refs(mut mb, l, part, ref)
+        }
+    }
+    for l in 0..count {
+        for part in 0..part_count(mb.part) {
+            let q = first_quadrant(mb.part, part)
+            if ((lists[q & 3] >> l.to_u8()) & 1) == 0 { continue }
+            let cell = l * 64 + 9 + (q & 1) * 2 + (q >> 1) * 16
+            match mb.part {
+                .P16x16 => w.vector(mut p.mvds, cell, 4, 4)?,
+                .P16x8 => w.vector(mut p.mvds, cell, 4, 2)?,
+                .P8x16 => w.vector(mut p.mvds, cell, 2, 4)?,
+                .P8x8 => match mb.sub[q & 3] {
+                    .S8x8 => w.vector(mut p.mvds, cell, 2, 2)?,
+                    .S8x4 => {
+                        w.vector(mut p.mvds, cell, 2, 1)?
+                        w.vector(mut p.mvds, cell + 8, 2, 1)?
+                    },
+                    .S4x8 => {
+                        w.vector(mut p.mvds, cell, 1, 2)?
+                        w.vector(mut p.mvds, cell + 1, 1, 2)?
+                    },
+                    .S4x4 => {
+                        w.vector(mut p.mvds, cell, 1, 1)?
+                        w.vector(mut p.mvds, cell + 1, 1, 1)?
+                        w.vector(mut p.mvds, cell + 8, 1, 1)?
+                        w.vector(mut p.mvds, cell + 9, 1, 1)?
+                    },
+                },
+            }
+        }
+        if w.cabac {
+            for k in 0..4u64 {
+                right.mvd[l * 4 + k] = w.mvd[l * 64 + 12 + 8 * k]
+                bottom.mvd[l * 4 + k] = w.mvd[l * 64 + 33 + k]
+            }
+        }
+    }
+    whole
+}
+
+@inline(always)
+priv fn part_count(part: Part) -> u64 { match part { .P16x16 => 1, .P16x8 | .P8x16 => 2, .P8x8 => 4 } }
+
+/// The top left quadrant of macroblock partition `i`.
+@inline(always) @overflow(wrap)
+priv fn first_quadrant(part: Part, i: u64) -> u64 { if part is .P16x8 { i * 2 } else { i } }
+
+@inline
+fn SliceWalk.set_refs(mut w: SliceWalk, mut mb: Mb, l: u64, part: u64, ref: u32) {
+    let v = ref.to_i8()
+    if mb.part is .P16x16 {
+        mb.refs[l] = [v; 4]
+        return
+    }
+    let q = first_quadrant(mb.part, part)
+    let flag = one_if(ref > 0).to_u8()
+    mb.refs[l][q & 3] = v
+    w.refs[ref_cell(l, q)] = flag
+    if mb.part is .P8x8 { return }
+    let other = if mb.part is .P16x8 { q + 1 } else { q + 2 }
+    mb.refs[l][other & 3] = v
+    w.refs[ref_cell(l, other)] = flag
+}
+
+@inline(always) @overflow(wrap)
+priv fn ref_cell(l: u64, q: u64) -> u64 { l * 16 + 5 + (q & 1) + (q >> 1) * 4 }
+
+/// `ref_idx_lX`, with `te(v)` in CAVLC slices.
+@overflow(wrap)
+fn SliceWalk.ref_idx(mut w: SliceWalk, l: u64, q: u64, active: u32) -> u32 {
+    if w.cabac {
+        let cell = ref_cell(l, q)
+        return w.s.ref_idx((w.refs[cell - 1] + 2 * w.refs[cell - 4]).to_u32())
+    }
+    if active == 2 { w.bit() ^ 1 } else { w.ue() }
+}
+
+/// One `mvd_lX` for the `wide` by `high` blocks at `cell`.
+@overflow(wrap)
+fn SliceWalk.vector(mut w: SliceWalk, mut mvds: Vec<Mv>, cell: u64, wide: u64, high: u64) fails { transfuse.media.Error } {
+    let x = 0i32
+    let y = 0i32
+    if w.cabac {
+        let near = w.mvd[(cell - 1) & 127] + w.mvd[(cell - 8) & 127]
+        x = w.s.mvd(false, near & 0xffff)
+        y = w.s.mvd(true, near >> 16)
+        let size = std.num.min(magnitude(x), 255) | (std.num.min(magnitude(y), 255) << 16)
+        for j in 0..high {
+            for i in 0..wide { w.mvd[(cell + 8 * j + i) & 127] = size }
+        }
+    } else {
+        x = w.se()
+        y = w.se()
+    }
+    if x < -32768 || x > 32767 || y < -32768 || y > 32767 { fail .Malformed { what: "motion vector difference" } }
+    mvds.push(Mv { x: x.to_i16(), y: y.to_i16() })
+}
+
+@inline(always) @overflow(wrap)
+priv fn magnitude(v: i32) -> u32 { if v < 0 { (-v).to_u32() } else { v.to_u32() } }
+
+/// Fills the borders of `refs` and `mvd` for the first `count` lists and clears the rest.
+@overflow(wrap)
+fn SliceWalk.load_motion(mut w: SliceWalk, p: PictureSyntax, st: ParseState, count: u64) {
+    w.refs = [0; 32]
+    for l in 0..count {
+        for k in 0..4u64 {
+            let row = l * 64 + 8 + 8 * k
+            w.mvd[row] = if w.left { st.left.mvd[l * 4 + k] } else { 0 }
+            for i in 1..5u64 { w.mvd[row + i] = 0 }
+        }
+        for k in 0..4u64 { w.mvd[l * 64 + 1 + k] = if w.top { st.top[w.x].mvd[l * 4 + k] } else { 0 } }
+        if w.left {
+            let upper = p.mbs[w.left_at].refs[l][1]
+            let lower = p.mbs[w.left_at].refs[l][3]
+            let zero = 0i8
+            if w.mbaff {
+                upper = p.mbs[w.left_mbs[0]].refs[l][((w.left_rows[0] & 2) + 1).to_u64()]
+                lower = p.mbs[w.left_mbs[2]].refs[l][((w.left_rows[2] & 2) + 1).to_u64()]
+                zero = w.zero_ref(p.mbs[w.left_at])
+            }
+            w.refs[l * 16 + 4] = one_if(upper > zero).to_u8()
+            w.refs[l * 16 + 8] = one_if(lower > zero).to_u8()
+        }
+        if w.top {
+            let refs = p.mbs[w.top_at].refs[l]
+            let zero = w.zero_ref(p.mbs[w.top_at])
+            w.refs[l * 16 + 1] = one_if(refs[2] > zero).to_u8()
+            w.refs[l * 16 + 2] = one_if(refs[3] > zero).to_u8()
+        }
+    }
+}
+
+/// The largest `ref_idx` of neighbour `mb` that counts as 0: both fields of the first frame, seen from
+/// a frame macroblock (refIdxZeroFlag, 9-12).
+@inline(always)
+fn SliceWalk.zero_ref(w: SliceWalk, mb: Mb) -> i8 { if mb.field && !w.field { 1 } else { 0 } }

@@ -1,0 +1,82 @@
+namespace transfuse.h264
+
+/// Tables 7-3 and 7-4, in zig-zag order, which scaling lists always use.
+priv const DEFAULT_4X4_INTRA: [u8; 16] = [6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42]
+priv const DEFAULT_4X4_INTER: [u8; 16] = [10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34]
+priv const DEFAULT_8X8_INTRA: [u8; 64] = [
+    6, 10, 10, 13, 11, 13, 16, 16, 16, 16, 18, 18, 18, 18, 18, 23,
+    23, 23, 23, 23, 23, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27,
+    27, 27, 27, 27, 29, 29, 29, 29, 29, 29, 29, 31, 31, 31, 31, 31,
+    31, 33, 33, 33, 33, 33, 36, 36, 36, 36, 38, 38, 38, 40, 40, 42,
+]
+priv const DEFAULT_8X8_INTER: [u8; 64] = [
+    9, 13, 13, 15, 13, 15, 17, 17, 17, 17, 19, 19, 19, 19, 19, 21,
+    21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 24, 24, 24, 24,
+    24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27, 27,
+    27, 28, 28, 28, 28, 28, 30, 30, 30, 30, 32, 32, 32, 33, 33, 35,
+]
+
+/// 7.3.2.1.1.1
+@overflow(wrap)
+priv fn scaling_list(mut r: transfuse.bits.Reader, size: u64) -> ListSyntax fails { transfuse.media.Error } {
+    let values: [u8; 64] = [0; 64]
+    let last = 8i32
+    let next = 8i32
+    for j in 0..size {
+        if next != 0 {
+            next = (last + r.se_in(-128, 127, "delta_scale")? + 256) & 255
+            if j == 0 && next == 0 { return .Default }
+        }
+        if next != 0 { last = next }
+        values[j] = last.to_u8()
+    }
+    .Coded { values }
+}
+
+priv fn scaling_lists(mut r: transfuse.bits.Reader, count: u64) -> Vec<ListSyntax> fails { transfuse.media.Error } {
+    let lists: Vec<ListSyntax> = []
+    for i in 0..count {
+        lists.push(if r.flag()? { scaling_list(mut r, if i < 6 { 16 } else { 64 })? } else { .Absent })
+    }
+    lists
+}
+
+/// Applies the scaling list fall-back rules of table 7-2.
+pub fn resolve_scaling(sps: Sps, pps: Pps) -> ScalingLists {
+    let flat = ScalingLists { l4: [[16; 16]; 6], l8: [[16; 64]; 6] }
+    // Rule set A falls back to the default lists, rule set B to the sequence's.
+    let defaults = flat
+    for i in 0..16u64 {
+        for k in 0..6u64 { defaults.l4[k][ZIGZAG_4[i].to_u64()] = if k < 3 { DEFAULT_4X4_INTRA[i] } else { DEFAULT_4X4_INTER[i] } }
+    }
+    for i in 0..64u64 {
+        for k in 0..6u64 { defaults.l8[k][ZIGZAG_8[i].to_u64()] = if k % 2 == 0 { DEFAULT_8X8_INTRA[i] } else { DEFAULT_8X8_INTER[i] } }
+    }
+    let seq = if sps.scaling.is_empty() { flat } else { fall_back(sps.scaling, defaults, defaults) }
+    if pps.scaling.is_empty() { return seq }
+    fall_back(pps.scaling, if sps.scaling.is_empty() { defaults } else { seq }, defaults)
+}
+
+/// `start` replaces the absent first list of each kind; later absent lists repeat the previous one of
+/// their kind.
+priv fn fall_back(lists: [ListSyntax], start: ScalingLists, defaults: ScalingLists) -> ScalingLists {
+    let out = start
+    for i in 0..12u64 {
+        let list: ListSyntax = if i < lists.len() { lists[i] } else { .Absent }
+        if i < 6 {
+            match list {
+                .Absent => { if i % 3 != 0 { out.l4[i] = out.l4[i - 1] } },
+                .Default => { out.l4[i] = defaults.l4[i] },
+                .Coded { values } => { for j in 0..16u64 { out.l4[i][ZIGZAG_4[j].to_u64()] = values[j] } },
+            }
+        } else {
+            let k = i - 6
+            match list {
+                .Absent => { if k >= 2 { out.l8[k] = out.l8[k - 2] } },
+                .Default => { out.l8[k] = defaults.l8[k] },
+                .Coded { values } => { for j in 0..64u64 { out.l8[k][ZIGZAG_8[j].to_u64()] = values[j] } },
+            }
+        }
+    }
+    out
+}

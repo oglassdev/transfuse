@@ -1,0 +1,66 @@
+namespace transfuse.hevc
+
+/// Every `prediction_unit()` of an inter coding unit, and the edges between them.
+@overflow(wrap)
+priv fn parse_prediction_units(mut w: Walk, k: SliceConfig, cu: CodingUnit, mut p: PictureSyntax, skip: bool, depth: u32) {
+    let n = 1u64 << cu.log2.to_u64()
+    let half = n / 2
+    let quarter = n / 4
+    match cu.part {
+        .P2Nx2N => parse_prediction_unit(mut w, k, cu, mut p, 0, 0, n, n, 0, skip, depth),
+        .P2NxN => stacked(mut w, k, cu, mut p, n, half, depth),
+        .P2NxnU => stacked(mut w, k, cu, mut p, n, quarter, depth),
+        .P2NxnD => stacked(mut w, k, cu, mut p, n, n - quarter, depth),
+        .PNx2N => side_by_side(mut w, k, cu, mut p, n, half, depth),
+        .PnLx2N => side_by_side(mut w, k, cu, mut p, n, quarter, depth),
+        .PnRx2N => side_by_side(mut w, k, cu, mut p, n, n - quarter, depth),
+        .PNxN => {
+            for i in 0..4u64 { parse_prediction_unit(mut w, k, cu, mut p, (i & 1) * half, (i >> 1) * half, half, half, i.to_u8(), false, depth) }
+            if k.deblock && (half & 7) == 0 {
+                mark(mut p, k.units_wide, cu.x + half, cu.y, 4, n, UNIT_PB_LEFT)
+                mark(mut p, k.units_wide, cu.x, cu.y + half, n, 4, UNIT_PB_TOP)
+            }
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn stacked(mut w: Walk, k: SliceConfig, cu: CodingUnit, mut p: PictureSyntax, n: u64, first: u64, depth: u32) {
+    parse_prediction_unit(mut w, k, cu, mut p, 0, 0, n, first, 0, false, depth)
+    parse_prediction_unit(mut w, k, cu, mut p, 0, first, n, n - first, 1, false, depth)
+    if k.deblock && (first & 7) == 0 { mark(mut p, k.units_wide, cu.x, cu.y + first, n, 4, UNIT_PB_TOP) }
+}
+
+@overflow(wrap)
+priv fn side_by_side(mut w: Walk, k: SliceConfig, cu: CodingUnit, mut p: PictureSyntax, n: u64, first: u64, depth: u32) {
+    parse_prediction_unit(mut w, k, cu, mut p, 0, 0, first, n, 0, false, depth)
+    parse_prediction_unit(mut w, k, cu, mut p, first, 0, n - first, n, 1, false, depth)
+    if k.deblock && (first & 7) == 0 { mark(mut p, k.units_wide, cu.x + first, cu.y, 4, n, UNIT_PB_LEFT) }
+}
+
+/// `prediction_unit()` (7.3.8.6), at `(dx, dy)` in the coding unit.
+@overflow(wrap)
+priv fn parse_prediction_unit(
+    mut w: Walk, k: SliceConfig, cu: CodingUnit, mut p: PictureSyntax, dx: u64, dy: u64, width: u64, height: u64, part: u8, skip: bool, depth: u32,
+) {
+    let zero = Mv { x: 0, y: 0 }
+    let pu = Pu {
+        x: (cu.x + dx).to_u16(), y: (cu.y + dy).to_u16(), w: width.to_u8(), h: height.to_u8(),
+        cu_x: cu.x.to_u16(), cu_y: cu.y.to_u16(), cu_log2: cu.log2.to_u8(), mode: cu.part, part,
+        merge: true, merge_idx: 0, refs: [-1, -1], mvds: [zero, zero], mvp: [0, 0],
+    }
+    if skip || w.e.bin(CTX_MERGE_FLAG) {
+        pu.merge_idx = w.e.merge_idx(k.max_merge).to_u8()
+    } else {
+        pu.merge = false
+        let lists = if k.bidirectional { w.e.inter_pred(width + height == 12, depth.to_u64()) } else { 1 }
+        for l in 0..2u64 {
+            if ((lists >> l.to_u32()) & 1) == 0 { continue }
+            pu.refs[l] = w.e.ref_idx(k.num_ref[l]).to_i8()
+            if !(l == 1 && k.mvd_l1_zero && lists == 3) { pu.mvds[l] = w.e.mvd() }
+            pu.mvp[l] = bit(w.e.bin(CTX_MVP)).to_u8()
+        }
+    }
+    if k.current_ref { p.pu_tbs.push(p.tbs.len().to_u32()) }
+    p.pus.push(pu)
+}

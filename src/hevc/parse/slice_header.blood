@@ -1,0 +1,247 @@
+namespace transfuse.hevc
+
+/// Whether `nal_type` is an intra random access point: BLA, IDR, CRA or reserved.
+pub fn is_irap(nal_type: u32) -> bool { nal_type >= 16 && nal_type <= 23 }
+pub fn is_idr(nal_type: u32) -> bool { nal_type == 19 || nal_type == 20 }
+/// Whether `nal_type` is a leading picture that may refer to pictures before its random access point.
+fn is_rasl(nal_type: u32) -> bool { nal_type == 8 || nal_type == 9 }
+
+/// `pred_weight_table()` (7.3.6.3) of a slice whose reference picture lists are known. Predictions from the
+/// current picture have no weights.
+priv fn weight_table(mut r: transfuse.bits.Reader, sps: Sps, h: SliceHeader) -> WeightTable fails { transfuse.media.Error } {
+    let has_chroma = !(sps.chroma is .Mono)
+    let luma_denom = r.ue_max(7, "luma_log2_weight_denom")?
+    let chroma_denom = luma_denom
+    if has_chroma {
+        let v = luma_denom.to_i32() + r.se_in(-7, 7, "delta_chroma_log2_weight_denom")?
+        if v < 0 || v > 7 { fail .Malformed { what: "delta_chroma_log2_weight_denom" } }
+        chroma_denom = v.to_u32()
+    }
+    let shift_luma = if sps.high_precision_offsets { 0i32 } else { sps.luma_bits.to_i32() - 8 }
+    let shift_chroma = if sps.high_precision_offsets { 0i32 } else { sps.chroma_bits.to_i32() - 8 }
+    let half_luma: i32 = 1 << (sps.luma_bits.to_i32() - 1 - shift_luma)
+    let half_chroma: i32 = 1 << (sps.chroma_bits.to_i32() - 1 - shift_chroma)
+    let lists: [Vec<Weight>; 2] = [[], []]
+    for list in 0..2u64 {
+        let count = h.num_ref[list].to_u64()
+        let luma: [bool; 16] = [false; 16]
+        let chroma: [bool; 16] = [false; 16]
+        for i in 0..count { luma[i] = !h.is_current_ref(list, i) && r.flag()? }
+        if has_chroma { for i in 0..count { chroma[i] = !h.is_current_ref(list, i) && r.flag()? } }
+        for i in 0..count {
+            let w = Weight { w: [1 << luma_denom.to_i32(), 1 << chroma_denom.to_i32(), 1 << chroma_denom.to_i32()], o: [0; 3] }
+            if luma[i] {
+                w.w[0] += r.se_in(-128, 127, "delta_luma_weight")?
+                w.o[0] = r.se_in(-half_luma, half_luma - 1, "luma_offset")? << shift_luma
+            }
+            if chroma[i] {
+                for c in 1..3u64 {
+                    w.w[c] += r.se_in(-128, 127, "delta_chroma_weight")?
+                    let delta = r.se_in(-4 * half_chroma, 4 * half_chroma - 1, "delta_chroma_offset")?
+                    let offset = half_chroma + delta - ((half_chroma * w.w[c]) >> chroma_denom.to_i32())
+                    w.o[c] = std.num.clamp(offset, -half_chroma, half_chroma - 1) << shift_chroma
+                }
+            }
+            lists[list].push(w)
+        }
+    }
+    WeightTable { luma_denom, chroma_denom, lists }
+}
+
+/// `NumPicTotalCurr` (7-57): the references the current picture may use.
+pub fn SliceHeader.num_current_refs(h: SliceHeader) -> u32 {
+    let n = 0u32
+    for e in h.short_term.before { if e.used { n += 1 } }
+    for e in h.short_term.after { if e.used { n += 1 } }
+    for e in h.long_term { if e.used { n += 1 } }
+    if h.current_ref { n += 1 }
+    n
+}
+
+/// Which of the `num_current_refs` references entry `i` of a list is (8-8 to 8-11). They are in the order that
+/// the list starts from, where the current picture is the last one.
+pub fn SliceHeader.list_index(h: SliceHeader, list: u64, i: u64) -> u32 {
+    if !h.list_entries[list].is_empty() { return h.list_entries[list][i] }
+    let total = h.num_current_refs()
+    if h.current_ref && list == 0 && total > h.num_ref[0] && i + 1 == h.num_ref[0].to_u64() { return total - 1 }
+    i.to_u32() % total
+}
+
+pub fn SliceHeader.is_current_ref(h: SliceHeader, list: u64, i: u64) -> bool {
+    h.current_ref && h.list_index(list, i) + 1 == h.num_current_refs()
+}
+
+/// Converts entry point offsets, which count the emulation prevention bytes in `removed`, into
+/// offsets in the unescaped payload (7-55).
+priv fn entry_points(sizes: [u64], data_at: u64, removed: [u64], len: u64) -> Vec<u64> {
+    let escaped = data_at
+    let skipped = 0u64
+    while skipped < removed.len() && removed[skipped] <= escaped { escaped += 1; skipped += 1 }
+    let out: Vec<u64> = []
+    for size in sizes {
+        escaped += size
+        while skipped < removed.len() && removed[skipped] < escaped { skipped += 1 }
+        out.push(std.num.min(escaped - skipped, len))
+    }
+    out
+}
+
+/// `slice_segment_header()` (7.3.6.1). `payload` starts after the NAL unit header, and `removed`
+/// lists the emulation prevention bytes taken out of it, as offsets in the escaped payload. `prev` is
+/// the previous slice segment of the same picture, which dependent segments continue.
+pub fn parse_slice_header(
+    payload: [u8], removed: [u64], nal_type: u32, temporal_id: u32,
+    sps_list: [Option<Sps>], pps_list: [Option<Pps>], prev: Option<view SliceHeader>,
+) -> SliceHeader fails { transfuse.media.Error } {
+    let r = transfuse.bits.Reader.new(payload)
+    let first_in_picture = r.flag()?
+    let no_output_of_prior_pics = is_irap(nal_type) && r.flag()?
+    let pps_id = r.ue_max(63, "slice_pic_parameter_set_id")?
+    let .Some(pps) = pps_list[pps_id.to_u64()] else { fail .Malformed { what: "a slice names a missing PPS" } }
+    let .Some(sps) = sps_list[pps.sps_id.to_u64()] else { fail .Malformed { what: "a PPS names a missing SPS" } }
+    let dependent = false
+    let segment_addr = 0u32
+    if !first_in_picture {
+        dependent = pps.dependent_slices && r.flag()?
+        let ctbs = (sps.ctbs_wide * sps.ctbs_high).to_u32()
+        segment_addr = r.u(index_bits(ctbs))?
+        if segment_addr >= ctbs { fail .Malformed { what: "slice_segment_address" } }
+    }
+    let h = if dependent {
+        let .Some(p) = prev else { fail .Malformed { what: "a dependent slice segment comes first" } }
+        if p.pps_id != pps_id { fail .Malformed { what: "a dependent slice segment changes the PPS" } }
+        SliceHeader { dependent: true, first_in_picture: false, segment_addr, ..p.to_owned() }
+    } else {
+        let h = independent_header(mut r, nal_type, sps, pps)?
+        SliceHeader { temporal_id, first_in_picture, no_output_of_prior_pics, pps_id, segment_addr, slice_addr: segment_addr, ..h }
+    }
+
+    let sizes: Vec<u64> = []
+    if pps.tiles || pps.wavefront {
+        let most = (if pps.wavefront { sps.ctbs_high.to_u32() } else { pps.tile_rows }) * pps.tile_columns - 1
+        let count = r.ue_max(most, "num_entry_point_offsets")?
+        if count > 0 {
+            let bits = 1 + r.ue_max(31, "offset_len_minus1")?
+            for _ in 0..count { sizes.push(r.u(bits)?.to_u64() + 1) }
+        }
+    }
+    if pps.slice_header_extension {
+        for _ in 0..r.ue_max(256, "slice_segment_header_extension_length")? { let _ = r.u(8)? }
+    }
+    // byte_alignment()
+    if !r.flag()? { fail .Malformed { what: "slice header alignment" } }
+    h.data_at = (r.pos + 7) / 8
+    if h.data_at >= payload.len() { fail .Truncated { what: "slice data" } }
+    h.entry_points = entry_points(sizes, h.data_at, removed, payload.len())
+    h
+}
+
+/// The part of the header that only independent slice segments have. The caller fills in the rest.
+priv fn independent_header(mut r: transfuse.bits.Reader, nal_type: u32, sps: Sps, pps: Pps) -> SliceHeader fails { transfuse.media.Error } {
+    let _ = r.u(pps.extra_slice_header_bits)?
+    let kind: SliceKind = match r.ue_max(2, "slice_type")? { 0 => .B, 1 => .P, _ => .I }
+    // `resolve_tiles` may not have seen the PPS yet.
+    let extended = sps.has_extensions()
+    let current_ref = extended && pps.current_ref
+    if is_irap(nal_type) && !(kind is .I) && !current_ref { fail .Malformed { what: "inter slice in a random access picture" } }
+    let h = SliceHeader {
+        nal_type, temporal_id: 0, first_in_picture: false, no_output_of_prior_pics: false, pps_id: 0, dependent: false,
+        segment_addr: 0, slice_addr: 0, kind, pic_output: true, poc_lsb: 0, short_term: ShortTermSet { before: [], after: [] },
+        long_term: [], temporal_mvp: false, sao_luma: false, sao_chroma: false, num_ref: [0, 0], list_entries: [[], []],
+        mvd_l1_zero: false, cabac_init: false, collocated_from_l0: true, collocated_ref: 0, weights: .None, max_merge: 5,
+        qp: 0, cb_qp_offset: 0, cr_qp_offset: 0, cu_chroma_qp_offset: false, deblocking_disabled: pps.deblocking_disabled,
+        beta_offset: pps.beta_offset, tc_offset: pps.tc_offset, loop_filter_across: pps.loop_filter_across_slices,
+        entry_points: [], data_at: 0, current_ref, whole_mvs: sps.mv_resolution is .Whole,
+        two_versions: current_ref && (sps.sao || !pps.deblocking_disabled || pps.deblocking_override),
+    }
+    if pps.output_flag_present { h.pic_output = r.flag()? }
+    if sps.separate_planes {
+        h.colour_plane = r.u(2)?
+        if h.colour_plane > 2 { fail .Malformed { what: "colour_plane_id" } }
+    }
+    if !is_idr(nal_type) {
+        h.poc_lsb = r.u(sps.poc_lsb_bits)?
+        if !r.flag()? {
+            h.short_term = short_term_set(mut r, sps.short_term_sets, true)?
+        } else {
+            let sets = sps.short_term_sets.len()
+            let index = r.u(index_bits(sets.to_u32()))?.to_u64()
+            if index >= sets { fail .Malformed { what: "short_term_ref_pic_set_idx" } }
+            h.short_term = sps.short_term_sets[index].clone()
+        }
+        if sps.long_term_refs { h.long_term = long_term_set(mut r, sps, h.poc_lsb)? }
+        // Each picture that turns out to be missing takes memory.
+        let set = h.short_term.before.len() + h.short_term.after.len() + h.long_term.len()
+        if set >= max_dpb_size(sps.width * sps.height) { fail .Malformed { what: "more reference pictures than fit the decoded picture buffer" } }
+        if sps.temporal_mvp { h.temporal_mvp = r.flag()? }
+    }
+    if sps.sao {
+        h.sao_luma = r.flag()?
+        if !(sps.chroma is .Mono) { h.sao_chroma = r.flag()? }
+    }
+    if !(kind is .I) {
+        let b = kind is .B
+        h.num_ref = [pps.num_ref[0], if b { pps.num_ref[1] } else { 0 }]
+        if r.flag()? {
+            h.num_ref[0] = 1 + r.ue_max(14, "num_ref_idx_l0_active_minus1")?
+            if b { h.num_ref[1] = 1 + r.ue_max(14, "num_ref_idx_l1_active_minus1")? }
+        }
+        let total = h.num_current_refs()
+        if total == 0 { fail .Malformed { what: "an inter slice has no reference pictures" } }
+        if is_irap(nal_type) && total > 1 { fail .Malformed { what: "a random access picture refers to others" } }
+        if pps.lists_modification && total > 1 {
+            for list in 0..(if b { 2u64 } else { 1 }) {
+                if r.flag()? {
+                    for _ in 0..h.num_ref[list] {
+                        let entry = r.u(index_bits(total))?
+                        if entry >= total { fail .Malformed { what: "list_entry" } }
+                        h.list_entries[list].push(entry)
+                    }
+                }
+            }
+        }
+        if b { h.mvd_l1_zero = r.flag()? }
+        if pps.cabac_init_present { h.cabac_init = r.flag()? }
+        if h.temporal_mvp {
+            if b { h.collocated_from_l0 = r.flag()? }
+            let count = h.num_ref[if h.collocated_from_l0 { 0 } else { 1 }]
+            if count > 1 { h.collocated_ref = r.ue_max(count - 1, "collocated_ref_idx")? }
+            if h.is_current_ref(if h.collocated_from_l0 { 0 } else { 1 }, h.collocated_ref.to_u64()) {
+                fail .Malformed { what: "the collocated picture is the current one" }
+            }
+        }
+        if (if b { pps.weighted_bipred } else { pps.weighted_pred }) { h.weights = .Some(weight_table(mut r, sps, h)?) }
+        h.max_merge = 5 - r.ue_max(4, "five_minus_max_num_merge_cand")?
+        if sps.mv_resolution is .PerSlice { h.whole_mvs = r.flag()? }
+    }
+    h.qp = pps.qp + r.se_in(-100, 100, "slice_qp_delta")?
+    if h.qp < -6 * (sps.luma_bits.to_i32() - 8) || h.qp > 51 { fail .Malformed { what: "slice_qp_delta" } }
+    if pps.slice_chroma_qp_offsets {
+        h.cb_qp_offset = r.se_in(-12, 12, "slice_cb_qp_offset")?
+        h.cr_qp_offset = r.se_in(-12, 12, "slice_cr_qp_offset")?
+        if (pps.cb_qp_offset + h.cb_qp_offset).abs() > 12 || (pps.cr_qp_offset + h.cr_qp_offset).abs() > 12 {
+            fail .Malformed { what: "chroma QP offset" }
+        }
+    }
+    if extended && pps.colour_transform is .Some(act) {
+        h.act_qp_offsets = act.qp_offsets
+        if act.slice_offsets {
+            for i in 0..3u64 {
+                h.act_qp_offsets[i] += r.se_in(-12, 12, "slice_act_qp_offset")?
+                if h.act_qp_offsets[i].abs() > 12 { fail .Malformed { what: "slice_act_qp_offset" } }
+            }
+        }
+    }
+    if extended && !pps.chroma_qp_offsets.is_empty() { h.cu_chroma_qp_offset = r.flag()? }
+    if pps.deblocking_override && r.flag()? {
+        h.deblocking_disabled = r.flag()?
+        if !h.deblocking_disabled {
+            h.beta_offset = 2 * r.se_in(-6, 6, "slice_beta_offset_div2")?
+            h.tc_offset = 2 * r.se_in(-6, 6, "slice_tc_offset_div2")?
+        }
+    }
+    if pps.loop_filter_across_slices && (h.sao_luma || h.sao_chroma || !h.deblocking_disabled) {
+        h.loop_filter_across = r.flag()?
+    }
+    h
+}

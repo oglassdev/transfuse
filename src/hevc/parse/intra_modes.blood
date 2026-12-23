@@ -1,0 +1,67 @@
+namespace transfuse.hevc
+
+/// Table 8-3: `IntraPredModeC` in 4:2:2 by `modeIdx`.
+const MODE_422: [u8; 35] = [
+    0, 1, 2, 2, 2, 2, 3, 5, 7, 8, 10, 12, 13, 15, 17, 18, 19, 20,
+    21, 22, 23, 23, 24, 24, 25, 25, 26, 27, 27, 28, 28, 29, 29, 30, 31,
+]
+
+/// Parses and derives a coding unit's intra prediction modes (8.4.2, 8.4.3).
+@overflow(wrap)
+priv fn intra_modes(mut w: Walk, k: SliceConfig, mut cu: CodingUnit, mut st: ParseState) {
+    let split = cu.part is .PNxN
+    let blocks = if split { 4u64 } else { 1 }
+    let mask = (1u64 << k.log2_ctb.to_u64()) - 1
+    // Size and position in 4x4 units.
+    let n = (1u64 << cu.log2.to_u64()) >> (if split { 3 } else { 2 })
+    let ux = (cu.x & mask) >> 2
+    let uy = (cu.y & mask) >> 2
+    let predicted = [false; 4]
+    for i in 0..blocks { predicted[i] = w.e.bin(CTX_PREV_INTRA) }
+    for i in 0..blocks {
+        let x = ux + (i & 1) * n
+        let y = uy + (i >> 1) * n
+        let a = st.left_mode[y & 15].to_u32()
+        let b = st.top_mode[x & 15].to_u32()
+        let c0 = a
+        let c1 = b
+        let c2 = 26u32
+        if a == b {
+            if a < 2 { c0 = 0; c1 = 1 } else {
+                c1 = 2 + ((a + 29) & 31)
+                c2 = 2 + ((a - 1) & 31)
+            }
+        } else if a != 0 && b != 0 { c2 = 0 } else if a != 1 && b != 1 { c2 = 1 }
+        let mode = 0u32
+        if predicted[i] {
+            mode = if !w.e.bypass() { c0 } else if !w.e.bypass() { c1 } else { c2 }
+        } else {
+            let lo = std.num.min(std.num.min(c0, c1), c2)
+            let hi = std.num.max(std.num.max(c0, c1), c2)
+            let mid = c0 + c1 + c2 - lo - hi
+            mode = w.e.c.bypass_bits(5)
+            if mode >= lo { mode += 1 }
+            if mode >= mid { mode += 1 }
+            if mode >= hi { mode += 1 }
+        }
+        for j in 0..n {
+            st.top_mode[(x + j) & 15] = mode.to_u8()
+            st.left_mode[(y + j) & 15] = mode.to_u8()
+        }
+        cu.luma_modes[i] = mode.to_u8()
+        if !split { cu.luma_modes = [mode.to_u8(); 4] }
+    }
+    if !k.has_chroma { return }
+    let coded = if k.chroma is .C444 { blocks } else { 1 }
+    for i in 0..coded {
+        let luma = cu.luma_modes[i]
+        let c = w.e.chroma_mode()
+        let mode = if c == 4 { luma } else {
+            let m: u8 = if c == 0 { 0 } else if c == 1 { 26 } else if c == 2 { 10 } else { 1 }
+            if m == luma { 34 } else { m }
+        }
+        if k.chroma is .C422 { mode = MODE_422[mode.to_u64()] }
+        if coded == 1 { cu.chroma_modes = [mode; 4]; cu.derived = [c == 4; 4] }
+        else { cu.chroma_modes[i] = mode; cu.derived[i] = c == 4 }
+    }
+}

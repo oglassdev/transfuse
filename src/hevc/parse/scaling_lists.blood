@@ -1,0 +1,101 @@
+namespace transfuse.hevc
+
+/// Default lists for sizes above 4x4 (table 7-6), intra then inter, in up-right diagonal order.
+priv const DEFAULT_LISTS: [[u8; 64]; 2] = [
+    [
+        16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 16, 17, 16, 17, 18,
+        17, 18, 18, 17, 18, 21, 19, 20, 21, 20, 19, 21, 24, 22, 22, 24,
+        24, 22, 22, 24, 25, 25, 27, 30, 27, 25, 25, 29, 31, 35, 35, 31,
+        29, 36, 41, 44, 41, 36, 47, 54, 54, 47, 65, 70, 65, 88, 88, 115,
+    ],
+    [
+        16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 18,
+        18, 18, 18, 18, 18, 20, 20, 20, 20, 20, 20, 20, 24, 24, 24, 24,
+        24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 28, 28, 28, 28, 28,
+        28, 33, 33, 33, 33, 33, 41, 41, 41, 41, 54, 54, 54, 71, 71, 91,
+    ],
+]
+
+/// `ScalingList` by `sizeId * 6 + matrixId`, in scan order, with the DC factor of the larger sizes.
+struct CodedLists { lists: Vec<[u8; 64]>, dc: [u8; 24] }
+
+priv fn default_list(size: u64, matrix: u64) -> [u8; 64] {
+    if size == 0 { [16; 64] } else { DEFAULT_LISTS[matrix / 3] }
+}
+
+fn CodedLists.standard() -> CodedLists {
+    let lists: Vec<[u8; 64]> = []
+    for size in 0..4u64 { for matrix in 0..6u64 { lists.push(default_list(size, matrix)) } }
+    CodedLists { lists, dc: [16; 24] }
+}
+
+/// `scaling_list_data()` (7.3.4).
+fn CodedLists.parse(mut r: transfuse.bits.Reader) -> CodedLists fails { transfuse.media.Error } {
+    let out = CodedLists.standard()
+    for size in 0..4u64 {
+        let step: u64 = if size == 3 { 3 } else { 1 }
+        for m in 0..6 / step {
+            let matrix = m * step
+            let at = size * 6 + matrix
+            if !r.flag()? {
+                let delta = r.ue_max(m.to_u32(), "scaling_list_pred_matrix_id_delta")?.to_u64()
+                if delta != 0 {
+                    let list = out.lists[at - delta * step]
+                    out.lists[at] = list
+                    out.dc[at] = out.dc[at - delta * step]
+                }
+                continue
+            }
+            let next = 8i32
+            if size > 1 {
+                next = r.se_in(-7, 247, "scaling_list_dc_coef_minus8")? + 8
+                out.dc[at] = next.to_u8()
+            }
+            let list: [u8; 64] = [0; 64]
+            for i in 0..(if size == 0 { 16u64 } else { 64 }) {
+                next = (next + r.se_in(-128, 127, "scaling_list_delta_coef")? + 256) % 256
+                if next == 0 { fail .Malformed { what: "a scaling factor is 0" } }
+                list[i] = next.to_u8()
+            }
+            out.lists[at] = list
+        }
+        // 32x32 chroma, only used by 4:4:4, reuses the 16x16 lists (7-50, 7-51).
+        if size == 3 {
+            for matrix in 0..6u64 {
+                if matrix % 3 != 0 {
+                    let list = out.lists[12 + matrix]
+                    out.lists[18 + matrix] = list
+                    out.dc[18 + matrix] = out.dc[12 + matrix]
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Expands scan-ordered lists into matrices (7-44 to 7-51).
+fn CodedLists.expand(c: CodedLists) -> ScalingFactors {
+    let out = ScalingFactors { sizes: [[], [], [], []] }
+    for size in 0..4u64 {
+        let side: u64 = 4 << size
+        let coded: u64 = if size == 0 { 4 } else { 8 }
+        let shift: u64 = if size == 0 { 0 } else { size - 1 }
+        let factors: Vec<u8> = [0u8 for _ in 0..6 * side * side]
+        for matrix in 0..6u64 {
+            let at = matrix * side * side
+            let list = c.lists[size * 6 + matrix]
+            let grid: [u8; 64] = [0; 64]
+            // Up-right diagonal scan (6.5.3).
+            let i = 0u64
+            for d in 0..2 * coded - 1 {
+                for x in 0..coded {
+                    if d >= x && d - x < coded { grid[(d - x) * coded + x] = list[i]; i += 1 }
+                }
+            }
+            for y in 0..side { for x in 0..side { factors[at + y * side + x] = grid[(y >> shift) * coded + (x >> shift)] } }
+            if size > 1 { factors[at] = c.dc[size * 6 + matrix] }
+        }
+        out.sizes[size] = factors
+    }
+    out
+}

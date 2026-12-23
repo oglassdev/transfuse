@@ -1,0 +1,80 @@
+namespace transfuse.hevc
+
+/// `st_ref_pic_set(sets.len())` (7.3.7, 7.4.8). `sets` holds the sets of the SPS parsed so far, all
+/// of them when `in_slice`.
+priv fn short_term_set(mut r: transfuse.bits.Reader, sets: [ShortTermSet], in_slice: bool) -> ShortTermSet fails { transfuse.media.Error } {
+    let index = sets.len()
+    let before: Vec<RpsEntry> = []
+    let after: Vec<RpsEntry> = []
+    if index > 0 && r.flag()? {
+        let back = if in_slice { r.ue_max(index.to_u32() - 1, "delta_idx_minus1")?.to_u64() + 1 } else { 1 }
+        let source = sets[index - back]
+        let negative = r.flag()?
+        let size = r.ue_max(32767, "abs_delta_rps_minus1")?.to_i32() + 1
+        let shift = if negative { -size } else { size }
+        // The source's entries in order of j, then the source's own picture: delta, used, kept.
+        let deltas: Vec<i32> = [e.delta for e in source.before]
+        for e in source.after { deltas.push(e.delta) }
+        deltas.push(0)
+        let entries: Vec<RpsEntry> = []
+        for d in deltas {
+            let used = r.flag()?
+            let kept = used || r.flag()?
+            if kept { entries.push(RpsEntry { delta: d + shift, used }) }
+        }
+        // The spec's merge order is by distance from the current picture.
+        entries.sort_by { (a: RpsEntry, b: RpsEntry) -> std.Ordering => a.delta.cmp(b.delta) }
+        for i in 0..entries.len() {
+            let low = entries[entries.len() - 1 - i]
+            if low.delta < 0 { before.push(low) }
+            if entries[i].delta > 0 { after.push(entries[i]) }
+        }
+    } else {
+        let count = r.ue_max(16, "num_negative_pics")?
+        let positive = r.ue_max(16 - count, "num_positive_pics")?
+        let delta = 0i32
+        for _ in 0..count {
+            delta -= r.ue_max(32767, "delta_poc_s0_minus1")?.to_i32() + 1
+            before.push(RpsEntry { delta, used: r.flag()? })
+        }
+        delta = 0
+        for _ in 0..positive {
+            delta += r.ue_max(32767, "delta_poc_s1_minus1")?.to_i32() + 1
+            after.push(RpsEntry { delta, used: r.flag()? })
+        }
+    }
+    if before.len() + after.len() > 16 { fail .Malformed { what: "a reference picture set has more than 16 pictures" } }
+    ShortTermSet { before, after }
+}
+
+/// The long-term part of the reference picture set (7.3.6.1, 7-52). Entries with an MSB hold the
+/// signalled delta in `poc` for now: `Dpb` can't resolve it before it knows the picture's count.
+priv fn long_term_set(mut r: transfuse.bits.Reader, sps: Sps, poc_lsb: u32) -> Vec<LongTermRef> fails { transfuse.media.Error } {
+    let table = sps.long_term_table.len().to_u32()
+    let from_sps = if table > 0 { r.ue_max(table, "num_long_term_sps")? } else { 0 }
+    let coded = r.ue_max(16, "num_long_term_pics")?
+    let out: Vec<LongTermRef> = []
+    let cycle = 0u32
+    for i in 0..from_sps + coded {
+        let e = LongTermRef { poc: 0, has_msb: false, used: false }
+        if i < from_sps {
+            let index = r.u(index_bits(table))?.to_u64()
+            if index >= table.to_u64() { fail .Malformed { what: "lt_idx_sps" } }
+            e = sps.long_term_table[index]
+        } else {
+            e.poc = r.u(sps.poc_lsb_bits)?.to_i32()
+            e.used = r.flag()?
+        }
+        if i == from_sps { cycle = 0 }
+        if r.flag()? {
+            // Counts are 32 bits, so more cycles than this can't name a picture.
+            cycle += r.ue_max((1u32 << (31 - sps.poc_lsb_bits)) - 1, "delta_poc_msb_cycle_lt")?
+            if cycle >> (31 - sps.poc_lsb_bits) != 0 { fail .Malformed { what: "delta_poc_msb_cycle_lt" } }
+            e.has_msb = true
+            e.poc = e.poc - poc_lsb.to_i32() - (cycle << sps.poc_lsb_bits).to_i32()
+        }
+        out.push(e)
+    }
+    if out.len() > 16 { fail .Malformed { what: "more than 16 long-term reference pictures" } }
+    out
+}

@@ -1,0 +1,303 @@
+namespace transfuse.hevc
+
+/// What parsing carries from one coding tree block or slice segment of a picture to the next.
+pub struct ParseState {
+    /// Entropy coding state after a row's second coding tree block, and after the last segment.
+    row_contexts: Contexts
+    segment_contexts: Contexts
+    row_palette: PalettePredictor
+    segment_palette: PalettePredictor
+    /// Address in tile scan where the last segment ended, and its slice and luma QP.
+    next_ts: u64
+    slice: u16
+    last_qp: i32
+    /// `CtDepth` and `cu_skip_flag` along the bottom of the blocks above and the right of the blocks to
+    /// the left, per 8 luma samples. Zero where unavailable.
+    top_depth: Vec<u8>
+    top_skip: Vec<u8>
+    left_depth: [u8; 8]
+    left_skip: [u8; 8]
+    /// `IntraPredModeY` along the same edges per 4 luma samples, the upper one only inside the coding
+    /// tree block. DC where there is no usable mode.
+    top_mode: [u8; 16]
+    left_mode: [u8; 16]
+    /// Entries of `PictureSyntax.levels` in use.
+    levels_used: u64
+    /// Where the last segment's second and later substreams began: its entry points, in a valid stream.
+    pub substreams: Vec<u64>
+    /// Bit position after the last segment's stop bit.
+    pub end: u64
+}
+
+pub fn ParseState.new() -> ParseState {
+    let empty = Contexts { states: [0; 256], rice_stats: [0; 4] }
+    ParseState {
+        row_contexts: empty, segment_contexts: empty, row_palette: PalettePredictor.new(), segment_palette: PalettePredictor.new(), next_ts: 0, slice: NO_SLICE, last_qp: 0,
+        top_depth: [], top_skip: [], left_depth: [0; 8], left_skip: [0; 8], top_mode: [1; 16], left_mode: [1; 16],
+        levels_used: 0, substreams: [], end: 0,
+    }
+}
+
+/// Prepares for a new picture.
+pub fn ParseState.reset(mut st: ParseState, sps: Sps) {
+    st.slice = NO_SLICE
+    st.levels_used = 0
+    let blocks = (sps.ctbs_wide << sps.log2_ctb.to_u64()) / 8
+    if st.top_depth.len() != blocks {
+        st.top_depth = std.Vec.filled(blocks, 0)
+        st.top_skip = std.Vec.filled(blocks, 0)
+    }
+}
+
+/// The parameters of the SPS, PPS and slice header that block parsing uses.
+@derive(Copy)
+struct SliceConfig {
+    width: u64
+    height: u64
+    units_wide: u64
+    log2_ctb: u32
+    log2_min_cb: u32
+    log2_min_tb: u32
+    log2_max_tb: u32
+    depth_inter: u32
+    depth_intra: u32
+    chroma: transfuse.media.Chroma
+    has_chroma: bool
+    amp: bool
+    pcm: Option<Pcm>
+    intra_only: bool
+    bidirectional: bool
+    max_merge: u32
+    num_ref: [u32; 2]
+    mvd_l1_zero: bool
+    transquant_bypass: bool
+    transform_skip: bool
+    log2_max_skip: u32
+    explicit_rdpcm: bool
+    implicit_rdpcm: bool
+    cross_component: bool
+    sign_hiding: bool
+    skip_context: bool
+    persistent_rice: bool
+    bypass_alignment: bool
+    qp_delta: bool
+    log2_qp_group: u32
+    qp_offsets: bool
+    log2_offset_group: u32
+    slice_qp: i32
+    /// `QpBdOffset` for luma and chroma, and the chroma offsets of the PPS and slice together.
+    qp_bd: [i32; 2]
+    cb_offset: i32
+    cr_offset: i32
+    sao: [bool; 2]
+    sao_max: [u32; 2]
+    sao_scale: [u32; 2]
+    deblock: bool
+    /// `pps_curr_pic_ref_enabled_flag`.
+    current_ref: bool
+    extended_precision: bool
+    /// Of luma and chroma.
+    coefficient_bits: [u32; 2]
+    /// Entries of `PictureSyntax.levels` per coefficient.
+    level_entries: u64
+    /// Whether levels need `wide_residual`.
+    wide_levels: bool
+    palette: Option<PaletteFormat>
+    /// `PpsActQpOffset* + slice_act_*_qp_offset`, if transform units may use the colour transform.
+    act: Option<[i32; 3]>
+}
+
+/// Parsing state inside a slice segment.
+struct Walk {
+    e: Entropy
+    palette: PalettePredictor
+    /// Luma QP: of the current coding unit, predicted for its quantization group, and of the
+    /// previous coding unit in decoding order.
+    qp: i32
+    qp_pred: i32
+    qp_last: i32
+    delta_coded: bool
+    offset_coded: bool
+    cu_offsets: [i32; 2]
+    /// `Qp'Y`, `Qp'Cb` and `Qp'Cr`.
+    tb_qps: [i8; 3]
+    /// Whether the left and top sides of the current coding tree block are deblocked.
+    edge_left: bool
+    edge_top: bool
+}
+
+@inline(always)
+priv fn bit(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+@overflow(wrap)
+priv fn SliceConfig.of(sps: Sps, pps: Pps, h: SliceHeader) -> SliceConfig {
+    let luma_bits = sps.luma_bits
+    let chroma_bits = sps.chroma_bits
+    SliceConfig {
+        width: sps.width, height: sps.height, units_wide: sps.width / 4,
+        log2_ctb: sps.log2_ctb, log2_min_cb: sps.log2_min_cb, log2_min_tb: sps.log2_min_tb, log2_max_tb: sps.log2_max_tb,
+        depth_inter: sps.max_transform_depth_inter, depth_intra: sps.max_transform_depth_intra,
+        chroma: sps.chroma, has_chroma: !(sps.chroma is .Mono), amp: sps.amp, pcm: sps.pcm,
+        intra_only: h.kind is .I, bidirectional: h.kind is .B, max_merge: h.max_merge, num_ref: h.num_ref, mvd_l1_zero: h.mvd_l1_zero,
+        transquant_bypass: pps.transquant_bypass, transform_skip: pps.transform_skip, log2_max_skip: pps.log2_max_transform_skip,
+        explicit_rdpcm: sps.explicit_rdpcm, implicit_rdpcm: sps.implicit_rdpcm,
+        cross_component: pps.cross_component && sps.chroma is .C444,
+        sign_hiding: pps.sign_hiding, skip_context: sps.transform_skip_context, persistent_rice: sps.persistent_rice,
+        bypass_alignment: sps.bypass_alignment,
+        qp_delta: pps.cu_qp_delta, log2_qp_group: sps.log2_ctb - pps.qg_depth,
+        qp_offsets: h.cu_chroma_qp_offset && pps.chroma_qp_offsets.len() > 0, log2_offset_group: sps.log2_ctb - pps.chroma_qp_offset_depth,
+        slice_qp: h.qp, qp_bd: [6 * (luma_bits.to_i32() - 8), 6 * (chroma_bits.to_i32() - 8)],
+        cb_offset: pps.cb_qp_offset + h.cb_qp_offset, cr_offset: pps.cr_qp_offset + h.cr_qp_offset,
+        sao: [h.sao_luma, h.sao_chroma && !(sps.chroma is .Mono)],
+        sao_max: [(1 << (std.num.min(luma_bits, 10) - 5)) - 1, (1 << (std.num.min(chroma_bits, 10) - 5)) - 1],
+        sao_scale: [pps.log2_sao_scale_luma, pps.log2_sao_scale_chroma],
+        deblock: !h.deblocking_disabled,
+        current_ref: h.current_ref,
+        extended_precision: sps.extended_precision, coefficient_bits: [sps.coefficient_bits(luma_bits), sps.coefficient_bits(chroma_bits)],
+        level_entries: if sps.is_deep() { 2 } else { 1 }, wide_levels: sps.extended_precision || sps.is_deep(),
+        palette: if sps.palette is .Some(limits) { .Some(PaletteFormat {
+            limits, bits: [luma_bits, if sps.chroma is .Mono { 0 } else { chroma_bits }], shift_x: sps.chroma.shift_x(), shift_y: sps.chroma.shift_y(),
+        }) } else { .None },
+        act: if pps.colour_transform is .Some(_) { .Some(h.act_qp_offsets) } else { .None },
+    }
+}
+
+/// Parses `slice_segment_data()` (7.3.8) into `p`. `slice` is the index later phases find the header
+/// under; dependent segments pass their slice's. Everything stored is in range, so the
+/// phases that read it can't fail. On an error the coding tree blocks before the damage stay valid.
+pub fn parse_slice(
+    mut p: PictureSyntax, mut st: ParseState, payload: [u8], sps: Sps, pps: Pps, g: Geometry, h: SliceHeader, slice: u16,
+) fails { transfuse.media.Error } {
+    let total = p.ctbs.len()
+    if h.segment_addr.to_u64() >= total { fail .Malformed { what: "slice_segment_address" } }
+    let ts = g.rs_to_ts[h.segment_addr.to_u64()].to_u64()
+    if h.dependent && (st.slice != slice || st.next_ts != ts) {
+        fail .Malformed { what: "dependent slice segment doesn't continue its slice" }
+    }
+    let k = SliceConfig.of(sps, pps, h)
+    let init = Contexts.new(init_type(h.kind, h.cabac_init), h.qp)
+    let w = Walk {
+        e: Entropy { c: transfuse.bits.Cabac.start(payload, h.data_at), ctx: init, bad: false }, palette: PalettePredictor.new(),
+        qp: h.qp, qp_pred: h.qp, qp_last: h.qp, delta_coded: false, offset_coded: false, cu_offsets: [0, 0],
+        tb_qps: [0; 3], edge_left: false, edge_top: false,
+    }
+    w.palette.reset(sps, pps)
+    if h.dependent {
+        w.e.ctx = st.segment_contexts
+        w.palette.set(st.segment_palette)
+        w.qp_last = st.last_qp
+    }
+    w.set_qp(k, w.qp_last)
+    st.slice = NO_SLICE
+    st.substreams.clear()
+
+    let wide = sps.ctbs_wide
+    let log2_ctb = k.log2_ctb.to_u64()
+    loop {
+        let rs = g.ts_to_rs[ts].to_u64()
+        if p.ctbs[rs].slice != NO_SLICE { fail .Malformed { what: "coding tree block coded twice" } }
+        let cx = rs % wide
+        let cy = rs / wide
+        let tile = p.ctbs[rs].tile
+        let has_left = cx > 0
+        let has_top = cy > 0
+        let left_tile = has_left && p.ctbs[rs - 1].tile == tile
+        let top_tile = has_top && p.ctbs[rs - wide].tile == tile
+        let left_ours = has_left && p.ctbs[rs - 1].slice == slice
+        let top_ours = has_top && p.ctbs[rs - wide].slice == slice
+
+        // 9.3.1 and the first quantization group rules of 8.6.1.
+        if !left_tile && !top_tile {
+            w.e.ctx = init
+            w.palette.reset(sps, pps)
+            w.qp_last = h.qp
+        } else if pps.wavefront && !left_tile {
+            let synced = cx + 1 < wide && p.ctbs[rs - wide + 1].slice == slice && p.ctbs[rs - wide + 1].tile == tile
+            w.e.ctx = if synced { st.row_contexts } else { init }
+            if synced { w.palette.set(st.row_palette) } else { w.palette.reset(sps, pps) }
+            w.qp_last = h.qp
+        }
+
+        // Unavailable neighbours read as depth 0, not skipped, DC.
+        let x8 = cx << (log2_ctb - 3)
+        let n8 = 1u64 << (log2_ctb - 3)
+        if !(top_tile && top_ours) {
+            std.slice.fill(mut st.top_depth[x8..x8 + n8], 0)
+            std.slice.fill(mut st.top_skip[x8..x8 + n8], 0)
+        }
+        if !(left_tile && left_ours) {
+            st.left_depth = [0; 8]
+            st.left_skip = [0; 8]
+            st.left_mode = [1; 16]
+        }
+        st.top_mode = [1; 16]
+        w.edge_left = k.deblock && has_left && p.ctbs[rs - 1].slice != NO_SLICE
+            && (left_ours || h.loop_filter_across) && (left_tile || pps.loop_filter_across_tiles)
+        w.edge_top = k.deblock && has_top && p.ctbs[rs - wide].slice != NO_SLICE
+            && (top_ours || h.loop_filter_across) && (top_tile || pps.loop_filter_across_tiles)
+
+        let room = st.levels_used + (k.level_entries * 3u64 << (2 * log2_ctb))
+        if p.levels.len() < room { p.levels.append_copy(std.Vec.filled(std.num.max(room, 1u64 << 16), 0i32)) }
+
+        let pus_at = p.pus.len()
+        let tbs_at = p.tbs.len()
+        let sao = parse_sao(mut w, k, p, rs, wide, left_tile && left_ours, top_tile && top_ours)
+        parse_coding_quadtree(mut w, k, mut p, mut st, pps, cx << log2_ctb, cy << log2_ctb, k.log2_ctb, 0)?
+        if w.e.c.overrun() { fail .Truncated { what: "slice segment data" } }
+        p.ctbs[rs] = Ctb {
+            slice, ts_addr: ts.to_u32(), tile, pus_at: pus_at.to_u32(), pus_len: (p.pus.len() - pus_at).to_u32(),
+            tbs_at: tbs_at.to_u32(), tbs_len: (p.tbs.len() - tbs_at).to_u32(), sao,
+        }
+
+        if pps.wavefront && left_tile && (cx == 1 || p.ctbs[rs - 2].tile != tile) {
+            st.row_contexts = w.e.ctx
+            st.row_palette.set(w.palette)
+        }
+        ts += 1
+        if w.e.c.terminate() { break }
+        if ts >= total { fail .Malformed { what: "slice runs past the end of the picture" } }
+        let next = g.ts_to_rs[ts].to_u64()
+        let new_tile = p.ctbs[next].tile != tile
+        if new_tile || (pps.wavefront && (next % wide == 0 || p.ctbs[next - 1].tile != tile)) {
+            if !w.e.c.terminate() { fail .Malformed { what: "end_of_subset_one_bit" } }
+            let at = (w.e.c.bit_pos() + 7) / 8
+            st.substreams.push(at)
+            w.e.c.restart(at)
+        }
+    }
+    st.segment_contexts = w.e.ctx
+    st.segment_palette.set(w.palette)
+    st.last_qp = w.qp_last
+    st.next_ts = ts
+    st.slice = slice
+    st.end = w.e.c.bit_pos()
+}
+
+/// `sao()` (7.3.8.3).
+@overflow(wrap)
+priv fn parse_sao(mut w: Walk, k: SliceConfig, p: PictureSyntax, rs: u64, wide: u64, left: bool, top: bool) -> [Sao; 3] {
+    let out: [Sao; 3] = [.Off; 3]
+    if !k.sao[0] && !k.sao[1] { return out }
+    if left && w.e.bin(CTX_SAO_MERGE) { return p.ctbs[rs - 1].sao }
+    if top && w.e.bin(CTX_SAO_MERGE) { return p.ctbs[rs - wide].sao }
+    let kind = 0u32
+    let class = 0u8
+    for i in 0..3u64 {
+        let c = if i == 0 { 0u64 } else { 1 }
+        if !k.sao[c] { continue }
+        if i < 2 { kind = w.e.sao_type() }
+        if kind == 0 { continue }
+        let offsets = [0i16; 4]
+        for j in 0..4u64 { offsets[j] = (w.e.sao_offset(k.sao_max[c]) << k.sao_scale[c]).to_i16() }
+        if kind == 1 {
+            for j in 0..4u64 { if offsets[j] != 0 && w.e.bypass() { offsets[j] = -offsets[j] } }
+            out[i] = .Band { first: w.e.c.bypass_bits(5).to_u8(), offsets }
+        } else {
+            offsets[2] = -offsets[2]
+            offsets[3] = -offsets[3]
+            if i < 2 { class = w.e.c.bypass_bits(2).to_u8() }
+            out[i] = .Edge { class, offsets }
+        }
+    }
+    out
+}

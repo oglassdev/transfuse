@@ -1,0 +1,96 @@
+namespace transfuse.h264
+
+/// Neighbouring samples each Intra 4x4 and 8x8 mode needs: 1 left, 2 top, 4 corner.
+priv const BLOCK_NEEDS: [u8; 16] = [2, 1, 0, 2, 7, 7, 7, 2, 1, 0, 0, 0, 0, 0, 0, 0]
+/// The same for Intra 16x16 modes.
+priv const PLANE_NEEDS: [u8; 4] = [2, 1, 0, 7]
+/// The same for chroma modes.
+priv const CHROMA_NEEDS: [u8; 4] = [0, 1, 2, 7]
+
+/// Whether the samples in `needs` are available to the whole macroblock.
+@inline
+fn SliceWalk.has_whole(w: SliceWalk, needs: u8) -> bool { w.has(needs, 0) && ((needs & 1) == 0 || w.intra_left[1]) }
+
+/// Whether the samples in `needs` are available to the 4x4 or 8x8 block at raster index `at`.
+@inline @overflow(wrap)
+fn SliceWalk.has(w: SliceWalk, needs: u8, at: u64) -> bool {
+    let inner_x = (at & 3) > 0
+    let inner_y = at > 3
+    let left = inner_x || w.intra_left[at >> 3]
+    let top = inner_y || w.intra_top
+    let corner = if inner_x { top } else if inner_y { w.intra_left[(at - 4) >> 3] } else { w.intra_corner }
+    let have = one_if(left) | (one_if(top) << 1) | (one_if(corner) << 2)
+    (needs.to_u32() & (have ^ 7)) == 0
+}
+
+/// Intra 4x4 or 8x8 prediction modes (8.3.1.1, 8.3.2.1).
+@overflow(wrap)
+fn SliceWalk.intra_modes(mut w: SliceWalk, p: PictureSyntax, mut mb: Mb) fails { transfuse.media.Error } {
+    w.load_modes(p)
+    let step = if mb.transform8 { 4u64 } else { 1 }
+    let n = 0u64
+    while n < 16 {
+        let cell = CELL[n].to_u64()
+        let predicted = std.num.min(w.modes[cell - 1], w.modes[cell - 8]).to_i32()
+        if predicted < 0 { predicted = 2 }
+        let rem = 0i32
+        if w.cabac {
+            rem = w.s.intra4_mode()
+        } else {
+            let bits = w.r.peek32()
+            rem = if (bits >> 31) != 0 { -1 } else { (bits >> 28).to_i32() }
+            w.r.skip(if rem < 0 { 1 } else { 4 })
+        }
+        let mode = if rem < 0 { predicted } else if rem < predicted { rem } else { rem + 1 }
+        let at = Z_TO_RASTER[n].to_u64()
+        if !w.has(BLOCK_NEEDS[(mode & 15).to_u64()], at) { fail .Malformed { what: "intra prediction mode" } }
+        w.modes[cell] = mode.to_i8()
+        mb.modes[at & 15] = mode.to_u8()
+        if step == 4 {
+            for k in [1u64, 4, 5] { mb.modes[(at + k) & 15] = mode.to_u8() }
+            for k in [1u64, 8, 9] { w.modes[cell + k] = mode.to_i8() }
+        }
+        n += step
+    }
+}
+
+/// Fills the borders of `modes`: -1 forces the prediction to DC, as 2 stands for other intra kinds.
+@overflow(wrap)
+fn SliceWalk.load_modes(mut w: SliceWalk, p: PictureSyntax) {
+    for k in 0..4u64 {
+        w.modes[8 + 8 * k] = -1
+        w.modes[1 + k] = -1
+    }
+    if w.mbaff {
+        if w.left { w.load_left_pair_modes(p) }
+    } else if w.left && !(w.constrained_intra && p.mbs[w.left_at].kind is .Inter) {
+        let mb = p.mbs[w.left_at]
+        let own = mb.kind is .I4x4 | .I8x8
+        for k in 0..4u64 { w.modes[8 + 8 * k] = if own { mb.modes[3 + 4 * k].to_i8() } else { 2 } }
+    }
+    if w.top && !(w.constrained_intra && p.mbs[w.top_at].kind is .Inter) {
+        let mb = p.mbs[w.top_at]
+        let own = mb.kind is .I4x4 | .I8x8
+        for k in 0..4u64 { w.modes[1 + k] = if own { mb.modes[12 + k].to_i8() } else { 2 } }
+    }
+}
+
+@overflow(wrap)
+fn SliceWalk.load_left_pair_modes(mut w: SliceWalk, p: PictureSyntax) {
+    for k in 0..4u64 {
+        let mb = p.mbs[w.left_mbs[k]]
+        if mb.kind is .Inter && w.constrained_intra { continue }
+        w.modes[8 + 8 * k] = if mb.kind is .I4x4 | .I8x8 { mb.modes[(3 + 4 * w.left_rows[k].to_u64()) & 15].to_i8() } else { 2 }
+    }
+}
+
+/// `intra_chroma_pred_mode`.
+fn SliceWalk.chroma_mode(mut w: SliceWalk, p: PictureSyntax) -> u8 fails { transfuse.media.Error } {
+    let mode = if w.cabac {
+        w.s.chroma_mode(one_if(w.left && p.mbs[w.left_at].chroma_mode != 0) + one_if(w.top && p.mbs[w.top_at].chroma_mode != 0))
+    } else {
+        w.ue()
+    }
+    if mode > 3 || !w.has_whole(CHROMA_NEEDS[(mode & 3).to_u64()]) { fail .Malformed { what: "intra_chroma_pred_mode" } }
+    mode.to_u8()
+}

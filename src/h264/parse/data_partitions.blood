@@ -1,0 +1,85 @@
+namespace transfuse.h264
+
+/// Where to read on, up to the stop bit at `end`, in bits.
+@derive(Copy)
+priv struct Span { pos: u64, end: u64 }
+
+/// How slice data partitions share a payload (7.3.2.9): A, then the levels of intra macroblocks (B)
+/// and of inter macroblocks (C).
+@derive(Copy)
+pub struct Partitions {
+    /// Bytes of A.
+    len: u64
+    /// B and C. `end` is 0 for one that is missing.
+    levels: [Span; 2]
+}
+
+/// Puts B and C, which are empty if missing and whose slice data starts at bits `pos`, after A.
+pub fn Partitions.join(mut a: Vec<u8>, b: Vec<u8>, c: Vec<u8>, pos: [u64; 2]) -> Partitions {
+    let out = Partitions { len: a.len(), levels: [Span { pos: 0, end: 0 }; 2] }
+    for i in 0..2u64 {
+        let part: Vec<u8> = if i == 0 { b } else { c }
+        let end = stop_bit(part) ?? continue
+        out.levels[i] = Span { pos: 8 * a.len() + pos[i], end: 8 * a.len() + end }
+        a.append_copy(part)
+    }
+    out
+}
+
+/// Position of the RBSP stop bit.
+@overflow(wrap)
+priv fn stop_bit(data: [u8]) -> u64 fails { transfuse.media.Error } {
+    let end = data.len()
+    while end > 0 && data[end - 1] == 0 { end -= 1 }
+    if end == 0 { fail .Truncated { what: "slice data" } }
+    end * 8 - 1 - data[end - 1].trailing_zeros().to_u64()
+}
+
+/// `residual()` of a macroblock whose levels are in partition B or C.
+@cold @overflow(wrap)
+fn SliceWalk.residual_part(mut w: SliceWalk, mut p: PictureSyntax, mut st: ParseState, mut mb: Mb) fails { transfuse.media.Error } {
+    let intra = mb.kind.is_intra()
+    if intra && w.constrained_intra {
+        // The levels of inter macroblocks may be lost, so they don't count here (9.2.1).
+        if w.top && p.mbs[w.top_at].kind is .Inter {
+            for i in 0..12u64 { w.counts[i / 4 * 64 + 1 + i % 4] = COUNT_ABSENT }
+        }
+        for plane in 0..3u64 {
+            let (_, rows) = w.blocks(plane)
+            for k in 0..rows {
+                let at = if w.mbaff { w.left_mbs[k * 4 / rows] } else { w.left_at }
+                if w.left && p.mbs[at].kind is .Inter { w.counts[plane * 64 + 8 + 8 * k] = COUNT_ABSENT }
+            }
+        }
+    }
+    if !w.enter_part(intra) {
+        st.lost += 1
+        return
+    }
+    w.residual_cavlc(mut p.levels, mut mb)?
+    w.leave_part(intra)?
+}
+
+/// Makes `r` and `end` those of partition B or C. False if it's missing: coefficient counts then stay
+/// unknown, and the other partition is unreadable from here on if those can depend on them.
+fn SliceWalk.enter_part(mut w: SliceWalk, intra: bool) -> bool {
+    let i: u64 = if intra { 0 } else { 1 }
+    if w.parts[i].end == 0 {
+        if intra || !w.constrained_intra { w.parts[1 - i].end = 0 }
+        return false
+    }
+    w.swap_part(i)
+    true
+}
+
+fn SliceWalk.leave_part(mut w: SliceWalk, intra: bool) fails { transfuse.media.Error } {
+    if w.r.pos > w.end { fail .Truncated { what: "slice data partition" } }
+    w.swap_part(if intra { 0 } else { 1 })
+}
+
+fn SliceWalk.swap_part(mut w: SliceWalk, i: u64) {
+    let part = w.parts[i]
+    w.parts[i] = Span { pos: w.r.pos, end: w.end }
+    w.r.pos = part.pos
+    w.end = part.end
+}

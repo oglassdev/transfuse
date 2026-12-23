@@ -12,6 +12,20 @@ pub struct PictureSyntax {
     pub mvds: Vec<Mv>
 }
 
+pub fn PictureSyntax.new() -> PictureSyntax { PictureSyntax { mbs_wide: 0, mbs_high: 0, mbs: [], levels: [], mvds: [] } }
+
+/// Empties `p` for a new picture. A field picture has half the frame's macroblock rows.
+pub fn PictureSyntax.reset(mut p: PictureSyntax, sps: Sps, structure: Structure) {
+    p.mbs_wide = sps.mbs_wide
+    p.mbs_high = if structure is .Frame { sps.mbs_high } else { sps.mbs_high / 2 }
+    p.mbs.clear()
+    let count = p.mbs_wide * p.mbs_high
+    p.mbs.reserve(count)
+    for _ in 0..count { p.mbs.push(Mb {}) }
+    p.levels.clear()
+    p.mvds.clear()
+}
+
 @derive(Copy, Eq)
 pub enum MbKind { Missing, I4x4, I8x8, I16x16, Pcm, Inter }
 pub fn MbKind.is_intra(k: MbKind) -> bool { k is .I4x4 | .I8x8 | .I16x16 | .Pcm }
