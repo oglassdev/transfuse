@@ -320,3 +320,41 @@ test "impossible references give a vector instead of a trap" {
     assert predicted(mut s, 0, 0) == mv(60, -61)
     assert predicted(mut s, 2, 0) == mv(-80, -80)
 }
+
+test "copied blocks must be decoded before their coding unit" {
+    let own = RefPic { slot: 0, poc: 8, long_term: true, current: true }
+    let s = scene(.P, [own], [])
+    s.pps.current_ref = true
+    s.slices[0].header.current_ref = true
+    let cases: [(u16, u16, i16, i16, bool); 8] = [
+        // The coding tree block to the left, up to its last row, but not the one below it.
+        (32, 0, -8, 0, true), (32, 0, -8, 24, true), (32, 0, -8, 25, false),
+        // Over its own samples, and later ones.
+        (32, 0, -7, 0, false), (32, 0, 8, 0, false),
+        (0, 32, 32, -8, true),
+        // Outside the picture.
+        (0, 32, -1, -8, false),
+        // An odd distance interpolates chroma from two more samples.
+        (40, 0, -9, 0, false),
+    ]
+    for (x, y, dx, dy, fine) in cases {
+        for c in 0..4u64 { s.p.ctbs[c].pus_len = 0 }
+        s.p.pus.clear()
+        s.add(square(x, y, 3, 0, mv(dx, dy)))
+        assert s.at(x.to_u64(), y.to_u64()).mvs[0] == mv(4 * dx, 4 * dy)
+        assert copies_decoded(s.p, s.slices.view_of(), s.sps, s.m) == fine
+    }
+    // There is no chroma in the last case now.
+    s.sps.chroma = .Mono
+    assert copies_decoded(s.p, s.slices.view_of(), s.sps, s.m)
+}
+
+test "8x8 blocks lose the second of two fractional predictions when the picture is kept twice" {
+    let s = scene(.B, [short(0, 4)], [short(1, 12)])
+    s.slices[0].header.two_versions = true
+    let both = Pu { refs: [0, 0], mvds: [mv(5, 0), mv(3, 4)], ..square(0, 0, 3, 0, mv(0, 0)) }
+    s.add(both)
+    assert s.at(0, 0) == uni(0, 4, mv(5, 0))
+    s.p.pus[0].mvds[1] = mv(8, 4)
+    assert s.at(0, 0) == bi(4, mv(5, 0), 12, mv(8, 4))
+}

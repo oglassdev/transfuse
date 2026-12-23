@@ -34,6 +34,11 @@ struct SliceMotion {
     poc: i32
     /// `Log2ParMrgLevel - 2`: parallel merge regions in units.
     merge_level: i32
+    /// Vectors may be whole samples: all of them if `whole`, else those into the current picture.
+    screen: bool
+    whole: bool
+    /// `TwoVersionsOfCurrDecPicFlag`.
+    two_versions: bool
 }
 const NO_COL: u64 = 0xffff_ffff
 
@@ -86,7 +91,7 @@ priv fn no_slice_motion() -> SliceMotion {
     let none = RefPic { slot: 0, poc: 0, long_term: false }
     SliceMotion {
         bipred: false, refs: [[none; 16]; 2], zero_refs: 0, no_backward: true,
-        col_list: 0, col_poc: 0, col_slot: NO_COL, poc: 0, merge_level: 0,
+        col_list: 0, col_poc: 0, col_slot: NO_COL, poc: 0, merge_level: 0, screen: false, whole: false, two_versions: false,
     }
 }
 
@@ -95,6 +100,9 @@ fn slice_motion(s: Slice, pps: Pps, poc: i32, stored: [StoredMotion], m: Motion)
     let out = no_slice_motion()
     out.bipred = h.kind is .B
     out.poc = poc
+    out.screen = h.whole_mvs || h.current_ref
+    out.whole = h.whole_mvs
+    out.two_versions = h.two_versions
     out.merge_level = (std.num.max(pps.log2_parallel_merge, 2) - 2).to_i32()
     out.zero_refs = if out.bipred { std.num.min(h.num_ref[0], h.num_ref[1]) } else { h.num_ref[0] }
     for x in 0..2u64 {
@@ -163,8 +171,10 @@ priv fn neighbour(units: [MotionUnit], s: MotionScope, x: i32, y: i32) -> Motion
 priv fn pu_motion(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [MotionUnit], pu: Pu, b: PredBlock) -> MotionUnit {
     if pu.merge {
         let u = merge(units, s, sm, col, pu, b)
+        if sm.screen { for x in 0..2u64 { if u.refs[x] >= 0 && sm.is_whole(x, u.refs[x].to_u64()) { u.mvs[x] = whole_mv(u.mvs[x], Mv { x: 0, y: 0 }) } } }
         // 8x4 and 4x8 blocks are never bi-predicted.
         if b.w + b.h == 3 && u.refs[0] >= 0 && u.refs[1] >= 0 { set_list(mut u, 1, NO_MOTION) }
+        if sm.two_versions { limit_small(mut u, b) }
         return u
     }
     let u = NO_MOTION
@@ -173,12 +183,31 @@ priv fn pu_motion(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [Mo
         let i = pu.refs[x].to_u64() & 15
         let target = sm.refs[x][i]
         let base = predict_mv(units, s, sm, col, b, x, target, pu.mvp[x].to_u64())
-        u.mvs[x] = add_mv(base, pu.mvds[x])
+        u.mvs[x] = if sm.screen && sm.is_whole(x, i) { whole_mv(base, pu.mvds[x]) } else { add_mv(base, pu.mvds[x]) }
         u.refs[x] = pu.refs[x]
         u.pocs[x] = target.poc
         if target.long_term { u.long |= 1u8 << x.to_u8() }
     }
+    if sm.two_versions { limit_small(mut u, b) }
     u
+}
+
+/// Whether vectors to this reference are whole samples.
+priv fn SliceMotion.is_whole(sm: SliceMotion, list: u64, i: u64) -> bool { sm.whole || sm.refs[list][i & 15].current }
+
+/// (8-98) to (8-101), and (8-124), (8-125) without a difference.
+@overflow(wrap)
+priv fn whole_mv(base: Mv, d: Mv) -> Mv { Mv { x: ((base.x >> 2) + d.x) << 2, y: ((base.y >> 2) + d.y) << 2 } }
+
+/// With two versions of the current picture to keep in memory, 8x8 blocks have two predictions only if one is at
+/// whole samples or both are the same (8-102, 8-103).
+@overflow(wrap)
+priv fn limit_small(mut u: MotionUnit, b: PredBlock) {
+    if b.w != 2 || b.h != 2 || u.refs[0] < 0 || u.refs[1] < 0 { return }
+    let a = u.mvs[0]
+    let c = u.mvs[1]
+    let whole = ((a.x | a.y) & 3) == 0 || ((c.x | c.y) & 3) == 0
+    if !whole && !(same_mv(a, c) && u.pocs[0] == u.pocs[1]) { set_list(mut u, 1, NO_MOTION) }
 }
 
 @inline(always) @overflow(wrap)

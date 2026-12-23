@@ -171,6 +171,8 @@ priv fn add_segment(units: [u8], qps: [i8], motion: [MotionUnit], limits: EdgeLi
     if bs == 2 {
         e.chroma_tc[0][i] = limits.chroma_tc[0][qp]
         e.chroma_tc[1][i] = limits.chroma_tc[1][qp]
+        if (units[p] & UNIT_PALETTE) == UNIT_PALETTE { e.p[i] = 0 }
+        if (units[q] & UNIT_PALETTE) == UNIT_PALETTE { e.q[i] = 0 }
     }
     if ((units[p] | units[q]) & UNIT_NO_FILTER) != 0 {
         if (units[p] & UNIT_NO_FILTER) != 0 { e.p[i] = 0 }

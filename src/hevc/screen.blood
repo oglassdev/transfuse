@@ -1,0 +1,251 @@
+/// Reconstruction that screen content coding adds: prediction from the current picture, and the inverse
+/// colour transform.
+namespace transfuse.hevc
+
+/// Where fetched samples go: rows of 96, with room for the filters' neighbours before and after a block.
+priv const FETCH_ROW: u64 = 96
+priv const FETCH_LEFT: u64 = 8
+priv const FETCH_TOP: u64 = 4
+priv const FETCH_ROWS: u64 = 80
+
+/// Memory for one row. Empty for pictures without these tools.
+priv struct ScreenScratch {
+    /// Unfiltered samples of the current picture, for one prediction of each list.
+    fetched: [Vec<i16>; 2]
+    /// By plane.
+    residuals: Vec<[i16; 1024]>
+}
+
+fn ScreenScratch.new(used: bool) -> ScreenScratch {
+    let size = if used { FETCH_ROW * FETCH_ROWS } else { 0 }
+    ScreenScratch { fetched: [std.Vec.filled(size, 0i16), std.Vec.filled(size, 0i16)], residuals: std.Vec.filled(if used { 3 } else { 0 }, [0i16; 1024]) }
+}
+
+/// Whether `copies_decoded` must hold and rows go through `recon_in_order`.
+priv fn has_screen_tools(pps: Pps) -> bool { pps.current_ref || pps.colour_transform is .Some(_) }
+
+/// Reconstructs a coding tree block unit by unit, so that units can copy from earlier ones.
+@overflow(wrap)
+priv fn recon_in_order(ctx: ReconContext, mut st: RowState, mut x: ScreenScratch, ctb: Ctb, mut chunk: [i16]) {
+    let t = ctb.tbs_at.to_u64()
+    let end = t + ctb.tbs_len.to_u64()
+    for i in ctb.pus_at.to_u64()..(ctb.pus_at + ctb.pus_len).to_u64() {
+        let before = if i < ctx.syntax.pu_tbs.len() { ctx.syntax.pu_tbs[i].to_u64() } else { 0 }
+        while t < std.num.min(before, end) { t = recon_unit(ctx, mut st, mut x, t, end, mut chunk) }
+        predict_screen_pu(ctx, st, mut x, ctx.slices[ctb.slice.to_u64()], ctx.syntax.pus[i], mut chunk)
+    }
+    while t < end { t = recon_unit(ctx, mut st, mut x, t, end, mut chunk) }
+}
+
+/// Reconstructs block `t`, or all three planes of a colour transformed unit, and returns the next one.
+@overflow(wrap)
+priv fn recon_unit(ctx: ReconContext, mut st: RowState, mut x: ScreenScratch, t: u64, end: u64, mut chunk: [i16]) -> u64 {
+    let tb = ctx.syntax.tbs[t]
+    if tb.act && t + 3 <= end {
+        recon_act(ctx, mut st, mut x, ctx.syntax.tbs[t..t + 3], mut chunk)
+        return t + 3
+    }
+    recon_tb(ctx, mut st, tb, mut chunk)
+    t + 1
+}
+
+/// A transform unit with `tu_residual_act_flag`. Blocks of different planes don't depend on each other's samples,
+/// so predicting them after all residuals changes nothing.
+@overflow(wrap)
+priv fn recon_act(ctx: ReconContext, mut st: RowState, mut x: ScreenScratch, tbs: [Tb], mut chunk: [i16]) {
+    let n = 1u64 << tbs[0].log2.to_u64()
+    let lossless = false
+    let bits = [ctx.sps.luma_bits, ctx.sps.chroma_bits, ctx.sps.chroma_bits]
+    for i in 0..3u64 {
+        let tb = tbs[i]
+        if tb.residual is .Bypass { lossless = true }
+        let levels = ctx.syntax.levels[tb.levels_at.to_u64()..(tb.levels_at + tb.levels_len).to_u64()]
+        if block_residual(ctx, mut st, tb, levels, i, n, bits[i]) {
+            let _ = std.slice.copy_from(mut x.residuals[i][0..n * n], st.t.residual[0..n * n])
+        } else { std.slice.fill(mut x.residuals[i][0..n * n], 0) }
+    }
+    undo_colour_transform(mut x.residuals, n * n, lossless, bits[0].to_i32(), bits[1].to_i32())
+    for i in 0..3u64 {
+        let plane = ctx.layout.planes[i]
+        let at = plane.at + tbs[i].y.to_u64() * plane.stride + tbs[i].x.to_u64() - st.chunk_at
+        if tbs[i].intra != INTER { predict_tb(ctx, mut st, tbs[i], i, bits[i], mut chunk, at, plane.stride) }
+        add_residual(x.residuals[i], n, (1i32 << bits[i].to_i32()) - 1, mut chunk, at, plane.stride)
+    }
+}
+
+/// The adaptive colour transformation process (8.6.8.2) for `count` samples of each plane.
+@overflow(wrap)
+priv fn undo_colour_transform(mut r: Vec<[i16; 1024]>, count: u64, lossless: bool, luma_bits: i32, chroma_bits: i32) {
+    let most = std.num.max(luma_bits, chroma_bits)
+    let up_y = if lossless { 0 } else { most - luma_bits }
+    let up_c = if lossless { 0 } else { most - chroma_bits }
+    // The lossy transform halves its chroma residuals.
+    let twice = if lossless { 0i32 } else { 1 }
+    let round_y = (1i32 << up_y) >> 1
+    let round_c = (1i32 << up_c) >> 1
+    for i in 0..std.num.min(count, 1024) {
+        let y = r[0][i].to_i32() << up_y
+        let cg = r[1][i].to_i32() << (up_c + twice)
+        let co = r[2][i].to_i32() << (up_c + twice)
+        let t = y - (cg >> 1)
+        let g = t + cg
+        let b = t - (co >> 1)
+        r[0][i] = clip_residual((g + round_y) >> up_y)
+        r[1][i] = clip_residual((b + round_c) >> up_c)
+        r[2][i] = clip_residual((co + b + round_c) >> up_c)
+    }
+}
+
+/// Samples have fewer than 16 bits, so clipping a residual to 16 doesn't change their sum's clipped value.
+@inline(always)
+priv fn clip_residual(v: i32) -> i16 { std.num.clamp(v, -32768, 32767).to_i16() }
+
+/// `predict_pu`, where either list may refer to the current picture.
+@overflow(wrap)
+priv fn predict_screen_pu(ctx: ReconContext, st: RowState, mut x: ScreenScratch, slice: Slice, pu: Pu, mut chunk: [i16]) {
+    let unit = ctx.motion.units[(pu.y >> 2).to_u64() * ctx.motion.units_wide + (pu.x >> 2).to_u64()]
+    let s = [source(slice.refs.lists[0], unit.refs[0], unit.mvs[0]), source(slice.refs.lists[1], unit.refs[1], unit.mvs[1])]
+    let own = [false; 2]
+    for i in 0..2u64 { if s[i] is .Some(a) { own[i] = slice.refs.lists[i][a.idx].current } }
+    if !own[0] && !own[1] {
+        return predict_pu(ctx.frames, slice, ctx.sps, ctx.pps, ctx.motion, ctx.layout, pu, mut chunk, st.chunk_at)
+    }
+    let weighted = if slice.header.kind is .P { ctx.pps.weighted_pred } else { ctx.pps.weighted_bipred }
+    let j = UnitJob { frames: ctx.frames, header: slice.header, weighted, layout: ctx.layout, pu, to: ChunkSpot.of(ctx.layout, pu, st.chunk_at) }
+    let mid = [0i16; 1136]
+    let kept = [0i16; 1024]
+    for p in 0..(if ctx.sps.chroma is .Mono { 1u64 } else { 3 }) {
+        let first = UnitJob.block(j, std.num.min(p, 1))
+        let b = if p == 2 { UnitJob.next_block(j, first) } else { first }
+        let fractions = [[0u64; 2]; 2]
+        for i in 0..2u64 {
+            if s[i] is .Some(a) { if own[i] { fractions[i] = fetch(ctx, st, b, a.mv, chunk, mut x.fetched[i]) } }
+        }
+        if s[0] is .Some(a) {
+            let r0 = if own[0] { fetched_reference(x.fetched[0], fractions[0]) } else { Reference.of(j.frames[a.slot], j.layout, b, a.mv) }
+            if s[1] is .Some(c) {
+                let r1 = if own[1] { fetched_reference(x.fetched[1], fractions[1]) } else { Reference.of(j.frames[c.slot], j.layout, b, c.mv) }
+                two_plane(j, r0, r1, b, a, c, mut mid, mut kept, mut chunk)
+            } else { one_plane(j, r0, b, a, 0, mut mid, mut chunk) }
+        } else if s[1] is .Some(c) { one_plane(j, fetched_reference(x.fetched[1], fractions[1]), b, c, 1, mut mid, mut chunk) }
+    }
+}
+
+priv fn fetched_reference(samples: [i16], fraction: [u64; 2]) -> Reference from { samples } {
+    Reference {
+        samples, plane: transfuse.media.Plane { at: 0, stride: FETCH_ROW, width: FETCH_ROW, height: FETCH_ROWS },
+        x: FETCH_LEFT.to_i32(), y: FETCH_TOP.to_i32(), fx: fraction[0], fy: fraction[1], inside: true, at: FETCH_TOP * FETCH_ROW + FETCH_LEFT,
+    }
+}
+
+/// Copies the unfiltered samples that predicting `b` from the current picture takes, and returns the vector's
+/// fractions, which only chroma has. `copies_decoded` made sure that they come before the coding unit.
+@overflow(wrap)
+priv fn fetch(ctx: ReconContext, st: RowState, b: PlaneBlock, mv: Mv, chunk: [i16], mut out: Vec<i16>) -> [u64; 2] {
+    let (sx, sy) = shifts(ctx, b.p)
+    // In eighths of a sample.
+    let mx = mv.x.to_i32() << (1 - sx.to_i32())
+    let my = mv.y.to_i32() << (1 - sy.to_i32())
+    let fraction = [(mx & 7).to_u64(), (my & 7).to_u64()]
+    let left = if fraction[0] != 0 { 1u64 } else { 0 }
+    let above = if fraction[1] != 0 { 1u64 } else { 0 }
+    let x = (b.x + (mx >> 3)).to_u64() - left
+    let y = (b.y + (my >> 3)).to_u64() - above
+    let w = b.w + 3 * left
+    let plane = ctx.layout.planes[b.p]
+    let log2_ctb = ctx.sps.log2_ctb.to_u64()
+    let last_col = ((x + w - 1) << sx) >> log2_ctb
+    let waited = st.row
+    for k in 0..b.h + 3 * above {
+        let to = (FETCH_TOP - above + k) * FETCH_ROW + FETCH_LEFT - left
+        let row = ((y + k) << sy) >> log2_ctb
+        if row >= st.row {
+            let at = plane.at + (y + k) * plane.stride + x - st.chunk_at
+            let _ = std.slice.copy_from(mut out[to..to + w], chunk[at..at + w])
+            continue
+        }
+        if row != waited { wait_for(ctx.lines.done, row, last_col + 1); waited = row }
+        let words = [0i16; 96]
+        unpack_line(ctx.lines.kept, ctx.lines.kept_at[b.p] + (y + k) * ctx.lines.kept_words[b.p] + x / 4, (x % 4 + w + 3) / 4, mut words)
+        let _ = std.slice.copy_from(mut out[to..to + w], words[x % 4..x % 4 + w])
+    }
+    fraction
+}
+
+/// Keeps all unfiltered samples of the current picture, for `fetch`.
+pub fn RowLines.keep_picture(mut l: RowLines, layout: transfuse.media.Layout) {
+    let at = 0u64
+    for i in 0..3u64 {
+        l.kept_at[i] = at
+        l.kept_words[i] = (layout.planes[i].width + 3) / 4
+        at += l.kept_words[i] * layout.planes[i].height
+    }
+    if l.kept.len() != at { l.kept = std.Vec.zeroed_atomic_u64(at) }
+    l.keeps = true
+}
+
+/// Leaves the current CTB's samples to later units, before `finish_ctb` announces them.
+@overflow(wrap)
+priv fn keep_ctb(ctx: ReconContext, st: RowState, chunk: [i16]) {
+    for i in 0..3u64 {
+        let plane = ctx.layout.planes[i]
+        if plane.width == 0 { continue }
+        let (sx, sy) = shifts(ctx, i)
+        let wide = (1u64 << ctx.sps.log2_ctb.to_u64()) >> sx
+        let high = (1u64 << ctx.sps.log2_ctb.to_u64()) >> sy
+        let from = st.col * wide
+        let to = std.num.min(from + wide, plane.width)
+        for y in st.row * high..std.num.min((st.row + 1) * high, plane.height) {
+            let at = plane.at + y * plane.stride - st.chunk_at
+            pack_line(chunk[at + from..at + (to + 3) / 4 * 4], ctx.lines.kept, ctx.lines.kept_at[i] + y * ctx.lines.kept_words[i] + from / 4)
+        }
+    }
+}
+
+/// Whether every block that predicts from the current picture takes samples that are decoded before its coding
+/// unit, in its slice and tile, and no more than one coding tree block to the right per row up (8.5.3.2.1).
+@overflow(wrap)
+pub fn copies_decoded(p: PictureSyntax, slices: [Slice], sps: Sps, m: Motion) -> bool {
+    let area = CopyArea { ctbs: p.ctbs, wide: sps.width.to_i64(), high: sps.height.to_i64(), ctbs_wide: sps.ctbs_wide, log2_ctb: sps.log2_ctb.to_u64() }
+    for c in p.ctbs {
+        if c.slice.to_u64() >= slices.len() { continue }
+        let refs = slices[c.slice.to_u64()].refs
+        for pu in p.pus[c.pus_at.to_u64()..(c.pus_at + c.pus_len).to_u64()] {
+            let unit = m.units[(pu.y >> 2).to_u64() * m.units_wide + (pu.x >> 2).to_u64()]
+            for l in 0..2u64 {
+                if unit.refs[l] < 0 || !refs.lists[l][unit.refs[l].to_u64()].current { continue }
+                let dx = (unit.mvs[l].x >> 2).to_i64()
+                let dy = (unit.mvs[l].y >> 2).to_i64()
+                // Interpolated chroma reaches further.
+                let more_x = if !(sps.chroma is .Mono) && sps.chroma.shift_x() == 1 && (dx & 1) != 0 { 2i64 } else { 0 }
+                let more_y = if !(sps.chroma is .Mono) && sps.chroma.shift_y() == 1 && (dy & 1) != 0 { 2i64 } else { 0 }
+                let x = pu.x.to_i64() + dx
+                let y = pu.y.to_i64() + dy
+                let end_x = x + pu.w.to_i64() - 1 + more_x
+                let end_y = y + pu.h.to_i64() - 1 + more_y
+                if !area.holds(pu, x - more_x, y - more_y) || !area.holds(pu, end_x, end_y) { return false }
+                let ahead = (end_x.to_u64() >> area.log2_ctb).to_i64() - (pu.cu_x.to_u64() >> area.log2_ctb).to_i64()
+                if ahead > (pu.cu_y.to_u64() >> area.log2_ctb).to_i64() - (end_y.to_u64() >> area.log2_ctb).to_i64() { return false }
+            }
+        }
+    }
+    true
+}
+
+priv struct CopyArea { ctbs: [Ctb], wide: i64, high: i64, ctbs_wide: u64, log2_ctb: u64 }
+
+/// Whether the sample is decoded before the coding unit of `pu`, in the same slice and tile. Everything left of
+/// and above such a sample, down to another one, is decoded too.
+@overflow(wrap)
+priv fn CopyArea.holds(a: CopyArea, pu: Pu, x: i64, y: i64) -> bool {
+    if x < 0 || y < 0 || x >= a.wide || y >= a.high { return false }
+    let nx = x.to_u64()
+    let ny = y.to_u64()
+    let cx = pu.cu_x.to_u64()
+    let cy = pu.cu_y.to_u64()
+    let there = (ny >> a.log2_ctb) * a.ctbs_wide + (nx >> a.log2_ctb)
+    let here = (cy >> a.log2_ctb) * a.ctbs_wide + (cx >> a.log2_ctb)
+    let mask = (1u64 << a.log2_ctb) - 1
+    if there == here { return z_order(nx & mask, ny & mask) < z_order(cx & mask, cy & mask) }
+    precedes(a.ctbs[there], a.ctbs[here])
+}

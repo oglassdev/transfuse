@@ -16,8 +16,8 @@ pub fn Contexts.new(init_type: u64, qp: i32) -> Contexts {
     let c = Contexts { states: [0; 256], rice_stats: [0; 4] }
     let q = std.num.clamp(qp, 0, 51)
     let init = CTX_INIT[init_type]
-    for i in 0..init.len() {
-        let v = init[i].to_i32()
+    for i in 0..CTX_COUNT {
+        let v = if i < init.len() { init[i].to_i32() } else { 154 }
         c.states[i] = transfuse.bits.initial_state((v >> 4) * 5 - 45, ((v & 15) << 3) - 16, q)
     }
     c

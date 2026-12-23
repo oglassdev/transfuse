@@ -76,14 +76,16 @@ priv struct Decoder {
     /// Threads at work.
     width: u64
     renderer: Renderer
+    /// The only `colour_plane_id` to decode, in a stream with separate colour planes.
+    plane: Option<u32>
 }
 
-priv fn Decoder.new(width: u64) -> Decoder {
+fn Decoder.new(width: u64, plane: Option<u32> = .None) -> Decoder {
     Decoder {
         sps: [.None for _ in 0..32], pps: [.None for _ in 0..256],
         sps_bytes: [[] for _ in 0..32], pps_bytes: [[] for _ in 0..256],
         scales: [.None for _ in 0..256], stale_scales: false,
-        dpb: Dpb.new(), format: .None, planned: Batch.new(), parsed: Batch.new(), open: false, last: .None, chain: transfuse.media.Chain.new(), width, renderer: Renderer.new(),
+        dpb: Dpb.new(), format: .None, planned: Batch.new(), parsed: Batch.new(), open: false, last: .None, chain: transfuse.media.Chain.new(), width, renderer: Renderer.new(), plane,
     }
 }
 
@@ -99,25 +101,33 @@ priv fn Batch.new() -> Batch { Batch { jobs: [], count: 0, samples: 0, bytes: 0 
 /// Decodes an Annex B stream and hands every picture to `emit` in output order. If the stream fails,
 /// the pictures decoded until then are handed over first.
 pub fn decode<E>(data: [u8], emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+    let spans = transfuse.bits.split_annexb(data)
+    if has_separate_planes(data, spans) { return decode_planes<E>(data, spans, emit)? }
     let d = Decoder.new(std.tasks.Tasks.width())
-    for span in transfuse.bits.split_annexb(data) {
-        loop {
-            let plan = try d.plan_nal(data, span)
-            match move plan {
-                .Ok(.Done) => { break },
-                .Ok(.Full) => { d.advance<E>(data, emit)? },
-                .Ok(.Drain) => { d.drain<E>(data, emit)? },
-                .Err(e) => {
-                    // The last picture may be complete. If not, this is why.
-                    if d.open { d.planned.jobs[d.planned.count - 1].failure = .Some(e.clone()) }
-                    d.close_picture()
-                    d.drain<E>(data, emit)?
-                    Renderer.finish<E>(mut d.renderer, emit)?
-                    fail e.clone()
-                },
-            }
+    for span in spans { d.take<E>(data, span, emit)? }
+    d.finish<E>(data, emit)?
+}
+
+/// Takes the next NAL unit. If it fails, hands over what came before it first.
+fn Decoder.take<E>(mut d: Decoder, data: [u8], span: transfuse.bits.NalSpan, emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+    loop {
+        let plan = try d.plan_nal(data, span)
+        match move plan {
+            .Ok(.Done) => { return },
+            .Ok(.Full) => { d.advance<E>(data, emit)? },
+            .Ok(.Drain) => { d.drain<E>(data, emit)? },
+            .Err(e) => {
+                // The last picture may be complete. If not, this is why.
+                if d.open { d.planned.jobs[d.planned.count - 1].failure = .Some(e.clone()) }
+                d.finish<E>(data, emit)?
+                fail e.clone()
+            },
         }
     }
+}
+
+/// Ends the stream and hands over every picture left.
+fn Decoder.finish<E>(mut d: Decoder, data: [u8], emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
     d.close_picture()
     d.drain<E>(data, emit)?
     Renderer.finish<E>(mut d.renderer, emit)?
@@ -167,7 +177,7 @@ priv const HEADER_BYTES: u64 = 4096
 priv fn Decoder.plan_slice(mut d: Decoder, data: [u8], span: transfuse.bits.NalSpan, nal_type: u32, ref_idc: u32) -> Plan fails { transfuse.media.Error } {
     let start = transfuse.bits.unescape(data[span.from..std.num.min(span.to, span.from + HEADER_BYTES)]).bytes
     let h = parse_slice_header(start, nal_type, ref_idc, d.sps, d.pps)?
-    if h.redundant_pic_cnt > 0 { return .Done }
+    if h.redundant_pic_cnt > 0 || h.colour_plane != (d.plane ?? 0) { return .Done }
     let id: Option<u32> = .None
     if nal_type == 2 {
         let r = transfuse.bits.Reader { data: start, pos: h.data_pos }
@@ -175,9 +185,10 @@ priv fn Decoder.plan_slice(mut d: Decoder, data: [u8], span: transfuse.bits.NalS
         h.data_pos = r.pos
     }
     let .Some(pps) = d.pps[h.pps_id.to_u64()] else { fail .Malformed { what: "missing picture parameter set" } }
-    if nal_type == 2 && pps.cabac { fail .Unsupported { what: "CABAC in slice data partitions" } }
     let sps_id = pps.sps_id.to_u64()
     let .Some(sps) = d.sps[sps_id] else { fail .Malformed { what: "missing sequence parameter set" } }
+    if nal_type == 2 && (pps.cabac || sps.separate_planes) { fail .Unsupported { what: "slice data partitions outside the Extended profile" } }
+    if sps.separate_planes != (d.plane is .Some(_)) { fail .Unsupported { what: "separate colour planes in a part of the stream" } }
 
     if d.open && !same_picture(d.planned.jobs[d.planned.count - 1].slices[0].header, h, sps) { d.close_picture() }
     if !d.open {
@@ -327,7 +338,7 @@ priv fn Decoder.build_scales(mut d: Decoder) {
     for id in 0..d.pps.len() {
         let scales: Option<Scales> = .None
         if d.pps[id] is .Some(pps) {
-            if d.sps[pps.sps_id.to_u64()] is .Some(sps) { scales = .Some(Scales.build(resolve_scaling(sps, pps))) }
+            if d.sps[pps.sps_id.to_u64()] is .Some(sps) { scales = .Some(Scales.build(resolve_scaling(sps, pps).of_plane(d.plane ?? 0))) }
         }
         d.scales[id] = move scales
     }

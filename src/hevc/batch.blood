@@ -32,7 +32,7 @@ pub struct Batch {
     priv work: Vec<MotionWork>
 }
 
-priv struct MotionWork { job: u64, motion: Motion }
+priv struct MotionWork { job: u64, motion: Motion, sound: bool }
 
 pub fn Batch.new() -> Batch { Batch { jobs: [], len: 0, levels: 0, chain: transfuse.media.Chain.new(), made: [], work: [] } }
 
@@ -113,7 +113,7 @@ pub fn Batch.parse(mut b: Batch, parameters: [Parameters], earlier: Batch, store
     for level in 0..b.levels {
         work.clear()
         for i in 0..sound {
-            if b.jobs[i].level == level { work.push(MotionWork { job: i, motion: std.mem.replace(mut b.jobs[i].motion, Motion.new()) }) }
+            if b.jobs[i].level == level { work.push(MotionWork { job: i, motion: std.mem.replace(mut b.jobs[i].motion, Motion.new()), sound: true }) }
         }
         {
             let stored: Vec<StoredMotion> = [StoredMotion { field: store[i] } for i in 0..store.len()]
@@ -125,10 +125,14 @@ pub fn Batch.parse(mut b: Batch, parameters: [Parameters], earlier: Batch, store
                 w[0].motion.reset(par.sps)
                 if !job.syntax.pus.is_empty() {
                     derive_motion(job.syntax, job.plan.slices, par.sps, par.pps, par.geometry, job.plan.target.poc, stored, mut w[0].motion)
+                    if par.pps.current_ref { w[0].sound = copies_decoded(job.syntax, job.plan.slices, par.sps, w[0].motion) }
                 }
             }
         }
-        for w in mut work { std.mem.swap(mut b.jobs[w.job].motion, mut w.motion) }
+        for w in mut work {
+            std.mem.swap(mut b.jobs[w.job].motion, mut w.motion)
+            if !w.sound { b.jobs[w.job].failure = .Some(.Malformed { what: "a block copies samples that aren't decoded yet" }) }
+        }
     }
     b.work = move work
 }

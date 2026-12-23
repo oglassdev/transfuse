@@ -1,0 +1,234 @@
+/// Palette coded units, H.265 clauses 7.3.8.13 and 8.4.4.2.7. Parsing already turns them into samples, since
+/// those depend on nothing outside the slice.
+namespace transfuse.hevc
+
+/// The entries that the next palette can take over, by plane.
+pub struct PalettePredictor { priv entries: Vec<[u16; 3]> }
+
+pub fn PalettePredictor.new() -> PalettePredictor { PalettePredictor { entries: [] } }
+
+/// What a slice, tile or row of coding tree blocks starts with (9.3.2.3).
+pub fn PalettePredictor.reset(mut p: PalettePredictor, sps: Sps, pps: Pps) {
+    p.entries.clear()
+    if sps.palette is .None { return }
+    if pps.palette_start is .Some(own) { p.entries.append_copy(own.entries) } else { p.entries.append_copy(sps.palette_start) }
+}
+
+pub fn PalettePredictor.set(mut p: PalettePredictor, from: PalettePredictor) {
+    p.entries.clear()
+    p.entries.append_copy(from.entries)
+}
+
+/// The most samples in a palette coded unit.
+priv const MOST: u64 = 1024
+
+/// A coding unit's palette and the index of each sample, in the order they are coded: rows, unless transposed.
+pub struct PaletteUnit {
+    entries: [[u16; 3]; 64]
+    size: u64
+    /// Index `size` stands for a sample coded by itself.
+    pub escapes: bool
+    transposed: bool
+    log2: u64
+    indices: [u8; 1024]
+}
+
+/// Position `at` of the traverse scan (6.5.6) as `y << log2 | x`.
+@inline(always) @overflow(wrap)
+priv fn traverse(at: u64, log2: u64) -> u64 {
+    if ((at >> log2) & 1) != 0 { at ^ ((1u64 << log2) - 1) } else { at }
+}
+
+/// A truncated binary code (9.3.3.6) for `0..=max`.
+@overflow(wrap)
+priv fn truncated_binary(mut c: transfuse.bits.Cabac, max: u32) -> u32 {
+    let n = max + 1
+    let k = 31 - n.leading_zeros()
+    let short = (2u32 << k) - n
+    let v = if k == 0 { 0 } else { c.bypass_bits(k) }
+    if v < short { v } else { ((v << 1) | c.bypass()) - short }
+}
+
+/// `num_palette_indices_minus1` (9.3.3.14).
+@overflow(wrap)
+priv fn index_count(mut c: transfuse.bits.Cabac, max_index: u32) -> u32 {
+    let rice = 3 + ((max_index + 1) >> 3)
+    let prefix = 0u32
+    while prefix < 4 && c.bypass() != 0 { prefix += 1 }
+    if prefix < 4 { (prefix << rice) + c.bypass_bits(rice) } else { (4 << rice) + c.exp_golomb(rice + 1) }
+}
+
+/// `PaletteRunMinus1`, at most `max`. `first` is the context of the first bin, and `rest` has those of the next four.
+@overflow(wrap)
+priv fn run_length(mut e: Entropy, max: u32, first: u64, rest: [u8; 4]) -> u32 {
+    if max == 0 || !e.bin(CTX_PALETTE_RUN + first) { return 0 }
+    let most = 32 - max.leading_zeros()
+    let prefix = 1u32
+    while prefix < most && (if prefix < 5 { e.bin(CTX_PALETTE_RUN + rest[(prefix - 1).to_u64() & 3].to_u64()) } else { e.bypass() }) { prefix += 1 }
+    if prefix < 2 { return prefix }
+    let offset = 1u32 << (prefix - 1)
+    if max == offset { return offset }
+    offset + truncated_binary(mut e.c, if offset << 1 > max { max - offset } else { offset - 1 })
+}
+
+/// Reads the palette (up to `palette_escape_val_present_flag`), which becomes the first part of the predictor.
+@overflow(wrap)
+priv fn read_entries(mut e: Entropy, mut predictor: PalettePredictor, limits: PaletteLimits, bits: [u32; 2], mut u: PaletteUnit) fails { transfuse.media.Error } {
+    let most = limits.size.to_u64()
+    let known = predictor.entries.len()
+    let reused = [false; 128]
+    let at = 0u64
+    while at < known && u.size < most {
+        let run = e.c.exp_golomb(0).to_u64()
+        if run == 1 { break }
+        if run > 1 { at += run - 1 }
+        if at >= known { fail .Malformed { what: "palette_predictor_run" } }
+        reused[at] = true
+        u.entries[u.size] = predictor.entries[at]
+        u.size += 1
+        at += 1
+    }
+    let coded = if u.size < most { e.c.exp_golomb(0).to_u64() } else { 0 }
+    if coded > most - u.size { fail .Malformed { what: "num_signalled_palette_entries" } }
+    for c in 0..(if bits[1] == 0 { 1u64 } else { 3 }) {
+        let depth = if c == 0 { bits[0] } else { bits[1] }
+        for i in u.size..u.size + coded { u.entries[i][c] = e.c.bypass_bits(depth).to_u16() }
+    }
+    u.size += coded
+
+    // (8-79)
+    let next: Vec<[u16; 3]> = []
+    for i in 0..u.size { next.push(u.entries[i]) }
+    for i in 0..known {
+        if next.len() >= limits.predictor.to_u64() { break }
+        if !reused[i] { next.push(predictor.entries[i]) }
+    }
+    predictor.entries = move next
+}
+
+/// `palette_coding()` from its start to where `delta_qp()` may follow, with the coded indices left in `coded`.
+@overflow(wrap)
+priv fn read_indices(mut e: Entropy, mut u: PaletteUnit, mut coded: [u8; 1024]) -> (u64, bool) fails { transfuse.media.Error } {
+    let max_index = u.max_index()
+    if max_index == 0 { return (1, false) }
+    let count = index_count(mut e.c, max_index).to_u64() + 1
+    if count > 1u64 << (2 * u.log2) { fail .Malformed { what: "num_palette_indices_minus1" } }
+    for i in 0..count {
+        let max = if i == 0 { max_index } else { max_index - 1 }
+        coded[i] = if max == 0 { 0 } else { truncated_binary(mut e.c, max).to_u8() }
+    }
+    let copies_last = e.bin(CTX_PALETTE_COPY)
+    u.transposed = e.bin(CTX_PALETTE_TRANSPOSE)
+    (count, copies_last)
+}
+
+/// `MaxPaletteIndex`.
+@overflow(wrap)
+priv fn PaletteUnit.max_index(u: PaletteUnit) -> u32 { u.size.to_u32() - (if u.escapes { 0 } else { 1 }) }
+
+/// The runs that spread `count` coded indices over the unit.
+@overflow(wrap)
+priv fn read_runs(mut e: Entropy, mut u: PaletteUnit, coded: [u8; 1024], count: u64, copies_last: bool) fails { transfuse.media.Error } {
+    let max_index = u.max_index()
+    if max_index == 0 { return }
+    let n = 1u64 << u.log2
+    let total = n * n
+    let left = count
+    let at = 0u64
+    let copied = false
+    while at < total {
+        // `CopyAboveIndicesFlag`
+        let copy = at >= n && !copied && (if left > 0 { at < total - 1 && e.bin(CTX_PALETTE_COPY) } else { true })
+        let index = 0u8
+        let first = 5u64
+        if !copy {
+            if left == 0 { fail .Malformed { what: "palette indices run out" } }
+            index = coded[count - left]
+            first = if index < 1 { 0 } else if index < 3 { 1 } else { 2 }
+            // (7-83), (7-84)
+            if at > 0 {
+                let other = if copied { u.indices[traverse(at, u.log2) - n] } else { u.indices[traverse(at - 1, u.log2)] }
+                if index >= other { index += 1 }
+            }
+            left -= 1
+        }
+        let run = total - at
+        if left > 0 || copy != copies_last {
+            let after = left + (if copies_last { 1 } else { 0 })
+            if after >= run { fail .Malformed { what: "palette runs exceed the coding unit" } }
+            run = 1 + run_length(mut e, (run - 1 - after).to_u32(), first, if copy { [6, 6, 7, 7] } else { [3, 3, 4, 4] }).to_u64()
+        }
+        for i in at..std.num.min(at + run, total) {
+            let to = traverse(i, u.log2)
+            u.indices[to] = if copy { u.indices[to - n] } else { index }
+        }
+        at += run
+        copied = copy
+    }
+}
+
+/// How a palette coded unit's samples are coded in each plane.
+@derive(Copy)
+pub struct PaletteFormat {
+    pub limits: PaletteLimits
+    /// Luma and chroma bit depth; no chroma has 0.
+    pub bits: [u32; 2]
+    pub shift_x: u64
+    pub shift_y: u64
+}
+
+/// The first part of `palette_coding()`. What it returns goes to `PaletteUnit.finish`, after `delta_qp()` and
+/// `chroma_qp_offset()` if there are `escapes`.
+pub fn PaletteUnit.begin(
+    mut e: Entropy, mut predictor: PalettePredictor, f: PaletteFormat, log2: u32,
+) -> (PaletteUnit, PaletteIndices) fails { transfuse.media.Error } {
+    let u = PaletteUnit { entries: [[0; 3]; 64], size: 0, escapes: true, transposed: false, log2: log2.to_u64(), indices: [0; 1024] }
+    read_entries(mut e, mut predictor, f.limits, f.bits, mut u)?
+    if u.size != 0 { u.escapes = e.bypass() }
+    let coded = [0u8; 1024]
+    let (count, copies_last) = read_indices(mut e, mut u, mut coded)?
+    (u, PaletteIndices { coded, count, copies_last })
+}
+
+/// `PaletteIndexIdc`, and whether the last run copies the row above.
+pub struct PaletteIndices { coded: [u8; 1024], count: u64, copies_last: bool }
+
+/// The rest of `palette_coding()`, and the unit's samples: `out[plane]` has rows as wide as the plane's part of the
+/// unit. `qps` has `Qp'` by plane, or is `None` when samples are coded losslessly.
+@overflow(wrap)
+pub fn PaletteUnit.finish(
+    mut u: PaletteUnit, mut e: Entropy, i: PaletteIndices, f: PaletteFormat, qps: Option<[i8; 3]>, mut out: [[i16; 1024]; 3],
+) fails { transfuse.media.Error } {
+    read_runs(mut e, mut u, i.coded, i.count, i.copies_last)?
+    let n = 1u64 << u.log2
+    for c in 0..(if f.bits[1] == 0 { 1u64 } else { 3 }) {
+        let sx = if c == 0 { 0u64 } else { f.shift_x }
+        let sy = if c == 0 { 0u64 } else { f.shift_y }
+        // Positions in the plane follow the coded order, which swaps its axes when transposed.
+        let (across, down) = if u.transposed { (sy, sx) } else { (sx, sy) }
+        let bits = if c == 0 { f.bits[0] } else { f.bits[1] }
+        for at in 0..n * n {
+            let p = traverse(at, u.log2)
+            let x = p & (n - 1)
+            let y = p >> u.log2
+            if (x & across) != 0 || (y & down) != 0 { continue }
+            let index = u.indices[p].to_u64()
+            let v = if index < u.size { u.entries[index][c].to_i32() } else {
+                if qps is .Some(q) { scale_escape(e.c.exp_golomb(3), q[c], bits)? } else { e.c.bypass_bits(bits).to_i32() }
+            }
+            let to = if u.transposed { ((x >> across) << (u.log2 - sx)) + (y >> down) } else { ((y >> down) << (u.log2 - sx)) + (x >> across) }
+            out[c][to & (MOST - 1)] = v.to_i16()
+        }
+    }
+}
+
+priv const ESCAPE_SCALE: [i64; 6] = [40, 45, 51, 57, 64, 72]
+
+/// (8-77), (8-78)
+@overflow(wrap)
+priv fn scale_escape(v: u32, qp: i8, bits: u32) -> i32 fails { transfuse.media.Error } {
+    if v >> (bits + 1) != 0 { fail .Malformed { what: "palette_escape_val" } }
+    let q = std.num.max(qp, 0).to_u64()
+    let scaled = (((v.to_i64() * ESCAPE_SCALE[q % 6]) << (q / 6).to_i64()) + 32) >> 6
+    std.num.min(scaled, (1i64 << bits.to_i64()) - 1).to_i32()
+}

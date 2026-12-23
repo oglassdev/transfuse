@@ -1,0 +1,25 @@
+namespace transfuse.hevc
+
+test "the inverse colour transform gives back what the forward transforms take" {
+    let r: Vec<[i16; 1024]> = std.Vec.filled(3, [0i16; 1024])
+    let colours: [[i32; 3]; 4] = [[255, 0, 0], [-255, 255, -255], [17, -4, 90], [0, 1, -1]]
+    // Planes are G, B, R. The lossless transform goes through YCgCo-R.
+    for i in 0..4u64 {
+        let (g, b, red) = (colours[i][0], colours[i][1], colours[i][2])
+        let co = red - b
+        let t = b + (co >> 1)
+        let cg = g - t
+        r[0][i] = (t + (cg >> 1)).to_i16()
+        r[1][i] = cg.to_i16()
+        r[2][i] = co.to_i16()
+    }
+    undo_colour_transform(mut r, 4, true, 8, 8)
+    for i in 0..4u64 { for c in 0..3u64 { assert r[c][i].to_i32() == colours[i][c] } }
+
+    // The lossy one gives G = Y + Cg, B = Y - Cg - Co, R = Y - Cg + Co, here with chroma of two more bits.
+    r[0][0] = 50
+    r[1][0] = 4 * 20
+    r[2][0] = 4 * -7
+    undo_colour_transform(mut r, 1, false, 8, 10)
+    assert r[0][0] == 70 && r[1][0] == 4 * 37 && r[2][0] == 4 * 23
+}

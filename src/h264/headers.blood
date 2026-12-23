@@ -151,6 +151,8 @@ pub struct SliceHeader {
     /// Present for SP slices, whose `kind` is `.P`, and SI slices, whose `kind` is `.I`.
     pub switching: Option<Switching> = .None
     pub pps_id: u32
+    /// `colour_plane_id`.
+    pub colour_plane: u32 = 0
     pub frame_num: u32
     pub structure: Structure
     /// This picture is an MBAFF frame.

@@ -99,3 +99,41 @@ test "h264 a field without its other half is shown on all rows" {
         assert shown[0] == want
     }
 }
+
+/// A 4:4:4 picture in three separate planes of one I_PCM macroblock each. `planes` gives the
+/// planes that come, in order.
+priv fn separate_stream(planes: [u32]) -> Vec<u8> {
+    let data: Vec<u8> = []
+    data.push_bytes(nal_of(0x67, [
+        (8, 244), (8, 0), (8, 10), (0, 0), (0, 3), (1, 1), (0, 0), (0, 0), (1, 0), (1, 0),
+        (0, 0), (0, 2), (0, 1), (1, 0), (0, 0), (0, 0), (1, 1), (1, 1), (1, 0), (1, 0),
+    ]))
+    data.push_bytes(nal_of(0x68, [(0, 0), (0, 0), (1, 0), (1, 0), (0, 0), (0, 0), (0, 0), (1, 0), (2, 0), (0, 0), (0, 0), (0, 0), (1, 1), (1, 0), (1, 0)]))
+    for c in planes {
+        let w = BitWriter { bytes: [0, 0, 1, 0x65], bits: 32 }
+        w.ue(0); w.ue(7); w.ue(0); w.u(2, c); w.u(4, 0); w.ue(0); w.u(2, 0); w.ue(0); w.ue(1)
+        w.ue(25)
+        while w.bits % 8 != 0 { w.u(1, 0) }
+        for i in 0..256u32 { w.u(8, 16 + 50 * c + i % 40) }
+        w.u(1, 1)
+        data.push_bytes(w.bytes)
+    }
+    data
+}
+
+test "h264 separate colour planes come out as one picture, in any order" {
+    provide { std.tasks.PoolTasks } {
+        for order in [[0u32, 1, 2], [2, 0, 1]] {
+            let (shown, failure) = raw_pictures(separate_stream(order))
+            assert failure.is_none() && shown.len() == 1
+            assert shown[0] == [(16 + 50 * (i / 256) + i % 256 % 40).to_u8() for i in 0..768u64]
+        }
+    }
+}
+
+test "h264 a missing colour plane is an error" {
+    provide { std.tasks.PoolTasks } {
+        let (shown, failure) = raw_pictures(separate_stream([0, 2]))
+        assert shown.is_empty() && failure is .Some(_)
+    }
+}

@@ -9,10 +9,15 @@ pub struct RowLines {
     /// Words per row, and where each plane starts in it.
     priv row_words: u64
     priv planes: [u64; 3]
+    /// All samples, if `keeps`, for prediction from the current picture: words per row and first word of each plane.
+    priv keeps: bool
+    priv kept: Vec<std.sync.Atomic<u64>>
+    priv kept_words: [u64; 3]
+    priv kept_at: [u64; 3]
 }
 
 pub fn RowLines.new() -> RowLines {
-    RowLines { words: [], done: [], row_words: 0, planes: [0; 3] }
+    RowLines { words: [], done: [], row_words: 0, planes: [0; 3], keeps: false, kept: [], kept_words: [0; 3], kept_at: [0; 3] }
 }
 
 /// Prepares for a new picture. No row of the last one may still be running.
@@ -26,6 +31,7 @@ pub fn RowLines.reset(mut l: RowLines, layout: transfuse.media.Layout, sps: Sps)
         l.words = std.Vec.zeroed_atomic_u64(at * sps.ctbs_high)
     }
     l.row_words = at
+    l.keeps = false
     l.done = std.Vec.zeroed_atomic_u64(sps.ctbs_high)
 }
 
@@ -87,6 +93,8 @@ pub fn recon_row(ctx: ReconContext, row: u64, mut chunk: [i16]) {
         tops: [[0; 160]; 3], tops_loaded: false,
         t: TransformScratch.new(), luma: [0; 1024], luma_x: 0, luma_y: 0, luma_n: 0,
     }
+    let screen = has_screen_tools(ctx.pps)
+    let scratch = ScreenScratch.new(screen)
     for col in 0..wide {
         let addr = row * wide + col
         let ctb = ctx.syntax.ctbs[addr]
@@ -98,7 +106,9 @@ pub fn recon_row(ctx: ReconContext, row: u64, mut chunk: [i16]) {
         st.up = row > 0 && precedes(ctx.syntax.ctbs[addr - wide], ctb)
         st.up_right = row > 0 && col + 1 < wide && precedes(ctx.syntax.ctbs[addr - wide + 1], ctb)
         st.up_left = row > 0 && col > 0 && precedes(ctx.syntax.ctbs[addr - wide - 1], ctb)
-        if ctb.slice != NO_SLICE {
+        if screen {
+            if ctb.slice != NO_SLICE { recon_in_order(ctx, mut st, mut scratch, ctb, mut chunk) }
+        } else if ctb.slice != NO_SLICE {
             for i in ctb.pus_at.to_u64()..(ctb.pus_at + ctb.pus_len).to_u64() {
                 predict_pu(ctx.frames, ctx.slices[ctb.slice.to_u64()], ctx.sps, ctx.pps, ctx.motion, ctx.layout, ctx.syntax.pus[i], mut chunk, st.chunk_at)
             }
@@ -130,6 +140,7 @@ priv fn store_line(ctx: ReconContext, st: RowState, chunk: [i16]) {
             pack_line(chunk[at + from..at + (to + 3) / 4 * 4], ctx.lines.words, st.row * ctx.lines.row_words + ctx.lines.planes[i] + from / 4)
         }
     }
+    if ctx.lines.keeps { keep_ctb(ctx, st, chunk) }
     finish_ctb(ctx.lines.done, st.row, st.col + 1)
 }
 
@@ -201,22 +212,32 @@ priv fn recon_tb(ctx: ReconContext, mut st: RowState, tb: Tb, mut chunk: [i16]) 
     let at = plane.at + tb.y.to_u64() * plane.stride + tb.x.to_u64() - st.chunk_at
     let bits = if i == 0 { ctx.sps.luma_bits } else { ctx.sps.chroma_bits }
     let levels = ctx.syntax.levels[tb.levels_at.to_u64()..(tb.levels_at + tb.levels_len).to_u64()]
-    if tb.residual is .Pcm {
-        store_pcm(ctx, levels, i, n, bits, mut chunk, at, plane.stride)
+    if tb.residual is .Pcm | .Palette {
+        store_samples(levels, n, if tb.residual is .Pcm { pcm_shift(ctx, i, bits) } else { 0 }, mut chunk, at, plane.stride)
         return
     }
     let intra = tb.intra != INTER
     if intra { predict_tb(ctx, mut st, tb, i, bits, mut chunk, at, plane.stride) }
 
-    let rotate = intra && log2 == 2 && ctx.sps.transform_skip_rotation
-    let dst = intra && i == 0 && log2 == 2
+    if tb.residual is .Transform && levels.len() > 0 && !(intra && i == 0 && log2 == 2) && !ctx.pps.cross_component
+        && flat_residual(levels, log2, scaling(ctx, tb, i, bits, false, intra)) is .Some(v) {
+        add_flat(v, n, (1i32 << bits.to_i32()) - 1, mut chunk, at, plane.stride)
+        return
+    }
+    if block_residual(ctx, mut st, tb, levels, i, n, bits) {
+        add_residual(st.t.residual, n, (1i32 << bits.to_i32()) - 1, mut chunk, at, plane.stride)
+    }
+}
+
+/// Leaves the block's residual in `st.t.residual` (8.6.2, 8.6.5, 8.6.6), unless it is zero.
+@inline(always) @overflow(wrap)
+priv fn block_residual(ctx: ReconContext, mut st: RowState, tb: Tb, levels: [i32], i: u64, n: u64, bits: u32) -> bool {
+    let intra = tb.intra != INTER
+    let log2 = tb.log2.to_u32()
     let coded = !(tb.residual is .None) && levels.len() > 0
     if coded {
-        if tb.residual is .Transform && !dst && !ctx.pps.cross_component
-            && flat_residual(levels, log2, scaling(ctx, tb, i, bits, false, intra)) is .Some(v) {
-            add_flat(v, n, (1i32 << bits.to_i32()) - 1, mut chunk, at, plane.stride)
-            return
-        }
+        let rotate = intra && log2 == 2 && ctx.sps.transform_skip_rotation
+        let dst = intra && i == 0 && log2 == 2
         match tb.residual {
             .Bypass => st.t.bypass(levels, log2, rotate)
             .Skip => st.t.skip(levels, log2, rotate, scaling(ctx, tb, i, bits, log2 > 2, intra))
@@ -237,14 +258,19 @@ priv fn recon_tb(ctx: ReconContext, mut st: RowState, tb: Tb, mut chunk: [i16]) 
             crossed = true
         }
     }
-    if coded || crossed { add_residual(st.t.residual, n, (1i32 << bits.to_i32()) - 1, mut chunk, at, plane.stride) }
+    coded || crossed
+}
+
+/// How far PCM samples are below the bit depth.
+@overflow(wrap)
+priv fn pcm_shift(ctx: ReconContext, plane: u64, bits: u32) -> u32 {
+    let .Some(pcm) = ctx.sps.pcm else { return 0 }
+    bits - (if plane == 0 { pcm.luma_bits } else { pcm.chroma_bits })
 }
 
 /// Raw samples take the place of the prediction (8.4.4.1).
 @overflow(wrap)
-priv fn store_pcm(ctx: ReconContext, raw: [i32], plane: u64, n: u64, bits: u32, mut chunk: [i16], at: u64, stride: u64) {
-    let .Some(pcm) = ctx.sps.pcm else { return }
-    let up = bits - (if plane == 0 { pcm.luma_bits } else { pcm.chroma_bits })
+priv fn store_samples(raw: [i32], n: u64, up: u32, mut chunk: [i16], at: u64, stride: u64) {
     for y in 0..n {
         let row = raw[y * n..(y + 1) * n]
         for x in 0..n { chunk[at + y * stride + x] = (row[x] << up.to_i32()).to_i16() }
@@ -407,8 +433,8 @@ priv fn predict_tb(ctx: ReconContext, mut st: RowState, tb: Tb, plane: u64, bits
         log2: tb.log2.to_u32(), mode: tb.intra, bits,
         smooth: !ctx.sps.intra_smoothing_disabled && (luma || ctx.sps.chroma is .C444),
         strong: luma && ctx.sps.strong_intra_smoothing,
-        dc_edges: luma && n < 32,
-        angular_edges: luma && n < 32 && !bypass,
+        dc_edges: luma && n < 32 && !ctx.sps.no_boundary_filter,
+        angular_edges: luma && n < 32 && !bypass && !ctx.sps.no_boundary_filter,
     }
     predict_intra(block, line, mut chunk, at, stride)
 }

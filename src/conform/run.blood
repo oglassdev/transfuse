@@ -83,19 +83,24 @@ priv fn judge(s: Stream, setup: Setup, r: Reference, traits: Traits) -> (Status,
 
 /// Asks the hashes inside an H.265 stream who is right when we and FFmpeg disagree, or FFmpeg gives up.
 priv fn judge_by_hash(s: Stream, setup: Setup, r: Reference, status: Status, detail: str) -> (Status, str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let (hashed, pictures, problem) = verify_hashes(s, setup)?
+    if !problem.is_empty() { return (status, "$detail; $problem") }
+    if hashed == 0 || hashed < pictures { return (status, "$detail; $hashed of $pictures pictures match a hash") }
+    let theirs = if r.note.is_empty() { "" } else { " (${r.note})" }
+    (.Hash, "all $pictures pictures match their hash; FFmpeg gives ${r.frames.len()} frames$theirs")
+}
+
+/// How many pictures match the hash they carry, how many there are, and what is wrong if one doesn't match.
+fn verify_hashes(s: Stream, setup: Setup) -> (u64, u64, str) needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(setup.decoder[0])
     cmd.args = [a.clone() for a in setup.decoder[1..]]
     for a in ["decode", s.path.clone(), "--verify", "-t", "${setup.threads}"] { cmd.args.push(a.clone()) }
     std.sys.timeout(mut cmd, setup.timeout_ns)
     let run = std.sys.Process.run_status(cmd)?
     let message = last_line(run.stderr)
-    if !(run.status is .Code { code: 0 }) { return (status, "$detail; $message") }
+    if !(run.status is .Code { code: 0 }) { return (0, 0, message) }
     let words = message.split(" ")
-    let hashed = words[0].parse_u64() ?? 0
-    let pictures = (if words.len() > 2 { words[2] } else { "" }).parse_u64() ?? 0
-    if hashed == 0 || hashed < pictures { return (status, "$detail; $hashed of $pictures pictures match a hash") }
-    let theirs = if r.note.is_empty() { "" } else { " (${r.note})" }
-    (.Hash, "all $pictures pictures match their hash; FFmpeg gives ${r.frames.len()} frames$theirs")
+    (words[0].parse_u64() ?? 0, (if words.len() > 2 { words[2] } else { "" }).parse_u64() ?? 0, "")
 }
 
 priv fn decoder_args(s: Stream, setup: Setup, format: str) -> Vec<str> {

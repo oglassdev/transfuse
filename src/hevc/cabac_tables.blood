@@ -69,9 +69,20 @@ pub const CTX_SIG: u64 = 99
 pub const CTX_GREATER1: u64 = 143
 /// coeff_abs_level_greater2_flag
 pub const CTX_GREATER2: u64 = 167
+/// Screen content coding, tables 9-38 to 9-42: `palette_mode_flag`.
+pub const CTX_PALETTE: u64 = 173
+/// `tu_residual_act_flag`
+pub const CTX_ACT: u64 = 174
+/// `palette_run_prefix`
+pub const CTX_PALETTE_RUN: u64 = 175
+/// `copy_above_palette_indices_flag` and `copy_above_indices_for_final_run_flag`
+pub const CTX_PALETTE_COPY: u64 = 183
+/// `palette_transpose_flag`
+pub const CTX_PALETTE_TRANSPOSE: u64 = 184
+priv const CTX_COUNT: u64 = 185
 
 /// `initValue` of every context (tables 9-5 to 9-37) by `initType`, in the order of the `CTX_*` offsets.
-/// Elements that I slices don't have hold 154.
+/// Those of screen content coding are all 154. Elements that I slices don't have hold 154.
 pub const CTX_INIT: [[u8; 173]; 3] = [
     [
         153,

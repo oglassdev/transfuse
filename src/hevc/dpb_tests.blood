@@ -116,3 +116,19 @@ test "a missing reference becomes a grey picture in the right list position" {
     assert grey == .Some(refs.lists[0][1].slot)
     assert refs.lists[1][1].poc == 2
 }
+
+test "the picture itself is the last reference, and always in list 0" {
+    let d = Dpb.new()
+    let out: Vec<Action> = []
+    let _ = d.begin(small_sps(), picture_header(19, 0, []), mut out)
+    d.finish(mut out)
+    let h = picture_header(1, 3, [-3])
+    h.current_ref = true
+    let target = d.begin(small_sps(), h, mut out)
+    let own = RefPic { slot: target.slot, poc: 3, long_term: true, current: true }
+    let refs = d.slice_refs(h)?
+    assert refs.lists[0].len() == 2 && refs.lists[0][0].poc == 0 && refs.lists[0][1] == own
+    h.num_ref = [1, 1]
+    let short = d.slice_refs(h)?
+    assert short.lists[0][0] == own && short.lists[1][0].poc == 0
+}

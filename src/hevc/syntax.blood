@@ -17,6 +17,9 @@ pub struct PictureSyntax {
     pub qps: Vec<i8>
     pub units_wide: u64
     pub units_high: u64
+    /// By prediction unit: how many of `tbs` come before it in decoding order. Only for pictures that
+    /// predict from themselves, else empty.
+    pub pu_tbs: Vec<u32> = []
 }
 
 @derive(Copy, Eq)
@@ -61,6 +64,8 @@ pub const UNIT_INTRA: u8 = 32
 /// `pcm_loop_filter_disabled_flag`.
 pub const UNIT_NO_FILTER: u8 = 64
 pub const UNIT_SKIP: u8 = 128
+/// A palette coded unit, which is never skipped. Deblocking leaves its samples alone.
+pub const UNIT_PALETTE: u8 = UNIT_INTRA | UNIT_SKIP
 
 /// A motion vector (or difference) in quarter samples.
 @derive(Copy, Eq)
@@ -104,6 +109,8 @@ pub enum Residual {
     Bypass,
     /// Raw samples: `levels_len` entries replace the prediction.
     Pcm,
+    /// The same at full bit depth, from a palette.
+    Palette,
 }
 
 /// Residual DPCM, implicit or explicit.
@@ -131,6 +138,9 @@ pub struct Tb {
     pub cross: i8 = 0
     pub levels_at: u32 = 0
     pub levels_len: u32 = 0
+    /// `tu_residual_act_flag`: the residuals of this block and those of the other two planes, which are next to
+    /// it in the order Y, Cb, Cr, go through the inverse colour transform together.
+    pub act: bool = false
 }
 pub const INTER: u8 = 255
 
@@ -155,6 +165,8 @@ pub struct RefPic {
     pub slot: u16
     pub poc: i32
     pub long_term: bool
+    /// The current picture before its in-loop filters.
+    pub current: bool = false
 }
 
 /// Motion of one 4x4 luma block. Both `refs` are -1 when it isn't inter predicted. `pocs` and

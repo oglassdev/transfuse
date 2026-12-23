@@ -75,7 +75,24 @@ pub struct Sps {
     pub frame_rate: Option<[u32; 2]> = .None
     /// From the VUI.
     pub signal: transfuse.media.Signal = transfuse.media.Signal {}
+    // Screen content coding extension.
+    /// `sps_curr_pic_ref_enabled_flag`.
+    pub current_ref: bool = false
+    /// `None` when `palette_mode_enabled_flag` is 0.
+    pub palette: Option<PaletteLimits> = .None
+    /// Entries that palette prediction starts from, unless the PPS has its own.
+    pub palette_start: Vec<[u16; 3]> = []
+    pub mv_resolution: MvResolution = .Quarter
+    pub no_boundary_filter: bool = false
 }
+
+/// `palette_max_size` and `PaletteMaxPredictorSize`.
+@derive(Copy, Eq)
+pub struct PaletteLimits { pub size: u32, pub predictor: u32 }
+
+/// `motion_vector_resolution_control_idc`: quarter samples, whole samples, or chosen by each slice.
+@derive(Copy, Eq)
+pub enum MvResolution { Quarter, Whole, PerSlice }
 
 pub fn Sps.format(s: Sps) -> transfuse.media.Format {
     transfuse.media.Format { width: s.width, height: s.height, chroma: s.chroma, luma_bits: s.luma_bits, chroma_bits: s.chroma_bits }
@@ -147,7 +164,21 @@ pub struct Pps {
     pub chroma_qp_offset_depth: u32
     pub log2_sao_scale_luma: u32
     pub log2_sao_scale_chroma: u32
+    // Screen content coding extension.
+    /// `pps_curr_pic_ref_enabled_flag`: slices may predict from the picture they are in.
+    pub current_ref: bool = false
+    /// `None` when `residual_adaptive_colour_transform_enabled_flag` is 0.
+    pub colour_transform: Option<ColourTransform> = .None
+    pub palette_start: Option<PaletteStart> = .None
 }
+
+/// `PpsActQpOffsetY`, `PpsActQpOffsetCb` and `PpsActQpOffsetCr`, and whether slices add their own.
+@derive(Copy, Eq)
+pub struct ColourTransform { pub qp_offsets: [i32; 3], pub slice_offsets: bool }
+
+/// Palette predictor initializers of a PPS, with the format they are coded for.
+@derive(Eq)
+pub struct PaletteStart { pub entries: Vec<[u16; 3]>, pub mono: bool, pub luma_bits: u32, pub chroma_bits: u32 }
 
 @derive(Copy, Eq)
 pub enum SliceKind { B, P, I }
@@ -210,4 +241,12 @@ pub struct SliceHeader {
     /// Byte offset of `slice_segment_data()` in the unescaped payload, which starts after the two
     /// NAL header bytes.
     pub data_at: u64
+    /// `pps_curr_pic_ref_enabled_flag`: the picture itself comes last among its references.
+    pub current_ref: bool = false
+    /// `TwoVersionsOfCurrDecPicFlag`: that reference differs from the filtered picture.
+    pub two_versions: bool = false
+    /// `use_integer_mv_flag`.
+    pub whole_mvs: bool = false
+    /// `slice_act_*_qp_offset` with the PPS offsets added.
+    pub act_qp_offsets: [i32; 3] = [0; 3]
 }

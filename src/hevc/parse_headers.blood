@@ -330,9 +330,25 @@ pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
     let range = if extensions & 0x80 != 0 { r.u(9)? } else { 0 }
     if extensions & 0x40 != 0 { let _ = r.u(1)? }
     // A 3D extension belongs to other layers, and hides whatever follows it.
-    if extensions & 0x20 == 0 && extensions & 0x10 != 0 {
-        if r.flag()? || r.flag()? || r.u(2)? != 0 || r.flag()? { fail .Unsupported { what: "screen content coding tools" } }
+    let screen = extensions & 0x20 == 0 && extensions & 0x10 != 0
+    let current_ref = screen && r.flag()?
+    let palette: Option<PaletteLimits> = .None
+    let palette_start: Vec<[u16; 3]> = []
+    if screen && r.flag()? {
+        // Every profile with palettes has these limits (A.3.7).
+        let size = r.ue_max(64, "palette_max_size")?
+        let predictor = size + r.ue_max(if size == 0 { 0 } else { 128 - size }, "delta_palette_max_predictor_size")?
+        palette = .Some(PaletteLimits { size, predictor })
+        if r.flag()? {
+            if predictor == 0 { fail .Malformed { what: "sps_palette_predictor_initializers_present_flag" } }
+            let count = 1 + r.ue_max(predictor - 1, "sps_num_palette_predictor_initializers_minus1")?
+            palette_start = palette_entries(mut r, count, chroma is .Mono, luma_bits, chroma_bits)?
+        }
     }
+    let mv_resolution: MvResolution = if !screen { .Quarter } else {
+        match r.u(2)? { 0 => .Quarter, 1 => .Whole, 2 => .PerSlice, _ => fail .Malformed { what: "motion_vector_resolution_control_idc" } }
+    }
+    let no_boundary_filter = screen && r.flag()?
     if range & 0x10 != 0 { fail .Unsupported { what: "extended_precision_processing_flag" } }
 
     Sps {
@@ -352,8 +368,17 @@ pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
         bypass_alignment: range & 1 != 0,
         ctbs_wide: (width + (1u64 << log2_ctb) - 1) >> log2_ctb,
         ctbs_high: (height + (1u64 << log2_ctb) - 1) >> log2_ctb,
-        frame_rate, signal,
+        frame_rate, signal, current_ref, palette, palette_start, mv_resolution, no_boundary_filter,
     }
+}
+
+/// Palette predictor initializers, coded one component after another.
+priv fn palette_entries(mut r: transfuse.bits.Reader, count: u32, mono: bool, luma_bits: u32, chroma_bits: u32) -> Vec<[u16; 3]> fails { transfuse.media.Error } {
+    let entries: Vec<[u16; 3]> = std.Vec.filled(count.to_u64(), [0u16; 3])
+    for c in 0..(if mono { 1u64 } else { 3 }) {
+        for i in 0..entries.len() { entries[i][c] = r.u(if c == 0 { luma_bits } else { chroma_bits })?.to_u16() }
+    }
+    entries
 }
 
 /// Tile sizes as boundaries, without the last one, which depends on the SPS.
@@ -460,7 +485,28 @@ priv fn pps_extensions(mut r: transfuse.bits.Reader, mut p: Pps) -> PpsExtension
         p.log2_sao_scale_chroma = r.ue_max(6, "log2_sao_offset_scale_chroma")?
     }
     // Multilayer and 3D extensions belong to other layers, and hide whatever follows them.
-    if extensions & 0x60 == 0 && extensions & 0x10 != 0 && (r.flag()? || r.flag()?) { return .Unsupported }
+    if extensions & 0x60 != 0 || extensions & 0x10 == 0 { return .Readable }
+    p.current_ref = r.flag()?
+    if r.flag()? {
+        let slice_offsets = r.flag()?
+        // The offsets are coded with 5, 5 and 3 added.
+        let qp_offsets = [
+            signed(mut r, -7, 17, "pps_act_y_qp_offset_plus5")? - 5, signed(mut r, -7, 17, "pps_act_cb_qp_offset_plus5")? - 5,
+            signed(mut r, -9, 15, "pps_act_cr_qp_offset_plus3")? - 3,
+        ]
+        p.colour_transform = .Some(ColourTransform { qp_offsets, slice_offsets })
+    }
+    if r.flag()? {
+        let start = PaletteStart { entries: [], mono: false, luma_bits: 0, chroma_bits: 0 }
+        let count = r.ue_max(128, "pps_num_palette_predictor_initializers")?
+        if count > 0 {
+            start.mono = r.flag()?
+            start.luma_bits = 8 + r.ue_max(8, "luma_bit_depth_entry_minus8")?
+            if !start.mono { start.chroma_bits = 8 + r.ue_max(8, "chroma_bit_depth_entry_minus8")? }
+            start.entries = palette_entries(mut r, count, start.mono, start.luma_bits, start.chroma_bits)?
+        }
+        p.palette_start = .Some(move start)
+    }
     .Readable
 }
 
@@ -482,10 +528,25 @@ pub fn resolve_tiles(mut pps: Pps, sps: Sps) fails { transfuse.media.Error } {
         pps.chroma_qp_offsets.clear()
         pps.log2_sao_scale_luma = 0
         pps.log2_sao_scale_chroma = 0
+        pps.current_ref = false
+        pps.colour_transform = .None
+        pps.palette_start = .None
     } else if pps.extension is .Malformed {
         fail .Malformed { what: "picture parameter set extension" }
     } else if pps.extension is .Unsupported {
-        fail .Unsupported { what: "screen content coding tools" }
+        fail .Unsupported { what: "picture parameter set extension" }
+    }
+    if pps.current_ref && !sps.current_ref { fail .Malformed { what: "pps_curr_pic_ref_enabled_flag" } }
+    if pps.colour_transform is .Some(_) && !(sps.chroma is .C444) { fail .Malformed { what: "residual_adaptive_colour_transform_enabled_flag" } }
+    if pps.palette_start is .Some(start) {
+        let most = if sps.palette is .Some(limits) { limits.predictor.to_u64() } else { 0 }
+        if start.entries.len() > most { fail .Malformed { what: "pps_num_palette_predictor_initializers" } }
+        if !start.entries.is_empty() {
+            let mono = sps.chroma is .Mono
+            if start.mono != mono || start.luma_bits != sps.luma_bits || (!mono && start.chroma_bits != sps.chroma_bits) {
+                fail .Malformed { what: "palette predictor initializers of another format" }
+            }
+        }
     }
     resolve_bounds(mut pps.column_bounds, pps.tile_columns, sps.ctbs_wide.to_u32())?
     resolve_bounds(mut pps.row_bounds, pps.tile_rows, sps.ctbs_high.to_u32())?
@@ -505,9 +566,9 @@ pub fn resolve_tiles(mut pps: Pps, sps: Sps) fails { transfuse.media.Error } {
 pub fn is_irap(nal_type: u32) -> bool { nal_type >= 16 && nal_type <= 23 }
 pub fn is_idr(nal_type: u32) -> bool { nal_type == 19 || nal_type == 20 }
 
-/// `pred_weight_table()` (7.3.6.3). Without screen content coding no reference has the current
-/// picture's order count, so every flag is present.
-priv fn weight_table(mut r: transfuse.bits.Reader, sps: Sps, num_ref: [u32; 2]) -> WeightTable fails { transfuse.media.Error } {
+/// `pred_weight_table()` (7.3.6.3) of a slice whose reference picture lists are known. Predictions from the
+/// current picture have no weights.
+priv fn weight_table(mut r: transfuse.bits.Reader, sps: Sps, h: SliceHeader) -> WeightTable fails { transfuse.media.Error } {
     let has_chroma = !(sps.chroma is .Mono)
     let luma_denom = r.ue_max(7, "luma_log2_weight_denom")?
     let chroma_denom = luma_denom
@@ -522,11 +583,11 @@ priv fn weight_table(mut r: transfuse.bits.Reader, sps: Sps, num_ref: [u32; 2]) 
     let half_chroma: i32 = 1 << (sps.chroma_bits.to_i32() - 1 - shift_chroma)
     let lists: [Vec<Weight>; 2] = [[], []]
     for list in 0..2u64 {
-        let count = num_ref[list].to_u64()
+        let count = h.num_ref[list].to_u64()
         let luma: [bool; 16] = [false; 16]
         let chroma: [bool; 16] = [false; 16]
-        for i in 0..count { luma[i] = r.flag()? }
-        if has_chroma { for i in 0..count { chroma[i] = r.flag()? } }
+        for i in 0..count { luma[i] = !h.is_current_ref(list, i) && r.flag()? }
+        if has_chroma { for i in 0..count { chroma[i] = !h.is_current_ref(list, i) && r.flag()? } }
         for i in 0..count {
             let w = Weight { w: [1 << luma_denom.to_i32(), 1 << chroma_denom.to_i32(), 1 << chroma_denom.to_i32()], o: [0; 3] }
             if luma[i] {
@@ -553,7 +614,21 @@ pub fn SliceHeader.num_current_refs(h: SliceHeader) -> u32 {
     for e in h.short_term.before { if e.used { n += 1 } }
     for e in h.short_term.after { if e.used { n += 1 } }
     for e in h.long_term { if e.used { n += 1 } }
+    if h.current_ref { n += 1 }
     n
+}
+
+/// Which of the `num_current_refs` references entry `i` of a list is (8-8 to 8-11). They are in the order that
+/// the list starts from, where the current picture is the last one.
+pub fn SliceHeader.list_index(h: SliceHeader, list: u64, i: u64) -> u32 {
+    if !h.list_entries[list].is_empty() { return h.list_entries[list][i] }
+    let total = h.num_current_refs()
+    if h.current_ref && list == 0 && total > h.num_ref[0] && i + 1 == h.num_ref[0].to_u64() { return total - 1 }
+    i.to_u32() % total
+}
+
+pub fn SliceHeader.is_current_ref(h: SliceHeader, list: u64, i: u64) -> bool {
+    h.current_ref && h.list_index(list, i) + 1 == h.num_current_refs()
 }
 
 /// The long-term part of the reference picture set (7.3.6.1, 7-52). Entries with an MSB hold the
@@ -657,7 +732,10 @@ pub fn parse_slice_header(
 priv fn independent_header(mut r: transfuse.bits.Reader, nal_type: u32, sps: Sps, pps: Pps) -> SliceHeader fails { transfuse.media.Error } {
     let _ = r.u(pps.extra_slice_header_bits)?
     let kind: SliceKind = match r.ue_max(2, "slice_type")? { 0 => .B, 1 => .P, _ => .I }
-    if is_irap(nal_type) && !(kind is .I) { fail .Malformed { what: "inter slice in a random access picture" } }
+    // `resolve_tiles` may not have seen the PPS yet.
+    let extended = sps.has_extensions()
+    let current_ref = extended && pps.current_ref
+    if is_irap(nal_type) && !(kind is .I) && !current_ref { fail .Malformed { what: "inter slice in a random access picture" } }
     let h = SliceHeader {
         nal_type, temporal_id: 0, first_in_picture: false, no_output_of_prior_pics: false, pps_id: 0, dependent: false,
         segment_addr: 0, slice_addr: 0, kind, pic_output: true, poc_lsb: 0, short_term: ShortTermSet { before: [], after: [] },
@@ -665,7 +743,8 @@ priv fn independent_header(mut r: transfuse.bits.Reader, nal_type: u32, sps: Sps
         mvd_l1_zero: false, cabac_init: false, collocated_from_l0: true, collocated_ref: 0, weights: .None, max_merge: 5,
         qp: 0, cb_qp_offset: 0, cr_qp_offset: 0, cu_chroma_qp_offset: false, deblocking_disabled: pps.deblocking_disabled,
         beta_offset: pps.beta_offset, tc_offset: pps.tc_offset, loop_filter_across: pps.loop_filter_across_slices,
-        entry_points: [], data_at: 0,
+        entry_points: [], data_at: 0, current_ref, whole_mvs: sps.mv_resolution is .Whole,
+        two_versions: current_ref && (sps.sao || !pps.deblocking_disabled || pps.deblocking_override),
     }
     if pps.output_flag_present { h.pic_output = r.flag()? }
     if !is_idr(nal_type) {
@@ -697,6 +776,7 @@ priv fn independent_header(mut r: transfuse.bits.Reader, nal_type: u32, sps: Sps
         }
         let total = h.num_current_refs()
         if total == 0 { fail .Malformed { what: "an inter slice has no reference pictures" } }
+        if is_irap(nal_type) && total > 1 { fail .Malformed { what: "a random access picture refers to others" } }
         if pps.lists_modification && total > 1 {
             for list in 0..(if b { 2u64 } else { 1 }) {
                 if r.flag()? {
@@ -714,9 +794,13 @@ priv fn independent_header(mut r: transfuse.bits.Reader, nal_type: u32, sps: Sps
             if b { h.collocated_from_l0 = r.flag()? }
             let count = h.num_ref[if h.collocated_from_l0 { 0 } else { 1 }]
             if count > 1 { h.collocated_ref = r.ue_max(count - 1, "collocated_ref_idx")? }
+            if h.is_current_ref(if h.collocated_from_l0 { 0 } else { 1 }, h.collocated_ref.to_u64()) {
+                fail .Malformed { what: "the collocated picture is the current one" }
+            }
         }
-        if (if b { pps.weighted_bipred } else { pps.weighted_pred }) { h.weights = .Some(weight_table(mut r, sps, h.num_ref)?) }
+        if (if b { pps.weighted_bipred } else { pps.weighted_pred }) { h.weights = .Some(weight_table(mut r, sps, h)?) }
         h.max_merge = 5 - r.ue_max(4, "five_minus_max_num_merge_cand")?
+        if sps.mv_resolution is .PerSlice { h.whole_mvs = r.flag()? }
     }
     h.qp = pps.qp + signed(mut r, -100, 100, "slice_qp_delta")?
     if h.qp < -6 * (sps.luma_bits.to_i32() - 8) || h.qp > 51 { fail .Malformed { what: "slice_qp_delta" } }
@@ -727,7 +811,16 @@ priv fn independent_header(mut r: transfuse.bits.Reader, nal_type: u32, sps: Sps
             fail .Malformed { what: "chroma QP offset" }
         }
     }
-    if sps.has_extensions() && !pps.chroma_qp_offsets.is_empty() { h.cu_chroma_qp_offset = r.flag()? }
+    if extended && pps.colour_transform is .Some(act) {
+        h.act_qp_offsets = act.qp_offsets
+        if act.slice_offsets {
+            for i in 0..3u64 {
+                h.act_qp_offsets[i] += signed(mut r, -12, 12, "slice_act_qp_offset")?
+                if h.act_qp_offsets[i].abs() > 12 { fail .Malformed { what: "slice_act_qp_offset" } }
+            }
+        }
+    }
+    if extended && !pps.chroma_qp_offsets.is_empty() { h.cu_chroma_qp_offset = r.flag()? }
     if pps.deblocking_override && r.flag()? {
         h.deblocking_disabled = r.flag()?
         if !h.deblocking_disabled {

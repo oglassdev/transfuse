@@ -186,7 +186,8 @@ pub fn Dpb.begin(mut d: Dpb, sps: Sps, h: SliceHeader, mut out: Vec<Action>) -> 
     d.apply_set(h, poc, period - 1, mut missing)
 
     d.limits = OutputLimits {
-        buffering: sps.max_dec_buffering, reorder: sps.max_reorder,
+        // The unfiltered version of the current picture takes a place in the buffer too.
+        buffering: if h.two_versions { std.num.max(sps.max_dec_buffering, 2) - 1 } else { sps.max_dec_buffering }, reorder: sps.max_reorder,
         latency: if sps.max_latency_plus1 == 0 { .None } else { .Some(sps.max_reorder + sps.max_latency_plus1 - 1) },
     }
     if restart && d.started {
@@ -227,10 +228,12 @@ pub fn Dpb.slice_refs(d: Dpb, h: SliceHeader) -> SliceRefs fails { transfuse.med
         for r in d.sets[list] { all.push(r) }
         for r in d.sets[1 - list] { all.push(r) }
         for r in d.sets[2] { all.push(r) }
+        if h.current_ref && d.current is .Some(slot) {
+            all.push(RefPic { slot, poc: d.entries[slot.to_u64()].poc, long_term: true, current: true })
+        }
         if all.is_empty() { fail .Malformed { what: "an inter slice has no reference pictures" } }
-        let entries = h.list_entries[list]
         for i in 0..count {
-            let at = if entries.is_empty() { i % all.len() } else { entries[i].to_u64() }
+            let at = h.list_index(list, i).to_u64()
             if at >= all.len() { fail .Malformed { what: "list_entry" } }
             out.lists[list].push(all[at])
         }

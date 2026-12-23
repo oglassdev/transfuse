@@ -156,3 +156,88 @@ test "damaged slices fail with an error" {
     let fresh = Parse.start(.None, true)
     assert fresh.segment(far.e.bytes, 0, false) == "cu_qp_delta_abs"
 }
+
+/// An Exp-Golomb code of order `k`.
+priv fn SliceWriter.golomb(mut s: SliceWriter, value: u32, k: u32) {
+    let rest = value
+    let bits = k
+    while rest >= 1 << bits { s.e.bypass(1, 1); rest -= 1 << bits; bits += 1 }
+    s.e.bypass(0, 1)
+    s.e.bypass(rest, bits)
+}
+
+priv fn palette_parse() -> Parse {
+    let t = Parse.start(.None, false)
+    t.sps.palette = .Some(PaletteLimits { size: 8, predictor: 16 })
+    t
+}
+
+test "palette units become samples and leave their entries to the next unit" {
+    let s = SliceWriter.start()
+    // Two new entries; 16 samples of the first, then only the second.
+    s.bin(CTX_SPLIT_CU, 0)
+    s.bin(CTX_PALETTE, 1)
+    s.golomb(2, 0)
+    for v in [10u32, 200, 90, 91, 130, 131] { s.e.bypass(v, 8) }
+    s.e.bypass(0, 1)
+    s.e.bypass(0b0001, 4)
+    s.e.bypass(0, 1)
+    s.bin(CTX_PALETTE_COPY, 0)
+    s.bin(CTX_PALETTE_TRANSPOSE, 0)
+    s.bin(CTX_PALETTE_RUN, 1)
+    for (at, bin) in [(3u64, 1u32), (3, 1), (4, 1), (4, 0)] { s.bin(CTX_PALETTE_RUN + at, bin) }
+    s.e.bypass(7, 3)
+    s.bin(CTX_PALETTE_COPY, 0)
+    s.e.terminate(false)
+    // Reuses the second entry, but every sample is coded by itself, in columns.
+    s.bin(CTX_SPLIT_CU, 0)
+    s.bin(CTX_PALETTE, 1)
+    s.golomb(2, 0)
+    s.golomb(0, 0)
+    s.e.bypass(1, 1)
+    s.e.bypass(0, 4)
+    s.e.bypass(1, 1)
+    s.bin(CTX_PALETTE_COPY, 0)
+    s.bin(CTX_PALETTE_TRANSPOSE, 1)
+    s.bin(CTX_QP_DELTA, 0)
+    for i in 0..256u32 { s.golomb(i % 16, 3) }
+    for i in 0..128u32 { s.golomb(i / 64, 3) }
+    s.e.terminate(true)
+
+    let t = palette_parse()
+    assert t.segment(s.e.bytes, 0, false) == "none"
+    assert t.p.tbs.len() == 6
+    let luma = t.p.levels[0..256]
+    assert luma[0] == 10 && luma[15] == 10 && luma[16] == 200 && luma[255] == 200
+    assert t.p.levels[256] == 90 && t.p.levels[256 + 8] == 91 && t.p.levels[320] == 130 && t.p.levels[383] == 131
+    // A QP of 26 scales by 51 * 16 / 64. The second column runs upwards.
+    let coded = t.p.levels[384..640]
+    assert coded[0] == 0 && coded[16] == 13 && coded[15 * 16] == 191
+    assert coded[1] == 191 && coded[14 * 16 + 1] == 13 && coded[15 * 16 + 1] == 0
+    // Chroma's QP is 26 too.
+    assert t.p.levels[640] == 0 && t.p.levels[704] == 13
+    assert t.p.units[0] & UNIT_PALETTE == UNIT_PALETTE
+}
+
+test "impossible palettes fail with an error" {
+    let most = SliceWriter.start()
+    most.bin(CTX_SPLIT_CU, 0)
+    most.bin(CTX_PALETTE, 1)
+    most.golomb(9, 0)
+    most.e.terminate(true)
+    let t = palette_parse()
+    assert t.segment(most.e.bytes, 0, false) == "num_signalled_palette_entries"
+
+    let many = SliceWriter.start()
+    many.bin(CTX_SPLIT_CU, 0)
+    many.bin(CTX_PALETTE, 1)
+    many.golomb(1, 0)
+    many.e.bypass(0, 24)
+    many.e.bypass(1, 1)
+    // 257 indices for 256 samples.
+    many.e.bypass(0b1111, 4)
+    many.golomb(224, 4)
+    many.e.terminate(true)
+    let u = palette_parse()
+    assert u.segment(many.e.bytes, 0, false) == "num_palette_indices_minus1"
+}

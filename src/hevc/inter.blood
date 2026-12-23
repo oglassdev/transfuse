@@ -39,6 +39,20 @@ priv struct UnitJob {
 @derive(Copy)
 pub struct ChunkSpot { pub at: [u64; 3], pub stride: [u64; 3] }
 
+/// The unit in a chunk of a picture that starts at buffer index `chunk_at`.
+@inline(always) @overflow(wrap)
+fn ChunkSpot.of(layout: transfuse.media.Layout, pu: Pu, chunk_at: u64) -> ChunkSpot {
+    let to = ChunkSpot { at: [0; 3], stride: [0; 3] }
+    for p in 0..3u64 {
+        let plane = layout.planes[p]
+        let x = pu.x.to_u64() >> (if p == 0 { 0 } else { layout.format.chroma.shift_x() })
+        let y = pu.y.to_u64() >> (if p == 0 { 0 } else { layout.format.chroma.shift_y() })
+        to.at[p] = plane.at + y * plane.stride + x - chunk_at
+        to.stride[p] = plane.stride
+    }
+    to
+}
+
 /// Writes the prediction of `pu` into every plane (8.5.3.3). `chunk[0]` is buffer index `chunk_at`.
 ///
 /// May also overwrite up to 14 samples to the right of the block, so blocks to the right in the same
@@ -49,15 +63,7 @@ pub fn predict_pu(
     mut chunk: [i16], chunk_at: u64,
 ) {
     let unit = motion.units[(pu.y >> 2).to_u64() * motion.units_wide + (pu.x >> 2).to_u64()]
-    let to = ChunkSpot { at: [0; 3], stride: [0; 3] }
-    for p in 0..3u64 {
-        let plane = layout.planes[p]
-        let x = pu.x.to_u64() >> (if p == 0 { 0 } else { layout.format.chroma.shift_x() })
-        let y = pu.y.to_u64() >> (if p == 0 { 0 } else { layout.format.chroma.shift_y() })
-        to.at[p] = plane.at + y * plane.stride + x - chunk_at
-        to.stride[p] = plane.stride
-    }
-    predict_unit(frames, slice, pps, unit, layout, pu, to, mut chunk)
+    predict_unit(frames, slice, pps, unit, layout, pu, ChunkSpot.of(layout, pu, chunk_at), mut chunk)
 }
 
 /// `predict_pu` for the motion `unit` and a chunk of any shape. `layout` is that of the references.
@@ -97,7 +103,7 @@ priv fn source(list: [RefPic], idx: i8, mv: Mv) -> Option<Source> {
 
 /// The unit in plane `p`, 0 or 1.
 @inline(always) @overflow(wrap)
-priv fn UnitJob.block(j: UnitJob, p: u64) -> PlaneBlock {
+fn UnitJob.block(j: UnitJob, p: u64) -> PlaneBlock {
     let f = j.layout.format
     let sx = if p == 0 { 0 } else { f.chroma.shift_x() }
     let sy = if p == 0 { 0 } else { f.chroma.shift_y() }
@@ -112,7 +118,7 @@ priv fn UnitJob.block(j: UnitJob, p: u64) -> PlaneBlock {
 
 /// The same block in Cr, given the one in Cb.
 @inline(always) @overflow(wrap)
-priv fn UnitJob.next_block(j: UnitJob, b: PlaneBlock) -> PlaneBlock {
+fn UnitJob.next_block(j: UnitJob, b: PlaneBlock) -> PlaneBlock {
     PlaneBlock { p: 2, to: j.to.at[2], ..b }
 }
 
@@ -228,7 +234,7 @@ priv struct Reference {
 
 /// (8-214) to (8-221), with chroma vectors in eighths of a chroma sample (8-210, 8-211).
 @inline(always) @overflow(wrap)
-priv fn Reference.of(f: transfuse.media.Picture, layout: transfuse.media.Layout, b: PlaneBlock, mv: Mv) -> Reference {
+fn Reference.of(f: transfuse.media.Picture, layout: transfuse.media.Layout, b: PlaneBlock, mv: Mv) -> Reference {
     let plane = f.layout.planes[b.p]
     // In eighths of a sample, for luma as well.
     let mx = mv.x.to_i32() * (if b.chroma && !(layout.format.chroma is .C444) { 1 } else { 2 })

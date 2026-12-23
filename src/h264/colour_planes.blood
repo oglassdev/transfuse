@@ -1,0 +1,110 @@
+namespace transfuse.h264
+
+/// Most pictures that may wait for another plane. The planes' decoders are never this far apart:
+/// each holds back at most two batches and a full picture buffer.
+priv const MOST_WAITING: u64 = 64
+
+/// With `separate_colour_plane_flag`, a 4:4:4 picture is three monochrome pictures that share
+/// nothing but their parameter sets (7.4.2.1.1). Each has a decoder of its own, and this puts
+/// their output together again.
+priv struct PlaneMerger {
+    /// Pictures that still lack a plane, in output order.
+    waiting: Vec<transfuse.media.Picture>
+    /// How many of them each plane has reached.
+    filled: [u64; 3]
+    /// Buffers to use again.
+    spare: Vec<transfuse.media.Picture>
+    /// The first failure of a plane, or why they can't be put together.
+    failure: Option<transfuse.media.Error>
+}
+
+/// Whether the first valid sequence parameter set announces separate colour planes.
+fn has_separate_planes(data: [u8], spans: [transfuse.bits.NalSpan]) -> bool {
+    for n in spans {
+        if (data[n.from] & 31) != 7 { continue }
+        let sps = parse_sps(transfuse.bits.unescape(data[n.from + 1..n.to]).bytes) ?? continue
+        return sps.separate_planes
+    }
+    false
+}
+
+/// Like `decode`, for a stream with separate colour planes.
+fn decode_planes<E>(data: [u8], spans: [transfuse.bits.NalSpan], emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+    let decoders = [Decoder.new(std.tasks.Tasks.width(), .Some(c)) for c in 0..3u32]
+    let m = PlaneMerger { waiting: [], filled: [0; 3], spare: [], failure: .None }
+    for span in spans {
+        take_in_planes(mut decoders, mut m, data, span)
+        if m.failure is .Some(_) { break }
+        PlaneMerger.hand_over<E>(mut m, emit)?
+    }
+    finish_planes(mut decoders, mut m, data)
+    PlaneMerger.hand_over<E>(mut m, emit)?
+    if m.failure is .Some(e) { fail e.clone() }
+    if !m.waiting.is_empty() { fail .Malformed { what: "missing colour plane" } }
+}
+
+/// Gives every plane the next NAL unit.
+priv fn take_in_planes(mut decoders: [Decoder], mut m: PlaneMerger, data: [u8], span: transfuse.bits.NalSpan) needs { std.tasks.Tasks } {
+    for c in 0..3u64 {
+        let taken = try Decoder.take<std.tasks.NoError>(mut decoders[c], data, span) { p => m.put(c, p) }
+        if m.failure is .None { m.failure = taken.err() }
+    }
+}
+
+/// Ends the stream for every plane.
+priv fn finish_planes(mut decoders: [Decoder], mut m: PlaneMerger, data: [u8]) needs { std.tasks.Tasks } {
+    for c in 0..3u64 {
+        let ended = try Decoder.finish<std.tasks.NoError>(mut decoders[c], data) { p => m.put(c, p) }
+        if m.failure is .None { m.failure = ended.err() }
+    }
+}
+
+/// Takes the next picture of plane `c`.
+priv fn PlaneMerger.put(mut m: PlaneMerger, c: u64, p: transfuse.media.Picture) {
+    let bits = p.layout.format.luma_bits
+    let format = transfuse.media.Format { chroma: .C444, chroma_bits: bits, ..p.layout.format }
+    let at = m.filled[c]
+    if at == MOST_WAITING {
+        if m.failure is .None { m.failure = .Some(.Malformed { what: "missing colour plane" }) }
+        return
+    }
+    if at == m.waiting.len() {
+        let fresh = m.spare.pop() ?? transfuse.media.Picture.new(format, p.crop)
+        if fresh.layout.format != format { fresh = transfuse.media.Picture.new(format, p.crop) }
+        fresh.crop = p.crop
+        m.waiting.push(move fresh)
+    } else if m.waiting[at].layout.format != format {
+        if m.failure is .None { m.failure = .Some(.Malformed { what: "colour planes of different sizes" }) }
+        return
+    }
+    let from = p.layout.planes[0]
+    let to = m.waiting[at].layout.planes[c]
+    for y in 0..from.height {
+        let src = from.at + y * from.stride
+        let dst = to.at + y * to.stride
+        for x in 0..from.width { m.waiting[at].samples[dst + x] = p.samples[src + x] }
+    }
+    m.filled[c] += 1
+}
+
+/// Hands over the pictures that have all three planes.
+priv fn PlaneMerger.hand_over<E>(mut m: PlaneMerger, emit: |transfuse.media.Picture| -> () from {} fails E) fails E {
+    let complete = std.num.min(m.filled[0], std.num.min(m.filled[1], m.filled[2]))
+    for _ in 0..complete {
+        let p = m.waiting.remove(0) ?? break
+        emit(p)?
+        m.spare.push(move p)
+    }
+    for c in 0..3u64 { m.filled[c] -= complete }
+}
+
+/// The lists for the residual of colour plane `c`, in the places of the luma lists (8.5.9).
+fn ScalingLists.of_plane(l: ScalingLists, c: u32) -> ScalingLists {
+    let k = c.to_u64()
+    let out = l
+    out.l4[0] = l.l4[k]
+    out.l4[3] = l.l4[3 + k]
+    out.l8[0] = l.l8[2 * k]
+    out.l8[1] = l.l8[2 * k + 1]
+    out
+}

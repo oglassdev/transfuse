@@ -76,6 +76,7 @@ pub fn Pool.reconstruct(mut p: Pool, b: Batch, parameters: [Parameters], verify:
 priv fn PictureWork.run(mut w: PictureWork, job: Job, par: Parameters, frames: [transfuse.media.Picture]) needs { std.tasks.Tasks } {
     let layout = w.picture.layout
     w.lines.reset(layout, par.sps)
+    if par.pps.current_ref { w.lines.keep_picture(layout) }
     let filters = FilterContext { sps: par.sps, pps: par.pps, slices: job.plan.slices, syntax: job.syntax, motion: job.motion, layout }
     let deblocks = needs_deblocking(filters)
     {

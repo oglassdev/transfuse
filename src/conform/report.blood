@@ -18,17 +18,21 @@ pub fn Report.new(show: u64, threads: u64) -> Report {
     Report { table: "stream\tgroup\tstatus\tdetail\tffmpeg\n", failures: 0, show, threads, lines: [], reasons: [], groups: [], codecs: [] }
 }
 
-pub fn Report.add(mut r: Report, s: Stream, o: Outcome) {
-    let codec = codec_name(s.codec)
-    r.table.push("$codec/${s.name}\t$codec ${o.group}\t${o.status.name()}\t${o.detail}\t${o.note}\n")
-    if o.status is .Hash | .Official { r.lines.push("${o.status.name()} $codec/${s.name} [${o.group}] ${o.detail}") }
+/// Adds the outcome of a stream of `set`, which gets a total of its own: a codec or a set of extra streams.
+pub fn Report.add(mut r: Report, set: str, name: str, o: Outcome) {
+    // An official hash is what an extra stream should have, so only the codecs' streams, which have a group, list it.
+    let extra = o.group.is_empty()
+    let group = if extra { set.clone() } else { "$set ${o.group}" }
+    let label = if extra { "$set/$name" } else { "$set/$name [${o.group}]" }
+    r.table.push("$set/$name\t$group\t${o.status.name()}\t${o.detail}\t${o.note}\n")
+    if o.status is .Hash || (o.status is .Official && !extra) { r.lines.push("${o.status.name()} $label ${o.detail}") }
     if o.status.is_failure() {
         r.failures += 1
-        if r.failures <= r.show { r.lines.push("${o.status.name()} $codec/${s.name} [${o.group}] ${o.detail}") }
+        if r.failures <= r.show { r.lines.push("${o.status.name()} $label ${o.detail}") }
     }
-    if o.status is .Unsupported { bump(mut r.reasons, "$codec ${o.detail}", o.status) }
-    bump(mut r.groups, "$codec ${o.group}", o.status)
-    bump(mut r.codecs, "$codec total, ${r.threads} thread${if r.threads == 1 { "" } else { "s" }}", o.status)
+    if o.status is .Unsupported { bump(mut r.reasons, "$set ${o.detail}", o.status) }
+    if !extra { bump(mut r.groups, group, o.status) }
+    bump(mut r.codecs, "$set total, ${r.threads} thread${if r.threads == 1 { "" } else { "s" }}", o.status)
 }
 
 priv fn bump(mut tallies: Vec<Tally>, name: str, s: Status) {

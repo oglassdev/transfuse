@@ -15,7 +15,7 @@ pub struct Cli {
     pub corpus: str
     @cli.Command(default: "out/ref", value_name: "DIR", help: "Cache of FFmpeg's frame hashes")
     pub reference: str
-    @cli.Command(default: "refs/conformance", value_name: "DIR", help: "Unpacked ITU-T conformance packages, one folder per stream, for streams FFmpeg gets wrong")
+    @cli.Command(default: "refs/conformance", value_name: "DIR", help: "Unpacked ITU-T conformance packages, one folder per stream, for streams FFmpeg gets wrong, and in scc and rext, one folder per stream, for tools it lacks")
     pub official: str
     @cli.Command(default: "out/conform.tsv", value_name: "FILE", help: "Table of every result: stream, group, status, detail, FFmpeg's first complaint")
     pub table: str
@@ -48,8 +48,11 @@ priv fn run_all(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process
     let results = std.tasks.for_n_bounded(streams.len(), jobs, |i: u64| -> Option<Outcome> {
         if is_wanted(streams[i], filters, setup.reference_dir) { .Some(check_stream(streams[i], setup)) } else { .None }
     })
+    let extras = [e.clone() for e in find_extras(c.official) if name_matches("${e.set}/${e.stream.name}", filters)]
+    let extra_results = std.tasks.for_n_bounded(extras.len(), jobs, |i: u64| -> Outcome { check_extra(extras[i], setup) })
     let report = Report.new(c.show, threads)
-    for i in 0..streams.len() { if results[i] is .Some(o) { report.add(streams[i], o) } }
+    for i in 0..streams.len() { if results[i] is .Some(o) { report.add(codec_name(streams[i].codec), streams[i].name, o) } }
+    for i in 0..extras.len() { report.add(extras[i].set, extras[i].stream.name, extra_results[i]) }
     std.sys.write_text(c.table, report.table)?
     std.sys.Stdio.write_out(report.summary())?
     if report.failures > 0 { 1 } else { 0 }
@@ -66,11 +69,15 @@ pub fn find_streams(corpus: str) -> Vec<Stream> needs { std.sys.Fs } fails { std
     streams
 }
 
+priv fn name_matches(name: str, filters: [str]) -> bool {
+    let low = std.text.lower(name)
+    for f in filters { if low.contains(f) { return true } }
+    filters.is_empty()
+}
+
 /// Matches filters against the name first. The group needs FFmpeg's answer, so it comes second.
 priv fn is_wanted(s: Stream, filters: [str], reference_dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
-    if filters.is_empty() { return true }
-    let name = std.text.lower("${codec_name(s.codec)}/${s.name}")
-    for f in filters { if name.contains(f) { return true } }
+    if name_matches("${codec_name(s.codec)}/${s.name}", filters) { return true }
     let r = load_reference(s, reference_dir) ?? return false
     let t = traits_of(s, r) ?? return false
     let group = std.text.lower("${codec_name(s.codec)} ${t.group}")
