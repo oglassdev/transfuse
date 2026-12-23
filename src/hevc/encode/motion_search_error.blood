@@ -55,11 +55,11 @@ fn single_chroma(src: CtuSource, r: RefPlanes, b: SearchBlock, v: transfuse.hevc
 @overflow(wrap)
 priv fn measured_chroma(src: CtuSource, r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, mut shares: [u32], mut mid: [i16], mut pred: [i16]) -> u32 {
     let (x, y) = r.place(b, v)
-    let s = r.chroma_strip(x, y, b.h / 2)
-    draw_single(r.cb, s, b.w / 2, mut mid, mut pred)
+    let s = r.chroma_strip(x, y, b.h >> src.sy)
+    draw_single(r.cb, s, b.w >> src.sx, mut mid, mut pred)
     let cb = chroma_satd(src, b, 0, mut pred, mut shares)
-    draw_single(r.cr, s, b.w / 2, mut mid, mut pred)
-    cb + chroma_satd(src, b, 32, mut pred, mut shares)
+    draw_single(r.cr, s, b.w >> src.sx, mut mid, mut pred)
+    cb + chroma_satd(src, b, CR_AT, mut pred, mut shares)
 }
 
 /// Which parts of `SearchWork.kept` hold side 0 of the pair being measured.
@@ -112,43 +112,43 @@ fn double_chroma(src: CtuSource, planes: [RefPlanes], b: SearchBlock, sides: [Si
     }
     if !kept.chroma {
         kept.chroma = true
-        keep_chroma(planes[sides[0].slot], b, sides[0].mv, mut work)
+        keep_chroma(src, planes[sides[0].slot], b, sides[0].mv, mut work)
     }
     if at == 4096 { return drawn_chroma(src, planes[sides[1].slot], b, sides[1].mv, work.kept_cb, work.kept_cr, mut work.shares, mut work.mid, mut work.pred) }
     drawn_chroma(src, planes[sides[1].slot], b, sides[1].mv, work.kept_cb, work.kept_cr, mut tiles.errors[at..], mut work.mid, mut work.pred)
 }
 
 @overflow(wrap)
-priv fn keep_chroma(r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, mut work: SearchWork) {
+priv fn keep_chroma(src: CtuSource, r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, mut work: SearchWork) {
     let (x, y) = r.place(b, v)
-    let s = r.chroma_strip(x, y, b.h / 2)
-    draw_kept(r.cb, s, b.w / 2, mut work.mid, mut work.kept_cb)
-    draw_kept(r.cr, s, b.w / 2, mut work.mid, mut work.kept_cr)
+    let s = r.chroma_strip(x, y, b.h >> src.sy)
+    draw_kept(r.cb, s, b.w >> src.sx, mut work.mid, mut work.kept_cb)
+    draw_kept(r.cr, s, b.w >> src.sx, mut work.mid, mut work.kept_cr)
 }
 @overflow(wrap)
 priv fn drawn_chroma(
     src: CtuSource, r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, kept_cb: [i16], kept_cr: [i16], mut shares: [u32], mut mid: [i16], mut pred: [i16],
 ) -> u32 {
     let (x, y) = r.place(b, v)
-    let s = r.chroma_strip(x, y, b.h / 2)
-    draw_double(r.cb, s, b.w / 2, kept_cb, mut mid, mut pred)
+    let s = r.chroma_strip(x, y, b.h >> src.sy)
+    draw_double(r.cb, s, b.w >> src.sx, kept_cb, mut mid, mut pred)
     let cb = chroma_satd(src, b, 0, mut pred, mut shares)
-    draw_double(r.cr, s, b.w / 2, kept_cr, mut mid, mut pred)
-    cb + chroma_satd(src, b, 32, mut pred, mut shares)
+    draw_double(r.cr, s, b.w >> src.sx, kept_cr, mut mid, mut pred)
+    cb + chroma_satd(src, b, CR_AT, mut pred, mut shares)
 }
 
-/// `tile_satds4` of a block's prediction for the chroma plane that starts at column `plane` of the source.
+/// `tile_satds4` of a block's prediction for the chroma plane that starts at `plane` in the source.
 /// Blocks with a side of 2 or 6 are continued without error to the next multiple of 4.
 @overflow(wrap)
 priv fn chroma_satd(src: CtuSource, b: SearchBlock, plane: u64, mut pred: [i16], mut shares: [u32]) -> u32 {
-    let from = (b.y - src.y) / 2 * WORK_ROW + (b.x - src.x) / 2 + plane
-    let w = b.w / 2
-    let h = b.h / 2
-    if (w | h) & 3 == 0 { return tile_satds4(src.chroma, from, WORK_ROW, pred, 0, WORK_ROW, w, h, mut shares) }
+    let from = ((b.y - src.y) >> src.sy) * WORK_ROW + ((b.x - src.x) >> src.sx) + plane
+    let w = b.w >> src.sx
+    let h = b.h >> src.sy
+    if (w | h) & 3 == 0 { return tile_satds4(src.chroma, from, WORK_ROW, pred, 0, WORK_ROW, w, h, src.sx, src.sy, mut shares) }
     let wide = (w + 3) & 124
     let high = (h + 3) & 124
     for y in 0..high { for x in (if y < h { w } else { 0 })..wide { pred[y * WORK_ROW + x] = src.chroma[from + y * WORK_ROW + x] } }
-    tile_satds4(src.chroma, from, WORK_ROW, pred, 0, WORK_ROW, wide, high, mut shares)
+    tile_satds4(src.chroma, from, WORK_ROW, pred, 0, WORK_ROW, wide, high, src.sx, src.sy, mut shares)
 }
 
 /// Error of a whole prediction unit's motion, one-sided or a pair, for judging merge candidates.

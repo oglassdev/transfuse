@@ -80,7 +80,6 @@ priv fn encode_file(r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys
         codec: match r.codec { .H264 => .H264, .Hevc => .Hevc }, format: .Yuv, raw: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), frames: 0, name: (r.recon ?? "").clone(),
     }
     let format = input.format
-    if r.codec is .Hevc && !(format.chroma is .C420) { fail .Unsupported { what: "encoding H.265 other than 4:2:0" } }
     r.override_signal(mut format.signal)?
     let limit = buffer_limit(r)?
     if r.hrd && limit.is_none() { fail .Unsupported { what: "--hrd without --maxrate" } }
@@ -88,6 +87,7 @@ priv fn encode_file(r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys
         format, rate: rate_mode(r)?, limit, hrd: r.hrd, tune: r.tune, refs: r.refs.map({ move n => std.num.clamp(n, 1, 16).to_u32() }), max_b: r.b_frames,
         effort: std.num.min(r.effort, 5).to_u32(), max_key: std.num.max(r.keyint, 1), min_key: r.min_keyint, scene_cuts: !r.no_scenecut,
     }
+    if r.hrd && options.hrd_of(1, 0, 0).is_none() { fail .Unsupported { what: "--hrd with a buffer that fills in under 1/90000 s" } }
     let keep = !r.recon.is_none()
     match r.codec {
         .H264 => {

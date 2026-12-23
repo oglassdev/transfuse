@@ -33,8 +33,12 @@ priv fn put_profile(mut w: transfuse.h264.encode.BitWriter, sps: transfuse.hevc.
     w.u(32, compatible)
     // progressive, interlaced, non_packed, frame_only
     w.u(4, 0b1011)
+    // Table A.2: at most 12, 10 and 8 bits, 4:2:2, 4:2:0 and monochrome, not only intra or one picture, and the usual bitrates.
+    // Only 4:4:4 and monochrome have a profile for 8 bits.
+    let limits = [true, true, sps.luma_bits == 8 && !(sps.chroma is .C422), !(sps.chroma is .C444), sps.chroma is .Mono, sps.chroma is .Mono, false, false, true]
+    for on in limits { w.flag(sps.profile == 4 && on) }
     w.u(32, 0)
-    w.u(12, 0)
+    w.u(3, 0)
     w.u(8, sps.level)
 }
 
@@ -69,9 +73,9 @@ pub fn write_vps(sps: transfuse.hevc.Sps) -> Vec<u8> {
     parameter_nal(NAL_VPS, move w)
 }
 
-/// A sequence parameter set NAL unit (7.3.2.2) for 4:2:0 without scaling lists or range extensions.
+/// A sequence parameter set NAL unit (7.3.2.2) without scaling lists or range extensions.
 pub fn write_sps(sps: transfuse.hevc.Sps) -> Vec<u8> {
-    assert sps.chroma is .C420 && !sps.scaling_enabled
+    assert !sps.separate_planes && !sps.scaling_enabled
     assert !(sps.transform_skip_rotation || sps.transform_skip_context || sps.implicit_rdpcm || sps.explicit_rdpcm || sps.extended_precision)
     assert !(sps.intra_smoothing_disabled || sps.high_precision_offsets || sps.persistent_rice || sps.bypass_alignment)
     let w = transfuse.h264.encode.BitWriter.new()
@@ -80,7 +84,9 @@ pub fn write_sps(sps: transfuse.hevc.Sps) -> Vec<u8> {
     w.flag(true)
     put_profile(mut w, sps)
     w.ue(sps.id)
-    w.ue(1)
+    w.ue(match sps.chroma { .Mono => 0, .C420 => 1, .C422 => 2, .C444 => 3 })
+    // Not separate colour planes.
+    if sps.chroma is .C444 { w.flag(false) }
     w.ue(sps.width.to_u32())
     w.ue(sps.height.to_u32())
     let crop = sps.crop
@@ -88,7 +94,11 @@ pub fn write_sps(sps: transfuse.hevc.Sps) -> Vec<u8> {
     let bottom = sps.height - crop.top - crop.height
     let cropped = crop.left + right + crop.top + bottom > 0
     w.flag(cropped)
-    if cropped { for edge in [crop.left, right, crop.top, bottom] { w.ue((edge / 2).to_u32()) } }
+    if cropped {
+        // Counted in chroma samples (6-1).
+        let (sx, sy) = if sps.chroma is .Mono { (0u64, 0u64) } else { (sps.chroma.shift_x(), sps.chroma.shift_y()) }
+        for edge in [crop.left >> sx, right >> sx, crop.top >> sy, bottom >> sy] { w.ue(edge.to_u32()) }
+    }
     w.ue(sps.luma_bits - 8)
     w.ue(sps.chroma_bits - 8)
     w.ue(sps.poc_lsb_bits - 4)
@@ -276,7 +286,7 @@ pub fn write_slice_header(mut w: transfuse.h264.encode.BitWriter, h: transfuse.h
     }
     if sps.sao {
         w.flag(h.sao_luma)
-        w.flag(h.sao_chroma)
+        if !(sps.chroma is .Mono) { w.flag(h.sao_chroma) }
     }
     if !(h.kind is .I) { put_inter_fields(mut w, h, sps, pps) }
     w.se(h.qp - pps.qp)
@@ -366,21 +376,22 @@ priv fn put_inter_fields(mut w: transfuse.h264.encode.BitWriter, h: transfuse.he
 
 /// `pred_weight_table()` (7.3.6.3). Default weights are sent as absent.
 priv fn put_weights(mut w: transfuse.h264.encode.BitWriter, t: transfuse.hevc.WeightTable, sps: transfuse.hevc.Sps) {
+    let has_chroma = !(sps.chroma is .Mono)
     w.ue(t.luma_denom)
-    w.se(t.chroma_denom.to_i32() - t.luma_denom.to_i32())
+    if has_chroma { w.se(t.chroma_denom.to_i32() - t.luma_denom.to_i32()) }
     let luma = 1i32 << t.luma_denom.to_i32()
     let chroma = 1i32 << t.chroma_denom.to_i32()
     let luma_shift = sps.luma_bits.to_i32() - 8
     let chroma_shift = sps.chroma_bits.to_i32() - 8
     for l in 0..2u64 {
         for x in t.lists[l] { w.flag(x.w[0] != luma || x.o[0] != 0) }
-        for x in t.lists[l] { w.flag(x.w[1] != chroma || x.w[2] != chroma || x.o[1] != 0 || x.o[2] != 0) }
+        if has_chroma { for x in t.lists[l] { w.flag(x.w[1] != chroma || x.w[2] != chroma || x.o[1] != 0 || x.o[2] != 0) } }
         for x in t.lists[l] {
             if x.w[0] != luma || x.o[0] != 0 {
                 w.se(x.w[0] - luma)
                 w.se(x.o[0] >> luma_shift)
             }
-            if x.w[1] == chroma && x.w[2] == chroma && x.o[1] == 0 && x.o[2] == 0 { continue }
+            if !has_chroma || x.w[1] == chroma && x.w[2] == chroma && x.o[1] == 0 && x.o[2] == 0 { continue }
             for c in 1..3u64 {
                 w.se(x.w[c] - chroma)
                 // The offset is coded as its distance from what keeps mid-grey in place (7-58).

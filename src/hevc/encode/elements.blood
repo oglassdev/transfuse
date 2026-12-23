@@ -27,6 +27,7 @@ pub struct CodeParams {
     /// `QpBdOffsetY`.
     qp_bd: i32
     sao: [bool; 2]
+    chroma: transfuse.media.Chroma
     sao_max: [u32; 2]
 }
 
@@ -38,10 +39,13 @@ pub fn CodeParams.of(sps: transfuse.hevc.Sps, pps: transfuse.hevc.Pps, h: transf
         intra_only: h.kind is .I, bidirectional: h.kind is .B, max_merge: h.max_merge, num_ref: h.num_ref, mvd_l1_zero: h.mvd_l1_zero,
         transform_skip: pps.transform_skip, sign_hiding: pps.sign_hiding,
         qp_delta: pps.cu_qp_delta, log2_qp_group: sps.log2_ctb - pps.qg_depth, qp_bd: 6 * (sps.luma_bits.to_i32() - 8),
-        sao: [h.sao_luma, h.sao_chroma],
+        sao: [h.sao_luma, h.sao_chroma], chroma: sps.chroma,
         sao_max: [(1 << (std.num.min(sps.luma_bits, 10) - 5)) - 1, (1 << (std.num.min(sps.chroma_bits, 10) - 5)) - 1],
     }
 }
+
+@inline(always)
+fn CodeParams.has_chroma(p: CodeParams) -> bool { !(p.chroma is .Mono) }
 
 @inline(always)
 priv fn bit(c: bool) -> u32 { if c { 1 } else { 0 } }

@@ -34,10 +34,11 @@ fn parameter_sets(o: transfuse.h264.encode.EncodeOptions) -> (transfuse.hevc.Sps
     let level = level_of(o)
     let log2_ctb = 6u32
     let reordered = if longest_run(o) == 0 || refs < 2 { 0 } else { std.num.min(refs - 1, PYRAMID + 1) }
+    let chroma = o.format.chroma
     // RGB is only allowed at 4:4:4.
-    let signal = transfuse.media.Signal { matrix: if o.format.signal.matrix == 0 { transfuse.media.UNSPECIFIED } else { o.format.signal.matrix }, ..o.format.signal }
+    let signal = transfuse.media.Signal { matrix: if o.format.signal.matrix == 0 && !(chroma is .C444) { transfuse.media.UNSPECIFIED } else { o.format.signal.matrix }, ..o.format.signal }
     let sps = transfuse.hevc.Sps {
-        id: 0, profile: if o.format.bits > 8 { 2 } else { 1 }, level: level.idc, high_tier: level.high_tier, chroma: .C420, separate_planes: false,
+        id: 0, profile: if !(chroma is .C420) { 4 } else if o.format.bits > 8 { 2 } else { 1 }, level: level.idc, high_tier: level.high_tier, chroma, separate_planes: false,
         width: coded.width, height: coded.height, crop: transfuse.media.Crop { left: 0, top: 0, width: o.format.width, height: o.format.height },
         luma_bits: coded.luma_bits, chroma_bits: coded.chroma_bits, poc_lsb_bits: 8, max_dec_buffering: refs.to_u32() + 1, max_reorder: reordered.to_u32(), max_latency_plus1: 0,
         log2_min_cb: 3, log2_ctb, log2_min_tb: 2, log2_max_tb: 5, max_transform_depth_inter: 2, max_transform_depth_intra: 1,

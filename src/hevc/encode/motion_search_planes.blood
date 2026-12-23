@@ -4,15 +4,12 @@ namespace transfuse.hevc.encode
 /// reach only repeat the edge, so `RefPlanes.hold` can keep every block and its filter inside.
 priv const PAD: u64 = 80
 priv const PAD_SIDE: i32 = 80
-/// The same for chroma.
-priv const CHROMA_PAD: u64 = 40
-priv const CHROMA_SIDE: i32 = 40
 /// How far out the half sample planes are filled.
 priv const HALF_SIDE: i32 = 72
 /// Rows each thread fills at once.
 priv const BAND: u64 = 32
 
-/// A reference picture made ready for motion search (4:2:0 or luma only, 8 to 10 bits). The three half
+/// A reference picture made ready for motion search (8 to 10 bits). The three half
 /// sample positions are stored as rounded predictions. Quarter positions are interpolated when asked for, from
 /// planes that are already filtered across.
 pub struct RefPlanes {
@@ -32,6 +29,9 @@ pub struct RefPlanes {
     raw3: Vec<i16>
     chroma_bits: u32
     chroma_stride: u64
+    /// How chroma is halved. Its planes extend as far past the picture as luma does.
+    sx: u64
+    sy: u64
     /// Empty without chroma.
     cb: Vec<i16>
     cr: Vec<i16>
@@ -43,10 +43,11 @@ pub fn RefPlanes.new(f: transfuse.media.Format) -> RefPlanes {
     let apart = stride % 2048
     if apart < 32 || apart > 2016 { stride += 64 }
     let len = ((f.height + 15) / 16 * 16 + 2 * PAD) * stride
-    let chroma_stride = (f.width / 2 + 15) / 16 * 16 + 2 * CHROMA_PAD
-    let chroma_len = if f.chroma is .Mono { 0 } else { (f.height / 2 + 2 * CHROMA_PAD) * chroma_stride }
+    let (sx, sy) = (f.chroma.shift_x(), f.chroma.shift_y())
+    let chroma_stride = ((f.width >> sx) + 15) / 16 * 16 + 2 * (PAD >> sx)
+    let chroma_len = if f.chroma is .Mono { 0 } else { ((f.height >> sy) + 2 * (PAD >> sy)) * chroma_stride }
     RefPlanes {
-        width: f.width, height: f.height, bits: f.luma_bits, stride, chroma_bits: f.chroma_bits, chroma_stride,
+        width: f.width, height: f.height, bits: f.luma_bits, stride, chroma_bits: f.chroma_bits, chroma_stride, sx, sy,
         cb: Vec.filled(chroma_len, 0i16), cr: Vec.filled(chroma_len, 0i16),
         full: Vec.filled(len, 0i16), across: Vec.filled(len, 0i16), down: Vec.filled(len, 0i16), centre: Vec.filled(len, 0i16),
         raw1: Vec.filled(len, 0i16), raw2: Vec.filled(len, 0i16), raw3: Vec.filled(len, 0i16),
@@ -56,10 +57,10 @@ pub fn RefPlanes.new(f: transfuse.media.Format) -> RefPlanes {
 /// Fills all planes from a finished picture of the format given to `new`.
 pub fn RefPlanes.build(mut r: RefPlanes, p: transfuse.media.Picture) needs { std.tasks.Tasks } {
     let stride = r.stride
-    pad_plane(p, 0, PAD, stride, mut r.full)
+    pad_plane(p, 0, PAD, PAD, stride, mut r.full)
     if r.cb.len() > 0 {
-        pad_plane(p, 1, CHROMA_PAD, r.chroma_stride, mut r.cb)
-        pad_plane(p, 2, CHROMA_PAD, r.chroma_stride, mut r.cr)
+        pad_plane(p, 1, PAD >> r.sx, PAD >> r.sy, r.chroma_stride, mut r.cb)
+        pad_plane(p, 2, PAD >> r.sx, PAD >> r.sy, r.chroma_stride, mut r.cr)
     }
     let bits = r.bits
     let rows = r.full.len() / stride
@@ -71,14 +72,14 @@ pub fn RefPlanes.build(mut r: RefPlanes, p: transfuse.media.Picture) needs { std
     half_plane(r.raw2, stride, rows, bits, 2, 2, mut r.centre)
 }
 
-/// Copies plane `i` with its edges repeated `pad` samples outwards.
-priv fn pad_plane(p: transfuse.media.Picture, i: u64, pad: u64, stride: u64, mut out: [i16]) needs { std.tasks.Tasks } {
+/// Copies plane `i` with its edges repeated `beside` samples to the left and right and `above` up and down.
+priv fn pad_plane(p: transfuse.media.Picture, i: u64, beside: u64, above: u64, stride: u64, mut out: [i16]) needs { std.tasks.Tasks } {
     let plane = p.layout.planes[i]
     std.tasks.par_for_chunks_mut(mut out, BAND * stride) { n, mut band =>
         for k in 0..band.len() / stride {
-            let y = std.num.clamp((n * BAND + k).to_i32() - pad.to_i32(), 0, plane.height.to_i32() - 1).to_u64()
+            let y = std.num.clamp((n * BAND + k).to_i32() - above.to_i32(), 0, plane.height.to_i32() - 1).to_u64()
             let from = plane.at + y * plane.stride
-            padded_row(p.samples[from..from + plane.width], pad, mut band[k * stride..(k + 1) * stride])
+            padded_row(p.samples[from..from + plane.width], beside, mut band[k * stride..(k + 1) * stride])
         }
     }
 }
@@ -174,9 +175,10 @@ priv fn draw_columns(ref: [i16], s: transfuse.hevc.Strip, w: u64, sink: transfus
 /// How to interpolate in `cb` and `cr` from the luma place `(x, y)`. `h` counts chroma rows.
 @inline(always) @overflow(wrap)
 fn RefPlanes.chroma_strip(r: RefPlanes, x: i32, y: i32, h: u64) -> transfuse.hevc.Strip {
+    let (sx, sy) = (r.sx.to_i32(), r.sy.to_i32())
     transfuse.hevc.Strip {
-        at: ((y >> 3) + CHROMA_SIDE).to_u64() * r.chroma_stride + ((x >> 3) + CHROMA_SIDE).to_u64(), stride: r.chroma_stride,
-        fx: (x & 7).to_u64(), fy: (y & 7).to_u64(), narrow: false, h, bits: r.chroma_bits, chroma: true, row: WORK_ROW,
+        at: ((y >> (2 + sy)) + (PAD_SIDE >> sy)).to_u64() * r.chroma_stride + ((x >> (2 + sx)) + (PAD_SIDE >> sx)).to_u64(), stride: r.chroma_stride,
+        fx: ((x << (1 - sx)) & 7).to_u64(), fy: ((y << (1 - sy)) & 7).to_u64(), narrow: false, h, bits: r.chroma_bits, chroma: true, row: WORK_ROW,
     }
 }
 

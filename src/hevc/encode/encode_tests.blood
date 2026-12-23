@@ -89,6 +89,22 @@ test "10-bit pictures decode exactly, down to the lowest QP" {
     }
 }
 
+test "every HEVC sample format decodes to what the encoder reconstructed" {
+    provide { std.tasks.PoolTasks } {
+        for chroma in [transfuse.media.Chroma.Mono, .C422, .C444] {
+            for bits in [8u32, 10] {
+                // Cropped by a single sample where the format allows it.
+                let format = transfuse.h264.encode.VideoFormat { chroma, bits, width: if chroma is .C422 { 150 } else { 149 }, height: 85, ..FORMAT }
+                let pictures = moving_scenes(format, 5)
+                for effort in [0u32, 5] {
+                    let stream = encode_and_check(transfuse.h264.encode.EncodeOptions { format, rate: .Constant { qp: 12 + 6 * effort.to_i32() }, effort }, pictures)
+                    assert stream.len() > 100
+                }
+            }
+        }
+    }
+}
+
 test "later pictures cost less than the first when the scene only moves" {
     provide { std.tasks.PoolTasks } {
         let o = transfuse.h264.encode.EncodeOptions { format: FORMAT, rate: .Constant { qp: 30 } }

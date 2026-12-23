@@ -38,7 +38,8 @@ priv fn block_in_units(b: SearchBlock) -> transfuse.hevc.PredBlock {
 @overflow(wrap)
 priv fn predict_block(c: PictureContext, cur: Current, mut w: Workbench, g: Guess) {
     let (x, y) = (g.pu.x.to_u64() - cur.x, g.pu.y.to_u64() - cur.y)
-    let to = transfuse.hevc.ChunkSpot { at: [canvas_at(0, x, y), canvas_at(1, x / 2, y / 2), canvas_at(2, x / 2, y / 2)], stride: CANVAS_ROW }
+    let f = c.shape
+    let to = transfuse.hevc.ChunkSpot { at: [canvas_at(0, x, y), canvas_at(1, x >> f.x[1], y >> f.y[1]), canvas_at(2, x >> f.x[2], y >> f.y[2])], stride: [CANVAS_ROW; 3] }
     transfuse.hevc.predict_unit(c.frames, c.slice, c.pps, g.unit, c.source.layout, g.pu, to, mut w.s)
 }
 

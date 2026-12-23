@@ -32,7 +32,6 @@ impl transfuse.h264.encode.BinSink for SliceWriter {
 pub fn write_slice(
     syn: transfuse.hevc.PictureSyntax, cus: [CodingUnit], sps: transfuse.hevc.Sps, pps: transfuse.hevc.Pps, h: transfuse.hevc.SliceHeader,
 ) -> Vec<u8> {
-    assert !pps.tiles && !pps.transquant_bypass && sps.chroma is .C420
     let p = CodeParams.of(sps, pps, h)
     let init = initial_states(h)
     let s = SliceWriter { c: transfuse.bits.CabacEncoder.start([]), ctx: init }

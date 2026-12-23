@@ -14,6 +14,7 @@ struct PictureContext {
     col: [transfuse.hevc.MotionUnit]
     source: view transfuse.media.Picture
     params: CodeParams
+    shape: PlaneShape
     prices: [Price; 64]
     /// `SliceQpY`, and what to add to it by 16x16 block, or empty.
     qp: i32
@@ -68,11 +69,11 @@ struct RowJob {
     /// The reconstruction before the in-loop filters: a chunk of the picture's buffer.
     samples: Vec<i16>
     /// Ways to code a block that wait for better ones, by depth.
-    saved: Vec<[i16; 14704]>
+    saved: Vec<[i16; 28128]>
 }
 
 fn RowJob.new() -> RowJob {
-    RowJob { ctbs: [], cus: [], pus: [], tbs: [], levels: [], motion: [], units: [], samples: [], saved: [[0i16; 14704] for _ in 0..5u64] }
+    RowJob { ctbs: [], cus: [], pus: [], tbs: [], levels: [], motion: [], units: [], samples: [], saved: [[0i16; 28128] for _ in 0..5u64] }
 }
 
 /// How much of a row's syntax there is.
@@ -113,9 +114,9 @@ priv fn drop_range<T: std.Copy>(mut v: Vec<T>, from: u64, to: u64) {
 /// What analysing a row works with besides its results.
 struct Workbench {
     /// Reconstruction in progress.
-    s: [i16; 14704]
+    s: [i16; 28128]
     /// Source samples in the same places.
-    source: [i16; 14704]
+    source: [i16; 28128]
     /// Predictions that are only compared, `PROBE_ROW` apart.
     probe: [i16; 4096]
     /// Luma blocks set aside while their transform is split, by size.
@@ -175,7 +176,7 @@ fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
 
     let start = if y > 0 { front.contexts_of(y - 1) } else { c.contexts }
     let w = Workbench {
-        s: [0; 14704], source: [0; 14704], probe: [0; 4096], held: [[0; 1024]; 4], leaves: [0; 64], order: [], search: CtuSource.new(), seeds: [], pairs: PairErrors.new(),
+        s: [0; 28128], source: [0; 28128], probe: [0; 4096], held: [[0; 1024]; 4], leaves: [0; 64], order: [], search: CtuSource.new(), seeds: [], pairs: PairErrors.new(),
         work: SearchWork.new(), scratch: QuantScratch.new(), running: AdaptiveCost { ctx: start }, frozen: FrozenCost { ctx: start }, costs: ResidualCosts.build(start),
         near: Neighbours.start(), run: QpState.start(c.qp),
     }
@@ -205,7 +206,7 @@ fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
         })
         if x == std.num.min(1, wide - 1) { front.leave_contexts(y, w.running.ctx) }
         w.leave(c, cur, mut job)
-        front.put(x, y, w.edge(job.motion, cur, units_wide))
+        front.put(x, y, w.edge(c.shape, job.motion, cur, units_wide))
         above = above_right
     }
     mark_units(c, mut job, y * size)
@@ -220,26 +221,25 @@ priv fn put_motion(mut m: Vec<transfuse.hevc.MotionUnit>, at: u64, wide: u64, e:
 @overflow(wrap)
 priv fn Workbench.enter(mut w: Workbench, c: PictureContext, cur: Current, above: CtbEdge, above_right: CtbEdge, mut corner: [i16; 3]) {
     let layout = c.source.layout
-    let from = 0u64
-    for p in 0..3u64 {
-        let h = half_for(p)
+    let f = c.shape
+    for p in 0..f.count {
         let plane = layout.planes[p]
-        let n = cur.size >> h
-        let (px, py) = (cur.x >> h, cur.y >> h)
+        let n = cur.size >> f.x[p]
+        let (px, py) = (cur.x >> f.x[p], cur.y >> f.y[p])
         let wide = std.num.min(n, plane.width - px)
-        for r in 0..std.num.min(n, plane.height - py) {
+        for r in 0..std.num.min(cur.size >> f.y[p], plane.height - py) {
             let to = canvas_at(p, 0, r)
             // The row's last samples are the next block's left neighbours.
             w.s[to - 1] = w.s[to + n - 1]
             let at = plane.at + (py + r) * plane.stride + px
             copy_row(mut w.source[to..to + wide], c.source.samples[at..at + wide])
         }
-        let line = canvas_at(p, 0, 0) - CANVAS_ROW[p]
+        let line = canvas_at(p, 0, 0) - CANVAS_ROW
         w.s[line - 1] = corner[p]
+        let from = 64 * p
         copy_row(mut w.s[line..line + n], above.samples[from..from + n])
         copy_row(mut w.s[line + n..line + 2 * n], above_right.samples[from..from + n])
         corner[p] = above.samples[from + n - 1]
-        from += 64 >> h
     }
     if c.slice.header.kind is .I { return }
     w.search.load(c.source, cur.x, cur.y)
@@ -253,13 +253,13 @@ priv fn Workbench.enter(mut w: Workbench, c: PictureContext, cur: Current, above
 priv fn Workbench.leave(w: Workbench, c: PictureContext, cur: Current, mut job: RowJob) {
     let layout = c.source.layout
     let chunk_at = (transfuse.media.LEAD_ROWS + cur.y) * layout.row
-    for p in 0..3u64 {
-        let h = half_for(p)
+    let f = c.shape
+    for p in 0..f.count {
         let plane = layout.planes[p]
-        let n = cur.size >> h
-        let (px, py) = (cur.x >> h, cur.y >> h)
+        let n = cur.size >> f.x[p]
+        let (px, py) = (cur.x >> f.x[p], cur.y >> f.y[p])
         let wide = std.num.min(n, plane.width - px)
-        for r in 0..std.num.min(n, plane.height - py) {
+        for r in 0..std.num.min(cur.size >> f.y[p], plane.height - py) {
             let from = canvas_at(p, 0, r)
             let at = plane.at + (py + r) * plane.stride + px - chunk_at
             copy_row(mut job.samples.slice_mut(at, at + wide), w.s[from..from + wide])
@@ -268,14 +268,12 @@ priv fn Workbench.leave(w: Workbench, c: PictureContext, cur: Current, mut job: 
 }
 
 @overflow(wrap)
-priv fn Workbench.edge(w: Workbench, motion: [transfuse.hevc.MotionUnit], cur: Current, units_wide: u64) -> CtbEdge {
+priv fn Workbench.edge(w: Workbench, f: PlaneShape, motion: [transfuse.hevc.MotionUnit], cur: Current, units_wide: u64) -> CtbEdge {
     let e = NO_EDGE
-    let to = 0u64
-    for p in 0..3u64 {
-        let n = cur.size >> half_for(p)
-        let from = canvas_at(p, 0, n - 1)
-        copy_row(mut e.samples[to..to + n], w.s[from..from + n])
-        to += 64 >> half_for(p)
+    for p in 0..f.count {
+        let n = cur.size >> f.x[p]
+        let from = canvas_at(p, 0, (cur.size >> f.y[p]) - 1)
+        copy_row(mut e.samples[64 * p..64 * p + n], w.s[from..from + n])
     }
     let last = cur.size / 4 * units_wide + cur.x / 4
     for i in 0..cur.size / 4 { if cur.x / 4 + i < units_wide { e.motion[i] = motion[last + i] } }
@@ -351,7 +349,7 @@ priv fn code_children(c: PictureContext, cur: Current, mut job: RowJob, mut w: W
 /// Makes the best way to code a unit the current state. `near` and `run` are those before it.
 @overflow(wrap)
 priv fn Workbench.settle_on(mut w: Workbench, c: PictureContext, cur: Current, mut job: RowJob, n: Quad, best: Best, near: Neighbours, run: QpState) {
-    copy_square(job.saved[n.depth.to_u64()], mut w.s, n.x, n.y, n.size)
+    copy_square(job.saved[n.depth.to_u64()], mut w.s, c.shape, n.x, n.y, n.size)
     let (count, blocks) = blocks_of(cur, n, best.part)
     for i in 0..count { fill_motion(mut job.motion, cur, blocks[i], best.motion[i]) }
     w.near = near
@@ -409,7 +407,7 @@ priv fn choose_unit(c: PictureContext, cur: Current, mut job: RowJob, mut w: Wor
 @overflow(wrap)
 fn consider(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad, base: Marks, from: Marks, cu: CodingUnit, motion: [transfuse.hevc.MotionUnit; 2], mut best: Best) {
     let price = c.price(n.qp)
-    let error = w.error_of(price, n)
+    let error = w.error_of(c.shape, price, n)
     let near = w.near
     let run = w.run
     let unit = CodingUnit {
@@ -421,18 +419,17 @@ fn consider(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, 
     if cost >= best.cost { job.cut(from); return }
     job.cus.push(unit)
     job.splice(base, from)
-    copy_square(w.s, mut job.saved[n.depth.to_u64()], n.x, n.y, n.size)
+    copy_square(w.s, mut job.saved[n.depth.to_u64()], c.shape, n.x, n.y, n.size)
     best = Best { cost, skip: cu.skip, part: cu.part, motion, ..best }
 }
 
 /// Squared error of the reconstruction, with chroma weighted.
 @overflow(wrap)
-priv fn Workbench.error_of(w: Workbench, price: Price, n: Quad) -> f32 {
+priv fn Workbench.error_of(w: Workbench, f: PlaneShape, price: Price, n: Quad) -> f32 {
     let out = 0.0f32
-    for p in 0..3u64 {
-        let h = half_for(p)
-        let at = canvas_at(p, n.x >> h, n.y >> h)
-        let e = block_ssd(w.source, at, CANVAS_ROW[p], w.s, at, CANVAS_ROW[p], n.size >> h, n.size >> h).to_f32()
+    for p in 0..f.count {
+        let at = canvas_at(p, n.x >> f.x[p], n.y >> f.y[p])
+        let e = block_ssd(w.source, at, CANVAS_ROW, w.s, at, CANVAS_ROW, n.size >> f.x[p], n.size >> f.y[p]).to_f32()
         out += if p == 0 { e } else { e * price.lambda.chroma }
     }
     out

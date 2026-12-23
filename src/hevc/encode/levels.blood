@@ -25,6 +25,16 @@ priv const LEVELS: [LevelLimits; 13] = [
 @derive(Copy)
 struct Level { idc: u32, high_tier: bool, samples: u64 }
 
+/// `CpbVclFactor` (table A.10) of the profile that `put_profile` names.
+fn rate_factor(chroma: transfuse.media.Chroma, bits: u32) -> f64 {
+    match chroma {
+        .Mono => if bits > 8 { 833.0 } else { 667.0 },
+        .C420 => 1000.0,
+        .C422 => 1667.0,
+        .C444 => if bits > 8 { 2500.0 } else { 2000.0 },
+    }
+}
+
 /// The lowest level for the picture size, speed and bitrate, or the highest. The High tier only where the
 /// Main tier of the same level doesn't allow the bitrate.
 fn level_of(o: transfuse.h264.encode.EncodeOptions) -> Level {
@@ -33,11 +43,13 @@ fn level_of(o: transfuse.h264.encode.EncodeOptions) -> Level {
     let rate = o.format.rate
     let speed = (samples * rate[0].to_u64() + rate[1].to_u64() - 1) / rate[1].to_u64()
     let needed = o.needed_limit()
+    let factor = rate_factor(o.format.chroma, o.format.bits)
     for l in LEVELS {
-        if samples > l.samples || speed > l.speed { continue }
+        // Neither side may be longer than the square root of 8 * MaxLumaPs (A.4.1).
+        let side = std.num.max(coded.width, coded.height)
+        if samples > l.samples || side * side > 8 * l.samples || speed > l.speed { continue }
         for tier in 0..2u64 {
-            // `BrVclFactor` and `CpbVclFactor` of the Main and Main 10 profiles are 1000.
-            if needed.bits_per_second <= 1000.0 * l.rates[tier].to_f64() && needed.bits <= 1000.0 * l.buffers[tier].to_f64() {
+            if needed.bits_per_second <= factor * l.rates[tier].to_f64() && needed.bits <= factor * l.buffers[tier].to_f64() {
                 return Level { idc: l.idc, high_tier: tier == 1, samples: l.samples }
             }
         }

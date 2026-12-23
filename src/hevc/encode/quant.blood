@@ -28,6 +28,8 @@ pub struct TbSpec {
     pub sign_hiding: bool
     /// `transform_skip_enabled_flag`.
     pub skip_allowed: bool
+    /// 4:4:4.
+    pub full_chroma: bool = false
 }
 
 /// How a block was coded and what it costs.
@@ -48,11 +50,9 @@ pub struct Coded {
 @inline(always)
 fn TbSpec.is_dst(b: TbSpec) -> bool { b.log2 == 2 && b.plane == 0 && b.intra != transfuse.hevc.INTER }
 
-/// `scanIdx` for 4:2:0 (7.4.9.11).
+/// `scanIdx` (7.4.9.11).
 @inline(always)
-fn TbSpec.scan(b: TbSpec) -> u64 {
-    if b.log2 > 3 || (b.log2 == 3 && b.plane > 0) { 0 } else if b.intra >= 6 && b.intra <= 14 { 2 } else if b.intra >= 22 && b.intra <= 30 { 1 } else { 0 }
-}
+fn TbSpec.scan(b: TbSpec) -> u64 { scan_index(b.intra, b.log2, b.plane > 0 && !b.full_chroma) }
 
 @inline(always)
 fn TbSpec.kind(b: TbSpec) -> BlockKind { BlockKind { log2: b.log2, chroma: bit_of(b.plane > 0), scan: b.scan(), sign_hiding: b.sign_hiding } }

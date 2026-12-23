@@ -49,10 +49,10 @@ fn tile_satds(a: [i16], a_at: u64, a_stride: u64, b: [i16], b_at: u64, b_stride:
     sum
 }
 
-/// `block_satd` by 4x4 blocks whatever the sides, the measure for chroma. Adds the share of each 4x4 block
-/// to `out`, with 8 entries per row.
+/// `block_satd` by 4x4 blocks whatever the sides, the measure for chroma. Adds the share of each 8x8 luma block
+/// to `out`, with 8 entries per row. `sx` and `sy` say how chroma is halved.
 @overflow(wrap)
-fn tile_satds4(a: [i16], a_at: u64, a_stride: u64, b: [i16], b_at: u64, b_stride: u64, w: u64, h: u64, mut out: [u32]) -> u32 {
+fn tile_satds4(a: [i16], a_at: u64, a_stride: u64, b: [i16], b_at: u64, b_stride: u64, w: u64, h: u64, sx: u64, sy: u64, mut out: [u32]) -> u32 {
     let k = Blocks { a: a[a_at..], b: b[b_at..], a_step: a_stride & 65535, b_step: b_stride & 65535 }
     let sum = 0u32
     let y = 0u64
@@ -65,7 +65,8 @@ fn tile_satds4(a: [i16], a_at: u64, a_stride: u64, b: [i16], b_at: u64, b_stride
             for i in 0..wide / 4 {
                 let part = s[[0u64, 1, 8, 9][i]].to_u32()
                 sum += part
-                out[y * 2 + x / 4 + i] = out[y * 2 + x / 4 + i] + part
+                let at = (y >> (3 - sy)) * 8 + ((x + 4 * i) >> (3 - sx))
+                out[at] = out[at] + part
             }
             x += wide
         }

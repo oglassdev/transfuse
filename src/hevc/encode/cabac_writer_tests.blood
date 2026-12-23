@@ -88,16 +88,18 @@ fn Grower.unit(mut g: Grower, x: u64, y: u64, log2: u32) {
     let smallest = log2 == g.p.log2_min_cb
     let cu = CodingUnit {
         x: x.to_u16(), y: y.to_u16(), log2: log2.to_u8(), skip: false, intra: g.p.intra_only || g.roll(4) == 0, part: .P2Nx2N,
-        luma_modes: [1; 4], chroma_mode: 4, qp: 0, pus_at: g.syn.pus.len().to_u32(), pus_len: 0, tbs_at: g.syn.tbs.len().to_u32(), tbs_len: 0,
+        luma_modes: [1; 4], chroma_modes: [4; 4], qp: 0, pus_at: g.syn.pus.len().to_u32(), pus_len: 0, tbs_at: g.syn.tbs.len().to_u32(), tbs_len: 0,
     }
     let target = if g.p.qp_delta { g.roll(52).to_i32() } else { g.qp.qp }
     if g.p.pcm is .Some(pcm) {
         if cu.intra && log2 >= pcm.log2_min && log2 <= pcm.log2_max && g.roll(6) == 0 {
-            for plane in 0..3u64 {
-                let size = if plane == 0 { log2 } else { log2 - 1 }
-                let shift = if plane == 0 { 0u64 } else { 1 }
-                let samples = [g.roll(1 << pcm.chroma_bits).to_i32() for _ in 0..1u64 << (2 * size).to_u64()]
-                g.push_block(x >> shift, y >> shift, plane.to_u8(), size, 1, .Pcm, samples)
+            let f = PlaneShape.of(g.p.chroma)
+            for plane in 0..f.count {
+                let size = log2 - f.x[plane].to_u32()
+                for k in 0..(if plane == 0 { 1u64 } else { f.stacked }) {
+                    let samples = [g.roll(1 << pcm.chroma_bits).to_i32() for _ in 0..1u64 << (2 * size).to_u64()]
+                    g.push_block(x >> f.x[plane], (y >> f.y[plane]) + (k << size.to_u64()), plane.to_u8(), size, 1, .Pcm, samples)
+                }
             }
             return g.finish(mut cu)
         }
@@ -105,7 +107,8 @@ fn Grower.unit(mut g: Grower, x: u64, y: u64, log2: u32) {
     if cu.intra {
         if smallest && log2 > g.p.log2_min_tb && g.roll(2) == 0 { cu.part = .PNxN }
         for i in 0..4u64 { cu.luma_modes[i] = if i > 0 && cu.part is .P2Nx2N { cu.luma_modes[0] } else { [g.roll(35), g.roll(2), 26][g.roll(3).to_u64()].to_u8() } }
-        cu.chroma_mode = g.roll(5).to_u8()
+        if g.p.has_chroma() { cu.chroma_modes = [g.roll(5).to_u8(); 4] }
+        if g.p.chroma is .C444 && cu.part is .PNxN { for i in 1..4u64 { cu.chroma_modes[i] = g.roll(5).to_u8() } }
     } else {
         cu.skip = g.roll(3) == 0
         if !cu.skip { cu.part = g.random_part(log2) }
@@ -191,6 +194,8 @@ fn Grower.transforms(mut g: Grower, cu: CodingUnit, x: u64, y: u64, log2: u32, d
     }
     // An inter 8x8 node without luma coefficients isn't recognisably split.
     let coded = [g.roll(3) != 0, g.roll(3) != 0, g.roll(3) != 0]
+    let f = PlaneShape.of(g.p.chroma)
+    let apart = g.p.chroma is .C444
     let blocks = if split { 4u64 } else { 1 }
     let size = if split { 2u32 } else { log2 }
     if split && !cu.intra { coded[0] = true }
@@ -200,11 +205,16 @@ fn Grower.transforms(mut g: Grower, cu: CodingUnit, x: u64, y: u64, log2: u32, d
         let half = 1u64 << (cu.log2 - 1).to_u64()
         let quadrant = (if bx >= cu.x.to_u64() + half { 1u64 } else { 0 }) + (if by >= cu.y.to_u64() + half { 2 } else { 0 })
         g.block(cu, bx, by, 0, size, cu.luma_modes[quadrant], coded[0] && (i == 0 || g.roll(2) == 0), target)
+        if !apart && i + 1 < blocks { continue }
+        let q = if apart { quadrant } else { 0 }
+        let mode = chroma_mode_of(cu.chroma_modes[q], cu.luma_modes[q], g.p.chroma)
+        let (cx, cy) = if apart { (bx, by) } else { (x, y) }
+        let chroma_size = if apart { size } else { log2 - 1 }
+        for plane in 1..f.count { for k in 0..f.stacked {
+            let some = coded[plane] && (i == 0 || g.roll(2) == 0) && (k == 0 || g.roll(2) == 0)
+            g.block(cu, cx >> f.x[plane], (cy >> f.y[plane]) + (k << chroma_size.to_u64()), plane.to_u8(), chroma_size, mode, some, target)
+        } }
     }
-    let luma = cu.luma_modes[0]
-    let named: u8 = [0u8, 26, 10, 1, luma][cu.chroma_mode.to_u64()]
-    let chroma = if cu.chroma_mode < 4 && named == luma { 34 } else { named }
-    for plane in 1..3u8 { g.block(cu, x / 2, y / 2, plane, log2 - 1, chroma, coded[plane.to_u64()], target) }
 }
 
 fn Grower.block(mut g: Grower, cu: CodingUnit, x: u64, y: u64, plane: u8, log2: u32, mode: u8, coded: bool, target: i32) {
@@ -218,7 +228,7 @@ fn Grower.block(mut g: Grower, cu: CodingUnit, x: u64, y: u64, plane: u8, log2: 
         g.qp.coded = true
     }
     let skip = g.p.transform_skip && log2 == 2 && g.roll(2) == 0
-    let levels = g.random_levels(log2, scan_index(intra, log2, plane > 0))
+    let levels = g.random_levels(log2, scan_index(intra, log2, plane > 0 && !(g.p.chroma is .C444)))
     g.push_block(x, y, plane, log2, intra, if skip { .Skip } else { .Transform }, levels)
 }
 
@@ -304,10 +314,12 @@ fn check_same(a: transfuse.hevc.PictureSyntax, b: transfuse.hevc.PictureSyntax) 
     }
 }
 
-/// A header of the round's slice type with parameter sets that go with it.
+/// A header of the round's slice type and a sample format with parameter sets that go with it.
 fn a_setup(round: u32) -> (transfuse.hevc.Sps, transfuse.hevc.Pps, transfuse.hevc.SliceHeader) {
     let kind: transfuse.hevc.SliceKind = match round % 3 { 0 => .I, 1 => .P, _ => .B }
     let sps = small_sps(if round % 2 == 0 { 8 } else { 10 })
+    sps.chroma = [transfuse.media.Chroma.C420, .C444, .C422, .Mono][(round / 3 % 4).to_u64()]
+    if !(sps.chroma is .C420) { sps.profile = 4 }
     if round % 5 == 0 { sps.log2_min_cb = 4; sps.width = 208; sps.height = 144 }
     if round % 4 == 1 { sps.max_transform_depth_inter = 0; sps.max_transform_depth_intra = 0 }
     sps.crop = transfuse.media.Crop { left: 0, top: 0, width: sps.width, height: sps.height }
@@ -319,13 +331,13 @@ fn a_setup(round: u32) -> (transfuse.hevc.Sps, transfuse.hevc.Pps, transfuse.hev
     let h = transfuse.hevc.SliceHeader {
         kind, num_ref: match round % 3 { 0 => [0, 0], 1 => [4, 0], _ => [2, 1 + round / 3 % 3] }, temporal_mvp: false, collocated_ref: 0,
         cabac_init: inter && round % 2 == 1, mvd_l1_zero: kind is .B && round % 2 == 0, max_merge: if inter { 1 + round % 5 } else { 5 },
-        sao_chroma: round % 2 == 0, qp: 20 + round.to_i32(), ..plain_header()
+        sao_chroma: round % 2 == 0 && !(sps.chroma is .Mono), qp: 20 + (round % 30).to_i32(), ..plain_header()
     }
     (move sps, move pps, move h)
 }
 
 test "written HEVC slices parse to the same syntax" {
-    for round in 0..30u32 {
+    for round in 0..60u32 {
         let (sps, pps, h) = a_setup(round)
         let g = Grower.new(round.to_u64() + 1, sps, pps, h)
         // The second slice starts within a row.
@@ -341,7 +353,7 @@ test "written HEVC slices parse to the same syntax" {
 }
 
 test "adaptive costs match the size of written HEVC slices" {
-    for round in 0..6u32 {
+    for round in 0..12u32 {
         let (sps, pps, h) = a_setup(round)
         pps.wavefront = false
         let g = Grower.new(round.to_u64() + 100, sps, pps, h)

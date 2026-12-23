@@ -72,18 +72,21 @@ test "distances match their definitions for every block size and depth" (seed: u
     }
 }
 
-/// The decoder's prediction of a block. Luma rows are 64 apart, then come chroma rows with Cr 32 columns
-/// after Cb.
+priv const PLANES: [u64; 3] = [0, 4096, 8192]
+
+/// The decoder's prediction of a block. Luma, Cb and Cr follow each other at `PLANES`, all with rows 64 apart.
 fn decoded_block(mut c: transfuse.hevc.McScene, b: SearchBlock, u: transfuse.hevc.MotionUnit) -> Vec<i16> {
     c.motion.units[b.y / 4 * c.motion.units_wide + b.x / 4] = u
     let from = (transfuse.media.LEAD_ROWS + b.y / 64 * 64) * c.layout.row
     let chunk: Vec<i16> = Vec.filled(64 * c.layout.row, 0i16)
     transfuse.hevc.predict_pu(c.frames, c.slice, c.sps, c.pps, c.motion, c.layout, transfuse.hevc.mc_pu(b.x, b.y, b.w, b.h), mut chunk, from)
-    let out: Vec<i16> = Vec.filled(4096 + 2048, 0i16)
+    let out: Vec<i16> = Vec.filled(3 * 4096, 0i16)
     for p in 0..3u64 {
         let plane = c.layout.planes[p]
-        let k = if p == 0 { 1u64 } else { 2 }
-        for y in 0..b.h / k { for x in 0..b.w / k { out[[0u64, 4096, 4128][p] + y * 64 + x] = chunk[plane.at + (b.y / k + y) * plane.stride + b.x / k + x - from] } }
+        if plane.width == 0 { continue }
+        let sx = if p == 0 { 0 } else { c.layout.format.chroma.shift_x() }
+        let sy = if p == 0 { 0 } else { c.layout.format.chroma.shift_y() }
+        for y in 0..b.h >> sy { for x in 0..b.w >> sx { out[PLANES[p] + y * 64 + x] = chunk[plane.at + ((b.y >> sy) + y) * plane.stride + (b.x >> sx) + x - from] } }
     }
     out
 }
@@ -93,12 +96,12 @@ fn defined_errors(src: CtuSource, b: SearchBlock, pred: [i16]) -> [u32; 2] {
     let (x, y) = (b.x - src.x, b.y - src.y)
     let out = [defined_satd(src.luma, y * 64 + x, 64, pred, 0, 64, b.w, b.h), 0]
     for p in 0..2u64 {
-        let (w, h) = (b.w / 2, b.h / 2)
-        let d: Vec<i16> = Vec.filled(1024, 0i16)
-        for i in 0..h { for k in 0..w { d[i * 32 + k] = src.chroma[(y / 2 + i) * 64 + x / 2 + k + p * 32] - pred[4096 + p * 32 + i * 64 + k] } }
-        let none: Vec<i16> = Vec.filled(1024, 0i16)
+        let (w, h) = (b.w >> src.sx, b.h >> src.sy)
+        let d: Vec<i16> = Vec.filled(4096, 0i16)
+        for i in 0..h { for k in 0..w { d[i * 64 + k] = src.chroma[((y >> src.sy) + i) * 64 + (x >> src.sx) + k + p * CR_AT] - pred[PLANES[p + 1] + i * 64 + k] } }
+        let none: Vec<i16> = Vec.filled(4096, 0i16)
         // By 4x4 blocks, whatever the sides.
-        for i in 0..(h + 3) / 4 { for k in 0..(w + 3) / 4 { out[1] += defined_satd(d, i * 128 + k * 4, 32, none, 0, 32, 4, 4) } }
+        for i in 0..(h + 3) / 4 { for k in 0..(w + 3) / 4 { out[1] += defined_satd(d, i * 256 + k * 4, 64, none, 0, 64, 4, 4) } }
     }
     out
 }
@@ -128,8 +131,11 @@ test "errors are those of the decoder's prediction at every fraction, inside and
         let seeds = [SearchSeeds.new(), SearchSeeds.new()]
         let pairs = PairErrors.new()
         for bits in [8u32, 10] {
-            for seed in 0..2u64 {
-                let c = transfuse.hevc.mc_scene(.C420, bits, .B, seed + 1)
+            let formats: [transfuse.media.Chroma; 4] = [.C420, .C422, .C444, .C420]
+            for seed in 0..4u64 {
+                let c = transfuse.hevc.mc_scene(formats[seed], bits, .B, seed + 1)
+                src.sx = formats[seed].shift_x()
+                src.sy = formats[seed].shift_y()
                 let planes = [planes_from(c.frames[0]), planes_from(c.frames[1])]
                 // The scene's lists are pictures 0 and 1, and 1 and 0.
                 let slots = [[0u8; 16], [1u8; 16]]
@@ -218,7 +224,7 @@ test "a pair search reports the true cost of the mean and never loses to its sta
             let shown = decoded_block(mut c, b, u)
             src.y = b.y / 64 * 64
             for y in 0..b.h { for x in 0..b.w { src.luma[(b.y - src.y + y) * 64 + b.x + x] = shown[y * 64 + x] } }
-            for y in 0..b.h / 2 { for x in 0..b.w / 2 { for p in 0..2u64 { src.chroma[((b.y - src.y) / 2 + y) * 64 + b.x / 2 + x + 32 * p] = shown[4096 + y * 64 + x + 32 * p] } } }
+            for y in 0..b.h / 2 { for x in 0..b.w / 2 { for p in 0..2u64 { src.chroma[((b.y - src.y) / 2 + y) * 64 + b.x / 2 + x + CR_AT * p] = shown[PLANES[p + 1] + y * 64 + x] } } }
             let goals = [SearchGoal { preds: [short_vector(mut r), short_vector(mut r)], lambda: r.below(2000).to_u32() }; 2]
             goals[1].preds[0] = short_vector(mut r)
             let start = [vector(truth[0].x.to_i32() + 2, truth[0].y.to_i32() - 1), vector(truth[1].x.to_i32(), truth[1].y.to_i32() + 3)]

@@ -11,7 +11,7 @@ priv fn spec_of(c: PictureContext, price: Price, b: PlaneSpot, intra: u8) -> TbS
     TbSpec {
         log2: b.log2, plane: b.plane.to_u8(), intra, qp: price.qps[b.plane], bits: if luma { c.sps.luma_bits } else { c.sps.chroma_bits },
         cbf_ctx: if luma { transfuse.hevc.CTX_CBF_LUMA + bit_of(b.depth == 0) } else { transfuse.hevc.CTX_CBF_CHROMA + b.depth.to_u64() },
-        sign_hiding: c.pps.sign_hiding, skip_allowed: c.pps.transform_skip,
+        sign_hiding: c.pps.sign_hiding, skip_allowed: c.pps.transform_skip, full_chroma: c.params.chroma is .C444,
     }
 }
 
@@ -31,14 +31,14 @@ fn code_block(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench
 @overflow(wrap)
 priv fn code_levels(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, price: Price, b: PlaneSpot, intra: u8) -> Coded {
     let at = canvas_at(b.plane, b.x, b.y)
-    let stride = CANVAS_ROW[b.plane]
+    let stride = CANVAS_ROW
     let first = job.levels.len()
     let q = Quantizer { costs: w.costs, rule: rule_of(price, b) }
     let coded = q.code(mut w.scratch, spec_of(c, price, b, intra), Samples { data: w.source, at, stride }, Samples { data: w.s, at, stride }, mut job.levels)
     if coded.residual is .None && intra == transfuse.hevc.INTER { return coded }
-    let h = half_for(b.plane)
+    let f = c.shape
     job.tbs.push(transfuse.hevc.Tb {
-        x: ((cur.x >> h) + b.x).to_u16(), y: ((cur.y >> h) + b.y).to_u16(), plane: b.plane.to_u8(), log2: b.log2.to_u8(), intra,
+        x: ((cur.x >> f.x[b.plane]) + b.x).to_u16(), y: ((cur.y >> f.y[b.plane]) + b.y).to_u16(), plane: b.plane.to_u8(), log2: b.log2.to_u8(), intra,
         residual: coded.residual, qp: price.qps[b.plane].to_i8(), levels_at: first.to_u32(), levels_len: (job.levels.len() - first).to_u32(),
     })
     coded
@@ -48,12 +48,12 @@ priv fn code_levels(c: PictureContext, cur: Current, mut job: RowJob, mut w: Wor
 @overflow(wrap)
 priv fn reconstruct(c: PictureContext, cur: Current, mut w: Workbench, t: transfuse.hevc.Tb, levels: [i32]) {
     let plane = t.plane.to_u64()
-    let h = half_for(plane)
+    let f = c.shape
     let spec = TbSpec {
         log2: t.log2.to_u32(), plane: t.plane, intra: t.intra, qp: t.qp.to_i32(), bits: if plane == 0 { c.sps.luma_bits } else { c.sps.chroma_bits }, cbf_ctx: 0, sign_hiding: false, skip_allowed: false,
     }
     let at = t.levels_at.to_u64()
-    w.scratch.reconstruct(spec, t.residual, levels[at..at + t.levels_len.to_u64()], mut w.s, canvas_at(plane, t.x.to_u64() - (cur.x >> h), t.y.to_u64() - (cur.y >> h)), CANVAS_ROW[plane])
+    w.scratch.reconstruct(spec, t.residual, levels[at..at + t.levels_len.to_u64()], mut w.s, canvas_at(plane, t.x.to_u64() - (cur.x >> f.x[plane]), t.y.to_u64() - (cur.y >> f.y[plane])), CANVAS_ROW)
 }
 
 /// What `code_block` made of a luma block, in bits.
@@ -113,7 +113,7 @@ priv fn code_luma_tree(c: PictureContext, cur: Current, mut job: RowJob, mut w: 
 /// belongs with them, and puts all records in coding order.
 @overflow(wrap)
 priv fn finish_transforms(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, price: Price, b: PlaneSpot, end: u64, mut next: u64) {
-    if w.leaves[((b.y >> 3) * 8 + (b.x >> 3)) & 63].to_u32() < b.log2 && b.log2 > 3 {
+    if w.leaves[((b.y >> 3) * 8 + (b.x >> 3)) & 63].to_u32() < b.log2 && (b.log2 > 3 || b.log2 == 3 && c.params.chroma is .C444) {
         let half = 1u64 << (b.log2 - 1).to_u64()
         for i in 0..4u64 { finish_transforms(c, cur, mut job, mut w, price, PlaneSpot { x: b.x + (i & 1) * half, y: b.y + (i >> 1) * half, log2: b.log2 - 1, depth: b.depth + 1, ..b }, end, mut next) }
         return
@@ -125,16 +125,20 @@ priv fn finish_transforms(c: PictureContext, cur: Current, mut job: RowJob, mut 
         w.order.push(t)
         next += 1
     }
-    for p in 1..3u64 {
-        let coded = code_block(c, cur, mut job, mut w, price, PlaneSpot { plane: p, x: b.x / 2, y: b.y / 2, log2: b.log2 - 1, depth: b.depth }, transfuse.hevc.INTER)
-        if !(coded.residual is .None) { w.order.push(job.tbs[job.tbs.len() - 1]) }
+    let f = c.shape
+    for p in 1..f.count {
+        let spot = PlaneSpot { plane: p, x: b.x >> f.x[p], y: b.y >> f.y[p], log2: b.log2 - f.x[p].to_u32(), depth: b.depth }
+        for i in 0..f.stacked {
+            let coded = code_block(c, cur, mut job, mut w, price, PlaneSpot { y: spot.y + (i << spot.log2.to_u64()), ..spot }, transfuse.hevc.INTER)
+            if !(coded.residual is .None) { w.order.push(job.tbs[job.tbs.len() - 1]) }
+        }
     }
 }
 
 /// A unit without anything in it yet.
 fn new_unit(cur: Current, n: Quad, intra: bool) -> CodingUnit {
     CodingUnit {
-        x: (cur.x + n.x).to_u16(), y: (cur.y + n.y).to_u16(), log2: n.log2.to_u8(), skip: false, intra, part: .P2Nx2N, luma_modes: [1; 4], chroma_mode: 4,
+        x: (cur.x + n.x).to_u16(), y: (cur.y + n.y).to_u16(), log2: n.log2.to_u8(), skip: false, intra, part: .P2Nx2N, luma_modes: [1; 4], chroma_modes: [4; 4],
         qp: n.qp.to_i8(), pus_at: 0, pus_len: 0, tbs_at: 0, tbs_len: 0,
     }
 }

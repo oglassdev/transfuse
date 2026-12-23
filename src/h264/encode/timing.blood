@@ -37,7 +37,8 @@ pub fn PictureClock.next(mut c: PictureClock, frame: u64, idr: bool, reference: 
 }
 
 /// The buffer model for a limit, in the units that streams have for it, never above the limit. `ticks` is
-/// the number of clock ticks per picture and `run` the longest run of B pictures.
+/// the number of clock ticks per picture and `run` the longest run of B pictures. None if the buffer fills
+/// within one tick of the 90 kHz clock that streams give delays in.
 pub fn EncodeOptions.hrd_of(o: EncodeOptions, ticks: u64, run: u64, reorder: u64) -> Option<transfuse.media.Hrd> {
     if !o.hrd || o.rate is .Lossless { return .None }
     let limit = o.limit ?? return .None
@@ -45,6 +46,7 @@ pub fn EncodeOptions.hrd_of(o: EncodeOptions, ticks: u64, run: u64, reorder: u64
         bits_per_second: 64 * std.f64.clamp(limit.bits_per_second / 64.0, 1.0, 4.0e9).to_u64(), bits: 16 * std.f64.clamp(limit.bits / 16.0, 1.0, 4.0e9).to_u64(),
         initial_delay_len: 32, removal_delay_len: transfuse.media.field_len(ticks * std.num.min(o.max_key, 1 << 32)), output_delay_len: transfuse.media.field_len(ticks * (run + reorder)),
     }
+    if h.bits * 90000 < h.bits_per_second { return .None }
     h.initial_delay_len = transfuse.media.field_len(h.window())
     .Some(h)
 }

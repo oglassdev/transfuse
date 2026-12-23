@@ -143,7 +143,7 @@ pub fn put_coding_unit<S: transfuse.h264.encode.BinSink>(
         if raw {
             put_pcm(mut s, p, tbs, levels)
         } else if cu.intra {
-            put_intra_modes(mut s, near, cu)
+            put_intra_modes(mut s, p, near, cu)
             put_transforms(mut s, p, mut qp, cu, tbs, levels)
         } else {
             for pu in pus { put_prediction_unit(mut s, p, p.log2_ctb - log2, pu) }
@@ -167,7 +167,7 @@ priv fn put_pcm<S: transfuse.h264.encode.BinSink>(mut s: S, p: CodeParams, tbs: 
 }
 
 /// The prediction modes of an intra unit. Its later quadrants see the modes of the earlier ones.
-priv fn put_intra_modes<S: transfuse.h264.encode.BinSink>(mut s: S, near: Neighbours, cu: CodingUnit) {
+priv fn put_intra_modes<S: transfuse.h264.encode.BinSink>(mut s: S, p: CodeParams, near: Neighbours, cu: CodingUnit) {
     let x = cu.x.to_u64()
     let y = cu.y.to_u64()
     let m = cu.luma_modes
@@ -178,7 +178,8 @@ priv fn put_intra_modes<S: transfuse.h264.encode.BinSink>(mut s: S, near: Neighb
         let beside = near.left_mode[((y + half) >> 2) & 15]
         put_luma_modes(mut s, m, [first, candidates(m[0], above), candidates(beside, m[0]), candidates(m[2], m[1])])
     } else { put_luma_modes(mut s, m[0..1], [first; 4]) }
-    put_chroma_mode(mut s, cu.chroma_mode)
+    if !p.has_chroma() { return }
+    for i in 0..(if p.chroma is .C444 && cu.part is .PNxN { 4u64 } else { 1 }) { put_chroma_mode(mut s, cu.chroma_modes[i]) }
 }
 
 /// The place of a transform tree node: its luma position, its parent's, and its quadrant there.
@@ -192,20 +193,20 @@ priv fn put_transforms<S: transfuse.h264.encode.BinSink>(
     let x = cu.x.to_u64()
     let y = cu.y.to_u64()
     let at = 0u64
-    put_transform_node(mut s, p, mut qp, cu, tbs, levels, mut at, Node { x, y, log2: cu.log2.to_u32(), depth: 0, parent_x: x, parent_y: y, index: 0 }, 3)
+    put_transform_node(mut s, p, mut qp, cu, tbs, levels, mut at, Node { x, y, log2: cu.log2.to_u32(), depth: 0, parent_x: x, parent_y: y, index: 0 }, if p.has_chroma() { 5 } else { 0 })
     assert at == tbs.len()
 }
 
-/// Whether a transform block belongs to a node of at least 8x8 luma samples.
+/// Whether a transform block belongs to a node of at least 8x8 luma samples, or 4x4 in 4:4:4.
 @inline(always) @overflow(wrap)
-priv fn Node.holds(n: Node, t: transfuse.hevc.Tb) -> bool {
-    let shift = if t.plane == 0 { 0u64 } else { 1 }
+priv fn Node.holds(n: Node, p: CodeParams, t: transfuse.hevc.Tb) -> bool {
+    let (sx, sy) = if t.plane == 0 { (0u64, 0u64) } else { (p.chroma.shift_x(), p.chroma.shift_y()) }
     let size = n.log2.to_u64()
-    ((t.x.to_u64() << shift) ^ n.x) >> size == 0 && ((t.y.to_u64() << shift) ^ n.y) >> size == 0
+    ((t.x.to_u64() << sx) ^ n.x) >> size == 0 && ((t.y.to_u64() << sy) ^ n.y) >> size == 0
 }
 
-/// One node of the transform tree, from `tbs[at]` on. `parent` has the parent's `cbf_cb` in bit 0 and
-/// `cbf_cr` in bit 1.
+/// One node of the transform tree, from `tbs[at]` on. `parent` has the parent's `cbf_cb` in bits 0 and 1, for the
+/// upper and lower block in 4:2:2, and `cbf_cr` in bits 2 and 3.
 @overflow(wrap)
 priv fn put_transform_node<S: transfuse.h264.encode.BinSink>(
     mut s: S, p: CodeParams, mut qp: QpState, cu: CodingUnit, tbs: [transfuse.hevc.Tb], levels: [i32], mut at: u64, n: Node, parent: u32,
@@ -214,7 +215,7 @@ priv fn put_transform_node<S: transfuse.h264.encode.BinSink>(
     let inter_split = p.depth_inter == 0 && !cu.intra && !(cu.part is .P2Nx2N) && n.depth == 0
     let max_depth = if cu.intra { p.depth_intra + bit(cu.part is .PNxN) } else { p.depth_inter }
     // A node is split if its first block is smaller.
-    let split = at < tbs.len() && n.log2 > 2 && n.holds(tbs[at]) && tbs[at].log2.to_u32() + (if tbs[at].plane == 0 { 0u32 } else { 1 }) < n.log2
+    let split = at < tbs.len() && n.log2 > 2 && n.holds(p, tbs[at]) && tbs[at].log2.to_u32() + (if tbs[at].plane == 0 { 0u32 } else { p.chroma.shift_x().to_u32() }) < n.log2
     if n.log2 <= p.log2_max_tb && n.log2 > p.log2_min_tb && n.depth < max_depth && !quarters {
         s.bin(transfuse.hevc.CTX_SPLIT_TU.to_u32() + 5 - n.log2, bit(split))
     } else {
@@ -223,14 +224,21 @@ priv fn put_transform_node<S: transfuse.h264.encode.BinSink>(
         split = forced
     }
     let chroma = parent
-    if n.log2 > 2 {
+    if (n.log2 > 2 || p.chroma is .C444) && p.has_chroma() {
         chroma = 0
+        // Flags for the upper and the lower block come only where the blocks are.
+        let two = p.chroma is .C422 && (!split || n.log2 == 3)
         let i = at
-        while i < tbs.len() && n.holds(tbs[i]) {
-            if tbs[i].plane > 0 && !(tbs[i].residual is .None) { chroma |= tbs[i].plane.to_u32() }
+        while i < tbs.len() && n.holds(p, tbs[i]) {
+            let low = if two { (tbs[i].y.to_u64() >> (n.log2 - 1).to_u64()).to_u32() & 1 } else { 0 }
+            if tbs[i].plane > 0 && !(tbs[i].residual is .None) { chroma |= (1u32 << low) << (2 * tbs[i].plane.to_u32() - 2) }
             i += 1
         }
-        for c in 0..2u32 { if ((parent >> c) & 1) != 0 { s.bin(transfuse.hevc.CTX_CBF_CHROMA.to_u32() + n.depth, (chroma >> c) & 1) } }
+        for c in 0..2u32 {
+            if ((parent >> (2 * c)) & 3) == 0 { continue }
+            s.bin(transfuse.hevc.CTX_CBF_CHROMA.to_u32() + n.depth, (chroma >> (2 * c)) & 1)
+            if two { s.bin(transfuse.hevc.CTX_CBF_CHROMA.to_u32() + n.depth, (chroma >> (2 * c + 1)) & 1) }
+        }
     }
     if split {
         let half = 1u64 << (n.log2 - 1).to_u64()
@@ -254,11 +262,14 @@ priv fn put_transform_node<S: transfuse.h264.encode.BinSink>(
     }
     if luma { put_transform_block(mut s, p, tbs[at], levels) }
     if has_luma { at += 1 }
-    // Four 4x4 luma blocks share their chroma blocks, which follow the last one.
-    if n.log2 == 2 && n.index != 3 { return }
-    let cx = (if n.log2 == 2 { n.parent_x } else { n.x }) >> 1
-    let cy = (if n.log2 == 2 { n.parent_y } else { n.y }) >> 1
-    while at < tbs.len() && tbs[at].plane > 0 && tbs[at].x.to_u64() == cx && tbs[at].y.to_u64() == cy {
+    // Except in 4:4:4, four 4x4 luma blocks share their chroma blocks, which follow the last one.
+    let shared = n.log2 == 2 && !(p.chroma is .C444)
+    if shared && n.index != 3 { return }
+    let cx = (if shared { n.parent_x } else { n.x }) >> p.chroma.shift_x()
+    let cy = (if shared { n.parent_y } else { n.y }) >> p.chroma.shift_y()
+    // Any but the first blocks of a plane are further down.
+    let lower = if p.chroma is .C422 { cy + (if shared { 4 } else { 1u64 << (n.log2 - 1).to_u64() }) } else { cy }
+    while at < tbs.len() && tbs[at].plane > 0 && tbs[at].x.to_u64() == cx && (tbs[at].y.to_u64() == cy || tbs[at].y.to_u64() == lower) {
         if !(tbs[at].residual is .None) { put_transform_block(mut s, p, tbs[at], levels) }
         at += 1
     }
@@ -274,12 +285,14 @@ pub fn put_transform_block<S: transfuse.h264.encode.BinSink>(mut s: S, p: CodePa
     if p.transform_skip && log2 == 2 { s.bin(transfuse.hevc.CTX_TRANSFORM_SKIP.to_u32() + bit(chroma), bit(skip)) } else { assert !skip }
     let at = t.levels_at.to_u64()
     put_residual(mut s, levels[at..at + t.levels_len.to_u64()], transfuse.hevc.Block {
-        log2, chroma, scan: scan_index(t.intra, log2, chroma), sign_hiding: p.sign_hiding, flat_context: false, rice_stat: .None, align: false,
+        log2, chroma, scan: scan_index(t.intra, log2, chroma && !(p.chroma is .C444)), sign_hiding: p.sign_hiding, flat_context: false, rice_stat: .None, align: false,
     })
 }
 
-/// `scanIdx` (7.4.9.11) of a 4:2:0 block with prediction mode `intra`, or `transfuse.hevc.INTER`.
-pub fn scan_index(intra: u8, log2: u32, chroma: bool) -> u64 {
-    if log2 != 2 && (log2 != 3 || chroma) { return 0 }
+/// `scanIdx` (7.4.9.11) of a block with prediction mode `intra`, or `transfuse.hevc.INTER`. `small` is whether the
+/// plane is chroma with fewer samples than luma.
+@inline
+pub fn scan_index(intra: u8, log2: u32, small: bool) -> u64 {
+    if log2 != 2 && (log2 != 3 || small) { return 0 }
     if intra >= 6 && intra <= 14 { 2 } else if intra >= 22 && intra <= 30 { 1 } else { 0 }
 }
