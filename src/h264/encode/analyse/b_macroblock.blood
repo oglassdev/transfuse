@@ -87,7 +87,7 @@ fn Current.try_b(cur: Current, c: PictureContext, mut w: Workbench, mut m: trans
     let d = direct.motion
     let (s, one) = cur.search_lists(c, m, mut w, [[d.mvs[0][0], d.mvs[0][15]], [d.mvs[1][0], d.mvs[1][15]]])
     let types = [0u32; 3]
-    for k in 0..3u64 { types[k] = cur.bins_cost(mut w) { mut b => put_mb_type_b(mut b, inc, k.to_u32() + 1) } }
+    for i in 0..3u64 { types[i] = cur.bins_cost(mut w) { mut b => put_mb_type_b(mut b, inc, i.to_u32() + 1) } }
     let f = cur.search_both(c, s, one, WHOLE_PART, c.effort.search, types)
     let whole = cur.division(.P16x16)
     whole.add(WHOLE_PART, f)

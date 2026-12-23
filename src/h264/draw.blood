@@ -56,22 +56,33 @@ fn need_lines(m: Motion, target: RefPic, sps: Sps, mbaff: bool, mut needs: [u64]
 /// Reconstructs and filters row `y` and puts it into plane `first_plane` of `canvas` and those after it. The row below
 /// still changes the bottom lines there. Returns how many lines of the picture are final once the rows above are in place too.
 @overflow(wrap)
-fn Flight.draw_row(f: Flight, ctx: ReconContext, y: u64, canvas: transfuse.media.Canvas, first_plane: u64, mut part: Vec<i16>) -> u64 {
-    let mbaff = ctx.is_mbaff()
-    let rows = RowGeometry.of(ctx.layout, ctx.target.structure, mbaff)
-    let len = rows.rows * ctx.layout.row
-    if part.len() != len { part = Vec.filled(len, 0i16) }
-    recon_row(ctx, y, mut part)
-    let high = if mbaff { 32u64 } else { 16 }
+fn Flight.draw_row(f: Flight, ctx: ReconContext, y: u64, canvas: transfuse.media.Canvas, first_plane: u64) -> u64 {
     let .Some(g) = f.grid else { return 0 }
     let planes = canvas.planes
     planes[0] = canvas.planes[first_plane]
     let done = Finished { canvas, planes: of_structure(planes, ctx.target.structure), progress: f.filtered }
-    if !f.filters {
-        done.store(g, part, rows, y, 0, g.wide, high)
-        return (y + 1) * high
-    }
+    draw_spans(ctx, y, if f.filters { .Some(RowFilter { grid: g, rules: f.rules }) } else { .None }, done)
+    let high = if ctx.is_mbaff() { 32u64 } else { 16 }
+    (y + 1) * high - (if f.filters && y + 1 < row_count(ctx.syntax, ctx.is_mbaff()) { 4 } else { 0 })
+}
+
+@derive(Copy)
+struct RowFilter { grid: view FilterGrid, rules: [FilterRule] }
+
+/// Draws row `y` span by span.
+@overflow(wrap)
+fn draw_spans(ctx: ReconContext, y: u64, filter: Option<RowFilter>, done: Finished) {
+    let wide = ctx.syntax.mbs_wide
+    let k = SpanShape.of(ctx.layout.format.chroma, ctx.is_mbaff())
     let c = DeblockContext { layout: ctx.layout.clone(), target: ctx.target, pps: ctx.pps, slices: ctx.slices, syntax: ctx.syntax, motion: ctx.motion }
-    c.filter_part(g, f.rules, y, mut part, rows, done)
-    (y + 1) * high - (if y + 1 < row_count(ctx.syntax, mbaff) { 4 } else { 0 })
+    let b = SpanBuffer.new()
+    let from = 0u64
+    while from < wide {
+        let to = std.num.min(from + SPAN, wide)
+        recon_span(ctx, y, from, to, mut b)
+        if filter is .Some(f) { c.filter_span(f.grid, f.rules, y, from, to, mut b.samples, done) }
+        done.store(b.samples, k, y, from, to, wide)
+        b.advance(k, to - from)
+        from = to
+    }
 }

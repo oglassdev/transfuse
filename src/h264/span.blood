@@ -1,0 +1,68 @@
+namespace transfuse.h264
+
+/// Rows of macroblocks, or of pairs in MBAFF frames, are drawn this many at a time: such a span stays in the L1 cache
+/// from prediction to its way into the canvas.
+const SPAN: u64 = 8
+/// From one line of a span to the next, in every plane. Lines have room for `HELD` samples of the span before on the
+/// left, and on the right for vectors that are stored past the end.
+const SPAN_ROW: u64 = 160
+/// Filtering the next macroblock still changes some of a line's last samples, so these stay behind.
+const HELD: u64 = 8
+/// Where the span's first macroblock is in each plane, which has 32 lines.
+const SPAN_AT: [u64; 3] = [8, 5128, 10248]
+
+/// What drawing a row works with.
+struct SpanBuffer {
+    samples: [i16; 15360]
+    /// The last column of the span before, unfiltered: 32 samples to a plane.
+    edge: [i16; 96]
+    /// Holds a macroblock that isn't predicted from other pictures. See `PLANE_AT`.
+    scratch: [i16; 1632]
+    pad: [i16; 1760]
+}
+
+fn SpanBuffer.new() -> SpanBuffer { SpanBuffer { samples: [0; 15360], edge: [0; 96], scratch: [0; 1632], pad: [0; 1760] } }
+
+/// How the macroblocks or pairs of a picture lie in a span.
+@derive(Copy)
+struct SpanShape { planes: u64, width: [u64; 3], height: [u64; 3] }
+
+@overflow(wrap)
+fn SpanShape.of(chroma: transfuse.media.Chroma, pairs: bool) -> SpanShape {
+    let w = 16u64 >> chroma.shift_x()
+    let high = if pairs { 32u64 } else { 16 }
+    let h = high >> chroma.shift_y()
+    SpanShape { planes: if chroma is .Mono { 1 } else { 3 }, width: [16, w, w], height: [high, h, h] }
+}
+
+/// Exchanges the column left of the span with its unfiltered samples.
+@overflow(wrap)
+fn SpanBuffer.swap_edge(mut b: SpanBuffer, k: SpanShape) {
+    for p in 0..k.planes {
+        for y in 0..k.height[p] {
+            let at = SPAN_AT[p] + y * SPAN_ROW - 1
+            let v = b.samples[at]
+            b.samples[at] = b.edge[p * 32 + y]
+            b.edge[p * 32 + y] = v
+        }
+    }
+}
+
+/// Keeps the last column of a span of `count` for the next one, before it is filtered.
+@overflow(wrap)
+fn SpanBuffer.keep_edge(mut b: SpanBuffer, k: SpanShape, count: u64) {
+    for p in 0..k.planes {
+        for y in 0..k.height[p] { b.edge[p * 32 + y] = b.samples[SPAN_AT[p] + y * SPAN_ROW + count * k.width[p] - 1] }
+    }
+}
+
+/// Moves the last samples of a span of `count` to the left of the next one.
+@overflow(wrap)
+fn SpanBuffer.advance(mut b: SpanBuffer, k: SpanShape, count: u64) {
+    for p in 0..k.planes {
+        for y in 0..k.height[p] {
+            let to = SPAN_AT[p] + y * SPAN_ROW - HELD
+            std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(b.samples, to + count * k.width[p]), mut b.samples, to)
+        }
+    }
+}

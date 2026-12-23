@@ -201,7 +201,7 @@ impl transfuse.pipeline.Body<ParameterSets, Vec<Motion>> for Drawing {
         for c in 0..plane_count(sps) {
             let p = b.planes[c]
             let ctx = ReconContext { layout: layout.clone(), pps: sets.pps, scales: sets.scales[c], slices: b.plan.slices, syntax: p.syntax, motion: m[c], frames: pool, target, lines: p.flight.lines }
-            final = std.num.min(final, p.flight.draw_row(ctx, y, canvas, c, mut scratch.part))
+            final = std.num.min(final, p.flight.draw_row(ctx, y, canvas, c))
         }
         let done: [std.sync.Atomic<u64>] = b.done
         transfuse.pipeline.wait_for(done, 0, y)

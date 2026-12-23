@@ -1,9 +1,8 @@
 namespace transfuse.h264
 
-/// Filters the edges of pair `(x, y)`, the top macroblock's first. `at` is where the row of pairs
-/// starts in `buf`. The row above is in `buf` too, unless there is `done`.
+/// Filters the edges of pair `(x, y)`, the top macroblock's first. `at` is where it is in `buf`.
 @inline(never) @overflow(wrap)
-priv fn filter_pair(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64, y: u64, mut buf: [i16], at: [u64; 3], done: Option<Finished>) {
+priv fn filter_pair(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64, y: u64, mut buf: [i16; 15360], at: [u64; 3], done: Finished) {
     let own = g
     own.field = c.syntax.mbs[(y * g.wide + x) * 2].field
     for bottom in 0..2u64 { filter_pair_mb(c, own, rules, x, y, bottom, mut buf, at, done) }
@@ -16,7 +15,7 @@ priv struct PairTop { bs: u32, row: u64, step: u64, up: u64 }
 
 /// `g.field` tells whether the pair is one of field macroblocks.
 @inline(never) @overflow(wrap)
-priv fn filter_pair_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64, y: u64, bottom: u64, mut buf: [i16], at: [u64; 3], done: Option<Finished>) {
+priv fn filter_pair_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64, y: u64, bottom: u64, mut buf: [i16; 15360], at: [u64; 3], done: Finished) {
     let mbs: [Mb] = c.syntax.mbs
     let pair = y * g.wide + x
     let addr = pair * 2 + bottom
@@ -62,7 +61,7 @@ priv fn filter_pair_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x:
         tops[0] = PairTop { bs: bs.h[0], row: if g.field { bottom } else { 0 }, step: if g.field { 2 } else { 1 }, up }
         bs.h[0] = 0
     }
-    let over = if (tops[0].bs | tops[1].bs) != 0 && done is .Some(d) { Option.Some(d.over(g, x, y, 32)) } else { Option<Over>.None }
+    let over = if (tops[0].bs | tops[1].bs) != 0 { Option.Some(done.over(g, x, y, 32)) } else { Option<Over>.None }
 
     let sides = Strengths { v: bs.v, h: [0; 4], some: true }
     let rows = Strengths { v: [0; 4], h: bs.h, some: true }
@@ -71,9 +70,9 @@ priv fn filter_pair_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x:
     let step = if g.field { 2u64 } else { 1 }
     let planes = if g.chroma is .C444 { 3u64 } else { 1 }
     for p in 0..planes {
-        let stride = g.planes[p].stride
+        let stride = SPAN_ROW
         let bits = if p == 0 { g.luma_bits } else { g.chroma_bits }
-        let start = at[p] + 16 * x
+        let start = at[p]
         let from = start + (if g.field { bottom } else { 16 * bottom }) * stride
         let qp = plane_qp(mbs, rules, addr, p, bits)
         let q = EdgeQps {
@@ -90,9 +89,7 @@ priv fn filter_pair_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x:
             if limits_off(e) { continue }
             let l = limits_by_four(e, t.bs, bits)
             if over is .Some(o) {
-                luma_pair_top(mut buf, start, stride, t, l, o.canvas, o.at[p], o.stride[p])
-            } else {
-                luma_horizontal(mut buf, start + t.row * stride, t.step * stride, (t.bs & 4) != 0, l)
+                luma_top(mut buf, start + t.row * stride, t.step * stride, (t.bs & 4) != 0, l, o.canvas, o.at[p] + t.row * o.stride[p], t.step * o.stride[p])
             }
         }
         if (bs.h[0] | bs.h[1] | bs.h[2] | bs.h[3]) != 0 { luma_edges(mut buf, from, stride * step, rows, mbs[addr].transform8, q, rule, bits, .None, 0) }
@@ -101,9 +98,9 @@ priv fn filter_pair_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x:
 
     let bits = g.chroma_bits
     let tall = g.chroma is .C422
-    let stride = g.planes[1].stride
-    let cb = at[1] + 8 * x
-    let cr = at[2] + 8 * x
+    let stride = SPAN_ROW
+    let cb = at[1]
+    let cr = at[2]
     let down = (if g.field { bottom } else if tall { 16 * bottom } else { 8 * bottom }) * stride
     let q = [EdgeQps { left: 0, up: 0, inner: 0 }; 2]
     let l = [EdgeLimits { alpha: 0, beta: 0, tc0: 0 }; 4]
@@ -123,9 +120,9 @@ priv fn filter_pair_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x:
         let e = [edge_limits((q[0].inner + plane_qp(mbs, rules, t.up, 1, bits) + 1) >> 1, rule), edge_limits((q[1].inner + plane_qp(mbs, rules, t.up, 2, bits) + 1) >> 1, rule)]
         if limits_off(e[0]) && limits_off(e[1]) { continue }
         if over is .Some(o) {
-            chroma_pair_top(mut buf, cb, cr, stride, t, e, bits, o)
-        } else {
-            chroma_horizontal(mut buf, cb + t.row * stride, cr + t.row * stride, t.step * stride, t.bs, e, bits)
+            let lines = o
+            for p in 1..3u64 { lines.at[p] += t.row * o.stride[p]; lines.stride[p] *= t.step }
+            chroma_top(mut buf, cb + t.row * stride, cr + t.row * stride, t.step * stride, t.bs, e, bits, lines)
         }
     }
     chroma_edges(mut buf, cb + down, cr + down, stride * step, rows, q, rule, tall, bits, .None)
@@ -191,10 +188,10 @@ priv fn limits_by_lane(l: [EdgeLimits; 4], bs: [u8; 16], of: [u8; 16], bits: u32
 }
 
 @inline(never) @overflow(wrap)
-priv fn luma_mixed(mut buf: [i16], at: u64, stride: u64, m: MixedSide, l: [EdgeLimits; 2], bits: u32) {
+priv fn luma_mixed(mut buf: [i16; 15360], at: u64, stride: u64, m: MixedSide, l: [EdgeLimits; 2], bits: u32) {
     let limits = limits_by_lane([l[0], l[1], l[0], l[1]], m.bs, m.of, bits)
-    let p = load_columns(buf, at - 4, at - 4 + 8 * stride, stride)
-    let s = EdgeSamples { p: [p[3], p[2], p[1], p[0]], q: load_columns(buf, at, at + 8 * stride, stride) }
+    let p = columns_at(buf, at - 4, at - 4 + 8 * stride, stride)
+    let s = EdgeSamples { p: [p[3], p[2], p[1], p[0]], q: columns_at(buf, at, at + 8 * stride, stride) }
     filter_normal(mut s, limits[0])
     filter_strong(mut s, limits[1])
     store_columns([s.p[3], s.p[2], s.p[1], s.p[0]], mut buf, at - 4, at - 4 + 8 * stride, stride)
@@ -204,7 +201,7 @@ priv fn luma_mixed(mut buf: [i16], at: u64, stride: u64, m: MixedSide, l: [EdgeL
 /// The same edge in 4:2:0 or 4:2:2 chroma. `l` has the limits of Cb, then Cr. A chroma row takes the
 /// bS of the luma row at its place in the same field.
 @inline(never) @overflow(wrap)
-priv fn chroma_mixed(mut buf: [i16], cb: u64, cr: u64, stride: u64, m: MixedSide, l: [EdgeLimits; 4], field: bool, tall: bool, bits: u32) {
+priv fn chroma_mixed(mut buf: [i16; 15360], cb: u64, cr: u64, stride: u64, m: MixedSide, l: [EdgeLimits; 4], field: bool, tall: bool, bits: u32) {
     if tall {
         for p in 0..2u64 {
             let at = (if p == 0 { cb } else { cr }) - 2
@@ -225,45 +222,9 @@ priv fn chroma_mixed(mut buf: [i16], cb: u64, cr: u64, stride: u64, m: MixedSide
 }
 
 @inline(always) @overflow(wrap)
-priv fn mixed_columns(mut buf: [i16], a: u64, b: u64, stride: u64, limits: [SampleLimits; 2]) {
-    let x = load_columns(buf, a, b, stride)
+priv fn mixed_columns(mut buf: [i16; 15360], a: u64, b: u64, stride: u64, limits: [SampleLimits; 2]) {
+    let x = columns_at(buf, a, b, stride)
     chroma_kernel(mut x, limits[0], false)
     chroma_kernel(mut x, limits[1], true)
     store_columns(x, mut buf, a, b, stride)
-}
-
-/// `luma_top` for a pair that starts at `at`.
-@inline(never) @overflow(wrap)
-priv fn luma_pair_top(mut buf: [i16], at: u64, stride: u64, e: PairTop, l: SampleLimits, canvas: transfuse.media.Canvas, top: u64, line: u64) {
-    let t = [0i16; 128]
-    for i in 0..4u64 {
-        canvas.get(top + e.row * line - (i + 1) * e.step * line, mut t[48 - 16 * i..64 - 16 * i])
-        std.simd.i16x16.store_slice(load_row(buf, at + (e.row + i * e.step) * stride), mut t, 64 + 16 * i)
-    }
-    let whole = (e.bs & 4) != 0
-    luma_horizontal(mut t, 64, 16, whole, l)
-    for i in 0..(if whole { 3u64 } else { 2 }) {
-        canvas.set(top + e.row * line - (i + 1) * e.step * line, t[48 - 16 * i..64 - 16 * i])
-        let q = at + (e.row + i * e.step) * stride
-        std.simd.i16x16.store_slice(load_row(t, 64 + 16 * i), mut buf[q..q + 16], 0)
-    }
-}
-
-/// `chroma_top` for a pair.
-@inline(never) @overflow(wrap)
-priv fn chroma_pair_top(mut buf: [i16], cb: u64, cr: u64, stride: u64, e: PairTop, l: [EdgeLimits; 2], bits: u32, o: Over) {
-    let t = [0i16; 64]
-    for i in 0..2u64 {
-        for p in 0..2u64 {
-            let line = o.stride[p + 1]
-            o.canvas.get(o.at[p + 1] + e.row * line - (i + 1) * e.step * line, mut t[16 - 16 * i + 8 * p..24 - 16 * i + 8 * p])
-        }
-        let q = (e.row + i * e.step) * stride
-        std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(buf, cb + q), mut t, 32 + 16 * i)
-        std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(buf, cr + q), mut t, 40 + 16 * i)
-    }
-    chroma_horizontal(mut t, 32, 40, 16, e.bs, l, bits)
-    for p in 0..2u64 { o.canvas.set(o.at[p + 1] + e.row * o.stride[p + 1] - e.step * o.stride[p + 1], t[16 + 8 * p..24 + 8 * p]) }
-    std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(t, 32), mut buf, cb + e.row * stride)
-    std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(t, 40), mut buf, cr + e.row * stride)
 }

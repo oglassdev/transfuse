@@ -68,22 +68,24 @@ priv fn random_syntax(f: transfuse.media.Format, slice_mbs: u64, reach: u64, mut
     p
 }
 
-/// Reconstructs with rows on many threads.
+/// Reconstructs with rows on many threads. Samples that no row covers stay `fill`.
 priv fn reconstruct(p: PictureSyntax, f: transfuse.media.Format, structure: Structure, slices: [Slice], fill: i16, only_intra: bool = false) -> Vec<i16> needs { std.tasks.Tasks } {
-    let layout = transfuse.media.Layout.of(f)
-    let samples = [fill for _ in 0..layout.len]
+    let blank = transfuse.media.Picture.new(f, transfuse.media.Crop { left: 0, top: 0, width: f.width, height: f.height })
+    for v in mut blank.samples { v = fill }
+    let canvas = transfuse.media.Canvas.new(f)
+    canvas.fill_from(blank)
     let motion = Motion { fields: false, mvs: [[], []], refs: [[], []], pics: [[], []], field: [] }
     let lines = RowLines.new()
     lines.reset(p.mbs_wide, p.mbs_high, f.chroma)
     let pps: Vec<Option<Pps>> = [.Some(test_pps(only_intra))]
     let scales: Vec<Option<Scales>> = [.Some(Scales.build(sloped_lists()))]
     let target = RefPic { slot: 0, structure, id: 0, long_term: false, poc: 0, field_poc: [0, 0] }
-    let ctx = ReconContext { layout: layout.clone(), pps, scales, slices, syntax: p, motion, frames: [], target, lines }
-    let chunk = RowGeometry.of(layout, structure, ctx.is_mbaff()).rows * layout.row
-    let from = transfuse.media.LEAD_ROWS * layout.row
-    let rows = if ctx.is_mbaff() { p.mbs_high / 2 } else { p.mbs_high }
-    std.tasks.par_for_chunks_mut(mut samples[from..from + rows * chunk], chunk) { r, mut c => recon_row(ctx, r, mut c) }
-    samples
+    let ctx = ReconContext { layout: blank.layout.clone(), pps, scales, slices, syntax: p, motion, frames: [], target, lines }
+    let progress = std.Vec.zeroed_atomic_u64(p.mbs_high * PROGRESS_STEP)
+    let done = Finished { canvas, planes: of_structure(canvas.planes, structure), progress }
+    let rows = Vec.filled(if ctx.is_mbaff() { p.mbs_high / 2 } else { p.mbs_high }, 0u8)
+    std.tasks.par_for_chunks_mut(mut rows, 1) { y, mut _ => draw_spans(ctx, y, .None, done) }
+    transfuse.media.Decoded { canvas, crop: blank.crop }.to_picture().samples
 }
 
 test "wild levels give samples in range" {
@@ -106,15 +108,15 @@ test "two fields interleave into the picture the frame rows would give" {
     let field = transfuse.media.Format { width: 64, height: 32, chroma: .C420, luma_bits: 8, chroma_bits: 8 }
     let frame = transfuse.media.Format { height: 64, ..field }
     let p = random_syntax(field, 8, 40, mut noise)
-    let alone = provide { std.tasks.PoolTasks } { reconstruct(p, field, .Frame, slices, -1) }
-    let bottom = provide { std.tasks.PoolTasks } { reconstruct(p, frame, .Bottom, slices, -1) }
+    let alone = provide { std.tasks.PoolTasks } { reconstruct(p, field, .Frame, slices, 9) }
+    let bottom = provide { std.tasks.PoolTasks } { reconstruct(p, frame, .Bottom, slices, 9) }
     let a = transfuse.media.Layout.of(field)
     let b = transfuse.media.Layout.of(frame)
     for i in 0..3u64 {
         for y in 0..a.planes[i].height {
             for x in 0..a.planes[i].width {
                 assert bottom[b.planes[i].at + (2 * y + 1) * b.planes[i].stride + x] == alone[a.planes[i].at + y * a.planes[i].stride + x]
-                assert bottom[b.planes[i].at + 2 * y * b.planes[i].stride + x] == -1
+                assert bottom[b.planes[i].at + 2 * y * b.planes[i].stride + x] == 9
             }
         }
     }
@@ -191,10 +193,15 @@ test "an MBAFF frame of field pairs matches two field pictures" {
     let plain: Vec<Slice> = [test_slice(false)]
     let mbaff: Vec<Slice> = [test_slice(true)]
     provide { std.tasks.PoolTasks } {
-        let got = reconstruct(pairs, f, .Frame, mbaff, -1)
-        let want = reconstruct(top, f, .Top, plain, -1)
-        let odd = reconstruct(bottom, f, .Bottom, plain, -1)
-        for i in 0..want.len() { if want[i] == -1 { want[i] = odd[i] } }
+        let got = reconstruct(pairs, f, .Frame, mbaff, 0)
+        let want = reconstruct(top, f, .Top, plain, 0)
+        let odd = reconstruct(bottom, f, .Bottom, plain, 0)
+        for q in transfuse.media.Layout.of(f).planes {
+            for y in 0..q.height / 2 {
+                let at = q.at + (2 * y + 1) * q.stride
+                for x in at..at + q.width { want[x] = odd[x] }
+            }
+        }
         assert same_planes(got, want, f)
     }
 }

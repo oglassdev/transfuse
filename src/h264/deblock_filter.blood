@@ -172,9 +172,16 @@ priv fn filter_strong(mut s: EdgeSamples, l: SampleLimits) {
 }
 
 /// Filters the luma edges of a macroblock, or those of a 4:4:4 chroma plane. Only macroblock edges
-/// have bS 4, and then all along. The rows over the top edge are in `plane` of `over`, or in `buf`.
+/// have bS 4, and then all along. The rows over the top edge are in `plane` of `over`.
 @inline(never) @overflow(wrap)
-priv fn luma_edges(mut buf: [i16], at: u64, stride: u64, bs: Strengths, transform8: bool, q: EdgeQps, rule: FilterRule, bits: u32, over: Option<Over>, plane: u64) {
+priv fn luma_edges(mut buf: [i16; 15360], at: u64, stride: u64, bs: Strengths, transform8: bool, q: EdgeQps, rule: FilterRule, bits: u32, over: Option<Over>, plane: u64) {
+    if stride == SPAN_ROW { luma_edges_in(mut buf, at, SPAN_ROW, bs, transform8, q, rule, bits, over, plane) }
+    else { luma_edges_in(mut buf, at, 2 * SPAN_ROW, bs, transform8, q, rule, bits, over, plane) }
+}
+
+/// `luma_edges` for a `stride` known to the compiler.
+@inline(always) @overflow(wrap)
+priv fn luma_edges_in(mut buf: [i16; 15360], at: u64, stride: u64, bs: Strengths, transform8: bool, q: EdgeQps, rule: FilterRule, bits: u32, over: Option<Over>, plane: u64) {
     let inner = edge_limits(q.inner, rule)
     let v = bs.v
     let h = bs.h
@@ -191,9 +198,9 @@ priv fn luma_edges(mut buf: [i16], at: u64, stride: u64, bs: Strengths, transfor
             if v[e] == 0 { continue }
             let l = limits_by_four(if e == 0 { edge_limits(q.left, rule) } else { inner }, v[e], bits)
             let a = at + 4 * e
-            let p = if held == e { s.q } else { load_columns(buf, a - 4, a - 4 + 8 * stride, stride) }
+            let p = if held == e { s.q } else { columns_at(buf, a - 4, a - 4 + 8 * stride, stride) }
             s.p = [p[3], p[2], p[1], p[0]]
-            s.q = load_columns(buf, a, a + 8 * stride, stride)
+            s.q = columns_at(buf, a, a + 8 * stride, stride)
             if (v[e] & 4) != 0 {
                 filter_strong(mut s, l)
                 store_columns([s.p[3], s.p[2], s.p[1], s.p[0]], mut buf, a - 4, a - 4 + 8 * stride, stride)
@@ -211,48 +218,48 @@ priv fn luma_edges(mut buf: [i16], at: u64, stride: u64, bs: Strengths, transfor
         if e == 0 && over is .Some(o) {
             luma_top(mut buf, at, stride, (h[0] & 4) != 0, l, o.canvas, o.at[plane], o.stride[plane])
         } else {
-            luma_horizontal(mut buf, at + 4 * e * stride, stride, (h[e] & 4) != 0, l)
+            let from = at + 4 * (e - 1) * stride
+            luma_horizontal(mut buf[from..from + 7 * stride + 16], stride, l, (h[e] & 4) != 0)
         }
     }
 }
 
-/// The top edge when the rows over it are in `canvas`, the last one a `line` before `top`.
+/// The top edge, with the rows over it in `canvas`, the last one a `line` before `top`.
 @inline(never) @overflow(wrap)
-priv fn luma_top(mut buf: [i16], at: u64, stride: u64, whole: bool, l: SampleLimits, canvas: transfuse.media.Canvas, top: u64, line: u64) {
-    let t = [0i16; 128]
-    for i in 0..4u64 {
-        canvas.get(top - (4 - i) * line, mut t[16 * i..16 * i + 16])
-        std.simd.i16x16.store_slice(load_row(buf, at + i * stride), mut t, 64 + 16 * i)
-    }
-    luma_horizontal(mut t, 64, 16, whole, l)
-    let changed = if whole { 3u64 } else { 2 }
-    for i in 0..changed {
-        canvas.set(top - (i + 1) * line, t[48 - 16 * i..64 - 16 * i])
-        std.simd.i16x16.store_slice(load_row(t, 64 + 16 * i), mut buf[at + i * stride..at + i * stride + 16], 0)
-    }
+priv fn luma_top(mut buf: [i16; 15360], at: u64, stride: u64, whole: bool, l: SampleLimits, canvas: transfuse.media.Canvas, top: u64, line: u64) {
+    if stride == SPAN_ROW { luma_across(mut buf[at..at + 3 * SPAN_ROW + 16], SPAN_ROW, whole, l, canvas, top, line) }
+    else { luma_across(mut buf[at..at + 6 * SPAN_ROW + 16], 2 * SPAN_ROW, whole, l, canvas, top, line) }
 }
 
+/// `luma_top` for the rows below the edge.
 @inline(always) @overflow(wrap)
-priv fn luma_horizontal(mut buf: [i16], at: u64, stride: u64, whole: bool, l: SampleLimits) {
-    let step = stride & 0xf_ffff
-    let first = (at - 4 * step) & 0xffff_ffff
+priv fn luma_across(mut q: [i16], stride: u64, whole: bool, l: SampleLimits, canvas: transfuse.media.Canvas, top: u64, line: u64) {
     let s = EdgeSamples { p: [all16(0); 4], q: [all16(0); 4] }
     for i in 0..4u64 {
-        s.p[i] = load_row(buf, first + (3 - i) * step)
-        s.q[i] = load_row(buf, first + (4 + i) * step)
+        s.p[i] = canvas.sixteen(top - (i + 1) * line)
+        s.q[i] = std.simd.i16x16.load_slice(q, i * stride)
     }
     if whole { filter_strong(mut s, l) } else { filter_normal(mut s, l) }
-    let rows = if whole { 3u64 } else { 2 }
-    for i in 0..rows {
-        let above = first + (3 - i) * step
-        let below = first + (4 + i) * step
-        std.simd.i16x16.store_slice(s.p[i], mut buf[above..above + 16], 0)
-        std.simd.i16x16.store_slice(s.q[i], mut buf[below..below + 16], 0)
+    for i in 0..(if whole { 3u64 } else { 2 }) {
+        canvas.set_sixteen(top - (i + 1) * line, s.p[i])
+        std.simd.i16x16.store_slice(s.q[i], mut q, i * stride)
     }
 }
 
+/// The edge over row 4 of the eight rows in `w`.
 @inline(always) @overflow(wrap)
-priv fn load_row(s: [i16], at: u64) -> simd<i16, 16> { std.simd.i16x16.load_slice(s[at..at + 16], 0) }
+priv fn luma_horizontal(mut w: [i16], stride: u64, l: SampleLimits, whole: bool) {
+    let s = EdgeSamples { p: [all16(0); 4], q: [all16(0); 4] }
+    for i in 0..4u64 {
+        s.p[i] = std.simd.i16x16.load_slice(w, (3 - i) * stride)
+        s.q[i] = std.simd.i16x16.load_slice(w, (4 + i) * stride)
+    }
+    if whole { filter_strong(mut s, l) } else { filter_normal(mut s, l) }
+    for i in 0..(if whole { 3u64 } else { 2 }) {
+        std.simd.i16x16.store_slice(s.p[i], mut w, (3 - i) * stride)
+        std.simd.i16x16.store_slice(s.q[i], mut w, (4 + i) * stride)
+    }
+}
 
 /// Interleaves lanes from the low (or high) halves of each 128-bit half. The steps of a transposition
 /// use lanes of growing width: chained 16-bit steps make LLVM rebuild every lane from the first inputs.
@@ -301,24 +308,22 @@ priv fn of_pairs(v: simd<i32, 8>) -> simd<i16, 16> {
     std.simd.i16x16.load(t, 0)
 }
 
-/// Four samples from each of four places. Reads eight, so `s` needs a few samples of slack at its end.
-@inline(always)
-priv fn load_fours(s: [i16], a: u64, b: u64, c: u64, d: u64) -> simd<i16, 16> {
-    let e = load_two_pairs(s, a); let f = load_two_pairs(s, b); let g = load_two_pairs(s, c); let h = load_two_pairs(s, d)
+/// The first four samples of rows `row` and `row + 4` of `top`, then of `low`. Reads eight.
+@inline(always) @overflow(wrap)
+priv fn load_fours(top: [i16], low: [i16], row: u64, stride: u64) -> simd<i16, 16> {
+    let e = first_pairs(top, row * stride); let f = first_pairs(top, (row + 4) * stride)
+    let g = first_pairs(low, row * stride); let h = first_pairs(low, (row + 4) * stride)
     of_pairs(std.simd.i32x8.from_array([e[0], e[1], f[0], f[1], g[0], g[1], h[0], h[1]]))
 }
 
 @inline(always)
-priv fn load_two_pairs(s: [i16], at: u64) -> [i32; 4] {
+priv fn first_pairs(s: [i16], at: u64) -> [i32; 4] {
     let t = [0u8; 16]
-    std.simd.i16x8.store(std.simd.i16x8.load_slice(s[at..at + 8], 0), mut t, 0)
+    std.simd.i16x8.store(std.simd.i16x8.load_slice(s, at), mut t, 0)
     std.simd.i32x4.load(t, 0).to_array()
 }
 
 /// Stores the four samples packed in `v`.
-@inline(always) @overflow(wrap)
-priv fn store_four(v: u64, mut s: [i16], at: u64) { set_four(v, mut s[at..at + 4]) }
-
 @inline(always) @overflow(wrap)
 priv fn set_four(v: u64, mut d: [i16]) {
     d[0] = v.to_i16()
@@ -327,41 +332,48 @@ priv fn set_four(v: u64, mut d: [i16]) {
     d[3] = (v >> 48).to_i16()
 }
 
-/// Four columns of eight rows from `a`, then eight from `b`.
+/// Four columns of the eight rows of `top`, then of `low`.
 @inline(always) @overflow(wrap)
-priv fn load_columns(s: [i16], a: u64, b: u64, stride: u64) -> [simd<i16, 16>; 4] {
-    let top = a & 0xffff_ffff
-    let low = b & 0xffff_ffff
-    let step = stride & 0xf_ffff
-    let r = [all16(0); 4]
-    for i in 0..4u64 {
-        let y = i * step
-        r[i] = load_fours(s, top + y, top + y + 4 * step, low + y, low + y + 4 * step)
-    }
-    let x0 = zip16_low(r[0], r[1]); let x1 = zip16_high(r[0], r[1])
-    let y0 = zip16_low(r[2], r[3]); let y1 = zip16_high(r[2], r[3])
+priv fn load_columns(top: [i16], low: [i16], stride: u64) -> [simd<i16, 16>; 4] {
+    let r0 = load_fours(top, low, 0, stride); let r1 = load_fours(top, low, 1, stride)
+    let r2 = load_fours(top, low, 2, stride); let r3 = load_fours(top, low, 3, stride)
+    let x0 = zip16_low(r0, r1); let x1 = zip16_high(r0, r1)
+    let y0 = zip16_low(r2, r3); let y1 = zip16_high(r2, r3)
     let l0 = zip32_low(x0, y0); let h0 = zip32_high(x0, y0)
     let l1 = zip32_low(x1, y1); let h1 = zip32_high(x1, y1)
     [zip64_low(l0, l1), zip64_high(l0, l1), zip64_low(h0, h1), zip64_high(h0, h1)]
 }
 
-@inline(always) @overflow(wrap)
-priv fn store_columns(v: [simd<i16, 16>; 4], mut s: [i16], a: u64, b: u64, stride: u64) {
-    let top = a & 0xffff_ffff
-    let low = b & 0xffff_ffff
-    let step = stride & 0xf_ffff
+/// Four columns as rows: rows 0 and 1, then 8 and 9, in the first vector, and so on.
+@inline(always)
+priv fn rows_of(v: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
     let x0 = zip16_low(v[0], v[1]); let x1 = zip16_high(v[0], v[1])
     let y0 = zip16_low(v[2], v[3]); let y1 = zip16_high(v[2], v[3])
-    let r = [zip32_low(x0, y0), zip32_high(x0, y0), zip32_low(x1, y1), zip32_high(x1, y1)]
+    [zip32_low(x0, y0), zip32_high(x0, y0), zip32_low(x1, y1), zip32_high(x1, y1)]
+}
+
+/// Stores one half of `rows_of` in eight rows.
+@inline(always) @overflow(wrap)
+priv fn store_half(r: [simd<i16, 16>; 4], half: u64, mut s: [i16], stride: u64) {
     for i in 0..4u64 {
-        let y = 2 * i * step
         let t = [0u8; 32]
         std.simd.i16x16.store(r[i], mut t, 0)
-        store_four(std.bytes.load_u64_le(t, 0), mut s, top + y)
-        store_four(std.bytes.load_u64_le(t, 8), mut s, top + y + step)
-        store_four(std.bytes.load_u64_le(t, 16), mut s, low + y)
-        store_four(std.bytes.load_u64_le(t, 24), mut s, low + y + step)
+        set_four(std.bytes.load_u64_le(t, 16 * half), mut s[2 * i * stride..2 * i * stride + 4])
+        set_four(std.bytes.load_u64_le(t, 16 * half + 8), mut s[(2 * i + 1) * stride..(2 * i + 1) * stride + 4])
     }
+}
+
+/// `load_columns` for eight rows from `a` and eight from `b`.
+@inline(always) @overflow(wrap)
+priv fn columns_at(s: [i16; 15360], a: u64, b: u64, stride: u64) -> [simd<i16, 16>; 4] {
+    load_columns(s[a..a + 7 * stride + 8], s[b..b + 7 * stride + 8], stride)
+}
+
+@inline(always) @overflow(wrap)
+priv fn store_columns(v: [simd<i16, 16>; 4], mut s: [i16; 15360], a: u64, b: u64, stride: u64) {
+    let r = rows_of(v)
+    store_half(r, 0, mut s[a..a + 7 * stride + 4], stride)
+    store_half(r, 1, mut s[b..b + 7 * stride + 4], stride)
 }
 
 /// Chroma-style filtering of `[p1, p0, q0, q1]` (8.7.2.3 and 8.7.2.4): only `p0` and `q0` change.
@@ -384,7 +396,7 @@ priv fn chroma_kernel(mut x: [simd<i16, 16>; 4], l: SampleLimits, whole: bool) {
 
 /// Filters the 4:2:0 or 4:2:2 chroma edges of a macroblock.
 @inline @overflow(wrap)
-priv fn chroma_edges(mut buf: [i16], cb: u64, cr: u64, stride: u64, bs: Strengths, q: [EdgeQps; 2], rule: FilterRule, tall: bool, bits: u32, over: Option<Over>) {
+priv fn chroma_edges(mut buf: [i16; 15360], cb: u64, cr: u64, stride: u64, bs: Strengths, q: [EdgeQps; 2], rule: FilterRule, tall: bool, bits: u32, over: Option<Over>) {
     let inner = [edge_limits(q[0].inner, rule), edge_limits(q[1].inner, rule)]
     let inner_off = limits_off(inner[0]) && limits_off(inner[1])
     for e in 0..2u64 {
@@ -414,54 +426,67 @@ priv fn chroma_edges(mut buf: [i16], cb: u64, cr: u64, stride: u64, bs: Strength
     }
 }
 
-/// The top edge when the rows over it are in a canvas.
+/// The top edge, with the rows over it in a canvas.
 @inline(never) @overflow(wrap)
-priv fn chroma_top(mut buf: [i16], cb: u64, cr: u64, stride: u64, bs: u32, l: [EdgeLimits; 2], bits: u32, o: Over) {
-    let t = [0i16; 64]
-    for i in 0..2u64 {
-        o.canvas.get(o.at[1] - (2 - i) * o.stride[1], mut t[16 * i..16 * i + 8])
-        o.canvas.get(o.at[2] - (2 - i) * o.stride[2], mut t[16 * i + 8..16 * i + 16])
-        std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(buf, cb + i * stride), mut t, 32 + 16 * i)
-        std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(buf, cr + i * stride), mut t, 40 + 16 * i)
-    }
-    chroma_horizontal(mut t, 32, 40, 16, bs, l, bits)
-    o.canvas.set(o.at[1] - o.stride[1], t[16..24])
-    o.canvas.set(o.at[2] - o.stride[2], t[24..32])
-    std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(t, 32), mut buf, cb)
-    std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(t, 40), mut buf, cr)
+priv fn chroma_top(mut buf: [i16; 15360], cb: u64, cr: u64, stride: u64, bs: u32, l: [EdgeLimits; 2], bits: u32, o: Over) {
+    let x = [
+        join_eights(o.canvas.eight(o.at[1] - 2 * o.stride[1]), o.canvas.eight(o.at[2] - 2 * o.stride[2])),
+        join_eights(o.canvas.eight(o.at[1] - o.stride[1]), o.canvas.eight(o.at[2] - o.stride[2])),
+        join_eights(std.simd.i16x8.load_slice(buf, cb), std.simd.i16x8.load_slice(buf, cr)),
+        join_eights(std.simd.i16x8.load_slice(buf, cb + stride), std.simd.i16x8.load_slice(buf, cr + stride)),
+    ]
+    chroma_kernel(mut x, limits_by_two(l, bs, bits), (bs & 4) != 0)
+    o.canvas.set_eight(o.at[1] - o.stride[1], eight_of(x[1], 0))
+    o.canvas.set_eight(o.at[2] - o.stride[2], eight_of(x[1], 1))
+    std.simd.i16x8.store_slice(eight_of(x[2], 0), mut buf, cb)
+    std.simd.i16x8.store_slice(eight_of(x[2], 1), mut buf, cr)
+}
+
+@inline(always)
+priv fn join_eights(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 16> {
+    let c = a.to_array(); let d = b.to_array()
+    std.simd.i16x16.from_array([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+}
+
+/// The first or, with `half` 1, the last eight lanes.
+@inline(always) @overflow(wrap)
+priv fn eight_of(v: simd<i16, 16>, half: u64) -> simd<i16, 8> {
+    let t = [0u8; 32]
+    std.simd.i16x16.store(v, mut t, 0)
+    std.simd.i16x8.load(t, 16 * half)
 }
 
 /// One horizontal edge, eight samples wide, of both chroma planes.
 @inline(never) @overflow(wrap)
-priv fn chroma_horizontal(mut buf: [i16], cb: u64, cr: u64, stride: u64, bs: u32, l: [EdgeLimits; 2], bits: u32) {
+priv fn chroma_horizontal(mut buf: [i16; 15360], cb: u64, cr: u64, stride: u64, bs: u32, l: [EdgeLimits; 2], bits: u32) {
     let a = cb - 2 * stride
     let b = cr - 2 * stride
     let x = [all16(0); 4]
-    for i in 0..4u64 {
-        let c = std.simd.i16x8.load_slice(buf, a + i * stride).to_array()
-        let d = std.simd.i16x8.load_slice(buf, b + i * stride).to_array()
-        x[i] = std.simd.i16x16.from_array([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
-    }
+    for i in 0..4u64 { x[i] = join_eights(std.simd.i16x8.load_slice(buf, a + i * stride), std.simd.i16x8.load_slice(buf, b + i * stride)) }
     chroma_kernel(mut x, limits_by_two(l, bs, bits), (bs & 4) != 0)
     for i in 1..3u64 {
-        let c = x[i].to_array()
-        std.simd.i16x8.store_slice(std.simd.i16x8.from_array([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]), mut buf, a + i * stride)
-        std.simd.i16x8.store_slice(std.simd.i16x8.from_array([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]), mut buf, b + i * stride)
+        std.simd.i16x8.store_slice(eight_of(x[i], 0), mut buf, a + i * stride)
+        std.simd.i16x8.store_slice(eight_of(x[i], 1), mut buf, b + i * stride)
     }
 }
 
 /// One vertical edge, eight rows high, of both chroma planes.
 @inline(never) @overflow(wrap)
-priv fn chroma_vertical(mut buf: [i16], cb: u64, cr: u64, stride: u64, bs: u32, l: [EdgeLimits; 2], bits: u32) {
-    let x = load_columns(buf, cb - 2, cr - 2, stride)
-    chroma_kernel(mut x, limits_by_two(l, bs, bits), (bs & 4) != 0)
-    store_columns(x, mut buf, cb - 2, cr - 2, stride)
+priv fn chroma_vertical(mut buf: [i16; 15360], cb: u64, cr: u64, stride: u64, bs: u32, l: [EdgeLimits; 2], bits: u32) {
+    if stride == SPAN_ROW { chroma_edge_columns(mut buf, cb - 2, cr - 2, SPAN_ROW, limits_by_two(l, bs, bits), (bs & 4) != 0) }
+    else { chroma_edge_columns(mut buf, cb - 2, cr - 2, 2 * SPAN_ROW, limits_by_two(l, bs, bits), (bs & 4) != 0) }
+}
+
+/// Filters across the middle of four columns: eight rows from `a` and eight from `b`.
+@inline(always)
+priv fn chroma_edge_columns(mut buf: [i16; 15360], a: u64, b: u64, stride: u64, l: SampleLimits, whole: bool) {
+    let x = columns_at(buf, a, b, stride)
+    chroma_kernel(mut x, l, whole)
+    store_columns(x, mut buf, a, b, stride)
 }
 
 /// One vertical edge, sixteen rows high, of one 4:2:2 chroma plane.
 @inline(never) @overflow(wrap)
-priv fn chroma_vertical_tall(mut buf: [i16], at: u64, stride: u64, bs: u32, l: EdgeLimits, bits: u32) {
-    let x = load_columns(buf, at - 2, at - 2 + 8 * stride, stride)
-    chroma_kernel(mut x, limits_by_four(l, bs, bits), (bs & 4) != 0)
-    store_columns(x, mut buf, at - 2, at - 2 + 8 * stride, stride)
+priv fn chroma_vertical_tall(mut buf: [i16; 15360], at: u64, stride: u64, bs: u32, l: EdgeLimits, bits: u32) {
+    chroma_edge_columns(mut buf, at - 2, at - 2 + 8 * stride, stride, limits_by_four(l, bs, bits), (bs & 4) != 0)
 }

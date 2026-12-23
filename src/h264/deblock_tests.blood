@@ -315,19 +315,17 @@ priv fn deblock_spec_vectors(m: Motion, block: u64) -> Vec<(i32, Mv)> {
     out
 }
 
-/// Runs the filter on one and on many threads and returns the number of samples it changed.
+/// Runs the filter and returns the number of samples it changed.
 priv fn deblock_compare(s: DeblockScene, label: str) -> u64 needs { std.test.Asserts, std.tasks.Tasks } {
     let want = s.samples.clone()
     let got = s.samples.clone()
-    let alone = s.samples.clone()
     deblock_spec(s.context(), mut want)
     deblock_picture(s.context(), mut DeblockLines.new(), mut got)
-    deblock_in_place(s.context(), mut alone)
     let changed = 0u64
     let wrong = 0u64
     for i in 0..want.len() {
         if want[i] != s.samples[i] { changed += 1 }
-        if want[i] != got[i] || want[i] != alone[i] { wrong += 1 }
+        if want[i] != got[i] { wrong += 1 }
     }
     std.test.assert_eq(label, wrong, 0)
     changed
@@ -370,17 +368,17 @@ test "deblocking an MBAFF frame mixes frame and field pairs" {
     }
 }
 
-test "deblocking a wide picture on many threads matches one thread" {
+test "deblocking a wide picture on many threads matches the equations" {
     for mbaff in [false, true] {
         let scene = deblock_scene(3, .C420, 8, .Frame, mbaff, 40, 12)
-        let alone = scene.samples.clone()
-        deblock_in_place(scene.context(), mut alone)
+        let want = scene.samples.clone()
+        deblock_spec(scene.context(), mut want)
         provide { std.tasks.PoolTasks } {
             let lines = DeblockLines.new()
             for _ in 0..20u64 {
                 let got = scene.samples.clone()
                 deblock_picture(scene.context(), mut lines, mut got)
-                assert got == alone
+                assert got == want
             }
         }
     }
