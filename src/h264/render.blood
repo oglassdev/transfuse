@@ -206,7 +206,6 @@ priv fn render_picture(mut w: Work, job: Job, sets: ParameterSets, pool: [Frame]
         layout, pps: sets.pps, scales: sets.scales, slices: job.slices, syntax: job.syntax, motion: w.frame.motion, frames: pool, target,
         lines: w.lines,
     }
-    recon_picture(ctx, mut w.frame.picture.samples)
     let edges = DeblockContext { layout, target, pps: sets.pps, slices: job.slices, syntax: job.syntax, motion: w.frame.motion }
-    deblock_picture(edges, mut w.filtered, mut w.frame.picture.samples)
+    finish_picture(ctx, edges, mut w.filtered, mut w.frame.picture.samples)
 }

@@ -22,17 +22,78 @@ fn cavlc_column(left: u8, top: u8) -> u64 {
 /// The magnitude `pack_level` can hold.
 priv const LEVEL_LIMIT: u32 = 1 << 21
 
+/// The bits ahead of a `Reader`, kept in registers while a block is parsed.
+@derive(Copy)
+priv struct Window {
+    data: [u8]
+    /// The next bits from the top, at least `have` of them.
+    bits: u64
+    have: u32
+    /// The byte after those `have` bits.
+    next: u64
+}
+
+/// The 8 bytes from `at`, most significant first. Bytes past the end are zeros.
+@inline(always) @overflow(wrap)
+priv fn load64(data: [u8], at: u64) -> u64 {
+    if at + 8 <= data.len() { std.bytes.load_u64_be(data, at) } else { load_tail(data, at) }
+}
+
+@cold @overflow(wrap)
+priv fn load_tail(data: [u8], at: u64) -> u64 {
+    let r = transfuse.bits.Reader { data, pos: at * 8 }
+    let high = r.peek32()
+    r.skip(32)
+    (high.to_u64() << 32) | r.peek32().to_u64()
+}
+
+@inline(always) @overflow(wrap)
+priv fn Window.of(r: transfuse.bits.Reader) -> Window {
+    let skew = (r.pos & 7).to_u32()
+    let at = r.pos >> 3
+    Window { data: r.data, bits: load64(r.data, at) << skew, have: 56 - skew, next: at + 7 }
+}
+
+/// Position in bits.
+@inline(always) @overflow(wrap)
+priv fn Window.pos(w: Window) -> u64 { w.next * 8 - w.have.to_u64() }
+
+/// Makes at least 56 bits available. Past the end they are zeros.
+@inline(always) @overflow(wrap)
+priv fn Window.refill(mut w: Window) {
+    w.bits |= load64(w.data, w.next) >> w.have
+    w.next += ((63 - w.have) >> 3).to_u64()
+    w.have |= 56
+}
+
+@inline(always) @overflow(wrap)
+priv fn Window.skip(mut w: Window, n: u32) {
+    w.bits = w.bits << n
+    w.have -= n
+}
+
+@inline(always)
+priv fn Window.leading_zeros(w: Window) -> u32 { w.bits.leading_zeros().to_u32() }
+
+/// Takes `n` bits, 1 to 32.
+@inline(always) @overflow(wrap)
+priv fn Window.take(mut w: Window, n: u32) -> u32 {
+    let v = (w.bits >> (64 - n)).to_u32()
+    w.skip(n)
+    v
+}
+
 /// `residual_block_cavlc` (7.3.5.3.2) for a block of `scan.len()` coefficients. Appends the
 /// coefficients, highest scan position first, after a header for `block` unless `block` is negative.
 /// Returns TotalCoeff.
 @overflow(wrap)
 fn cavlc_block(mut r: transfuse.bits.Reader, mut levels: Vec<i32>, column: u64, block: i32, scan: [u8]) -> u32 fails { transfuse.media.Error } {
-    let bits = r.peek32()
+    let w = Window.of(r)
     let token = if column == COLUMN_FIXED {
-        COEFF_TOKEN_FIXED[(bits >> 26).to_u64()].to_u32()
+        COEFF_TOKEN_FIXED[w.bits >> 58].to_u32()
     } else {
-        let zeros = std.num.min(bits.leading_zeros(), 15)
-        COEFF_TOKEN[column * 128 + (zeros * 8 + (((bits << zeros) << 1) >> 29)).to_u64()].to_u32()
+        let zeros = std.num.min(w.leading_zeros(), 15)
+        COEFF_TOKEN[column * 128 + zeros.to_u64() * 8 + (((w.bits << zeros) << 1) >> 61)].to_u32()
     }
     let used = token & 31
     let count = token >> 8
@@ -44,86 +105,92 @@ fn cavlc_block(mut r: transfuse.bits.Reader, mut levels: Vec<i32>, column: u64, 
     if used == 0 || count > most { fail .Malformed { what: "coeff_token" } }
     if block >= 0 { levels.push(block_header(block.to_u32(), count)) }
 
-    let ones = (token >> 5) & 3
+    // Levels without a position yet. There are at most three trailing ones, and what isn't one gets
+    // overwritten or stays unused.
     let value: [i32; 16] = [0; 16]
-    let signs = bits << used
-    for i in 0..ones { value[i.to_u64()] = 1 - 2 * ((signs << i) >> 31).to_i32() }
-    r.skip(used + ones)
-    if count > ones { cavlc_levels(mut r, mut value, ones, count)? }
+    let ones = (token >> 5) & 3
+    w.skip(used)
+    for k in 0..3u64 { value[k] = pack_level(1 - ((w.bits >> (62 - k.to_u32())) & 2).to_i32(), 0) }
+    w.skip(ones)
+    if count > ones {
+        cavlc_levels(mut w, mut value, ones, count)?
+        // Enough for the longest `total_zeros` and all `run_before` codes of a block. Those after at
+        // most three trailing ones fit in what the window started with.
+        w.refill()
+    }
 
     let zeros = 0u32
     if count < most {
-        let bits = r.peek32()
-        let lead = std.num.min(bits.leading_zeros(), 15)
-        let next = (bits << lead) << 1
+        let lead = std.num.min(w.leading_zeros(), 15)
+        let next = (w.bits << lead) << 1
         let code = if most >= 15 {
-            TOTAL_ZEROS[(count * 64 + lead * 4 + (next >> 30)).to_u64() & 1023]
+            TOTAL_ZEROS[((count * 64 + lead * 4).to_u64() + (next >> 62)) & 1023]
         } else if most == 4 {
-            TOTAL_ZEROS_420[(count * 16 + std.num.min(lead, 7) * 2 + (next >> 31)).to_u64() & 63]
+            TOTAL_ZEROS_420[((count * 16 + std.num.min(lead, 7) * 2).to_u64() + (next >> 63)) & 63]
         } else {
-            TOTAL_ZEROS_422[(count * 32 + std.num.min(lead, 7) * 4 + (next >> 30)).to_u64() & 255]
+            TOTAL_ZEROS_422[((count * 32 + std.num.min(lead, 7) * 4).to_u64() + (next >> 62)) & 255]
         }
         zeros = (code >> 4).to_u32()
         if code == 0 || count + zeros > most { fail .Malformed { what: "total_zeros" } }
-        r.skip((code & 15).to_u32())
+        w.skip((code & 15).to_u32())
     }
 
     let at = count + zeros - 1
-    let i = 0u64
-    while true {
-        levels.push(pack_level(value[i & 15], scan[at.to_u64()].to_u32()))
-        i += 1
-        if i == count.to_u64() { return count }
-        if zeros > 0 {
-            let bits = r.peek32()
-            let code = RUN_BEFORE[(std.num.min(zeros, 7) * 8 + (bits >> 29)).to_u64() & 63].to_u32()
-            let run = code >> 4
-            if code == 0 {
-                let lead = bits.leading_zeros()
-                run = lead + 4
-                r.skip(lead + 1)
-            } else {
-                r.skip(code & 15)
-            }
+    let last = (count - 1).to_u64()
+    for i in 0..last {
+        levels.push(value[i & 15] | scan[at.to_u64()].to_i32())
+        let code = RUN_BEFORE[((std.num.min(zeros, 7) * 8).to_u64() + (w.bits >> 61)) & 63].to_u32()
+        let run = code >> 4
+        if code == LONG_RUN {
+            let lead = w.leading_zeros()
+            run = lead + 4
             if run > zeros { fail .Malformed { what: "run_before" } }
-            zeros -= run
-            at -= run
+            w.skip(lead + 1)
+        } else {
+            w.skip(code & 15)
         }
-        at -= 1
+        zeros -= run
+        at -= run + 1
     }
+    levels.push(value[last & 15] | scan[at.to_u64()].to_i32())
+    r.pos = w.pos()
     count
 }
 
 /// Reads the levels after the trailing ones (9.2.2).
 @inline(always) @overflow(wrap)
-priv fn cavlc_levels(mut r: transfuse.bits.Reader, mut value: [i32; 16], ones: u32, count: u32) fails { transfuse.media.Error } {
+priv fn cavlc_levels(mut w: Window, mut value: [i32; 16], ones: u32, count: u32) fails { transfuse.media.Error } {
     let size = if count > 10 && ones < 3 { 1u32 } else { 0 }
     let extra = if ones < 3 { 2u32 } else { 0 }
     for i in ones..count {
-        let bits = r.peek32()
-        let prefix = bits.leading_zeros()
+        w.refill()
+        let prefix = w.leading_zeros()
         let code = 0u32
         if prefix < 14 || (prefix == 14 && size > 0) {
-            code = (prefix << size) + (((bits << prefix) & 0x7fffffff) >> (31 - size))
-            r.skip(prefix + 1 + size)
+            w.skip(prefix)
+            // The 1 that ends the prefix and the suffix.
+            code = (prefix << size) + (w.bits >> (63 - size)).to_u32() - (1 << size)
+            w.skip(1 + size)
         } else if prefix == 14 {
-            code = 14 + ((bits << 15) >> 28)
-            r.skip(19)
+            w.skip(15)
+            code = 14 + w.take(4)
         } else {
             // Profiles of up to 14 bits stay below a prefix of 26.
             if prefix > 25 { fail .Malformed { what: "level_prefix" } }
-            r.skip(prefix + 1)
+            w.skip(prefix + 1)
             let suffix = prefix - 3
-            code = (15 << size) + (r.peek32() >> (32 - suffix)) + (1 << suffix) - 4096
+            code = (15 << size) + w.take(suffix) + (1 << suffix) - 4096
             if size == 0 { code += 15 }
-            r.skip(suffix)
+            if (code + extra + 2) >> 1 >= LEVEL_LIMIT { fail .Malformed { what: "coefficient level" } }
         }
         code += extra
         extra = 0
         let magnitude = (code + 2) >> 1
-        if magnitude >= LEVEL_LIMIT { fail .Malformed { what: "coefficient level" } }
-        value[i.to_u64() & 15] = if (code & 1) == 0 { magnitude.to_i32() } else { -magnitude.to_i32() }
-        if size == 0 { size = 1 }
-        if magnitude > (3 << (size - 1)) && size < 6 { size += 1 }
+        let sign = -(code & 1).to_i32()
+        value[i.to_u64() & 15] = pack_level((magnitude.to_i32() ^ sign) - sign, 0)
+        size = std.num.max(size, 1) + (if magnitude > SUFFIX_GROWS[(size & 7).to_u64()] { 1 } else { 0 })
     }
 }
+
+/// The largest magnitude that keeps `suffixLength`, by its value before the level.
+priv const SUFFIX_GROWS: [u32; 8] = [3, 3, 6, 12, 24, 48, 0xffffffff, 0xffffffff]

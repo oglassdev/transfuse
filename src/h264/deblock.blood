@@ -97,12 +97,34 @@ priv fn DeblockLines.reset(mut l: DeblockLines, g: FilterGrid) {
 
 /// Applies the deblocking filter (8.7) to a reconstructed picture. For a field picture `samples` is
 /// the whole frame and only the rows of `target`'s parity change. `lines` may come from any picture.
-@overflow(wrap)
 pub fn deblock_picture(c: DeblockContext, mut lines: DeblockLines, mut samples: [i16]) needs { std.tasks.Tasks } {
+    if !c.worth_threads() { deblock_in_place(c, mut samples); return }
+    filter_rows(.None, c, mut lines, mut samples)
+}
+
+/// Reconstructs and deblocks a picture. Threads filter each macroblock row right after
+/// reconstructing it, while it is still in their caches.
+pub fn finish_picture(ctx: ReconContext, c: DeblockContext, mut lines: DeblockLines, mut samples: [i16]) needs { std.tasks.Tasks } {
+    if !c.worth_threads() || !has_work(c, FilterGrid.of(c)) {
+        recon_picture(ctx, mut samples)
+        deblock_picture(c, mut lines, mut samples)
+        return
+    }
+    filter_rows(.Some(ctx), c, mut lines, mut samples)
+}
+
+/// Whether there are threads and rows to share.
+priv fn DeblockContext.worth_threads(c: DeblockContext) -> bool needs { std.tasks.Tasks } {
+    let g = FilterGrid.of(c)
+    std.tasks.Tasks.width() > 1 && (if c.is_mbaff() { g.high / 2 } else { g.high }) > 1
+}
+
+/// Filters every macroblock row, or row of pairs, on some thread, after reconstructing it if `recon` says how.
+@overflow(wrap)
+priv fn filter_rows(recon: Option<ReconContext>, c: DeblockContext, mut lines: DeblockLines, mut samples: [i16]) needs { std.tasks.Tasks } {
     let g = FilterGrid.of(c)
     let mbaff = c.is_mbaff()
     let high = if mbaff { g.high / 2 } else { g.high }
-    if high < 2 || std.tasks.Tasks.width() < 2 { deblock_in_place(c, mut samples); return }
     if samples.len() < c.layout.len || !has_work(c, g) { return }
     let rules = rules_of(c)
     lines.reset(g)
@@ -114,6 +136,7 @@ pub fn deblock_picture(c: DeblockContext, mut lines: DeblockLines, mut samples: 
     let below: [std.sync.Atomic<u64>] = lines.samples
     let progress: [std.sync.Atomic<u64>] = lines.progress
     std.tasks.par_for_chunks_mut(mut samples[from..to], chunk) { y, mut part =>
+        if recon is .Some(ctx) { recon_row(ctx, y, mut part) }
         if mbaff {
             filter_pairs(c, g, rules, y, mut part, rows, below, progress, words)
         } else {

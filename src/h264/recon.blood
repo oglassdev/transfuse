@@ -74,6 +74,7 @@ priv fn wait_slow(progress: [std.sync.Atomic<u64>], row: u64, need: u64) {
 }
 
 /// Everything reconstruction reads. All rows of a picture share one.
+@derive(Copy)
 pub struct ReconContext {
     pub layout: transfuse.media.Layout
     /// By id, like `scales`.

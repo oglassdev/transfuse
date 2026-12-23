@@ -154,7 +154,7 @@ const TOTAL_ZEROS_422: [u8; 256] = [
 ]
 
 /// Table 9-10 as `[min(zerosLeft, 7) * 8 + next 3 bits]`. An entry is `length | run_before << 4`.
-/// 0 stands for the longer codes of `zerosLeft > 6`.
+/// Without zeros left there is no code. `LONG_RUN` stands for the longer codes of `zerosLeft > 6`.
 const RUN_BEFORE: [u8; 64] = [
     0, 0, 0, 0, 0, 0, 0, 0,
     17, 17, 17, 17, 1, 1, 1, 1,
@@ -163,5 +163,6 @@ const RUN_BEFORE: [u8; 64] = [
     67, 51, 34, 34, 18, 18, 2, 2,
     83, 67, 51, 35, 18, 18, 2, 2,
     19, 35, 67, 51, 99, 83, 2, 2,
-    0, 99, 83, 67, 51, 35, 19, 3,
+    255, 99, 83, 67, 51, 35, 19, 3,
 ]
+const LONG_RUN: u32 = 255

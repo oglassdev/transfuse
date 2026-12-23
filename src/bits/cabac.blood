@@ -110,6 +110,27 @@ pub fn Core.bin(mut c: Core, mut state: u8) -> u32 {
     (s.to_u32() & 1) ^ (if is_lps { 1 } else { 0 })
 }
 
+/// `bin` when `on` is 1; when it is 0, returns 0 and changes nothing. Takes the same steps either way,
+/// for a bin whose presence is hard to predict.
+@inline(always) @overflow(wrap)
+pub fn Core.bin_if(mut c: Core, mut state: u8, on: u32) -> u32 {
+    let s = state
+    let mask = 0u64 - on.to_u64()
+    // A range of 0 for the least probable symbol leaves the registers alone.
+    let row = STATES[(s & 127).to_u64()] & mask
+    let lps = (row << ((c.range >> 58) & 24)) & (255 * UNIT)
+    let mps_range = c.range - lps
+    let is_lps = c.value >= mps_range
+    let value = if is_lps { c.value - mps_range } else { c.value }
+    let r = if is_lps { lps } else { mps_range }
+    state = ((if is_lps { row >> 8 } else { row }) | (s.to_u64() & (mask ^ ~0u64))).to_u8()
+    let shift = r.leading_zeros()
+    c.range = r << shift
+    c.value = value << shift
+    c.extra -= shift
+    (s.to_u32() ^ (if is_lps { 1 } else { 0 })) & on
+}
+
 /// `DecodeBypass`, from bits a `refill` has left.
 @inline(always) @overflow(wrap)
 pub fn Core.bypass(mut c: Core) -> u32 {
