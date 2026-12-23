@@ -1,4 +1,4 @@
-namespace transfuse.h264.encode
+namespace transfuse.encode
 
 /// QP offsets of the first `count` steps, from texture and from what the window takes from them.
 fn Lookahead.offsets(la: Lookahead, steps: [Step], count: u64, end: u64) -> Vec<Vec<f32>> {
@@ -59,12 +59,12 @@ fn hidden_cost(qp: f64) -> f32 { (5.0 * std.f64.exp2((qp - 4.0) / 6.0)).to_f32()
 /// takes from its references, `1 - inter / intra`, of its own content and of what depends on it.
 /// `hidden` of `inter` doesn't count, since the references' samples stay as they are.
 priv fn propagate(frames: [LowFrame], base: u64, size: LowSize, s: Step, own: [f32], mut to: Vec<Importance>, first: u64, hidden: f32) {
-    if s.kind is .I { return }
+    if s.kind is .Intra { return }
     let f = frames[s.frame - base]
     let n = size.wide * size.high
     let lo = s.lo - first
     let hi = s.hi - first
-    if s.kind is .P {
+    if s.kind is .Forward {
         let inter = f.best_before(s.frame - s.lo)
         for i in 0..n {
             let amount = passed_on(f, i, inter.costs[i], own[i], hidden)

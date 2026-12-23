@@ -1,11 +1,11 @@
 namespace transfuse.hevc.encode
 
 /// The buffer that the sequence parameter sets describe, and every access unit.
-priv fn units_of(stream: [u8]) -> (transfuse.media.Hrd, Vec<transfuse.h264.encode.TimedUnit>) fails { transfuse.media.Error } {
-    let units: Vec<transfuse.h264.encode.TimedUnit> = []
+priv fn units_of(stream: [u8]) -> (transfuse.media.Hrd, Vec<transfuse.encode.TimedUnit>) fails { transfuse.media.Error } {
+    let units: Vec<transfuse.encode.TimedUnit> = []
     let h = transfuse.media.Hrd { bits_per_second: 1, bits: 0, initial_delay_len: 1, removal_delay_len: 1, output_delay_len: 1 }
     let from = 0u64
-    let next = transfuse.h264.encode.TimedUnit { bits: 0, start: .None, removal: 0, output: 0 }
+    let next = transfuse.encode.TimedUnit { bits: 0, start: .None, removal: 0, output: 0 }
     // `au_cpb_removal_delay_minus1` of the last reference picture, or `None` if it started a period.
     let kept: Option<u64> = .None
     for n in transfuse.bits.split_annexb(stream) {
@@ -16,7 +16,7 @@ priv fn units_of(stream: [u8]) -> (transfuse.media.Hrd, Vec<transfuse.h264.encod
             let at = 0u64
             let delta: Option<u64> = .None
             while rbsp[at] != 0x80 {
-                let (message, payload, end) = transfuse.h264.encode.message_at(rbsp, at)
+                let (message, payload, end) = transfuse.encode.message_at(rbsp, at)
                 at = end
                 let r = transfuse.bits.Reader.new(payload)
                 if message == 0 {
@@ -33,7 +33,7 @@ priv fn units_of(stream: [u8]) -> (transfuse.media.Hrd, Vec<transfuse.h264.encod
         }
         if kind > 31 { continue }
         if kind != 0 { kept = if next.start.is_none() { .Some(next.removal - 1) } else { .None } }
-        units.push(transfuse.h264.encode.TimedUnit { bits: 8 * (n.to - from), ..next })
+        units.push(transfuse.encode.TimedUnit { bits: 8 * (n.to - from), ..next })
         from = n.to
         next.start = .None
     }
@@ -42,16 +42,16 @@ priv fn units_of(stream: [u8]) -> (transfuse.media.Hrd, Vec<transfuse.h264.encod
 
 test "the times in the stream keep the buffer from running empty" {
     provide { std.tasks.PoolTasks } {
-        let format = transfuse.h264.encode.VideoFormat { width: 150, height: 86, rate: [30000, 1001] }
-        let limit = transfuse.h264.encode.BufferLimit { bits_per_second: 250_000.0, bits: 20_000.0 }
-        let e = Encoder.new(transfuse.h264.encode.EncodeOptions { format, rate: .Crf { crf: 14.0 }, limit: .Some(limit), hrd: true, effort: 0, max_key: 12 })
+        let format = transfuse.encode.VideoFormat { width: 150, height: 86, rate: [30000, 1001] }
+        let limit = transfuse.encode.BufferLimit { bits_per_second: 250_000.0, bits: 20_000.0 }
+        let e = Encoder.new(transfuse.encode.EncodeOptions { format, rate: .Crf { crf: 14.0 }, limit: .Some(limit), hrd: true, effort: 0, max_key: 12 })
         let stream: Vec<u8> = []
-        for t in 0..30u64 { e.push<std.tasks.NoError>(transfuse.h264.encode.moving_scene(format, t), mut stream) { _ => {} } }
+        for t in 0..30u64 { e.push<std.tasks.NoError>(transfuse.encode.moving_scene(format, t), mut stream) { _ => {} } }
         e.finish<std.tasks.NoError>(mut stream) { _ => {} }
         assert e.missed() == 0
         let (h, units) = units_of(stream)?
         assert h.bits_per_second <= 250_000 && h.bits_per_second > 249_900 && h.bits == 20_000
         assert units.len() == 30
-        transfuse.h264.encode.check_times(h, units, 1001.0 / 30000.0, 1001.0 / 30000.0)
+        transfuse.encode.check_times(h, units, 1001.0 / 30000.0, 1001.0 / 30000.0)
     }
 }

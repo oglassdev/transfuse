@@ -37,8 +37,8 @@ fn rate_factor(chroma: transfuse.media.Chroma, bits: u32) -> f64 {
 
 /// The lowest level for the picture size, speed and bitrate, or the highest. The High tier only where the
 /// Main tier of the same level doesn't allow the bitrate.
-fn level_of(o: transfuse.h264.encode.EncodeOptions) -> Level {
-    let coded = transfuse.h264.encode.coded_format(o.format)
+fn level_of(o: transfuse.encode.EncodeOptions) -> Level {
+    let coded = transfuse.encode.coded_format(o.format)
     let samples = coded.width * coded.height
     let rate = o.format.rate
     let speed = (samples * rate[0].to_u64() + rate[1].to_u64() - 1) / rate[1].to_u64()

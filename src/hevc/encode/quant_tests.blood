@@ -76,8 +76,8 @@ fn check_blocks(seed: u64, trellis: bool, sign_hiding: bool, skip_allowed: bool)
             let cost = FrozenCost { ctx: states }
             let skip = c.residual is .Skip
             let chroma = b.plane > 0
-            transfuse.h264.encode.BinSink.bin(mut cost, b.cbf_ctx.to_u32(), 1)
-            if skip_allowed && b.log2 == 2 { transfuse.h264.encode.BinSink.bin(mut cost, (transfuse.hevc.CTX_TRANSFORM_SKIP + (if chroma { 1 } else { 0 })).to_u32(), if skip { 1 } else { 0 }) }
+            transfuse.bits.BinSink.bin(mut cost, b.cbf_ctx.to_u32(), 1)
+            if skip_allowed && b.log2 == 2 { transfuse.bits.BinSink.bin(mut cost, (transfuse.hevc.CTX_TRANSFORM_SKIP + (if chroma { 1 } else { 0 })).to_u32(), if skip { 1 } else { 0 }) }
             put_residual(mut cost, levels[1..], transfuse.hevc.Block { log2: b.log2, chroma, scan: b.scan(), sign_hiding, flat_context: false, rice_stat: .None, align: false })
             assert std.f32.abs(c.bits - cost.bits.to_f32()) <= 0.5
         }
@@ -121,7 +121,7 @@ test "exact levels restore the source with the bits the coder says" {
         assert levels.len() == 1 + c.levels_len.to_u64()
         if !(c.residual is .None) {
             let cost = FrozenCost { ctx: states }
-            transfuse.h264.encode.BinSink.bin(mut cost, b.cbf_ctx.to_u32(), 1)
+            transfuse.bits.BinSink.bin(mut cost, b.cbf_ctx.to_u32(), 1)
             let tb = transfuse.hevc.Tb {
                 x: 0, y: 0, plane: b.plane, log2: b.log2.to_u8(), intra: b.intra, residual: c.residual, rdpcm: c.rdpcm, qp: 0, levels_at: 1, levels_len: c.levels_len,
             }

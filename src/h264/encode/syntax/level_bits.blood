@@ -20,7 +20,7 @@ priv fn frozen_levels(ctx: [u8; 1024], cat: u32, end: u32, map: u64, list: [i32;
         let sign = list[at & 63] >> 31
         let m = ((list[at & 63] ^ sign) - sign).to_u32()
         let big = one_if(m > 1)
-        bits += bin_cost(ctx, base + t.one, big) + BYPASS_COST
+        bits += bin_cost(ctx, base + t.one, big) + transfuse.bits.BYPASS_COST
         bits += (rest_cost(m, bin_cost(ctx, base + t.more, 1), bin_cost(ctx, base + t.more, 0))) & (0 - big)
         t = t.after(cat, m)
     }
@@ -33,12 +33,12 @@ priv fn rest_cost(m: u32, step: u32, stop: u32) -> u32 {
     if m < 15 { return (m - 2) * step + stop }
     // An Exp-Golomb code of order 0 follows the 13 bins.
     let zeros = 31 - (m - 14).leading_zeros()
-    13 * step + (2 * zeros + 1) * BYPASS_COST
+    13 * step + (2 * zeros + 1) * transfuse.bits.BYPASS_COST
 }
 
 /// The cost of a nonzero level of magnitude `m` with its sign, given the block's first context for levels.
 @inline(always) @overflow(wrap)
 priv fn level_cost(ctx: [u8; 1024], base: u32, t: LevelState, m: u32) -> u32 {
-    if m == 1 { return bin_cost(ctx, base + t.one, 0) + BYPASS_COST }
-    bin_cost(ctx, base + t.one, 1) + BYPASS_COST + rest_cost(m, bin_cost(ctx, base + t.more, 1), bin_cost(ctx, base + t.more, 0))
+    if m == 1 { return bin_cost(ctx, base + t.one, 0) + transfuse.bits.BYPASS_COST }
+    bin_cost(ctx, base + t.one, 1) + transfuse.bits.BYPASS_COST + rest_cost(m, bin_cost(ctx, base + t.more, 1), bin_cost(ctx, base + t.more, 0))
 }

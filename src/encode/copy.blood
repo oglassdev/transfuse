@@ -1,0 +1,6 @@
+namespace transfuse.encode
+
+fn copy_into<T: std.Copy>(mut to: Vec<T>, at: u64, from: [T]) {
+    let d = to.slice_mut(at, at + from.len())
+    for i in 0..from.len() { d[i] = from[i] }
+}

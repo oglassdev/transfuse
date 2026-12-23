@@ -3,13 +3,13 @@ namespace transfuse.hevc
 /// A NAL unit: its start code, header and escaped payload.
 priv fn unit_of(kind: u32, rbsp: [u8]) -> Vec<u8> {
     let out: Vec<u8> = [0, 0, 1, (kind << 1).to_u8(), 1]
-    transfuse.h264.encode.push_escaped(mut out, rbsp)
+    transfuse.bits.push_escaped(mut out, rbsp)
     out
 }
 
 /// 4:4:4 in separate planes, 32x16 in two coding tree blocks that can be raw samples.
 priv fn separate_sets() -> Vec<u8> {
-    let w = transfuse.h264.encode.BitWriter.new()
+    let w = transfuse.bits.BitWriter.new()
     w.u(8, 1)
     // Profile 4, level 1.
     w.u(8, 4); w.u(32, 1 << 27); w.u(32, 0); w.u(16, 0); w.u(8, 30)
@@ -32,7 +32,7 @@ priv fn plane_sample(plane: u32, i: u64) -> u8 { (16 + 70 * plane + (i % 61).to_
 priv fn push_plane(mut out: Vec<u8>, plane: u32, first: bool, intra: bool, poc: u32 = 1) {
     let ctx = Contexts.new(if intra { 0 } else { 1 }, 26)
     for ctb in 0..2u64 {
-        let w = transfuse.h264.encode.BitWriter.new()
+        let w = transfuse.bits.BitWriter.new()
         w.flag(first && ctb == 0)
         if intra { w.flag(false) }
         w.ue(0)

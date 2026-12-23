@@ -1,4 +1,4 @@
-namespace transfuse.h264.encode
+namespace transfuse.encode
 
 /// Pictures analysed together, so that threads have work.
 priv const BATCH: u64 = 8

@@ -77,7 +77,7 @@ fn check_pps(p: transfuse.hevc.Pps) fails { transfuse.media.Error } {
 }
 
 fn check_header(h: transfuse.hevc.SliceHeader, sps: transfuse.hevc.Sps, pps: transfuse.hevc.Pps) fails { transfuse.media.Error } {
-    let w = transfuse.h264.encode.BitWriter.new()
+    let w = transfuse.bits.BitWriter.new()
     write_slice_header(mut w, h, sps, pps, [])
     let payload = w.into_aligned(0)
     let end = payload.len()

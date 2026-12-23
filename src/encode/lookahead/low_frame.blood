@@ -1,4 +1,4 @@
-namespace transfuse.h264.encode
+namespace transfuse.encode
 
 /// Samples around the low-resolution picture. Blocks may start 16 samples outside it.
 priv const LOW_PAD: u64 = 24

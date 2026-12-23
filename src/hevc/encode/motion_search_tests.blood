@@ -251,7 +251,7 @@ test "a pair search reports the true cost of the mean and never loses to its sta
 test "searches of large blocks tell smaller ones where they moved" {
     provide { std.tasks.PoolTasks } {
         // The left half moves in one way and the quarters on the right in two others.
-        let p = transfuse.h264.encode.textured_picture(192, 192)
+        let p = transfuse.encode.textured_picture(192, 192)
         let planes = planes_from(p)
         let moves = [vector(12, -8), vector(-16, 12), vector(12, -8), vector(20, 24)]
         let cur = transfuse.media.Picture.new(p.layout.format, p.crop)

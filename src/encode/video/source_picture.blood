@@ -1,4 +1,4 @@
-namespace transfuse.h264.encode
+namespace transfuse.encode
 
 /// A picture from planar samples, Y then Cb then Cr.
 pub fn frame_from(data: [u8], f: VideoFormat) -> transfuse.media.Picture {

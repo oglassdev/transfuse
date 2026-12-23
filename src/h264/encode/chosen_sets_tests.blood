@@ -7,27 +7,27 @@ test "references left to the effort do not raise the level" {
         [3840, 2160, 30, 51, 5],
     ]
     for c in cases {
-        let format = VideoFormat { width: c[0].to_u64(), height: c[1].to_u64(), rate: [c[2], 1] }
-        let (sps, _) = EncodeOptions { format }.sets()
+        let format = transfuse.encode.VideoFormat { width: c[0].to_u64(), height: c[1].to_u64(), rate: [c[2], 1] }
+        let (sps, _) = parameter_sets(transfuse.encode.EncodeOptions { format })
         assert [sps.level, sps.max_ref_frames] == [c[3], c[4]]
     }
-    let (asked, _) = EncodeOptions { format: VideoFormat { width: 1920, height: 1080, rate: [24, 1] }, refs: .Some(16) }.sets()
+    let (asked, _) = parameter_sets(transfuse.encode.EncodeOptions { format: transfuse.encode.VideoFormat { width: 1920, height: 1080, rate: [24, 1] }, refs: .Some(16) })
     assert [asked.level, asked.max_ref_frames] == [51, 16]
 }
 
 test "no number of references goes beyond the highest level" {
-    let (sps, _) = EncodeOptions { format: VideoFormat { width: 8192, height: 4320, rate: [24, 1] }, refs: .Some(16) }.sets()
+    let (sps, _) = parameter_sets(transfuse.encode.EncodeOptions { format: transfuse.encode.VideoFormat { width: 8192, height: 4320, rate: [24, 1] }, refs: .Some(16) })
     assert sps.level == 60 && sps.max_ref_frames == 5
 }
 
-priv fn level_of(o: EncodeOptions) -> u32 { let (sps, _) = o.sets(); sps.level }
+priv fn coded_level(o: transfuse.encode.EncodeOptions) -> u32 { let (sps, _) = parameter_sets(o); sps.level }
 
 test "the level allows the bitrate and the buffer" {
-    let o = EncodeOptions { format: VideoFormat { width: 1280, height: 720, rate: [30, 1] } }
+    let o = transfuse.encode.EncodeOptions { format: transfuse.encode.VideoFormat { width: 1280, height: 720, rate: [30, 1] } }
     // Level 3.1 has 14000 units of 1250 bits, or of 3000 above 8 bits.
-    assert level_of(EncodeOptions { rate: .Bitrate { bits_per_second: 17_500_000.0 }, ..o }) == 31
-    assert level_of(EncodeOptions { rate: .Bitrate { bits_per_second: 17_600_000.0 }, ..o }) == 32
-    let limit = BufferLimit { bits_per_second: 17_500_000.0, bits: 30_000_000.0 }
-    assert level_of(EncodeOptions { limit: .Some(limit), ..o }) == 40
-    assert level_of(EncodeOptions { limit: .Some(limit), ..EncodeOptions { format: VideoFormat { bits: 10, ..o.format } } }) == 31
+    assert coded_level(transfuse.encode.EncodeOptions { rate: .Bitrate { bits_per_second: 17_500_000.0 }, ..o }) == 31
+    assert coded_level(transfuse.encode.EncodeOptions { rate: .Bitrate { bits_per_second: 17_600_000.0 }, ..o }) == 32
+    let limit = transfuse.encode.BufferLimit { bits_per_second: 17_500_000.0, bits: 30_000_000.0 }
+    assert coded_level(transfuse.encode.EncodeOptions { limit: .Some(limit), ..o }) == 40
+    assert coded_level(transfuse.encode.EncodeOptions { limit: .Some(limit), ..transfuse.encode.EncodeOptions { format: transfuse.encode.VideoFormat { bits: 10, ..o.format } } }) == 31
 }

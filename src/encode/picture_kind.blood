@@ -1,0 +1,15 @@
+namespace transfuse.encode
+
+/// How a picture may be predicted, and with which others it shares bits.
+@derive(Copy, Eq)
+pub enum PictureKind {
+    /// Not at all from others: an I picture.
+    Intra,
+    /// From earlier pictures: a P picture.
+    Forward,
+    /// From both sides: a B picture.
+    Between,
+}
+
+/// The place in lists by kind.
+fn PictureKind.index(k: PictureKind) -> u64 { match k { .Intra => 0, .Forward => 1, .Between => 2 } }

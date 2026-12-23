@@ -1,4 +1,4 @@
-namespace transfuse.h264.encode
+namespace transfuse.encode
 
 /// Smooth random texture: bilinear between lattice points 8 samples apart. `seed` picks the scene.
 @overflow(wrap)
@@ -33,10 +33,10 @@ fn flat_picture(bits: u32, value: |i32, i32| -> i32 from {}) -> transfuse.media.
     p
 }
 
-fn planning(rate: RateMode) -> LookaheadOptions {
+fn with_rate(rate: RateMode) -> LookaheadOptions {
     LookaheadOptions { mbs_wide: WIDE, mbs_high: HIGH, frame_rate: 25.0, rate, window: 12, min_key: 4, max_b: 3, pyramid: 1, refs: 3 }
 }
-fn standard() -> LookaheadOptions { planning(.Crf { crf: 23.0 }) }
+fn standard() -> LookaheadOptions { with_rate(.Crf { crf: 23.0 }) }
 
 fn plan_all(o: LookaheadOptions, pictures: Vec<transfuse.media.Picture>) -> Vec<Plan> needs { std.tasks.Tasks } {
     let la = Lookahead.new(o)
@@ -52,7 +52,7 @@ fn plan_all(o: LookaheadOptions, pictures: Vec<transfuse.media.Picture>) -> Vec<
 
 /// The plan of display picture `frame`.
 priv fn at(plans: Vec<Plan>, frame: u64) -> view Plan { plans[plans.find_index { p => p.frame == frame } ?? 0] }
-priv fn count(plans: Vec<Plan>, kind: transfuse.h264.SliceKind) -> u64 { plans.count { p => p.kind == kind } }
+priv fn count(plans: Vec<Plan>, kind: PictureKind) -> u64 { plans.count { p => p.kind == kind } }
 
 /// Two panning scenes of 13 and 12 pictures.
 priv fn two_scenes() -> Vec<transfuse.media.Picture> {
@@ -63,11 +63,11 @@ test "a cut starts a new sequence and nothing predicts across it" {
     provide { std.tasks.PoolTasks } {
         let plans = plan_all(standard(), two_scenes())
         assert plans.len() == 25
-        assert count(plans, .I) == 2
+        assert count(plans, .Intra) == 2
         assert at(plans, 0).idr && at(plans, 13).idr
-        assert at(plans, 13).poc == 0 && at(plans, 13).frame_num == 0
+        assert at(plans, 13).order == 0
         // A run of B pictures needs a P picture on this side of the cut.
-        assert at(plans, 12).kind == .P
+        assert at(plans, 12).kind == .Forward
         for p in plans {
             for l in p.refs { for r in l { assert (r < 13) == (p.frame < 13) } }
         }
@@ -77,17 +77,17 @@ test "a cut starts a new sequence and nothing predicts across it" {
 test "a cut soon after an IDR picture is only an I picture" {
     provide { std.tasks.PoolTasks } {
         let plans = plan_all(LookaheadOptions { min_key: 20, ..standard() }, two_scenes())
-        assert at(plans, 13).kind == .I && !at(plans, 13).idr
-        assert at(plans, 13).poc == 26
+        assert at(plans, 13).kind == .Intra && !at(plans, 13).idr
+        assert at(plans, 13).order == 13
     }
 }
 
 test "without scene cuts only the longest distance starts sequences" {
     provide { std.tasks.PoolTasks } {
         let plans = plan_all(LookaheadOptions { scene_cuts: false, max_key: 10, ..standard() }, two_scenes())
-        assert [p.frame for p in plans if p.kind is .I] == [0, 10, 20]
+        assert [p.frame for p in plans if p.kind is .Intra] == [0, 10, 20]
         let all = plan_all(LookaheadOptions { max_key: 1, min_key: 1, ..standard() }, two_scenes())
-        assert count(all, .I) == 25 && all.all { p => p.idr }
+        assert count(all, .Intra) == 25 && all.all { p => p.idr }
     }
 }
 
@@ -95,7 +95,7 @@ test "a flash is not a cut" {
     provide { std.tasks.PoolTasks } {
         let pictures = [flat_picture(8) { x, y => texture(x, y, 1) + (if t == 9 { 140 } else { 0 }) } for t in 0..20i32]
         let plans = plan_all(standard(), pictures)
-        assert count(plans, .I) == 1
+        assert count(plans, .Intra) == 1
         for p in plans {
             if p.frame == 10 { assert !(p.refs[0][0] == 9 && p.refs[0].len() == 1) }
         }
@@ -109,10 +109,10 @@ test "motion in repeated pictures is not a cut, but a new still is" {
             let moving = [flat_picture(8) { x, y =>
                 (texture(x + 30 * (t / repeats), y, 1) + texture(x, y, 7 + (t / repeats).to_u32())) / 2
             } for t in 0..24i32]
-            assert count(plan_all(standard(), moving), .I) == 1
+            assert count(plan_all(standard(), moving), .Intra) == 1
         }
         let stills = [flat_picture(8) { x, y => texture(x, y, (t / 12).to_u32()) } for t in 0..36i32]
-        assert count(plan_all(standard(), stills), .I) == 3
+        assert count(plan_all(standard(), stills), .Intra) == 3
     }
 }
 
@@ -123,12 +123,12 @@ test "motion estimates follow a pan" {
             let pictures = [flat_picture(8) { x, y => texture(x + speed * t, y - 4 * t, 1) } for t in 0..8i32]
             let plans = plan_all(standard(), pictures)
             for p in plans {
-                if !(p.kind is .P) { continue }
+                if !(p.kind is .Forward) { continue }
                 let d = (p.frame - p.refs[0][0]).to_i32()
                 if speed * d > 40 { continue }
                 let right = 0u64
                 for v in p.hints[0] {
-                    if v.x.to_i32() == 4 * speed * d && v.y.to_i32() == -16 * d { right += 1 }
+                    if v == (Shift { x: speed * d, y: -4 * d }) { right += 1 }
                 }
                 assert right >= WIDE * HIGH * 6 / 10
             }
@@ -139,7 +139,7 @@ test "motion estimates follow a pan" {
 test "still pictures get the longest runs, and quality where all others copy from" {
     provide { std.tasks.PoolTasks } {
         let plans = plan_all(standard(), [flat_picture(8) { x, y => texture(x, y, 1) } for _ in 0..21])
-        assert count(plans, .B) == 15
+        assert count(plans, .Between) == 15
         assert plans[1].frame == 4 && plans[2].frame == 2 && plans[2].reference
         assert !plans[3].reference
         let first = at(plans, 0)
@@ -156,16 +156,14 @@ test "a fade gets weights and no key pictures" {
     provide { std.tasks.PoolTasks } {
         let pictures = [flat_picture(8) { x, y => texture(x, y, 1) * (32 - 2 * t) / 32 } for t in 0..14i32]
         let plans = plan_all(LookaheadOptions { max_b: 0, ..standard() }, pictures)
-        assert count(plans, .I) == 1
+        assert count(plans, .Intra) == 1
         // From 20/32 to 18/32 of the brightness: 0.9 of 64 is 57.6.
         let .Some(t) = at(plans, 7).weights else { assert false; return }
-        assert t.luma_denom == 6
-        let w = t.lists[0][0]
-        assert w.w[0] == 57 || w.w[0] == 58
-        assert w.o[0] >= -1 && w.o[0] <= 1
-        assert w.w[1] == 64 && w.o[1] == 0
+        assert t[0][0].scale is 57 | 58
+        assert t[0][0].offset >= -1 && t[0][0].offset <= 1
+        assert t[0][1] == UNWEIGHTED
         // The second reference is one step brighter: 18/22 of 64 is 52.4.
-        assert t.lists[0][1].w[0] == 52 || t.lists[0][1].w[0] == 53
+        assert t[1][0].scale is 52 | 53
 
         let pan = [flat_picture(8) { x, y => texture(x + 2 * t, y, 1) } for t in 0..8i32]
         assert plan_all(standard(), pan).all { p => p.weights is .None }
@@ -183,10 +181,10 @@ test "busy macroblocks give up quality to flat ones" {
 
 test "constant QP keeps the usual distance between picture types" {
     provide { std.tasks.PoolTasks } {
-        let plans = plan_all(planning(.Constant { qp: 30 }), [flat_picture(8) { x, y => texture(x, y, 1) } for _ in 0..9])
+        let plans = plan_all(with_rate(.Constant { qp: 30 }), [flat_picture(8) { x, y => texture(x, y, 1) } for _ in 0..9])
         for p in plans {
             assert p.qp_offsets.is_empty()
-            assert p.qp == (match p.kind { .I => 27, .P => 30, .B => if p.reference { 31 } else { 32 } })
+            assert p.qp == (match p.kind { .Intra => 27, .Forward => 30, .Between => if p.reference { 31 } else { 32 } })
         }
     }
 }
@@ -216,18 +214,15 @@ test "decisions don't depend on threads, timing or bit depth" {
 priv fn check_references(plans: Vec<Plan>, refs: u64) needs { std.test.Asserts } {
     let stored: Vec<u64> = []
     let seen: Vec<u64> = []
-    let expected = 0u32
     for p in plans {
-        if p.idr { stored.clear(); expected = 0 }
-        assert p.frame_num == expected
+        if p.idr { stored.clear() }
         assert !seen.contains(p.frame)
         seen.push(p.frame)
-        assert (p.kind is .I) == p.refs[0].is_empty()
-        assert (p.kind is .B) == !p.refs[1].is_empty()
+        assert (p.kind is .Intra) == p.refs[0].is_empty()
+        assert (p.kind is .Between) == !p.refs[1].is_empty()
         for r in p.refs[0] { assert stored.contains(r) && r < p.frame }
         for r in p.refs[1] { assert stored.contains(r) && r > p.frame }
         if !p.reference { continue }
-        expected += 1
         if p.drop is .Some(x) {
             let i = stored.find_index { s => s == x } ?? stored.len()
             assert i < stored.len()

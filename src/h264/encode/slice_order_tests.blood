@@ -2,10 +2,10 @@ namespace transfuse.h264.encode
 
 /// Codes the plans of `count` pictures with the decoder's picture buffer, checking its reference lists.
 /// Returns how many slices needed list changes and how many a marking operation.
-priv fn follow(o: LookaheadOptions, count: u64) -> (u64, u64) needs { std.tasks.Tasks } {
-    let pictures = [flat_picture(8) { x, y => texture(x + 2 * t, y, if t < 29 { 1 } else { 2 }) } for t in 0..count.to_i32()]
-    let format = VideoFormat { width: WIDE * 16, height: HIGH * 16, rate: [25, 1] }
-    let (sps, _) = EncodeOptions { format, refs: .Some(o.refs.to_u32()), max_b: .Some(o.max_b) }.sets()
+priv fn follow(o: transfuse.encode.LookaheadOptions, count: u64) -> (u64, u64) needs { std.tasks.Tasks } {
+    let pictures = [transfuse.encode.flat_picture(8) { x, y => transfuse.encode.texture(x + 2 * t, y, if t < 29 { 1 } else { 2 }) } for t in 0..count.to_i32()]
+    let format = transfuse.encode.VideoFormat { width: transfuse.encode.WIDE * 16, height: transfuse.encode.HIGH * 16, rate: [25, 1] }
+    let (sps, _) = parameter_sets(transfuse.encode.EncodeOptions { format, refs: .Some(o.refs.to_u32()), max_b: .Some(o.max_b) })
     let order = SliceOrder.new(sps.max_ref_frames)
     let dpb = transfuse.h264.Dpb.new()
     let actions: Vec<transfuse.h264.Action> = []
@@ -14,7 +14,7 @@ priv fn follow(o: LookaheadOptions, count: u64) -> (u64, u64) needs { std.tasks.
     let shown: Vec<u64> = []
     let changed = 0u64
     let marked = 0u64
-    for p in plan_all(o, pictures) {
+    for p in transfuse.encode.plan_all(o, pictures) {
         let h = order.header(sps, p, 1)
         let target = dpb.begin(sps, h, mut actions)
         for a in actions { if a is .Output { slot } { shown.push(held[slot.to_u64()]) } }
@@ -39,10 +39,10 @@ test "a decoder builds the planned reference lists and shows pictures in order" 
     provide { std.tasks.PoolTasks } {
         for refs in [1u64, 2, 3, 5] {
             // Forward prediction only is what a decoder expects anyway.
-            assert follow(LookaheadOptions { max_b: 0, refs, max_key: 17, ..standard() }, 40) == (0, 0)
-            for levels in [0u64, 1, 2] { let _ = follow(LookaheadOptions { max_b: 7, pyramid: levels, refs, ..standard() }, 40) }
+            assert follow(transfuse.encode.LookaheadOptions { max_b: 0, refs, max_key: 17, ..transfuse.encode.standard() }, 40) == (0, 0)
+            for levels in [0u64, 1, 2] { let _ = follow(transfuse.encode.LookaheadOptions { max_b: 7, pyramid: levels, refs, ..transfuse.encode.standard() }, 40) }
         }
-        let (changed, marked) = follow(LookaheadOptions { max_b: 3, refs: 4, ..standard() }, 40)
+        let (changed, marked) = follow(transfuse.encode.LookaheadOptions { max_b: 3, refs: 4, ..transfuse.encode.standard() }, 40)
         assert changed > 0 && marked > 0
     }
 }

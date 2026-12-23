@@ -15,7 +15,7 @@ priv fn encode_file(r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys
     let codec: Codec = match r.codec { .H264 => .H264, .Hevc => .Hevc }
     let sink = Sink { codec, format: if r.recon is .None { .Null } else { .Yuv }, raw: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), frames: 0, name: (r.recon ?? "").clone() }
 
-    let draft = transfuse.h264.encode.EncodeOptions { draft: true, ..options }
+    let draft = transfuse.encode.EncodeOptions { draft: true, ..options }
     let late = match r.codec {
         .H264 => {
             let encoder = transfuse.h264.encode.Encoder.new(options)

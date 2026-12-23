@@ -1,4 +1,4 @@
-namespace transfuse.h264.encode
+namespace transfuse.encode
 
 // Differences between 8x8 blocks of the pictures at half size, which may be shifted by half samples.
 

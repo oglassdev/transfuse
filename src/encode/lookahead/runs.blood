@@ -1,10 +1,10 @@
-namespace transfuse.h264.encode
+namespace transfuse.encode
 
 /// A picture's place in the coding order. `lo` and `hi` are the nearest references around it.
 @derive(Copy)
 struct Step {
     frame: u64
-    kind: transfuse.h264.SliceKind
+    kind: PictureKind
     idr: bool
     reference: bool
     lo: u64
@@ -53,7 +53,7 @@ priv fn add_distance(mut to: Vec<u64>, d: u64) { if !to.contains(d) { to.push(d)
 
 /// Appends the B pictures between `lo` and `hi` in coding order. `level` counts from 1.
 priv fn split_run(lo: u64, hi: u64, level: u64, levels: u64, mut out: Vec<Step>) {
-    let step = Step { frame: 0, kind: .B, idr: false, reference: false, lo, hi, level: level.to_f64() }
+    let step = Step { frame: 0, kind: .Between, idr: false, reference: false, lo, hi, level: level.to_f64() }
     if hi - lo >= 4 && level <= levels {
         let middle = (lo + hi) / 2
         out.push(Step { frame: middle, reference: true, ..step })
@@ -102,7 +102,7 @@ fn Lookahead.arrange(la: Lookahead, end: u64) -> Vec<Step> {
         let kind = la.key_at(at, end, key)
         if kind is .Some(idr) {
             if idr { key = at }
-            out.push(Step { frame: at, kind: .I, idr, reference: true, lo: at, hi: at, level: 0.0 })
+            out.push(Step { frame: at, kind: .Intra, idr, reference: true, lo: at, hi: at, level: 0.0 })
             at += 1
             continue
         }
@@ -145,7 +145,7 @@ priv fn Lookahead.arrange_scene(la: Lookahead, from: u64, last: u64, mut out: Ve
     for e in ends {
         let hi = from + e
         let lo = hi - la.runs.list[run[e]].length - 1
-        out.push(Step { frame: hi, kind: .P, idr: false, reference: true, lo, hi, level: 0.0 })
+        out.push(Step { frame: hi, kind: .Forward, idr: false, reference: true, lo, hi, level: 0.0 })
         for s in la.runs.list[run[e]].steps { out.push(Step { frame: lo + s.frame, lo: lo + s.lo, hi: lo + s.hi, ..s }) }
     }
 }
@@ -161,8 +161,8 @@ priv fn Lookahead.pair_cost(la: Lookahead, before: u64, s: Step) -> u64 {
 /// The estimated SATD of a picture coded as `s`.
 fn Lookahead.step_cost(la: Lookahead, s: Step) -> u64 {
     match s.kind {
-        .I => la.frames[s.frame - la.base].intra_sum,
-        .P => la.frames[s.frame - la.base].best_before(s.frame - s.lo).sum,
-        .B => la.pair_cost(0, s),
+        .Intra => la.frames[s.frame - la.base].intra_sum,
+        .Forward => la.frames[s.frame - la.base].best_before(s.frame - s.lo).sum,
+        .Between => la.pair_cost(0, s),
     }
 }

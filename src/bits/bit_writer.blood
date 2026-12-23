@@ -1,4 +1,4 @@
-namespace transfuse.h264.encode
+namespace transfuse.bits
 
 /// Writes the syntax elements of parameter sets and headers, most significant bit first.
 pub struct BitWriter {
@@ -55,3 +55,10 @@ pub fn BitWriter.into_aligned(move w: BitWriter, bit: u32) -> Vec<u8> {
 }
 
 priv fn BitWriter.align(mut w: BitWriter, bit: u32) { while w.count != 0 { w.u(1, bit) } }
+
+/// Packs samples of `bits` each, whole bytes together.
+pub fn push_samples(mut bytes: Vec<u8>, values: [i32], bits: u32) {
+    let w = BitWriter.new()
+    for v in values { w.u(bits, v.to_u32()) }
+    bytes.push_bytes(w.into_aligned(0))
+}

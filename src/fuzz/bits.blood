@@ -17,7 +17,7 @@ pub fn escape(bytes: [u8]) -> Vec<u8> {
 /// `None` when there are no such codes.
 pub fn replace_codes(payload: [u8], at: u64, values: [u32]) -> Option<Vec<u8>> {
     let r = transfuse.bits.Reader.new(payload)
-    let w = transfuse.h264.encode.BitWriter.new()
+    let w = transfuse.bits.BitWriter.new()
     if at >= payload.len() * 8 { return .None }
     while r.pos + 32 <= at { w.u(32, r.u(32) ?? return .None) }
     let rest = (at - r.pos).to_u32()

@@ -98,7 +98,7 @@ pub fn Signal.parse(mut r: transfuse.bits.Reader) -> Signal fails { Error } {
 }
 
 /// Writes what `parse` reads.
-pub fn Signal.write(s: Signal, mut w: transfuse.h264.encode.BitWriter) {
+pub fn Signal.write(s: Signal, mut w: transfuse.bits.BitWriter) {
     let known = s.aspect[0] != 0 && s.aspect[1] != 0
     w.flag(known)
     if known {

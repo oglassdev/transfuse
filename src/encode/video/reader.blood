@@ -1,4 +1,4 @@
-namespace transfuse.h264.encode
+namespace transfuse.encode
 
 @derive(Copy, Eq)
 pub enum VideoKind {

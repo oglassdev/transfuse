@@ -1,10 +1,7 @@
-namespace transfuse.h264.encode
+namespace transfuse.bits
 
-/// Where the bins of syntax elements go: into a slice (`SliceWriter`) or into an estimate of their size
-/// (`FrozenCost`, `AdaptiveCost`). Contexts are given by ctxIdx.
-///
-/// The `put_*` functions below are the inverses of the `SliceCabac` functions: binarizations of 9.3.2
-/// with contexts of 9.3.3.1, and `inc` arguments (ctxIdxInc of the first bin) derived by the caller.
+/// Where the bins of syntax elements go: into a slice or into an estimate of their size. Contexts are given by
+/// their index in the codec's own list.
 pub trait BinSink {
     fn bin(mut s: Self, ctx: u32, bin: u32)
     /// `ones` bins of 1, then a 0 if `stop`, all with one context.
@@ -14,21 +11,16 @@ pub trait BinSink {
     fn terminate(mut s: Self, bin: bool)
     /// Raw PCM samples of `bits` each, whole bytes together, after a terminating bin of 1.
     fn samples(mut s: Self, values: [i32], bits: u32)
-    /// `put_levels`, for sinks that have a faster way.
-    fn levels(mut s: Self, cat: u32, end: u32, map: u64, list: [i32; 64]) { put_levels(mut s, cat, end, map, list) }
     /// State other than contexts that elements depend on, kept with the contexts. Only HEVC has any.
     fn stored(s: Self, at: u32) -> u8 { 0 }
     fn store(mut s: Self, at: u32, v: u8) {}
 }
 
-@inline(always)
-priv fn one_if(c: bool) -> u32 { if c { 1 } else { 0 } }
-
-/// A k-th order Exp-Golomb suffix (9.3.2.3) followed by a sign, for `v` below 2^30.
+/// A k-th order Exp-Golomb suffix (9.3.2.3 of H.264, 9.3.3.3 of H.265) followed by a sign, for `v` below 2^30.
 @inline @overflow(wrap)
 pub fn put_golomb_sign<S: BinSink + ?Discard>(mut s: S, k: u32, v: u32, negative: bool) {
     let u = v + (1 << k)
     let top = 31 - u.leading_zeros()
     s.bypass(0xfffffffe, top - k + 1)
-    s.bypass(((u & ((1 << top) - 1)) << 1) | one_if(negative), top + 1)
+    s.bypass(((u & ((1 << top) - 1)) << 1) | (if negative { 1 } else { 0 }), top + 1)
 }

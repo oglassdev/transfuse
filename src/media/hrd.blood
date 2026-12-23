@@ -31,6 +31,13 @@ pub fn Hrd.parse_schedules(mut h: Hrd, mut r: transfuse.bits.Reader, count: u32,
     }
 }
 
+/// Writes one schedule, for scales of 0, without a constant bit rate.
+pub fn Hrd.write_schedule(h: Hrd, mut w: transfuse.bits.BitWriter) {
+    w.ue((h.bits_per_second / 64 - 1).to_u32())
+    w.ue((h.bits / 16 - 1).to_u32())
+    w.flag(false)
+}
+
 /// The time that fills the buffer, in units of 1/90000 s.
 pub fn Hrd.window(h: Hrd) -> u64 { std.f64.clamp(h.bits.to_f64() * 90000.0 / h.bits_per_second.to_f64(), 1.0, 4294967295.0).to_u64() }
 

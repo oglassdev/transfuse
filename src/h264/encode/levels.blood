@@ -26,18 +26,15 @@ priv const LEVELS: [Level; 19] = [
     Level { idc: 62, speed: 16711680, mbs: 139264, decoded_mbs: 696320, rate: 800000, buffer: 800000 },
 ]
 
-/// `MaxFS` of the highest level.
-const MOST_MBS: u64 = 139264
-
 /// The lowest level for the picture size, speed, bitrate and number of references, or the highest.
-fn EncodeOptions.level(o: EncodeOptions, refs: u32) -> Level {
-    let coded = coded_format(o.format)
+fn level_of(o: transfuse.encode.EncodeOptions, refs: u32) -> Level {
+    let coded = transfuse.encode.coded_format(o.format)
     let (wide, high) = (coded.width / 16, coded.height / 16)
     let mbs = wide * high
     let rate = o.format.rate
     let speed = (mbs * rate[0].to_u64() + rate[1].to_u64() - 1) / rate[1].to_u64()
     let limit = o.needed_limit()
-    let unit = o.rate_unit()
+    let unit = rate_unit(o)
     for l in LEVELS {
         let fast = speed <= l.speed && limit.bits_per_second <= l.rate.to_f64() * unit && limit.bits <= l.buffer.to_f64() * unit
         if fast && mbs <= l.mbs && mbs * refs.to_u64() <= l.decoded_mbs && wide * wide <= 8 * l.mbs && high * high <= 8 * l.mbs { return l }
@@ -46,6 +43,6 @@ fn EncodeOptions.level(o: EncodeOptions, refs: u32) -> Level {
 }
 
 /// `cpbBrVclFactor` of the profile (table A-2), the smaller of the two factors.
-priv fn EncodeOptions.rate_unit(o: EncodeOptions) -> f64 {
-    match o.profile() { 100 => 1250.0, 110 => 3000.0, _ => 4000.0 }
+priv fn rate_unit(o: transfuse.encode.EncodeOptions) -> f64 {
+    match profile_idc(o) { 100 => 1250.0, 110 => 3000.0, _ => 4000.0 }
 }

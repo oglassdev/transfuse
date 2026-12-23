@@ -1,22 +1,20 @@
-namespace transfuse.h264.encode
+namespace transfuse.encode
 
-/// Luma weighting `(sample * scale + round >> 6) + offset`.
-@derive(Copy, Eq)
-struct Fade { scale: i32, offset: i32 }
-struct Faded { fade: Fade, inter: Inter }
+/// The luma weights of a fade, and what prediction with them costs.
+struct Faded { luma: PlaneWeight, inter: Inter }
 
 /// Weights that turn `ref`'s brightness and contrast into `cur`'s, or `None` when they already match.
-priv fn estimate_fade(cur: PlaneStats, ref: PlaneStats) -> Option<Fade> {
+priv fn estimate_fade(cur: PlaneStats, ref: PlaneStats) -> Option<PlaneWeight> {
     // A nearly flat picture says nothing about contrast.
     let ratio = if ref.deviation < 1.0 || cur.deviation < 0.25 { 1.0 } else { cur.deviation / ref.deviation }
     let scale = std.f64.clamp(std.f64.round(ratio * 64.0), 1.0, 127.0)
     let offset = std.f64.clamp(std.f64.round(cur.mean - ref.mean * scale / 64.0), -128.0, 127.0)
     if scale == 64.0 && offset == 0.0 { return .None }
-    .Some(Fade { scale: scale.to_i32(), offset: offset.to_i32() })
+    .Some(PlaneWeight { scale: scale.to_i32(), offset: offset.to_i32() })
 }
 
 @overflow(wrap)
-priv fn apply_fade(ref: [i16], f: Fade) -> Vec<i16> {
+priv fn apply_fade(ref: [i16], f: PlaneWeight) -> Vec<i16> {
     let out: Vec<i16> = Vec.filled(ref.len(), 0)
     let d = out.view_of_mut()
     if ref.len() == d.len() {
@@ -27,8 +25,8 @@ priv fn apply_fade(ref: [i16], f: Fade) -> Vec<i16> {
 
 /// Weighted prediction of `cur` from `ref`, if it beats `plain` clearly.
 priv fn faded_costs(cur: LowFrame, ref: LowFrame, size: LowSize, plain: Inter, closer: [Inter], pan: Shift, settled: i32) -> Option<Faded> {
-    let .Some(fade) = estimate_fade(cur.stats[0], ref.stats[0]) else { return .None }
-    let weighted = apply_fade(ref.luma.view_of(), fade)
+    let .Some(luma) = estimate_fade(cur.stats[0], ref.stats[0]) else { return .None }
+    let weighted = apply_fade(ref.luma.view_of(), luma)
     // A quick look, without a search, at a quarter of the blocks.
     let (before, after) = (0u64, 0u64)
     let i = 0u64
@@ -44,5 +42,5 @@ priv fn faded_costs(cur: LowFrame, ref: LowFrame, size: LowSize, plain: Inter, c
     if after * 64 >= before * 63 { return .None }
     let inter = inter_costs(cur.luma.view_of(), weighted.view_of(), cur.intra.view_of(), size, closer, plain.distance, pan, settled)
     if inter.sum * 32 >= plain.sum * 31 { return .None }
-    .Some(Faded { fade, inter: move inter })
+    .Some(Faded { luma, inter: move inter })
 }

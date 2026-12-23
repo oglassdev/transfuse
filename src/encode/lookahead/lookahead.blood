@@ -1,4 +1,4 @@
-namespace transfuse.h264.encode
+namespace transfuse.encode
 
 pub struct LookaheadOptions {
     /// Coded size, which source pictures must have.
@@ -42,7 +42,6 @@ pub struct Lookahead {
     /// First picture that has no plan.
     start: u64
     last_idr: u64
-    frame_num: u32
     /// References in coding order.
     stored: Vec<StoredRef>
     runs: Runs
@@ -65,7 +64,7 @@ pub fn Lookahead.new(o: LookaheadOptions) -> Lookahead {
     let rate = RateControl.new(o.rate, o.frame_rate, options.tree, o.limit)
     Lookahead {
         size: LowSize.of(o.mbs_wide, o.mbs_high), o: move options, frames: [], base: 0, analysed: 0, finished: false,
-        start: 0, last_idr: 0, frame_num: 0, stored: [], runs: move runs, queue: [], queue_offsets: [],
+        start: 0, last_idr: 0, stored: [], runs: move runs, queue: [], queue_offsets: [],
         ahead: RateWindow { steps: [], last: false }, complexity: 0.0, rate: move rate,
     }
 }
@@ -117,8 +116,8 @@ priv fn Lookahead.plan_run(mut la: Lookahead) -> bool needs { std.tasks.Tasks } 
 
     // The first run ends with the first step that isn't a B picture, in display order.
     let count = 1u64
-    while count < steps.len() && steps[count].kind is .B { count += 1 }
-    la.ahead = RateWindow { steps: [RateStep { kind: rate_kind(s.kind), cost: la.step_cost(s).to_f64() } for s in steps], last: la.finished && end == known }
+    while count < steps.len() && steps[count].kind is .Between { count += 1 }
+    la.ahead = RateWindow { steps: [RateStep { kind: s.kind, cost: la.step_cost(s).to_f64() } for s in steps], last: la.finished && end == known }
     let offsets = la.offsets(steps.view_of(), count, end)
     la.complexity = la.window_complexity(end)
     la.start = steps[0].frame + 1

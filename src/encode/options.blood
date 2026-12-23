@@ -1,0 +1,38 @@
+namespace transfuse.encode
+
+/// The measure of quality to optimise for.
+@derive(cli.Value, Copy, Eq)
+pub enum Tune {
+    /// Squared error.
+    Psnr,
+    /// Structural similarity, which is closer to what people see.
+    Ssim,
+}
+
+pub struct EncodeOptions {
+    pub format: VideoFormat
+    pub rate: RateMode = .Crf { crf: 23.0 }
+    pub limit: Option<BufferLimit> = .None
+    /// Describe the buffer of `limit` in the stream, and every picture's times.
+    pub hrd: bool = false
+    pub tune: Tune = .Ssim
+    /// Reference frames, 1 to 16. `None` leaves them to the effort and the level the picture size needs.
+    pub refs: Option<u32> = .None
+    /// Longest run of B pictures. `None` leaves it to the effort.
+    pub max_b: Option<u64> = .None
+    /// Pictures from one IDR picture to the next, at most.
+    pub max_key: u64 = 250
+    /// The least. A scene that starts sooner gets an I picture. `None`: a tenth of `max_key`.
+    pub min_key: Option<u64> = .None
+    /// Start scenes with key pictures.
+    pub scene_cuts: bool = true
+    /// From 0, the fastest, to 5, the smallest files.
+    pub effort: u32 = 3
+    /// Plan pictures as usual but code them fast, for a first pass.
+    pub draft: bool = false
+}
+
+/// What a level must allow, 0 where nothing is asked for.
+pub fn EncodeOptions.needed_limit(o: EncodeOptions) -> BufferLimit {
+    o.limit ?? BufferLimit { bits_per_second: if o.rate is .Bitrate { bits_per_second } { bits_per_second } else { 0.0 }, bits: 0.0 }
+}

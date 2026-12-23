@@ -65,7 +65,7 @@ priv fn Scene.sample(s: Scene, bits: u32, plane: u64, x: u64, y: u64, t: u64) ->
     (byte << (bits - 8).to_u64()) | (if byte == 0 { 0 } else if byte == 255 { 3 } else { further })
 }
 
-priv fn Scene.picture(s: Scene, f: transfuse.h264.encode.VideoFormat, t: u64) -> Vec<u8> {
+priv fn Scene.picture(s: Scene, f: transfuse.encode.VideoFormat, t: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     for plane in 0..(if f.chroma is .Mono { 1u64 } else { 3 }) {
         let kx = if plane == 0 { 1u64 } else { 1 << f.chroma.shift_x() }
@@ -82,7 +82,7 @@ priv fn Scene.picture(s: Scene, f: transfuse.h264.encode.VideoFormat, t: u64) ->
 }
 
 /// Planar pictures with cuts, repeated pictures and single pictures from another scene.
-pub fn film(f: transfuse.h264.encode.VideoFormat, count: u64, mut rng: std.rand.Rng) -> Vec<Vec<u8>> {
+pub fn film(f: transfuse.encode.VideoFormat, count: u64, mut rng: std.rand.Rng) -> Vec<Vec<u8>> {
     let cuts = [0u64, 0, 4, 20][rng.below(4)]
     let repeats = [0u64, 0, 30, 80][rng.below(4)]
     let flashes = [0u64, 0, 0, 15][rng.below(4)]

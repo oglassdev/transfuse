@@ -249,27 +249,9 @@ test "a pair search reports the true cost of both predictions blended and never 
     }
 }
 
-/// Waves of several lengths and directions, so that no two places look alike.
-fn textured_picture(width: u64, height: u64) -> transfuse.media.Picture {
-    let f = transfuse.media.Format { width, height, chroma: .C420, luma_bits: 8, chroma_bits: 8 }
-    let p = transfuse.media.Picture.new(f, transfuse.media.Crop { left: 0, top: 0, width, height })
-    for i in 0..3u64 {
-        let plane = p.layout.planes[i]
-        let scale = if i == 0 { 1.0 } else { 2.0 }
-        for y in 0..plane.height {
-            for x in 0..plane.width {
-                let (u, v) = (x.to_f64() * scale, y.to_f64() * scale)
-                let wave = 45.0 * std.f64.sin(u * 0.09 + v * 0.01) + 45.0 * std.f64.sin(v * 0.08 - u * 0.012) + 10.0 * std.f64.sin(u * 0.19 + v * 0.23)
-                p.samples[plane.at + y * plane.stride + x] = (128.0 + wave).to_i64().to_i16()
-            }
-        }
-    }
-    p
-}
-
 test "every effort finds a whole-sample shift of a textured picture, and the thorough ones any shift" {
     provide { std.tasks.PoolTasks } {
-        let p = textured_picture(128, 128)
+        let p = transfuse.encode.textured_picture(128, 128)
         let planes = RefPlanes.new(p.layout.format)
         planes.build(p)
         let r = std.rand.seeded(12)

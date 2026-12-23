@@ -82,7 +82,7 @@ fn Current.search_lists(
             }
         }
         let n = transfuse.h264.trio(m, cur.near, l)
-        let hint = if addr < c.hints[l].len() { c.hints[l][addr] } else { STILL }
+        let hint = if addr < c.hints[l].len() { vector(4 * c.hints[l][addr].x, 4 * c.hints[l][addr].y) } else { STILL }
         let rough = 0xffff_ffffu32
         for r in 0..s.refs[l] {
             if r > 0 && s.rough.to_u64() * 256 < cur.lambda.sad.to_u64() * c.effort.enough {

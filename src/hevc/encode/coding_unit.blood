@@ -113,7 +113,7 @@ priv fn qp_delta(p: CodeParams, predicted: i32, qp: i32) -> i32 {
 
 /// `split_cu_flag` of the node at `(x, y)`, for nodes above the smallest size that are inside the picture.
 @overflow(wrap)
-pub fn put_split<S: transfuse.h264.encode.BinSink>(mut s: S, p: CodeParams, near: Neighbours, x: u64, y: u64, log2: u32, split: bool) {
+pub fn put_split<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, near: Neighbours, x: u64, y: u64, log2: u32, split: bool) {
     let depth = (p.log2_ctb - log2).to_u8()
     let inc = bit(near.left.depth[(y >> 3) & 7] > depth) + bit(near.top.depth[(x >> 3) & 7] > depth)
     s.bin(transfuse.hevc.CTX_SPLIT_CU.to_u32() + inc, bit(split))
@@ -123,7 +123,7 @@ pub fn put_split<S: transfuse.h264.encode.BinSink>(mut s: S, p: CodeParams, near
 /// unit has one merged prediction unit; another merged one that isn't partitioned must have coefficients, unless
 /// it is larger than any transform block. The unit changes `qp.qp` only if it has coefficients.
 @overflow(wrap)
-pub fn put_coding_unit<S: transfuse.h264.encode.BinSink>(
+pub fn put_coding_unit<S: transfuse.bits.BinSink>(
     mut s: S, p: CodeParams, mut near: Neighbours, mut qp: QpState, cu: CodingUnit, pus: [transfuse.hevc.Pu], tbs: [transfuse.hevc.Tb], levels: [i32],
 ) {
     let log2 = cu.log2.to_u32()
@@ -159,7 +159,7 @@ pub fn put_coding_unit<S: transfuse.h264.encode.BinSink>(
 }
 
 /// The samples of `pcm_sample()` (7.3.8.7).
-priv fn put_pcm<S: transfuse.h264.encode.BinSink>(mut s: S, p: CodeParams, tbs: [transfuse.hevc.Tb], levels: [i32]) {
+priv fn put_pcm<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, tbs: [transfuse.hevc.Tb], levels: [i32]) {
     let .Some(pcm) = p.pcm else { return }
     for t in tbs {
         let at = t.levels_at.to_u64()
@@ -168,7 +168,7 @@ priv fn put_pcm<S: transfuse.h264.encode.BinSink>(mut s: S, p: CodeParams, tbs: 
 }
 
 /// The prediction modes of an intra unit. Its later quadrants see the modes of the earlier ones.
-priv fn put_intra_modes<S: transfuse.h264.encode.BinSink>(mut s: S, p: CodeParams, near: Neighbours, cu: CodingUnit) {
+priv fn put_intra_modes<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, near: Neighbours, cu: CodingUnit) {
     let x = cu.x.to_u64()
     let y = cu.y.to_u64()
     let m = cu.luma_modes
@@ -188,7 +188,7 @@ priv fn put_intra_modes<S: transfuse.h264.encode.BinSink>(mut s: S, p: CodeParam
 priv struct Node { x: u64, y: u64, log2: u32, depth: u32, parent_x: u64, parent_y: u64, index: u32 }
 
 /// `transform_tree()` (7.3.8.8) of a unit with coefficients, or an intra one.
-priv fn put_transforms<S: transfuse.h264.encode.BinSink>(
+priv fn put_transforms<S: transfuse.bits.BinSink>(
     mut s: S, p: CodeParams, mut qp: QpState, cu: CodingUnit, tbs: [transfuse.hevc.Tb], levels: [i32],
 ) {
     let x = cu.x.to_u64()
@@ -209,7 +209,7 @@ priv fn Node.holds(n: Node, p: CodeParams, t: transfuse.hevc.Tb) -> bool {
 /// One node of the transform tree, from `tbs[at]` on. `parent` has the parent's `cbf_cb` in bits 0 and 1, for the
 /// upper and lower block in 4:2:2, and `cbf_cr` in bits 2 and 3.
 @overflow(wrap)
-priv fn put_transform_node<S: transfuse.h264.encode.BinSink>(
+priv fn put_transform_node<S: transfuse.bits.BinSink>(
     mut s: S, p: CodeParams, mut qp: QpState, cu: CodingUnit, tbs: [transfuse.hevc.Tb], levels: [i32], mut at: u64, n: Node, parent: u32,
 ) {
     let quarters = cu.intra && cu.part is .PNxN && n.depth == 0
@@ -291,7 +291,7 @@ priv fn put_transform_node<S: transfuse.h264.encode.BinSink>(
 
 /// `residual_coding()` of one block (7.3.8.11).
 @overflow(wrap)
-pub fn put_transform_block<S: transfuse.h264.encode.BinSink>(mut s: S, p: CodeParams, t: transfuse.hevc.Tb, levels: [i32]) {
+pub fn put_transform_block<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, t: transfuse.hevc.Tb, levels: [i32]) {
     let log2 = t.log2.to_u32()
     let chroma = t.plane > 0
     let skip = t.residual is .Skip

@@ -23,13 +23,13 @@ pub fn block_ssd(a: [i16], b: [i16], at: u64, w: u64, h: u64) -> u32 {
     let sum = std.simd.i32x8.splat(0)
     if w == 16 {
         for y in 0..h {
-            let d = row16(p, y * transfuse.h264.PRED_STRIDE) - row16(q, y * transfuse.h264.PRED_STRIDE)
+            let d = transfuse.encode.row16(p, y * transfuse.h264.PRED_STRIDE) - transfuse.encode.row16(q, y * transfuse.h264.PRED_STRIDE)
             sum = sum + std.simd.i16x16.madd(d, d)
         }
     } else {
         for y in 0..h / 2 {
             let i = 2 * y * transfuse.h264.PRED_STRIDE
-            let d = narrow_rows(p, i, transfuse.h264.PRED_STRIDE, 8, true) - narrow_rows(q, i, transfuse.h264.PRED_STRIDE, 8, true)
+            let d = transfuse.encode.narrow_rows(p, i, transfuse.h264.PRED_STRIDE, 8, true) - transfuse.encode.narrow_rows(q, i, transfuse.h264.PRED_STRIDE, 8, true)
             sum = sum + std.simd.i16x16.madd(d, d)
         }
     }
@@ -76,14 +76,14 @@ priv fn measure(c: Compared, w: u64, h: u64, m: Metric) -> u32 {
     let sum = sizes_of(c, 0, w, h, m)
     if h > step { sum = sum + sizes_of(c, step, w, h, m) }
     if h > 2 * step { sum = sum + sizes_of(c, 2 * step, w, h, m) + sizes_of(c, 3 * step, w, h, m) }
-    total_of(sum)
+    transfuse.encode.total_of(sum)
 }
 
 @inline(always) @overflow(wrap)
 priv fn sizes_of(c: Compared, y: u64, w: u64, h: u64, m: Metric) -> simd<i16, 16> {
     let d = c.strip(y, w, h)
-    if m is .Sad { return size16(d[0]) + size16(d[1]) + size16(d[2]) + size16(d[3]) }
-    transformed4(d[0], d[1], d[2], d[3])
+    if m is .Sad { return transfuse.encode.size16(d[0]) + transfuse.encode.size16(d[1]) + transfuse.encode.size16(d[2]) + transfuse.encode.size16(d[3]) }
+    transfuse.encode.transformed4(d[0], d[1], d[2], d[3])
 }
 
 @inline(always) @overflow(wrap)
@@ -97,27 +97,7 @@ priv fn Compared.strip(c: Compared, y: u64, w: u64, h: u64) -> [simd<i16, 16>; 4
 priv fn Compared.difference(c: Compared, y: u64, w: u64, paired: bool) -> simd<i16, 16> {
     let i = y * transfuse.h264.PRED_STRIDE
     let k = y * c.stride
-    if w == 16 { return row16(c.src, i) - transfuse.mc.mean16(row16(c.a, k), row16(c.b, k)) }
-    let src = narrow_rows(c.src, i, 4 * transfuse.h264.PRED_STRIDE, w, paired)
-    src - transfuse.mc.mean16(narrow_rows(c.a, k, 4 * c.stride, w, paired), narrow_rows(c.b, k, 4 * c.stride, w, paired))
+    if w == 16 { return transfuse.encode.row16(c.src, i) - transfuse.mc.mean16(transfuse.encode.row16(c.a, k), transfuse.encode.row16(c.b, k)) }
+    let src = transfuse.encode.narrow_rows(c.src, i, 4 * transfuse.h264.PRED_STRIDE, w, paired)
+    src - transfuse.mc.mean16(transfuse.encode.narrow_rows(c.a, k, 4 * c.stride, w, paired), transfuse.encode.narrow_rows(c.b, k, 4 * c.stride, w, paired))
 }
-
-/// 8 samples from `at` and, if `paired`, from `at + step`, in the lower and upper lanes; or 4 and 4 in the
-/// lower ones.
-@inline(always) @overflow(wrap)
-fn narrow_rows(s: [i16], at: u64, step: u64, w: u64, paired: bool) -> simd<i16, 16> {
-    let z = 0i16
-    if w == 4 {
-        let p = s[at..at + 4]
-        if !paired { return std.simd.i16x16.from_array([p[0], p[1], p[2], p[3], z, z, z, z, z, z, z, z, z, z, z, z]) }
-        let q = s[at + step..at + step + 4]
-        return std.simd.i16x16.from_array([p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3], z, z, z, z, z, z, z, z])
-    }
-    let p = std.simd.i16x8.load_slice(s[at..at + 8], 0).to_array()
-    let q = if paired { std.simd.i16x8.load_slice(s[at + step..at + step + 8], 0).to_array() } else { [0i16; 8] }
-    std.simd.i16x16.from_array([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]])
-}
-
-/// 16 samples. Bounds in this form are often proved by the compiler.
-@inline(always) @overflow(wrap)
-fn row16(s: [i16], at: u64) -> simd<i16, 16> { transfuse.mc.load16(s[at..at + 16], 0) }

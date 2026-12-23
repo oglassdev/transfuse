@@ -6,7 +6,8 @@ struct PictureJob {
     frame: u64
     source: transfuse.media.Picture
     qp_offsets: Vec<i8>
-    hints: [Vec<transfuse.h264.Mv>; 2]
+    hints: [Vec<transfuse.encode.Shift>; 2]
+    weights: Option<Vec<[transfuse.encode.PlaneWeight; 3]>>
     /// The only slice.
     slices: Vec<transfuse.hevc.Slice>
     target: transfuse.hevc.Target
@@ -27,7 +28,7 @@ struct PictureJob {
 
 fn PictureJob.new(s: Setup, move source: transfuse.media.Picture, target: transfuse.hevc.Target) -> PictureJob {
     PictureJob {
-        frame: 0, picture: transfuse.media.Picture.new(source.layout.format, source.crop), source: move source, qp_offsets: [], hints: [[], []], slices: [], target, plane_of: [[0; 16]; 2], before: [], after: [],
+        frame: 0, picture: transfuse.media.Picture.new(source.layout.format, source.crop), source: move source, qp_offsets: [], hints: [[], []], weights: .None, slices: [], target, plane_of: [[0; 16]; 2], before: [], after: [],
         motion: transfuse.hevc.Motion.new(), rows: [RowJob.new() for _ in 0..s.sps.ctbs_high], syntax: transfuse.hevc.PictureSyntax.new(), cus: [], stream: [],
     }
 }
@@ -98,9 +99,9 @@ priv fn PictureJob.gather(mut j: PictureJob, s: Setup) {
         j.syntax.pus.append_copy(row.pus)
         j.syntax.levels.append_copy(row.levels)
         let at = y * size / 4 * units_wide
-        transfuse.h264.encode.copy_into(mut j.syntax.units, at, row.units)
-        transfuse.h264.encode.copy_into(mut j.motion.units, at, row.motion.view_of()[units_wide..units_wide + row.units.len()])
-        transfuse.h264.encode.copy_into(mut j.picture.samples, (transfuse.media.LEAD_ROWS + y * size) * layout.row, row.samples)
+        transfuse.encode.copy_into(mut j.syntax.units, at, row.units)
+        transfuse.encode.copy_into(mut j.motion.units, at, row.motion.view_of()[units_wide..units_wide + row.units.len()])
+        transfuse.encode.copy_into(mut j.picture.samples, (transfuse.media.LEAD_ROWS + y * size) * layout.row, row.samples)
     }
     let h = j.slices[0].header
     settle_qps(CodeParams.of(s.sps, s.pps[0], h), h.qp, units_wide, mut j.cus, j.syntax.tbs, mut j.syntax.qps)

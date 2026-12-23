@@ -26,13 +26,13 @@ priv fn measure_blend(c: Compared, after: [i16], weight: i16, max: i16, w: u64, 
     let sum = c.blended_strip(held, weight, max, 0, w, h)
     if h > step { sum = sum + c.blended_strip(held, weight, max, step, w, h) }
     if h > 2 * step { sum = sum + c.blended_strip(held, weight, max, 2 * step, w, h) + c.blended_strip(held, weight, max, 3 * step, w, h) }
-    total_of(sum)
+    transfuse.encode.total_of(sum)
 }
 
 @inline(always) @overflow(wrap)
 priv fn Compared.blended_strip(c: Compared, held: [i16], weight: i16, max: i16, y: u64, w: u64, h: u64) -> simd<i16, 16> {
     let paired = w == 16 || h >= 8
-    transformed4(
+    transfuse.encode.transformed4(
         c.blend_difference(held, weight, max, y, w, paired), c.blend_difference(held, weight, max, y + 1, w, paired),
         c.blend_difference(held, weight, max, y + 2, w, paired), c.blend_difference(held, weight, max, y + 3, w, paired),
     )
@@ -43,10 +43,10 @@ priv fn Compared.blend_difference(c: Compared, held: [i16], weight: i16, max: i1
     let i = y * transfuse.h264.PRED_STRIDE
     let k = y * c.stride
     let far = 4 * transfuse.h264.PRED_STRIDE
-    let src = if w == 16 { row16(c.src, i) } else { narrow_rows(c.src, i, far, w, paired) }
-    let other = if w == 16 { row16(held, i) } else { narrow_rows(held, i, far, w, paired) }
-    let a = if w == 16 { row16(c.a, k) } else { narrow_rows(c.a, k, 4 * c.stride, w, paired) }
-    let b = if w == 16 { row16(c.b, k) } else { narrow_rows(c.b, k, 4 * c.stride, w, paired) }
+    let src = if w == 16 { transfuse.encode.row16(c.src, i) } else { transfuse.encode.narrow_rows(c.src, i, far, w, paired) }
+    let other = if w == 16 { transfuse.encode.row16(held, i) } else { transfuse.encode.narrow_rows(held, i, far, w, paired) }
+    let a = if w == 16 { transfuse.encode.row16(c.a, k) } else { transfuse.encode.narrow_rows(c.a, k, 4 * c.stride, w, paired) }
+    let b = if w == 16 { transfuse.encode.row16(c.b, k) } else { transfuse.encode.narrow_rows(c.b, k, 4 * c.stride, w, paired) }
     let new = transfuse.mc.mean16(a, b)
     if weight == 32 { return src - transfuse.mc.mean16(new, other) }
     src - blend_rows(new, other, weight, max)

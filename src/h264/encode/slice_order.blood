@@ -6,6 +6,8 @@ struct SliceOrder {
     max_refs: u64
     /// References in coding order.
     marked: Vec<Marked>
+    /// Before taking it modulo `MaxFrameNum`.
+    frame_num: u32
     /// `idr_pic_id` of the last IDR picture, which neighbouring ones mustn't share.
     idr_id: u32
 }
@@ -13,42 +15,51 @@ struct SliceOrder {
 @derive(Copy)
 priv struct Marked { frame: u64, frame_num: u32 }
 
-fn SliceOrder.new(max_refs: u32) -> SliceOrder { SliceOrder { max_refs: std.num.max(max_refs, 1).to_u64(), marked: [], idr_id: 1 } }
+fn SliceOrder.new(max_refs: u32) -> SliceOrder { SliceOrder { max_refs: std.num.max(max_refs, 1).to_u64(), marked: [], frame_num: 0, idr_id: 1 } }
 
 /// The header of the only slice of the next picture in coding order. `weighted_pps` is the id of a
 /// picture parameter set for P slices with weights, and 0 that of all others.
-fn SliceOrder.header(mut s: SliceOrder, sps: transfuse.h264.Sps, p: Plan, weighted_pps: u32) -> transfuse.h264.SliceHeader {
+fn SliceOrder.header(mut s: SliceOrder, sps: transfuse.h264.Sps, p: transfuse.encode.Plan, weighted_pps: u32) -> transfuse.h264.SliceHeader {
     if p.idr {
         s.marked.clear()
+        s.frame_num = 0
         s.idr_id ^= 1
     }
-    let changes: [Vec<transfuse.h264.RefChange>; 2] = [if p.kind is .P { s.changes(p) } else { [] }, []]
+    let changes: [Vec<transfuse.h264.RefChange>; 2] = [if p.kind is .Forward { s.changes(p) } else { [] }, []]
+    let frame_num = s.frame_num
     let mmco: Vec<transfuse.h264.Mmco> = []
     if p.reference {
         if p.drop is .Some(frame) && s.marked.find_index({ m => m.frame == frame }) is .Some(i) {
-            mmco.push(.UnmarkShort { diff: p.frame_num - s.marked[i].frame_num })
+            mmco.push(.UnmarkShort { diff: frame_num - s.marked[i].frame_num })
             let _ = s.marked.try_remove(i)
         } else if s.marked.len() >= s.max_refs { s.marked.drop_front(1) }
-        s.marked.push(Marked { frame: p.frame, frame_num: p.frame_num })
+        s.marked.push(Marked { frame: p.frame, frame_num })
+        s.frame_num += 1
     }
     transfuse.h264.SliceHeader {
-        nal_ref_idc: if p.idr { 3 } else if !p.reference { 0 } else if p.kind is .B { 1 } else { 2 },
-        idr: p.idr, first_mb: 0, kind: p.kind, pps_id: if p.weights is .Some(_) { weighted_pps } else { 0 },
-        frame_num: p.frame_num & ((1u32 << sps.frame_num_bits) - 1), structure: .Frame, mbaff: false, idr_pic_id: if p.idr { s.idr_id } else { 0 },
-        poc_lsb: p.poc.to_u32() & ((1u32 << sps.poc_lsb_bits) - 1), delta_poc_bottom: 0, delta_poc: [0, 0], redundant_pic_cnt: 0,
+        nal_ref_idc: if p.idr { 3 } else if !p.reference { 0 } else if p.kind is .Between { 1 } else { 2 },
+        idr: p.idr, first_mb: 0, kind: match p.kind { .Intra => .I, .Forward => .P, .Between => .B }, pps_id: if p.weights is .Some(_) { weighted_pps } else { 0 },
+        frame_num: frame_num & ((1u32 << sps.frame_num_bits) - 1), structure: .Frame, mbaff: false, idr_pic_id: if p.idr { s.idr_id } else { 0 },
+        poc_lsb: (2 * p.order).to_u32() & ((1u32 << sps.poc_lsb_bits) - 1), delta_poc_bottom: 0, delta_poc: [0, 0], redundant_pic_cnt: 0,
         direct_spatial: true, num_ref: [p.refs[0].len().to_u32(), p.refs[1].len().to_u32()], ref_changes: move changes,
-        weights: p.weights.clone(), no_output_of_prior_pics: false, long_term_idr: false, adaptive_marking: !mmco.is_empty(), mmco: move mmco,
+        weights: weight_table(p), no_output_of_prior_pics: false, long_term_idr: false, adaptive_marking: !mmco.is_empty(), mmco: move mmco,
         cabac_init_idc: 0, qp: p.qp, deblock_mode: if sps.lossless { 1 } else { 0 }, alpha_offset: 0, beta_offset: 0, data_pos: 0,
     }
 }
 
+priv fn weight_table(p: transfuse.encode.Plan) -> Option<transfuse.h264.WeightTable> {
+    let .Some(weights) = p.weights else { return .None }
+    let entries = [transfuse.h264.Weight { w: [w[0].scale, w[1].scale, w[2].scale], o: [w[0].offset, w[1].offset, w[2].offset] } for w in weights]
+    .Some(transfuse.h264.WeightTable { luma_denom: 6, chroma_denom: 6, lists: [move entries, []] })
+}
+
 /// The commands that turn a P picture's initial list, latest coded first, into the planned one.
-priv fn SliceOrder.changes(s: SliceOrder, p: Plan) -> Vec<transfuse.h264.RefChange> {
+priv fn SliceOrder.changes(s: SliceOrder, p: transfuse.encode.Plan) -> Vec<transfuse.h264.RefChange> {
     let wanted = p.refs[0].view_of()
     let list = [m.frame for m in s.marked]
     list.reverse()
     let out: Vec<transfuse.h264.RefChange> = []
-    let pred = p.frame_num
+    let pred = s.frame_num
     for i in 0..wanted.len() {
         if list[0..std.num.min(wanted.len(), list.len())] == wanted { break }
         let at = s.marked.find_index { m => m.frame == wanted[i] } ?? break

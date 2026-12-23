@@ -7,7 +7,7 @@ pub struct SliceWriter {
     pub ctx: [u8; 256]
 }
 
-impl transfuse.h264.encode.BinSink for SliceWriter {
+impl transfuse.bits.BinSink for SliceWriter {
     @inline(always)
     fn bin(mut s: Self, ctx: u32, bin: u32) { s.c.bin(mut s.ctx[(ctx & 255).to_u64()], bin) }
 
@@ -22,7 +22,7 @@ impl transfuse.h264.encode.BinSink for SliceWriter {
 
     fn terminate(mut s: Self, bin: bool) { s.c.terminate(bin) }
 
-    fn samples(mut s: Self, values: [i32], bits: u32) { transfuse.h264.encode.push_samples(mut s.c.bytes, values, bits) }
+    fn samples(mut s: Self, values: [i32], bits: u32) { transfuse.bits.push_samples(mut s.c.bytes, values, bits) }
 
     fn stored(s: Self, at: u32) -> u8 { s.ctx[(at & 255).to_u64()] }
     fn store(mut s: Self, at: u32, v: u8) { s.ctx[(at & 255).to_u64()] = v }
@@ -69,16 +69,16 @@ priv fn slice_nal(h: transfuse.hevc.SliceHeader, sps: transfuse.hevc.Sps, pps: t
     let from = 0u64
     for to in starts {
         let before = escaped.len()
-        transfuse.h264.encode.push_escaped(mut escaped, data[from..to])
+        transfuse.bits.push_escaped(mut escaped, data[from..to])
         sizes.push((escaped.len() - before).to_u32())
         from = to
     }
-    transfuse.h264.encode.push_escaped(mut escaped, data[from..])
+    transfuse.bits.push_escaped(mut escaped, data[from..])
 
-    let head = transfuse.h264.encode.BitWriter.new()
+    let head = transfuse.bits.BitWriter.new()
     write_slice_header(mut head, h, sps, pps, sizes)
     let out = nal_start(h.nal_type, h.temporal_id, escaped.len())
-    transfuse.h264.encode.push_escaped(mut out, head.into_aligned(0))
+    transfuse.bits.push_escaped(mut out, head.into_aligned(0))
     out.push_bytes(escaped)
     out
 }
@@ -102,7 +102,7 @@ pub fn SliceWalk.start(sps: transfuse.hevc.Sps, h: transfuse.hevc.SliceHeader) -
 
 /// `coding_tree_unit()` (7.3.8.2). Returns whether the slice goes on after it.
 @overflow(wrap)
-pub fn put_ctb<S: transfuse.h264.encode.BinSink>(
+pub fn put_ctb<S: transfuse.bits.BinSink>(
     mut s: S, mut w: SliceWalk, p: CodeParams, sps: transfuse.hevc.Sps, syn: transfuse.hevc.PictureSyntax, cus: [CodingUnit],
 ) -> bool {
     let addr = w.addr
@@ -124,7 +124,7 @@ pub fn put_ctb<S: transfuse.h264.encode.BinSink>(
 
 /// `coding_quadtree()` (7.3.8.4): a node is split if the next coding unit is smaller.
 @overflow(wrap)
-priv fn put_quadtree<S: transfuse.h264.encode.BinSink>(
+priv fn put_quadtree<S: transfuse.bits.BinSink>(
     mut s: S, mut w: SliceWalk, p: CodeParams, sps: transfuse.hevc.Sps, syn: transfuse.hevc.PictureSyntax, cus: [CodingUnit], x: u64, y: u64, log2: u32,
 ) {
     let size = 1u64 << log2.to_u64()

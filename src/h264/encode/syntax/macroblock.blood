@@ -41,7 +41,7 @@ pub struct QpRun {
 /// whose `cbp` bit is set must have a nonzero level except in 4:4:4 video, because the syntax can't express anything
 /// else. `mb.qp` counts only if `cbp` isn't 0 or the macroblock is Intra 16x16.
 @overflow(wrap)
-pub fn put_macroblock<S: BinSink>(
+pub fn put_macroblock<S: transfuse.bits.BinSink + LevelSink>(
     mut s: S, p: CodeParams, left: MbBorder, top: MbBorder, mb: transfuse.h264.Mb, levels: [i32], mvds: [transfuse.h264.Mv], mut run: QpRun
 ) -> (MbBorder, MbBorder) {
     let is_b = p.kind is .B
@@ -95,7 +95,7 @@ priv fn wrapped_delta(d: i32, luma_bits: u32) -> i32 {
 
 /// `mb_type` of an intra macroblock, up to the coded block pattern or the samples.
 @overflow(wrap)
-priv fn put_intra<S: BinSink>(mut s: S, p: CodeParams, left: MbBorder, top: MbBorder, mb: transfuse.h264.Mb, mut right: MbBorder, mut bottom: MbBorder) {
+priv fn put_intra<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, left: MbBorder, top: MbBorder, mb: transfuse.h264.Mb, mut right: MbBorder, mut bottom: MbBorder) {
     let cbp = mb.cbp.to_u32()
     let kind = match mb.kind {
         .I16x16 => 1 + (mb.luma16_mode.to_u32() & 3) + 4 * (cbp >> 4) + (if (cbp & 15) != 0 { 12 } else { 0 }),
@@ -117,7 +117,7 @@ priv fn put_intra<S: BinSink>(mut s: S, p: CodeParams, left: MbBorder, top: MbBo
 
 /// `transform_size_8x8_flag` and the modes of an Intra 4x4 or 8x8 macroblock.
 @inline @overflow(wrap)
-priv fn put_block_modes<S: BinSink>(mut s: S, left: MbBorder, top: MbBorder, mb: transfuse.h264.Mb, mut right: MbBorder, mut bottom: MbBorder) {
+priv fn put_block_modes<S: transfuse.bits.BinSink>(mut s: S, left: MbBorder, top: MbBorder, mb: transfuse.h264.Mb, mut right: MbBorder, mut bottom: MbBorder) {
     let eight = mb.kind is .I8x8
     right.blocks = true
     bottom.blocks = true
@@ -137,7 +137,7 @@ priv fn put_block_modes<S: BinSink>(mut s: S, left: MbBorder, top: MbBorder, mb:
 }
 
 @inline
-priv fn put_pattern<S: BinSink>(mut s: S, p: CodeParams, left: MbBorder, top: MbBorder, cbp: u32) {
+priv fn put_pattern<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, left: MbBorder, top: MbBorder, cbp: u32) {
     put_coded_block_pattern(mut s, if left.available { left.cbp.to_u32() } else { 15 }, if top.available { top.cbp.to_u32() } else { 15 }, cbp, has_own_chroma(p.chroma))
 }
 

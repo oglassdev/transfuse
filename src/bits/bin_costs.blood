@@ -1,0 +1,20 @@
+namespace transfuse.bits
+
+/// Bits a context coded bin costs, in 1/256 bit, by `context state ^ bin`: the average over the coder's
+/// interval range, which is taken to be spread evenly on a logarithmic scale.
+pub const COST: [u16; 128] = [
+    246, 268, 233, 281, 222, 295, 208, 312, 193, 332, 181, 351, 169, 371, 159, 389,
+    149, 408, 140, 427, 131, 448, 123, 466, 116, 486, 109, 505, 103, 524, 97, 543,
+    91, 564, 86, 582, 81, 601, 76, 622, 72, 638, 68, 659, 65, 677, 61, 698,
+    57, 718, 54, 736, 51, 755, 49, 774, 46, 795, 44, 810, 41, 833, 39, 849,
+    37, 872, 35, 890, 33, 911, 31, 931, 30, 946, 28, 965, 27, 985, 25, 1006,
+    24, 1022, 23, 1041, 21, 1063, 20, 1084, 19, 1105, 18, 1117, 17, 1139, 16, 1163,
+    16, 1178, 15, 1197, 14, 1213, 13, 1236, 13, 1246, 12, 1278, 11, 1289, 11, 1313,
+    10, 1335, 10, 1357, 9, 1365, 9, 1382, 8, 1409, 8, 1429, 7, 1446, 2, 1919,
+]
+
+/// Bits of a bypass bin.
+pub const BYPASS_COST: u32 = 256
+/// Bits of a terminating bin of 0, and of 1 with the alignment after it.
+pub const CONTINUE_COST: u32 = 2
+pub const STOP_COST: u32 = 2816

@@ -33,7 +33,7 @@ pub struct EncodeRequest {
     @cli.Command(short: "q", value_name: "QP", help: "The same quantiser for all P pictures, 0 to 51, instead of constant quality. 0 is lossless")
     qp: Option<u64>,
     @cli.Command(default: "ssim", help: "The measure of quality to optimise for")
-    tune: transfuse.h264.encode.Tune,
+    tune: transfuse.encode.Tune,
     @cli.Command(value_name: "OUT", help: "Also write the pictures a decoder will show, as raw video")
     recon: Option<str>,
     @cli.Command(value_name: "FRAMES", help: "Reference frames, 1 to 16 (default: up to the effort and the level the picture size needs)")
@@ -65,11 +65,11 @@ pub struct EncodeRequest {
 }
 
 /// What the encoder is told, for video of `format`. The options go over what the video says of itself.
-fn EncodeRequest.options_for(r: EncodeRequest, format: transfuse.h264.encode.VideoFormat) -> transfuse.h264.encode.EncodeOptions fails { OptionError } {
+fn EncodeRequest.options_for(r: EncodeRequest, format: transfuse.encode.VideoFormat) -> transfuse.encode.EncodeOptions fails { OptionError } {
     let signal = format.signal
     r.override_signal(mut signal)?
-    let options = transfuse.h264.encode.EncodeOptions {
-        format: transfuse.h264.encode.VideoFormat { signal, ..format }, rate: r.rate_mode()?, limit: r.buffer_limit()?, hrd: r.hrd, tune: r.tune, refs: r.refs.map({ move n => std.num.clamp(n, 1, 16).to_u32() }), max_b: r.b_frames,
+    let options = transfuse.encode.EncodeOptions {
+        format: transfuse.encode.VideoFormat { signal, ..format }, rate: r.rate_mode()?, limit: r.buffer_limit()?, hrd: r.hrd, tune: r.tune, refs: r.refs.map({ move n => std.num.clamp(n, 1, 16).to_u32() }), max_b: r.b_frames,
         effort: std.num.min(r.effort, 5).to_u32(), max_key: std.num.max(r.keyint, 1), min_key: r.min_keyint, scene_cuts: !r.no_scenecut,
     }
     if r.passes != 1 && r.passes != 2 { fail OptionError { message: "--passes must be 1 or 2" } }
@@ -98,7 +98,7 @@ priv fn colour_code(option: str, names: [(str, u32)], name: str) -> u32 fails { 
     transfuse.media.code_of(names, name) ?? fail OptionError { message: "$option must be a name such as bt709 or a number up to 255, not $name" }
 }
 
-priv fn EncodeRequest.rate_mode(r: EncodeRequest) -> transfuse.h264.encode.RateMode fails { OptionError } {
+priv fn EncodeRequest.rate_mode(r: EncodeRequest) -> transfuse.encode.RateMode fails { OptionError } {
     if [given for given in [r.qp is .Some(_), r.crf is .Some(_), r.bitrate is .Some(_)] if given].len() > 1 { fail OptionError { message: "only one of --qp, --crf and --bitrate can be given" } }
     if r.qp is .Some(0) { return .Lossless }
     if r.qp is .Some(qp) { return .Constant { qp: std.num.min(qp, 51).to_i32() } }
@@ -107,7 +107,7 @@ priv fn EncodeRequest.rate_mode(r: EncodeRequest) -> transfuse.h264.encode.RateM
 }
 
 /// The limit on rate and buffer, if any. A buffer for an average bitrate makes that the highest one too.
-priv fn EncodeRequest.buffer_limit(r: EncodeRequest) -> Option<transfuse.h264.encode.BufferLimit> fails { OptionError } {
+priv fn EncodeRequest.buffer_limit(r: EncodeRequest) -> Option<transfuse.encode.BufferLimit> fails { OptionError } {
     if r.maxrate is .None && r.bufsize is .None { return .None }
     if r.qp is .Some(_) { fail OptionError { message: "--qp can't be used with --maxrate or --bufsize" } }
     let rate = r.maxrate ?? r.bitrate ?? fail OptionError { message: "--bufsize needs --maxrate or --bitrate" }
@@ -115,17 +115,17 @@ priv fn EncodeRequest.buffer_limit(r: EncodeRequest) -> Option<transfuse.h264.en
     // What the highest levels allow.
     let most = match r.codec { .H264 => 1_000_000u64, .Hevc => 800_000 }
     if rate == 0 || size == 0 || std.num.max(rate, size) > most { fail OptionError { message: "--maxrate and --bufsize must be from 1 to $most" } }
-    .Some(transfuse.h264.encode.BufferLimit { bits_per_second: 1000.0 * rate.to_f64(), bits: 1000.0 * size.to_f64() })
+    .Some(transfuse.encode.BufferLimit { bits_per_second: 1000.0 * rate.to_f64(), bits: 1000.0 * size.to_f64() })
 }
 
 /// The format given for raw video, if any.
-fn EncodeRequest.raw_format(r: EncodeRequest) -> Option<transfuse.h264.encode.VideoFormat> fails { OptionError } {
+fn EncodeRequest.raw_format(r: EncodeRequest) -> Option<transfuse.encode.VideoFormat> fails { OptionError } {
     let .Some(size) = r.size else { return .None }
     let .Some((width, height)) = pair_of(size, "x") else { fail OptionError { message: "--size must be WxH, such as 1280x720" } }
-    let .Some((chroma, bits)) = transfuse.h264.encode.sample_format(r.samples) else {
+    let .Some((chroma, bits)) = transfuse.encode.sample_format(r.samples) else {
         fail OptionError { message: "--samples must be 420, 422, 444, mono, 420p10, 422p10, 444p10 or mono10" }
     }
-    .Some(transfuse.h264.encode.VideoFormat { width, height, chroma, bits, rate: DEFAULT_RATE })
+    .Some(transfuse.encode.VideoFormat { width, height, chroma, bits, rate: DEFAULT_RATE })
 }
 
 fn EncodeRequest.frame_rate(r: EncodeRequest) -> Option<[u32; 2]> fails { OptionError } {

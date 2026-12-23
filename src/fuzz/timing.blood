@@ -14,7 +14,7 @@ priv struct TimedUnit {
 
 /// Runs the hypothetical reference decoder of annex C (the same in both codecs) over a stream that was made
 /// with `hrd`, and returns what it finds wrong. Pictures that are `late` by the encoder's own account may be.
-pub fn timing_fault(codec: transfuse.Codec, limit: transfuse.h264.encode.BufferLimit, rate: [u32; 2], late: bool, stream: [u8]) -> Option<str> {
+pub fn timing_fault(codec: transfuse.Codec, limit: transfuse.encode.BufferLimit, rate: [u32; 2], late: bool, stream: [u8]) -> Option<str> {
     if stream.is_empty() { return .None }
     let parsed: Option<(transfuse.media.Hrd, Vec<TimedUnit>)> = try { timed_units(codec, stream)? }
     let (h, units) = parsed ?? return .Some("the messages can't be read")

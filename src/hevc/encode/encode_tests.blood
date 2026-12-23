@@ -9,7 +9,7 @@ priv fn raw_of(p: transfuse.media.Picture) -> std.bytes.Bytes {
 
 /// Encodes the pictures, checks that a decoder shows what the encoder kept, in order, and returns the
 /// stream.
-priv fn encode_and_check(o: transfuse.h264.encode.EncodeOptions, pictures: [transfuse.media.Picture]) -> Vec<u8> needs { std.tasks.Tasks } {
+priv fn encode_and_check(o: transfuse.encode.EncodeOptions, pictures: [transfuse.media.Picture]) -> Vec<u8> needs { std.tasks.Tasks } {
     let e = Encoder.new(o)
     let stream: Vec<u8> = []
     let shown: Vec<transfuse.media.Picture> = []
@@ -28,14 +28,14 @@ priv fn encode_and_check(o: transfuse.h264.encode.EncodeOptions, pictures: [tran
 }
 
 /// Not whole coding tree blocks, so cropping and forced splits count too.
-priv const FORMAT: transfuse.h264.encode.VideoFormat = transfuse.h264.encode.VideoFormat { width: 150, height: 86, rate: [25, 1] }
-priv fn moving_scenes(f: transfuse.h264.encode.VideoFormat, count: u64) -> Vec<transfuse.media.Picture> { [transfuse.h264.encode.moving_scene(f, t) for t in 0..count] }
+priv const FORMAT: transfuse.encode.VideoFormat = transfuse.encode.VideoFormat { width: 150, height: 86, rate: [25, 1] }
+priv fn moving_scenes(f: transfuse.encode.VideoFormat, count: u64) -> Vec<transfuse.media.Picture> { [transfuse.encode.moving_scene(f, t) for t in 0..count] }
 
 test "a decoder shows exactly what the encoder reconstructed" {
     provide { std.tasks.PoolTasks } {
         let pictures = moving_scenes(FORMAT, 8)
         for qp in [4i32, 26, 44] {
-            let stream = encode_and_check(transfuse.h264.encode.EncodeOptions { format: FORMAT, rate: .Constant { qp }, max_key: 6 }, pictures)
+            let stream = encode_and_check(transfuse.encode.EncodeOptions { format: FORMAT, rate: .Constant { qp }, max_key: 6 }, pictures)
             assert stream.len() > 100
         }
     }
@@ -45,7 +45,7 @@ test "every effort gives streams that decode exactly" {
     provide { std.tasks.PoolTasks } {
         let pictures = moving_scenes(FORMAT, 4)
         for effort in [0u32, 5] {
-            let stream = encode_and_check(transfuse.h264.encode.EncodeOptions { format: FORMAT, effort, refs: .Some(1 + effort) }, pictures)
+            let stream = encode_and_check(transfuse.encode.EncodeOptions { format: FORMAT, effort, refs: .Some(1 + effort) }, pictures)
             assert stream.len() > 100
         }
     }
@@ -55,7 +55,7 @@ test "reordered pictures come out in order" {
     provide { std.tasks.PoolTasks } {
         // Some of them are references and some are coded together.
         for refs in [2u32, 4] {
-            let stream = encode_and_check(transfuse.h264.encode.EncodeOptions { format: FORMAT, refs: .Some(refs), max_b: .Some(5), max_key: 9 }, moving_scenes(FORMAT, 12))
+            let stream = encode_and_check(transfuse.encode.EncodeOptions { format: FORMAT, refs: .Some(refs), max_b: .Some(5), max_key: 9 }, moving_scenes(FORMAT, 12))
             assert stream.len() > 100
         }
     }
@@ -64,15 +64,15 @@ test "reordered pictures come out in order" {
 test "fading pictures are predicted with weights that decoders apply the same way" {
     provide { std.tasks.PoolTasks } {
         for bits in [8u32, 10] {
-            let format = transfuse.h264.encode.VideoFormat { bits, ..FORMAT }
+            let format = transfuse.encode.VideoFormat { bits, ..FORMAT }
             let fading: Vec<transfuse.media.Picture> = []
             for t in 0..6i32 {
-                let p = transfuse.h264.encode.moving_scene(format, 0)
+                let p = transfuse.encode.moving_scene(format, 0)
                 for v in mut p.samples { v = (v.to_i32() * (12 - t) / 12 + t).to_i16() }
                 fading.push(p)
             }
             let still = [fading[0].clone() for _ in 0..6u64]
-            let o = transfuse.h264.encode.EncodeOptions { format, rate: .Constant { qp: 24 }, refs: .Some(2) }
+            let o = transfuse.encode.EncodeOptions { format, rate: .Constant { qp: 24 }, refs: .Some(2) }
             // Without weights, the change in brightness would cost far more than the first picture.
             assert encode_and_check(o, fading).len() < 2 * encode_and_check(o, still).len()
         }
@@ -81,9 +81,9 @@ test "fading pictures are predicted with weights that decoders apply the same wa
 
 test "10-bit pictures decode exactly, down to the lowest QP" {
     provide { std.tasks.PoolTasks } {
-        let deep = transfuse.h264.encode.VideoFormat { bits: 10, ..FORMAT }
-        for rate in [transfuse.h264.encode.RateMode.Constant { qp: 0 }, .Crf { crf: 24.0 }] {
-            let stream = encode_and_check(transfuse.h264.encode.EncodeOptions { format: deep, rate }, moving_scenes(deep, 5))
+        let deep = transfuse.encode.VideoFormat { bits: 10, ..FORMAT }
+        for rate in [transfuse.encode.RateMode.Constant { qp: 0 }, .Crf { crf: 24.0 }] {
+            let stream = encode_and_check(transfuse.encode.EncodeOptions { format: deep, rate }, moving_scenes(deep, 5))
             assert stream.len() > 100
         }
     }
@@ -94,10 +94,10 @@ test "every HEVC sample format decodes to what the encoder reconstructed" {
         for chroma in [transfuse.media.Chroma.Mono, .C422, .C444] {
             for bits in [8u32, 10] {
                 // Cropped by a single sample where the format allows it.
-                let format = transfuse.h264.encode.VideoFormat { chroma, bits, width: if chroma is .C422 { 150 } else { 149 }, height: 85, ..FORMAT }
+                let format = transfuse.encode.VideoFormat { chroma, bits, width: if chroma is .C422 { 150 } else { 149 }, height: 85, ..FORMAT }
                 let pictures = moving_scenes(format, 5)
                 for effort in [0u32, 5] {
-                    let stream = encode_and_check(transfuse.h264.encode.EncodeOptions { format, rate: .Constant { qp: 12 + 6 * effort.to_i32() }, effort }, pictures)
+                    let stream = encode_and_check(transfuse.encode.EncodeOptions { format, rate: .Constant { qp: 12 + 6 * effort.to_i32() }, effort }, pictures)
                     assert stream.len() > 100
                 }
             }
@@ -109,13 +109,13 @@ test "lossless HEVC coding shows the source, in every sample format" {
     provide { std.tasks.PoolTasks } {
         for chroma in [transfuse.media.Chroma.Mono, .C420, .C422, .C444] {
             for bits in [8u32, 10] {
-                let format = transfuse.h264.encode.VideoFormat { chroma, bits, ..FORMAT }
+                let format = transfuse.encode.VideoFormat { chroma, bits, ..FORMAT }
                 let pictures = moving_scenes(format, 5)
                 // Noise over the whole range.
                 let noise = pictures[2].layout.planes[0]
                 for y in 16..48u64 { for x in 32..80u64 { pictures[2].samples[noise.at + y * noise.stride + x] = ((x * 7919 + y * 104_729 + x * y * 31) % (1 << bits.to_u64())).to_i16() } }
                 for effort in [0u32, 5] {
-                    let stream = encode_and_check(transfuse.h264.encode.EncodeOptions { format, rate: .Lossless, max_key: 4, effort }, pictures)
+                    let stream = encode_and_check(transfuse.encode.EncodeOptions { format, rate: .Lossless, max_key: 4, effort }, pictures)
                     let shown: Vec<transfuse.media.Picture> = []
                     let decoded = try transfuse.hevc.decode<std.tasks.NoError>(stream) { p => shown.push(p.to_picture()) }
                     assert decoded.is_ok() && shown.len() == pictures.len()
@@ -128,7 +128,7 @@ test "lossless HEVC coding shows the source, in every sample format" {
 
 test "chroma that follows luma costs little in 4:4:4" {
     provide { std.tasks.PoolTasks } {
-        let format = transfuse.h264.encode.VideoFormat { chroma: .C444, ..FORMAT }
+        let format = transfuse.encode.VideoFormat { chroma: .C444, ..FORMAT }
         let grey = moving_scenes(format, 4)
         let same = moving_scenes(format, 4)
         for t in 0..4u64 {
@@ -139,14 +139,14 @@ test "chroma that follows luma costs little in 4:4:4" {
                 same[t].samples[at] = same[t].samples[f[0].at + y * f[0].stride + x]
             } } }
         }
-        let o = transfuse.h264.encode.EncodeOptions { format, rate: .Constant { qp: 20 } }
+        let o = transfuse.encode.EncodeOptions { format, rate: .Constant { qp: 20 } }
         assert encode_and_check(o, same).len() < 2 * encode_and_check(o, grey).len()
     }
 }
 
 test "later pictures cost less than the first when the scene only moves" {
     provide { std.tasks.PoolTasks } {
-        let o = transfuse.h264.encode.EncodeOptions { format: FORMAT, rate: .Constant { qp: 30 } }
+        let o = transfuse.encode.EncodeOptions { format: FORMAT, rate: .Constant { qp: 30 } }
         assert encode_and_check(o, moving_scenes(FORMAT, 5)).len() < 4 * encode_and_check(o, moving_scenes(FORMAT, 1)).len()
     }
 }
@@ -168,11 +168,11 @@ test "every picture reaches the decoder's buffer in time" {
         let pictures = moving_scenes(FORMAT, 24)
         // Room for much of the first picture, and for little more than one picture.
         for bits in [40_000.0f64, 14_000.0] {
-            let limit = transfuse.h264.encode.BufferLimit { bits_per_second: 250_000.0, bits }
-            let o = transfuse.h264.encode.EncodeOptions { format: FORMAT, rate: .Crf { crf: 12.0 }, limit: .Some(limit), effort: 0, max_key: 15 }
+            let limit = transfuse.encode.BufferLimit { bits_per_second: 250_000.0, bits }
+            let o = transfuse.encode.EncodeOptions { format: FORMAT, rate: .Crf { crf: 12.0 }, limit: .Some(limit), effort: 0, max_key: 15 }
             let sizes = picture_sizes(encode_and_check(o, pictures))
             assert sizes.len() == 24
-            let level = transfuse.h264.encode.FIRST_LEVEL * bits
+            let level = transfuse.encode.FIRST_LEVEL * bits
             for size in sizes {
                 assert size <= level
                 level = std.f64.min(level - size + 10_000.0, bits)
@@ -184,8 +184,8 @@ test "every picture reaches the decoder's buffer in time" {
 test "a second pass meets the bitrate" {
     provide { std.tasks.PoolTasks } {
         let pictures = moving_scenes(FORMAT, 50)
-        let o = transfuse.h264.encode.EncodeOptions { format: FORMAT, rate: .Bitrate { bits_per_second: 200_000.0 }, effort: 0 }
-        let first = Encoder.new(transfuse.h264.encode.EncodeOptions { draft: true, ..o })
+        let o = transfuse.encode.EncodeOptions { format: FORMAT, rate: .Bitrate { bits_per_second: 200_000.0 }, effort: 0 }
+        let first = Encoder.new(transfuse.encode.EncodeOptions { draft: true, ..o })
         let second = Encoder.new(o)
         let stream: Vec<u8> = []
         for p in pictures { first.push<std.tasks.NoError>(p.clone(), mut stream) { _ => {} } }

@@ -1,7 +1,6 @@
-namespace transfuse.h264.encode
+namespace transfuse.encode
 
-/// When decoders take coded pictures out of their buffer and show them, one at a time. Buffering periods
-/// start with IDR pictures.
+/// When decoders take coded pictures out of their buffer and show them, one at a time.
 @derive(Copy)
 pub struct PictureClock {
     coded: u64
@@ -9,6 +8,15 @@ pub struct PictureClock {
     period: u64
     kept: u64
     reorder: u64
+}
+
+@derive(Copy, Eq)
+pub enum PictureRole {
+    /// An IDR picture, with which a buffering period starts.
+    Key,
+    Reference,
+    /// No other picture refers to it.
+    Disposable,
 }
 
 /// Distances are in pictures.
@@ -26,13 +34,13 @@ pub struct PictureTimes {
 pub fn PictureClock.new(reorder: u64) -> PictureClock { PictureClock { coded: 0, period: 0, kept: 0, reorder } }
 
 /// The times of the next picture in coding order, with display number `frame`.
-pub fn PictureClock.next(mut c: PictureClock, frame: u64, idr: bool, reference: bool) -> PictureTimes {
+pub fn PictureClock.next(mut c: PictureClock, frame: u64, role: PictureRole) -> PictureTimes {
     let t = PictureTimes {
-        starts_period: idr, since_start: c.coded - c.period, since_kept: c.coded - c.kept,
+        starts_period: role is .Key, since_start: c.coded - c.period, since_kept: c.coded - c.kept,
         until_shown: (frame + c.reorder).saturating_sub(c.coded),
     }
-    if idr { c.period = c.coded }
-    if reference { c.kept = c.coded }
+    if role is .Key { c.period = c.coded }
+    if !(role is .Disposable) { c.kept = c.coded }
     c.coded += 1
     t
 }

@@ -8,7 +8,7 @@ priv fn mistake(line: str) -> str fails { cli.Usage } {
     try {
         let raw = request.raw_format()?
         let rate = request.frame_rate()?
-        let _ = request.options_for(raw ?? transfuse.h264.encode.VideoFormat { width: 16, height: 16, rate: rate ?? DEFAULT_RATE })?
+        let _ = request.options_for(raw ?? transfuse.encode.VideoFormat { width: 16, height: 16, rate: rate ?? DEFAULT_RATE })?
         ""
     } catch { OptionError { message } => message.clone() }
 }

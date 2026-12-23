@@ -1,4 +1,4 @@
-namespace transfuse.h264.encode
+namespace transfuse.encode
 
 @derive(Copy)
 pub enum RateMode {
@@ -12,11 +12,6 @@ pub enum RateMode {
     Bitrate { bits_per_second: f64 },
 }
 
-/// How pictures share bits, for rate control. Indexes `RateControl.bits`.
-@derive(Copy, Eq)
-pub enum RateKind { Intra, Forward, Between }
-fn RateKind.index(k: RateKind) -> u64 { match k { .Intra => 0, .Forward => 1, .Between => 2 } }
-
 /// The decoder's buffer that the stream must never empty (the hypothetical reference decoder of annex C).
 /// It fills at `bits_per_second` while there is room, and every picture is taken out at once.
 @derive(Copy)
@@ -27,7 +22,7 @@ pub struct BufferLimit {
 
 /// A picture to code: what the lookahead expects it to cost or, from an earlier pass, its bits times `2^(qp / 6)`.
 @derive(Copy)
-pub struct RateStep { kind: RateKind, cost: f64 }
+pub struct RateStep { kind: PictureKind, cost: f64 }
 
 /// The pictures without a plan that are known, in coding order.
 struct RateWindow {
@@ -38,7 +33,7 @@ struct RateWindow {
 
 /// `room` is by how much QP can still grow in some macroblock.
 @derive(Copy)
-struct InFlight { kind: RateKind, cost: f64, qp: f64, room: i32 }
+struct InFlight { kind: PictureKind, cost: f64, qp: f64, room: i32 }
 
 /// `level` is what is in the buffer when the oldest picture that hasn't been reported is taken out.
 @derive(Copy)
@@ -173,7 +168,7 @@ priv fn RateControl.lasts(r: RateControl, b: Buffer, steps: [RateStep], last: bo
 /// Roughly the average QP of P macroblocks now, their offsets included.
 fn RateControl.typical_qp(r: RateControl, ahead: RateWindow) -> f64 { r.base_qp(ahead, 0.0) - r.shift }
 
-priv fn RateControl.estimate(r: RateControl, kind: RateKind) -> f64 {
+priv fn RateControl.estimate(r: RateControl, kind: PictureKind) -> f64 {
     let i = kind.index()
     let typical = std.f64.max(r.costs[i] * 0.05, 1.0)
     (r.bits[i] + (if r.known.is_empty() { FIRST_YIELD[i] } else { 1.0 }) * typical) / (r.costs[i] + typical)

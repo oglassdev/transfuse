@@ -4,7 +4,7 @@ namespace transfuse.h264.encode
 /// both sides always agree on them.
 pub struct Encoder {
     setup: Setup
-    lookahead: Lookahead
+    lookahead: transfuse.encode.Lookahead
     order: SliceOrder
     dpb: transfuse.h264.Dpb
     /// Source pictures without a plan, by display number.
@@ -17,7 +17,7 @@ pub struct Encoder {
     /// The first `begun` are planned and don't depend on each other.
     jobs: Vec<PictureJob>
     begun: u64
-    clock: PictureClock
+    clock: transfuse.encode.PictureClock
 }
 
 /// What all pictures share.
@@ -40,15 +40,15 @@ priv const DRAFT_EFFORT: u32 = 1
 /// Most pictures coded at the same time.
 priv const AT_ONCE: u64 = 8
 
-pub fn Encoder.new(options: EncodeOptions) -> Encoder {
-    let (sps, pps) = options.sets()
+pub fn Encoder.new(options: transfuse.encode.EncodeOptions) -> Encoder {
+    let (sps, pps) = parameter_sets(options)
     let scales = transfuse.h264.Scales.build(transfuse.h264.resolve_scaling(sps, pps))
     let quants = Quants.build(scales)
     let weighted = transfuse.h264.Pps { id: 1, weighted_pred: true, ..pps.clone() }
-    let none = transfuse.media.Format { width: 0, height: 0, ..coded_format(options.format) }
-    let clock = PictureClock.new((sps.reorder_frames ?? 0).to_u64())
+    let none = transfuse.media.Format { width: 0, height: 0, ..transfuse.encode.coded_format(options.format) }
+    let clock = transfuse.encode.PictureClock.new((sps.reorder_frames ?? 0).to_u64())
     Encoder {
-        lookahead: Lookahead.new(options.planning()), order: SliceOrder.new(sps.max_ref_frames),
+        lookahead: transfuse.encode.Lookahead.new(planning(options)), order: SliceOrder.new(sps.max_ref_frames),
         setup: Setup { sps: move sps, pps: [.Some(move pps), .Some(move weighted)], scales: move scales, quants: move quants, effort: Effort.of(if options.draft { std.num.min(options.effort, DRAFT_EFFORT) } else { options.effort }) },
         dpb: transfuse.h264.Dpb.new(), sources: [], pushed: 0, pool: [], planes: [RefPlanes.new(none) for _ in 0..WEIGHTED], jobs: [], begun: 0, clock: move clock,
     }
@@ -76,10 +76,10 @@ pub fn Encoder.finish<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse.medi
 }
 
 /// What a second encoder needs to spread its bits, once this one has finished.
-pub fn Encoder.learned(e: Encoder) -> Vec<RateStep> { e.lookahead.learned() }
+pub fn Encoder.learned(e: Encoder) -> Vec<transfuse.encode.RateStep> { e.lookahead.learned() }
 
 /// Spreads bits by what the first encoder learned from the same video with the same options, `draft` aside.
-pub fn Encoder.follow(mut e: Encoder, move learned: Vec<RateStep>) { e.lookahead.follow(move learned) }
+pub fn Encoder.follow(mut e: Encoder, move learned: Vec<transfuse.encode.RateStep>) { e.lookahead.follow(move learned) }
 
 /// The number of pictures that arrive too late for the buffer limit, whatever their quality.
 pub fn Encoder.missed(e: Encoder) -> u64 { e.lookahead.missed() }
@@ -100,7 +100,7 @@ priv fn Encoder.advance<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse.me
 }
 
 /// Settles everything about a picture that depends on the ones coded before it.
-priv fn Encoder.begin(mut e: Encoder, move plan: Plan) {
+priv fn Encoder.begin(mut e: Encoder, move plan: transfuse.encode.Plan) {
     let at = e.sources.find_index { s => s.frame == plan.frame } ?? return
     let Source { picture: source, .. } = e.sources.try_remove(at) ?? return
     let header = e.order.header(e.setup.sps, plan, 1)
@@ -128,13 +128,13 @@ priv fn Encoder.code_begun<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse
             for pps in e.setup.pps { if pps is .Some(p) { out.push_bytes(write_pps(p)) } }
         }
         let h = e.jobs[i].slices[0].header
-        let times = e.clock.next(e.jobs[i].frame, h.idr, h.nal_ref_idc != 0)
+        let times = e.clock.next(e.jobs[i].frame, if h.idr { .Key } else if h.nal_ref_idc != 0 { .Reference } else { .Disposable })
         if e.setup.sps.hrd is .Some(hrd) { out.push_bytes(write_timing(hrd, times, e.lookahead.initial_delay(hrd))) }
         let sets = out.len() - before
         loop {
             let more = e.lookahead.raise(8 * (sets + e.jobs[i].stream.len()))
             if more == 0 { break }
-            raise_qps(mut e.jobs[i].slices[0].header.qp, mut e.jobs[i].qp_offsets, more)
+            transfuse.encode.raise_qps(mut e.jobs[i].slices[0].header.qp, mut e.jobs[i].qp_offsets, more)
             e.jobs[i].code(e.setup, e.pool.view_of(), e.planes.view_of())
         }
         out.push_bytes(e.jobs[i].stream)
@@ -167,13 +167,12 @@ priv fn Encoder.keep(mut e: Encoder, i: u64) needs { std.tasks.Tasks } {
 /// pictures do and each depends on the one before.
 priv fn Encoder.apply_weights(mut e: Encoder, i: u64) needs { std.tasks.Tasks } {
     let slice = e.jobs[i].slices[0]
-    let .Some(table) = slice.header.weights else { return }
-    for r in 0..std.num.min(slice.refs.lists[0].len(), WEIGHTED) {
-        let weight = table.lists[0][r]
-        if weight.w == [64, 64, 64] && weight.o == [0, 0, 0] { continue }
+    let .Some(weights) = e.jobs[i].weights else { return }
+    for r in 0..std.num.min(weights.len(), WEIGHTED) {
+        if weights[r] == [transfuse.encode.UNWEIGHTED; 3] { continue }
         let picture = e.pool[slice.refs.lists[0][r].slot.to_u64()].picture
         if e.planes[r].width == 0 { e.planes[r] = RefPlanes.new(picture.layout.format) }
-        e.planes[r].build(weigh(picture, weight.w, weight.o))
+        e.planes[r].build(transfuse.encode.weigh(picture, weights[r]))
         e.jobs[i].plane_of[0][r] = r
     }
 }

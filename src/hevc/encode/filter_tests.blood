@@ -79,7 +79,7 @@ test "without offsets the encoder only deblocks" {
 
 /// The bits of a context coded bin, which moves the context on.
 priv fn sao_bin_bits(mut state: u8, bin: u32) -> f64 {
-    let bits = transfuse.h264.encode.COST[(state.to_u32() ^ bin).to_u64()].to_f64() / 256.0
+    let bits = transfuse.bits.COST[(state.to_u32() ^ bin).to_u64()].to_f64() / 256.0
     state = transfuse.bits.adapted_state(state, bin)
     bits
 }

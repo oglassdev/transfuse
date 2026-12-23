@@ -5,7 +5,7 @@ priv const B_TYPE: [u8; 16] = [0, 0, 0, 0, 0, 0, 3, 6, 0, 2, 1, 7, 0, 4, 5, 8]
 
 /// An inter macroblock up to `transform_size_8x8_flag`, whose value it returns.
 @overflow(wrap)
-priv fn put_inter<S: BinSink>(
+priv fn put_inter<S: transfuse.bits.BinSink>(
     mut s: S, p: CodeParams, left: MbBorder, top: MbBorder, mb: transfuse.h264.Mb, mvds: [transfuse.h264.Mv], mut right: MbBorder, mut bottom: MbBorder
 ) -> bool {
     right.inter = true
@@ -38,7 +38,7 @@ priv fn lists_of(mb: transfuse.h264.Mb, q: u64) -> u32 { one_if(mb.refs[0][q] >=
 
 /// `mb_type` and `sub_mb_type`. Returns whether the macroblock may use the 8x8 transform.
 @overflow(wrap)
-priv fn put_partitions<S: BinSink>(mut s: S, p: CodeParams, left: MbBorder, top: MbBorder, mb: transfuse.h264.Mb) -> bool {
+priv fn put_partitions<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, left: MbBorder, top: MbBorder, mb: transfuse.h264.Mb) -> bool {
     if p.kind is .P {
         put_mb_type_p(mut s, match mb.part { .P16x16 => 0, .P16x8 => 1, .P8x16 => 2, .P8x8 => 3 })
     } else {
@@ -69,7 +69,7 @@ priv fn put_partitions<S: BinSink>(mut s: S, p: CodeParams, left: MbBorder, top:
 
 /// The `ref_idx` of list `l` for every partition that uses it.
 @overflow(wrap)
-priv fn put_refs<S: BinSink>(mut s: S, l: u64, active: u32, left: MbBorder, top: MbBorder, mb: transfuse.h264.Mb, mut right: MbBorder, mut bottom: MbBorder) {
+priv fn put_refs<S: transfuse.bits.BinSink>(mut s: S, l: u64, active: u32, left: MbBorder, top: MbBorder, mb: transfuse.h264.Mb, mut right: MbBorder, mut bottom: MbBorder) {
     let refs = mb.refs[l]
     if active > 1 {
         let g = [0u32; 4]
@@ -90,7 +90,7 @@ priv fn put_refs<S: BinSink>(mut s: S, l: u64, active: u32, left: MbBorder, top:
 
 /// The vector differences of list `l`, taken from `mvds` at `from` on.
 @overflow(wrap)
-priv fn put_mvds<S: BinSink>(
+priv fn put_mvds<S: transfuse.bits.BinSink>(
     mut s: S, l: u64, left: MbBorder, top: MbBorder, mb: transfuse.h264.Mb, mvds: [transfuse.h264.Mv], mut from: u64, mut right: MbBorder, mut bottom: MbBorder
 ) {
     let grid = [0u32; 40]
@@ -128,7 +128,7 @@ priv fn put_mvds<S: BinSink>(
 
 /// One `mvd_lX` for the `wide` by `high` blocks at `cell`.
 @overflow(wrap)
-priv fn put_vector<S: BinSink>(mut s: S, mut grid: [u32; 40], mvds: [transfuse.h264.Mv], mut from: u64, cell: u64, wide: u64, high: u64) {
+priv fn put_vector<S: transfuse.bits.BinSink>(mut s: S, mut grid: [u32; 40], mvds: [transfuse.h264.Mv], mut from: u64, cell: u64, wide: u64, high: u64) {
     let d = mvds[from]
     from += 1
     let near = grid[(cell - 1) % 40] + grid[(cell - 8) % 40]

@@ -6,7 +6,7 @@ test "the shown part of a decoded picture becomes the source" {
     for plane in p.layout.planes {
         for y in 0..plane.height { for x in 0..plane.width { p.samples[plane.at + y * plane.stride + x] = (10 * y + x).to_i16() } }
     }
-    let s = transfuse.h264.encode.source_from(p)
+    let s = transfuse.encode.source_from(p)
     assert s.crop == transfuse.media.Crop { left: 0, top: 0, width: 18, height: 12 }
     let luma = s.layout.planes[0]
     let cb = s.layout.planes[1]
@@ -19,13 +19,13 @@ test "the shown part of a decoded picture becomes the source" {
 test "a stream is read like a video file, with its frame rate and colour" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let signal = transfuse.media.Signal { aspect: [4, 3], primaries: 9, transfer: 16, matrix: 9, full_range: .Some(false) }
-        let format = transfuse.h264.encode.VideoFormat { width: 34, height: 18, rate: [24000, 1001], signal }
-        let encoder = transfuse.h264.encode.Encoder.new(transfuse.h264.encode.EncodeOptions { format })
+        let format = transfuse.encode.VideoFormat { width: 34, height: 18, rate: [24000, 1001], signal }
+        let encoder = transfuse.h264.encode.Encoder.new(transfuse.encode.EncodeOptions { format })
         let stream: Vec<u8> = []
         let shown: Vec<Vec<i16>> = []
         for t in 0..5u64 {
             let samples: Vec<u8> = [((i * (t + 3)) % 251).to_u8() for i in 0..918u64]
-            encoder.push<std.tasks.NoError>(transfuse.h264.encode.frame_from(samples, format), mut stream) { p => shown.push(p.samples.clone()) }
+            encoder.push<std.tasks.NoError>(transfuse.encode.frame_from(samples, format), mut stream) { p => shown.push(p.samples.clone()) }
         }
         encoder.finish<std.tasks.NoError>(mut stream) { p => shown.push(p.samples.clone()) }
 
@@ -49,7 +49,7 @@ test "a stream is read like a video file, with its frame rate and colour" {
 
 /// A stream of nothing but a sequence parameter set.
 priv fn lone_sps(change: |mut transfuse.h264.Sps| -> () from {}) -> Vec<u8> {
-    let (sps, _) = transfuse.h264.encode.EncodeOptions { format: transfuse.h264.encode.VideoFormat { width: 34, height: 18, rate: [25, 1] } }.sets()
+    let (sps, _) = transfuse.h264.encode.parameter_sets(transfuse.encode.EncodeOptions { format: transfuse.encode.VideoFormat { width: 34, height: 18, rate: [25, 1] } })
     change(mut sps)
     transfuse.h264.encode.write_sps(sps)
 }

@@ -50,9 +50,9 @@ priv fn RefPlanes.chroma_rows(r: RefPlanes, src: [i16], cb: u64, cr: u64, at: Ch
             let s = row * transfuse.h264.PRED_STRIDE
             d[i] = (both_rows(p, q, s) - pred) & mask
         }
-        sum = sum + transformed4(d[0], d[1], d[2], d[3])
+        sum = sum + transfuse.encode.transformed4(d[0], d[1], d[2], d[3])
     }
-    total_of(sum)
+    transfuse.encode.total_of(sum)
 }
 
 @inline(always)

@@ -3,7 +3,7 @@ namespace transfuse.h264.encode
 /// A sequence parameter set NAL unit (7.3.2.1.1). VUI parameters follow if `sps` has a frame rate or a
 /// bitstream restriction.
 pub fn write_sps(sps: transfuse.h264.Sps) -> Vec<u8> {
-    let w = BitWriter.new()
+    let w = transfuse.bits.BitWriter.new()
     w.u(8, sps.profile)
     for i in 0..6u32 { w.u(1, (sps.constraints >> i) & 1) }
     w.u(2, 0)
@@ -28,7 +28,7 @@ pub fn write_sps(sps: transfuse.h264.Sps) -> Vec<u8> {
 }
 
 /// What only high profiles have: chroma format, sample bits and scaling lists.
-priv fn put_sample_format(mut w: BitWriter, sps: transfuse.h264.Sps) {
+priv fn put_sample_format(mut w: transfuse.bits.BitWriter, sps: transfuse.h264.Sps) {
     w.ue(if sps.separate_planes { 3 } else {
         match sps.chroma { .Mono => 0, .C420 => 1, .C422 => 2, .C444 => 3 }
     })
@@ -40,7 +40,7 @@ priv fn put_sample_format(mut w: BitWriter, sps: transfuse.h264.Sps) {
 }
 
 /// `pic_order_cnt_type` and what belongs to it.
-priv fn put_order_count_type(mut w: BitWriter, sps: transfuse.h264.Sps) {
+priv fn put_order_count_type(mut w: transfuse.bits.BitWriter, sps: transfuse.h264.Sps) {
     w.ue(sps.poc_type)
     if sps.poc_type == 0 {
         w.ue(sps.poc_lsb_bits - 4)
@@ -54,7 +54,7 @@ priv fn put_order_count_type(mut w: BitWriter, sps: transfuse.h264.Sps) {
 }
 
 /// `frame_cropping_flag` and the offsets, in units that depend on the format.
-priv fn put_cropping(mut w: BitWriter, sps: transfuse.h264.Sps) {
+priv fn put_cropping(mut w: transfuse.bits.BitWriter, sps: transfuse.h264.Sps) {
     let crop = sps.crop
     let right = sps.mbs_wide * 16 - crop.left - crop.width
     let bottom = sps.mbs_high * 16 - crop.top - crop.height
@@ -69,7 +69,7 @@ priv fn put_cropping(mut w: BitWriter, sps: transfuse.h264.Sps) {
 }
 
 /// `vui_parameters()` (E.1.1): the signal, timing and the bitstream restriction.
-priv fn put_vui(mut w: BitWriter, sps: transfuse.h264.Sps, restricted: bool) {
+priv fn put_vui(mut w: transfuse.bits.BitWriter, sps: transfuse.h264.Sps, restricted: bool) {
     sps.signal.write(mut w)
     if sps.frame_rate is .Some(rate) {
         w.flag(true)
@@ -102,10 +102,10 @@ priv fn put_vui(mut w: BitWriter, sps: transfuse.h264.Sps, restricted: bool) {
 }
 
 /// `hrd_parameters()` (E.1.2) with one schedule.
-priv fn put_hrd(mut w: BitWriter, h: transfuse.media.Hrd) {
+priv fn put_hrd(mut w: transfuse.bits.BitWriter, h: transfuse.media.Hrd) {
     w.ue(0)
     w.u(8, 0)
-    w.schedule(h)
+    h.write_schedule(mut w)
     w.u(5, h.initial_delay_len - 1)
     w.u(5, h.removal_delay_len - 1)
     w.u(5, h.output_delay_len - 1)
@@ -113,13 +113,13 @@ priv fn put_hrd(mut w: BitWriter, h: transfuse.media.Hrd) {
 }
 
 /// Whether there are any scaling lists, and then all of them.
-priv fn put_scaling_lists(mut w: BitWriter, lists: [transfuse.h264.ListSyntax]) {
+priv fn put_scaling_lists(mut w: transfuse.bits.BitWriter, lists: [transfuse.h264.ListSyntax]) {
     w.flag(!lists.is_empty())
     for i in 0..lists.len() { put_scaling_list(mut w, lists[i], if i < 6 { 16 } else { 64 }) }
 }
 
 /// A presence flag and `scaling_list()` (7.3.2.1.1.1).
-priv fn put_scaling_list(mut w: BitWriter, list: transfuse.h264.ListSyntax, size: u64) {
+priv fn put_scaling_list(mut w: transfuse.bits.BitWriter, list: transfuse.h264.ListSyntax, size: u64) {
     w.flag(!(list is .Absent))
     match list {
         .Absent => {},
@@ -138,7 +138,7 @@ priv fn put_scaling_list(mut w: BitWriter, list: transfuse.h264.ListSyntax, size
 
 /// A picture parameter set NAL unit (7.3.2.2) with one slice group.
 pub fn write_pps(pps: transfuse.h264.Pps) -> Vec<u8> {
-    let w = BitWriter.new()
+    let w = transfuse.bits.BitWriter.new()
     w.ue(pps.id)
     w.ue(pps.sps_id)
     w.flag(pps.cabac)
@@ -160,11 +160,4 @@ pub fn write_pps(pps: transfuse.h264.Pps) -> Vec<u8> {
         w.se(pps.chroma_qp_offset[1])
     }
     nal(8, 3, w.finish())
-}
-
-/// The first fields of both codecs' schedule: `bit_rate_value_minus1`, `cpb_size_value_minus1` and `cbr_flag`, for scales of 0.
-pub fn BitWriter.schedule(mut w: BitWriter, h: transfuse.media.Hrd) {
-    w.ue((h.bits_per_second / 64 - 1).to_u32())
-    w.ue((h.bits / 16 - 1).to_u32())
-    w.flag(false)
 }

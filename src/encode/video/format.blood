@@ -1,4 +1,4 @@
-namespace transfuse.h264.encode
+namespace transfuse.encode
 
 /// The size, sample format, speed and look of progressive input video.
 @derive(Copy, Eq)
@@ -13,7 +13,10 @@ pub struct VideoFormat {
     pub signal: transfuse.media.Signal = transfuse.media.Signal {}
 }
 
-/// Fails unless the encoder has room for such video.
+/// The largest picture of the highest level, in macroblocks. In samples it's the same for both codecs.
+priv const MOST_MBS: u64 = 139264
+
+/// Fails unless the encoders have room for such video.
 pub fn VideoFormat.check(f: VideoFormat) fails { transfuse.media.Error } {
     if !(f.bits is 8 | 10) { fail .Unsupported { what: "sample format of the input" } }
     let whole = f.width % (1 << f.chroma.shift_x()) == 0 && f.height % (1 << f.chroma.shift_y()) == 0

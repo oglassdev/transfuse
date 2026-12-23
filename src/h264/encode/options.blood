@@ -1,53 +1,16 @@
 namespace transfuse.h264.encode
 
-/// The measure of quality to optimise for.
-@derive(cli.Value, Copy, Eq)
-pub enum Tune {
-    /// Squared error.
-    Psnr,
-    /// Structural similarity, which is closer to what people see.
-    Ssim,
-}
-
-pub struct EncodeOptions {
-    pub format: VideoFormat
-    pub rate: RateMode = .Crf { crf: 23.0 }
-    pub limit: Option<BufferLimit> = .None
-    /// Describe the buffer of `limit` in the stream, and every picture's times.
-    pub hrd: bool = false
-    pub tune: Tune = .Ssim
-    /// Reference frames, 1 to 16. `None` leaves them to the effort and the level the picture size needs.
-    pub refs: Option<u32> = .None
-    /// Longest run of B pictures. `None` leaves it to the effort.
-    pub max_b: Option<u64> = .None
-    /// Pictures from one IDR picture to the next, at most.
-    pub max_key: u64 = 250
-    /// The least. A scene that starts sooner gets an I picture. `None`: a tenth of `max_key`.
-    pub min_key: Option<u64> = .None
-    /// Start scenes with key pictures.
-    pub scene_cuts: bool = true
-    /// From 0, the fastest, to 5, the smallest files.
-    pub effort: u32 = 3
-    /// Plan pictures as usual but code them fast, for a first pass.
-    pub draft: bool = false
-}
-
-/// What a level must allow, 0 where nothing is asked for.
-pub fn EncodeOptions.needed_limit(o: EncodeOptions) -> BufferLimit {
-    o.limit ?? BufferLimit { bits_per_second: if o.rate is .Bitrate { bits_per_second } { bits_per_second } else { 0.0 }, bits: 0.0 }
-}
-
-fn EncodeOptions.longest_run(o: EncodeOptions) -> u64 { o.max_b ?? (if o.effort == 0 { 3 } else { 7 }) }
+fn longest_run(o: transfuse.encode.EncodeOptions) -> u64 { o.max_b ?? (if o.effort == 0 { 3 } else { 7 }) }
 
 /// Levels of B pictures that others refer to, if there are references enough.
 priv const PYRAMID: u64 = 3
 
-fn EncodeOptions.planning(o: EncodeOptions) -> LookaheadOptions {
+fn planning(o: transfuse.encode.EncodeOptions) -> transfuse.encode.LookaheadOptions {
     let f = o.format
-    let coded = coded_format(f)
-    LookaheadOptions {
+    let coded = transfuse.encode.coded_format(f)
+    transfuse.encode.LookaheadOptions {
         mbs_wide: coded.width / 16, mbs_high: coded.height / 16, frame_rate: f.rate[0].to_f64() / f.rate[1].to_f64(), rate: o.rate, limit: o.kept_limit(),
-        max_b: o.longest_run(), pyramid: PYRAMID, refs: o.ref_frames().to_u64(), least_qp: -qp_lead(f.bits), max_key: o.max_key, min_key: std.num.clamp(o.min_key ?? o.max_key / 10, 1, o.max_key),
+        max_b: longest_run(o), pyramid: PYRAMID, refs: ref_frames(o).to_u64(), least_qp: -qp_lead(f.bits), max_key: o.max_key, min_key: std.num.clamp(o.min_key ?? o.max_key / 10, 1, o.max_key),
         scene_cuts: o.scene_cuts,
         settled: if o.effort <= 1 { 128 } else { 64 },
         texture: match o.tune { .Psnr => 0.0, .Ssim => 2.0 },

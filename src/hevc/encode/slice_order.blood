@@ -13,21 +13,20 @@ priv struct Marked { frame: u64, poc: i32 }
 
 fn SliceOrder.new(max_refs: u64) -> SliceOrder { SliceOrder { max_refs: std.num.max(max_refs, 1), marked: [] } }
 
-/// `PicOrderCntVal` of a plan, which counts fields.
-fn poc_of(p: transfuse.h264.encode.Plan) -> i32 { p.poc / 2 }
-
 /// The plan's weights, with offsets in the range of the samples.
 @overflow(wrap)
-priv fn weights_of(p: transfuse.h264.encode.Plan, sps: transfuse.hevc.Sps) -> Option<transfuse.hevc.WeightTable> {
-    let t = p.weights ?? return .None
+priv fn weights_of(p: transfuse.encode.Plan, sps: transfuse.hevc.Sps) -> Option<transfuse.hevc.WeightTable> {
+    let .Some(weights) = p.weights else { return .None }
     let shift = (sps.luma_bits - 8).to_i32()
-    let entries: Vec<transfuse.hevc.Weight> = [transfuse.hevc.Weight { w: e.w, o: [e.o[0] << shift, e.o[1] << shift, e.o[2] << shift] } for e in t.lists[0]]
-    .Some(transfuse.hevc.WeightTable { luma_denom: t.luma_denom, chroma_denom: t.chroma_denom, lists: [move entries, []] })
+    let entries: Vec<transfuse.hevc.Weight> = [
+        transfuse.hevc.Weight { w: [w[0].scale, w[1].scale, w[2].scale], o: [w[0].offset << shift, w[1].offset << shift, w[2].offset << shift] } for w in weights
+    ]
+    .Some(transfuse.hevc.WeightTable { luma_denom: 6, chroma_denom: 6, lists: [move entries, []] })
 }
 
 /// The header of the only slice of the next picture in coding order.
-fn SliceOrder.header(mut s: SliceOrder, sps: transfuse.hevc.Sps, p: transfuse.h264.encode.Plan) -> transfuse.hevc.SliceHeader {
-    let poc = poc_of(p)
+fn SliceOrder.header(mut s: SliceOrder, sps: transfuse.hevc.Sps, p: transfuse.encode.Plan) -> transfuse.hevc.SliceHeader {
+    let poc = p.order.to_i32()
     if p.idr { s.marked.clear() }
     let set = transfuse.hevc.ShortTermSet { before: [], after: [] }
     for m in s.marked {
@@ -43,10 +42,10 @@ fn SliceOrder.header(mut s: SliceOrder, sps: transfuse.hevc.Sps, p: transfuse.h2
     }
     // P pictures become B pictures whose lists are the same, which can also average two earlier pictures. Weights
     // are only for P slices here.
-    let mirrored = p.kind is .P && p.weights is .None
-    let kind: transfuse.hevc.SliceKind = if mirrored { .B } else { match p.kind { .P => .P, .B => .B, _ => .I } }
+    let mirrored = p.kind is .Forward && p.weights is .None
+    let kind: transfuse.hevc.SliceKind = if mirrored { .B } else { match p.kind { .Forward => .P, .Between => .B, .Intra => .I } }
     // Farther pictures hardly ever help between two near ones.
-    let most = if p.kind is .P { 16u64 } else if p.reference { 2 } else { 1 }
+    let most = if p.kind is .Forward { 16u64 } else if p.reference { 2 } else { 1 }
     let counts = [std.num.min(p.refs[0].len(), most).to_u32(), std.num.min(p.refs[if mirrored { 0u64 } else { 1 }].len(), most).to_u32()]
     transfuse.hevc.SliceHeader {
         // IDR_N_LP, TRAIL_R and TRAIL_N.
@@ -54,7 +53,7 @@ fn SliceOrder.header(mut s: SliceOrder, sps: transfuse.hevc.Sps, p: transfuse.h2
         temporal_id: 0, first_in_picture: true, no_output_of_prior_pics: false, pps_id: if p.weights is .Some(_) { 1 } else { 0 }, dependent: false, segment_addr: 0, slice_addr: 0, kind,
         pic_output: true, poc_lsb: if p.idr { 0 } else { poc.to_u32() & ((1u32 << sps.poc_lsb_bits) - 1) }, short_term: move set, long_term: [],
         temporal_mvp: sps.temporal_mvp && !p.idr, sao_luma: false, sao_chroma: false, num_ref: counts,
-        list_entries: [[], []], mvd_l1_zero: false, cabac_init: false, collocated_from_l0: !(p.kind is .B), collocated_ref: 0, weights: weights_of(p, sps), max_merge: 5,
+        list_entries: [[], []], mvd_l1_zero: false, cabac_init: false, collocated_from_l0: !(p.kind is .Between), collocated_ref: 0, weights: weights_of(p, sps), max_merge: 5,
         qp: p.qp, cb_qp_offset: 0, cr_qp_offset: 0, cu_chroma_qp_offset: false, deblocking_disabled: false, beta_offset: 0, tc_offset: 0,
         loop_filter_across: true, entry_points: [], data_at: 0,
     }

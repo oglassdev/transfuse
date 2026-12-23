@@ -1,7 +1,7 @@
 namespace transfuse.h264.encode
 
 /// `slice_header()` (7.3.3), up to where the slice data starts. `h.data_pos` is ignored.
-pub fn write_slice_header(mut w: BitWriter, h: transfuse.h264.SliceHeader, sps: transfuse.h264.Sps, pps: transfuse.h264.Pps) {
+pub fn write_slice_header(mut w: transfuse.bits.BitWriter, h: transfuse.h264.SliceHeader, sps: transfuse.h264.Sps, pps: transfuse.h264.Pps) {
     w.ue(if h.mbaff { h.first_mb / 2 } else { h.first_mb })
     w.ue(match h.kind { .P => 0, .B => 1, .I => 2 })
     w.ue(h.pps_id)
@@ -38,7 +38,7 @@ pub fn write_slice_header(mut w: BitWriter, h: transfuse.h264.SliceHeader, sps: 
 }
 
 /// The picture's order count, with a second difference for the bottom field if `both`.
-priv fn put_order_count(mut w: BitWriter, h: transfuse.h264.SliceHeader, sps: transfuse.h264.Sps, both: bool) {
+priv fn put_order_count(mut w: transfuse.bits.BitWriter, h: transfuse.h264.SliceHeader, sps: transfuse.h264.Sps, both: bool) {
     if sps.poc_type == 0 {
         w.u(sps.poc_lsb_bits, h.poc_lsb)
         if both { w.se(h.delta_poc_bottom) }
@@ -49,7 +49,7 @@ priv fn put_order_count(mut w: BitWriter, h: transfuse.h264.SliceHeader, sps: tr
 }
 
 /// `ref_pic_list_modification()` for one list (7.3.3.1).
-priv fn put_ref_changes(mut w: BitWriter, changes: [transfuse.h264.RefChange]) {
+priv fn put_ref_changes(mut w: transfuse.bits.BitWriter, changes: [transfuse.h264.RefChange]) {
     w.flag(!changes.is_empty())
     if changes.is_empty() { return }
     for c in changes {
@@ -63,7 +63,7 @@ priv fn put_ref_changes(mut w: BitWriter, changes: [transfuse.h264.RefChange]) {
 }
 
 /// `pred_weight_table()` (7.3.3.2). Default weights are sent as absent.
-priv fn put_weights(mut w: BitWriter, t: transfuse.h264.WeightTable, has_chroma: bool) {
+priv fn put_weights(mut w: transfuse.bits.BitWriter, t: transfuse.h264.WeightTable, has_chroma: bool) {
     w.ue(t.luma_denom)
     if has_chroma { w.ue(t.chroma_denom) }
     let luma = (1u32 << t.luma_denom).to_i32()
@@ -82,7 +82,7 @@ priv fn put_weights(mut w: BitWriter, t: transfuse.h264.WeightTable, has_chroma:
 }
 
 /// `dec_ref_pic_marking()` (7.3.3.3).
-priv fn put_marking(mut w: BitWriter, h: transfuse.h264.SliceHeader) {
+priv fn put_marking(mut w: transfuse.bits.BitWriter, h: transfuse.h264.SliceHeader) {
     if h.idr {
         w.flag(h.no_output_of_prior_pics)
         w.flag(h.long_term_idr)
@@ -92,7 +92,7 @@ priv fn put_marking(mut w: BitWriter, h: transfuse.h264.SliceHeader) {
     }
 }
 
-priv fn put_mmco(mut w: BitWriter, ops: [transfuse.h264.Mmco]) {
+priv fn put_mmco(mut w: transfuse.bits.BitWriter, ops: [transfuse.h264.Mmco]) {
     for op in ops {
         match op {
             .UnmarkShort { diff } => { w.ue(1); w.ue(diff - 1) },

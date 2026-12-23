@@ -1,0 +1,44 @@
+namespace transfuse.encode
+
+/// Frame `t` of a textured scene that pans, with a square moving across it and noise in one corner.
+fn moving_scene(f: VideoFormat, t: u64) -> transfuse.media.Picture {
+    let data: Vec<u8> = []
+    for plane in 0..(if f.chroma is .Mono { 1u64 } else { 3 }) {
+        let kx = if plane == 0 { 1u64 } else { 1 << f.chroma.shift_x() }
+        let ky = if plane == 0 { 1u64 } else { 1 << f.chroma.shift_y() }
+        for y in 0..f.height / ky {
+            for x in 0..f.width / kx {
+                let u = x * kx + 3 * t
+                let v = y * ky + t
+                let base = 60 + (u * v / 16) % 40 + (u / 8 + v / 8) % 2 * 50 + plane * 10
+                let inside = x * kx >= 20 + 5 * t && x * kx < 44 + 5 * t && y * ky >= 16 && y * ky < 40
+                let noise = if x * kx > f.width - 24 && y * ky > f.height - 24 { (x * 7919 + y * 104_729 + t * 31) % 97 } else { 0 }
+                let value = if inside { 200 - u % 32 } else { base + noise }
+                if f.bits == 8 { data.push(value.to_u8()) } else {
+                    let more = (value << (f.bits - 8).to_u64()) | ((u + v) & 3)
+                    data.push((more & 255).to_u8())
+                    data.push((more >> 8).to_u8())
+                }
+            }
+        }
+    }
+    frame_from(data, f)
+}
+
+/// Waves of several lengths and directions, so that no two places look alike.
+fn textured_picture(width: u64, height: u64) -> transfuse.media.Picture {
+    let f = transfuse.media.Format { width, height, chroma: .C420, luma_bits: 8, chroma_bits: 8 }
+    let p = transfuse.media.Picture.new(f, transfuse.media.Crop { left: 0, top: 0, width, height })
+    for i in 0..3u64 {
+        let plane = p.layout.planes[i]
+        let scale = if i == 0 { 1.0 } else { 2.0 }
+        for y in 0..plane.height {
+            for x in 0..plane.width {
+                let (u, v) = (x.to_f64() * scale, y.to_f64() * scale)
+                let wave = 45.0 * std.f64.sin(u * 0.09 + v * 0.01) + 45.0 * std.f64.sin(v * 0.08 - u * 0.012) + 10.0 * std.f64.sin(u * 0.19 + v * 0.23)
+                p.samples[plane.at + y * plane.stride + x] = (128.0 + wave).to_i64().to_i16()
+            }
+        }
+    }
+    p
+}

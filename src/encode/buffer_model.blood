@@ -1,4 +1,4 @@
-namespace transfuse.h264.encode
+namespace transfuse.encode
 
 /// The buffer model for a limit, in the units that streams have for it, never above the limit. `ticks` is
 /// the number of clock ticks per picture and `run` the longest run of B pictures. None if the buffer fills

@@ -34,7 +34,7 @@ pub fn ResidualCosts.build(states: [u8; 256]) -> ResidualCosts {
     let c = ResidualCosts { bins: [[0.0; 2]; 256], flags: [[FlagRow { below: [0.0; 17], more: [0.0; 16] }; 35]; 2], last: [[0.0; 10]; 16] }
     for i in 0..256u64 {
         let s = (states[i] & 127).to_u64()
-        c.bins[i] = [transfuse.h264.encode.COST[s].to_f32(), transfuse.h264.encode.COST[s ^ 1].to_f32()]
+        c.bins[i] = [transfuse.bits.COST[s].to_f32(), transfuse.bits.COST[s ^ 1].to_f32()]
     }
     for plane in 0..2u64 {
         let base = transfuse.hevc.CTX_SIG + 27 * plane

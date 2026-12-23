@@ -1,4 +1,4 @@
-namespace transfuse.h264.encode
+namespace transfuse.encode
 
 test "input frames are read from a pipe-like file and padded to whole macroblocks" {
     provide { std.sys.MemFs } {
@@ -50,7 +50,7 @@ priv fn is_accepted(f: VideoFormat) -> bool needs { std.sys.Fs } {
     !reader.is_none()
 }
 
-test "a frame rate or picture size that H.264 has no room for is refused" {
+test "a frame rate or picture size that streams have no room for is refused" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write("in.yuv", std.bytes.of_str("\0"))?
         assert is_accepted(VideoFormat { width: 16, height: 16, rate: [0x7fff_ffff, 1] })

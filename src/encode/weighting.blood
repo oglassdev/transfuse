@@ -1,0 +1,29 @@
+namespace transfuse.encode
+
+/// Weighted prediction of a plane: `(sample * scale + 32 >> 6) + offset`, with the offset on the 8-bit scale.
+@derive(Copy, Eq)
+pub struct PlaneWeight { pub scale: i32, pub offset: i32 }
+
+pub const UNWEIGHTED: PlaneWeight = PlaneWeight { scale: 64, offset: 0 }
+
+/// The picture as weighted prediction by plane sees it.
+@overflow(wrap)
+pub fn weigh(p: transfuse.media.Picture, weights: [PlaneWeight; 3]) -> transfuse.media.Picture {
+    let out = p.clone()
+    let f = p.layout.format
+    for i in 0..3u64 {
+        let plane = p.layout.planes[i]
+        let bits = if i == 0 { f.luma_bits } else { f.chroma_bits }
+        let offset = weights[i].offset << (bits - 8).to_i32()
+        for y in 0..plane.height {
+            let at = plane.at + y * plane.stride
+            weigh_row(mut out.samples.slice_mut(at, at + plane.width), weights[i].scale, offset, (1i32 << bits.to_i32()) - 1)
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn weigh_row(mut row: [i16], w: i32, o: i32, max: i32) {
+    for v in mut row { v = std.num.clamp((v.to_i32() * w + 32 >> 6) + o, 0, max).to_i16() }
+}

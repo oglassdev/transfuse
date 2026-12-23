@@ -43,7 +43,7 @@ fn RefPlanes.luma_to(r: RefPlanes, s: Spot, w: u64, h: u64, mut out: [i16], to: 
 
 /// `w` samples, 16, 8 or 4, in the lowest lanes.
 @inline(always)
-priv fn part_row(s: [i16], at: u64, w: u64) -> simd<i16, 16> { if w == 16 { row16(s, at) } else { narrow_rows(s, at, 0, w, false) } }
+priv fn part_row(s: [i16], at: u64, w: u64) -> simd<i16, 16> { if w == 16 { transfuse.encode.row16(s, at) } else { transfuse.encode.narrow_rows(s, at, 0, w, false) } }
 
 /// Writes the lowest `w` lanes, 4 or 8, to `d`.
 @inline(always)

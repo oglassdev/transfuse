@@ -80,7 +80,7 @@ priv fn Blocks.fours(k: Blocks, x: u64, y: u64, w: u64) -> simd<i16, 16> {
     let i = y * k.a_step + x
     let j = y * k.b_step + x
     let t = Blocks { a: k.a[i..i + 3 * k.a_step + w], b: k.b[j..j + 3 * k.b_step + w], ..k }
-    let v = transfuse.h264.encode.transformed4(t.difference(0, w), t.difference(1, w), t.difference(2, w), t.difference(3, w))
+    let v = transfuse.encode.transformed4(t.difference(0, w), t.difference(1, w), t.difference(2, w), t.difference(3, w))
     let s = beside(v, v)
     beside(s, s)
 }
@@ -121,22 +121,22 @@ priv fn Blocks.tile(k: Blocks, x: u64, y: u64, w: u64, h: u64, m: Measure) -> si
     let d1 = t.difference(1, w)
     let d2 = t.difference(2, w)
     let d3 = t.difference(3, w)
-    if m is .Satd4 { return transfuse.h264.encode.spread16(transfuse.h264.encode.transformed4(d0, d1, d2, d3)) }
+    if m is .Satd4 { return transfuse.encode.spread16(transfuse.encode.transformed4(d0, d1, d2, d3)) }
     if h == 4 {
         if m is .Ssd { return square(d0) + square(d1) + square(d2) + square(d3) }
-        return transfuse.h264.encode.spread16(size(d0) + size(d1) + size(d2) + size(d3))
+        return transfuse.encode.spread16(size(d0) + size(d1) + size(d2) + size(d3))
     }
     let d4 = t.difference(4, w)
     let d5 = t.difference(5, w)
     let d6 = t.difference(6, w)
     let d7 = t.difference(7, w)
-    if m is .Satd8 { return transfuse.h264.encode.transformed8([d0, d1, d2, d3, d4, d5, d6, d7]) }
+    if m is .Satd8 { return transfuse.encode.transformed8([d0, d1, d2, d3, d4, d5, d6, d7]) }
     if m is .Ssd { return square(d0) + square(d1) + square(d2) + square(d3) + square(d4) + square(d5) + square(d6) + square(d7) }
-    transfuse.h264.encode.spread16(size(d0) + size(d1) + size(d2) + size(d3) + size(d4) + size(d5) + size(d6) + size(d7))
+    transfuse.encode.spread16(size(d0) + size(d1) + size(d2) + size(d3) + size(d4) + size(d5) + size(d6) + size(d7))
 }
 
 @inline(always)
-priv fn size(v: simd<i16, 16>) -> simd<i16, 16> { transfuse.h264.encode.size16(v) }
+priv fn size(v: simd<i16, 16>) -> simd<i16, 16> { transfuse.encode.size16(v) }
 @inline(always)
 priv fn square(v: simd<i16, 16>) -> simd<i32, 8> { std.simd.i16x16.madd(v, v) }
 
@@ -146,7 +146,7 @@ priv fn Blocks.difference(k: Blocks, y: u64, w: u64) -> simd<i16, 16> { lanes(k.
 
 @inline(always)
 priv fn lanes(s: [i16], at: u64, w: u64) -> simd<i16, 16> {
-    if w == 16 { transfuse.h264.encode.row16(s, at) } else { transfuse.h264.encode.narrow_rows(s, at, 0, w, false) }
+    if w == 16 { transfuse.encode.row16(s, at) } else { transfuse.encode.narrow_rows(s, at, 0, w, false) }
 }
 
 /// Four places in one plane and the source block they are compared with, whose rows are `WORK_ROW` apart.
@@ -280,7 +280,7 @@ priv fn place_sums(v: [simd<i16, 16>; 4]) -> simd<i32, 4> {
 /// Four sums of four lanes each from both.
 @inline(always) @overflow(wrap)
 priv fn halves_added(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i32, 8> {
-    let x = transfuse.h264.encode.spread16(a).to_array()
-    let y = transfuse.h264.encode.spread16(b).to_array()
+    let x = transfuse.encode.spread16(a).to_array()
+    let y = transfuse.encode.spread16(b).to_array()
     std.simd.i32x8.from_array([x[0], x[2], y[0], y[2], x[4], x[6], y[4], y[6]]) + std.simd.i32x8.from_array([x[1], x[3], y[1], y[3], x[5], x[7], y[5], y[7]])
 }

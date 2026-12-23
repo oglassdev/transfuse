@@ -1,8 +1,8 @@
-namespace transfuse.h264.encode
+namespace transfuse.encode
 
 /// Motion of a low-resolution block, in samples of the full-size picture: half-sample steps here.
 @derive(Copy, Eq)
-struct Shift { x: i32, y: i32 }
+pub struct Shift { pub x: i32, pub y: i32 }
 
 /// Blocks of one picture predicted from the one `distance` pictures away.
 struct Inter {

@@ -1,4 +1,4 @@
-namespace transfuse.h264.encode
+namespace transfuse.encode
 
 /// Intra cost of every block, predicted from source samples. Fills `intra`.
 priv fn intra_costs(luma: [i16], size: LowSize) -> Vec<u16> {

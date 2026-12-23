@@ -9,7 +9,8 @@ struct PictureJob {
     slices: Vec<transfuse.h264.Slice>
     target: transfuse.h264.Target
     qp_offsets: Vec<i8>
-    hints: [Vec<transfuse.h264.Mv>; 2]
+    hints: [Vec<transfuse.encode.Shift>; 2]
+    weights: Option<Vec<[transfuse.encode.PlaneWeight; 3]>>
     /// See `PictureContext`.
     plane_of: [[u64; 16]; 2]
     /// What the decoder's picture buffer does before and after this picture.
@@ -26,14 +27,14 @@ struct PictureJob {
 
 fn PictureJob.new(rows: u64, move source: transfuse.media.Picture, target: transfuse.h264.Target) -> PictureJob {
     PictureJob {
-        frame: 0, source: move source, slices: [], target, qp_offsets: [], hints: [[], []], plane_of: [[0; 16]; 2], before: [], after: [],
+        frame: 0, source: move source, slices: [], target, qp_offsets: [], hints: [[], []], weights: .None, plane_of: [[0; 16]; 2], before: [], after: [],
         work: transfuse.h264.Frame.empty(), rows: [RowJob.new() for _ in 0..rows], syntax: transfuse.h264.PictureSyntax.new(),
         lines: transfuse.h264.DeblockLines.new(), stream: [],
     }
 }
 
 fn PictureJob.plan(
-    mut j: PictureJob, move slice: transfuse.h264.Slice, target: transfuse.h264.Target, move plan: Plan,
+    mut j: PictureJob, move slice: transfuse.h264.Slice, target: transfuse.h264.Target, move plan: transfuse.encode.Plan,
     move before: Vec<transfuse.h264.Action>, move after: Vec<transfuse.h264.Action>
 ) {
     for l in 0..2u64 {
@@ -45,6 +46,7 @@ fn PictureJob.plan(
     j.frame = plan.frame
     j.qp_offsets = move plan.qp_offsets
     j.hints = move plan.hints
+    j.weights = move plan.weights
     j.before = move before
     j.after = move after
 }
@@ -106,16 +108,11 @@ priv fn PictureJob.gather(mut j: PictureJob, wide: u64, high: u64) {
         }
         let first = y * wide
         for l in 0..2u64 {
-            copy_into(mut j.work.motion.mvs[l], first * 16, row.motion.mvs[l][0..wide * 16])
-            copy_into(mut j.work.motion.refs[l], first * 4, row.motion.refs[l][0..wide * 4])
-            copy_into(mut j.work.motion.pics[l], first * 4, row.motion.pics[l][0..wide * 4])
+            transfuse.encode.copy_into(mut j.work.motion.mvs[l], first * 16, row.motion.mvs[l][0..wide * 16])
+            transfuse.encode.copy_into(mut j.work.motion.refs[l], first * 4, row.motion.refs[l][0..wide * 4])
+            transfuse.encode.copy_into(mut j.work.motion.pics[l], first * 4, row.motion.pics[l][0..wide * 4])
         }
         let row_len = 16 * j.work.picture.layout.row
-        copy_into(mut j.work.picture.samples, transfuse.media.LEAD_ROWS * j.work.picture.layout.row + y * row_len, row.samples)
+        transfuse.encode.copy_into(mut j.work.picture.samples, transfuse.media.LEAD_ROWS * j.work.picture.layout.row + y * row_len, row.samples)
     }
-}
-
-fn copy_into<T: std.Copy>(mut to: Vec<T>, at: u64, from: [T]) {
-    let d = to.slice_mut(at, at + from.len())
-    for i in 0..from.len() { d[i] = from[i] }
 }

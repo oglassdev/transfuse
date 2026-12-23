@@ -1,0 +1,21 @@
+namespace transfuse.encode
+
+/// 16 samples. Bounds in this form are often proved by the compiler.
+@inline(always) @overflow(wrap)
+fn row16(s: [i16], at: u64) -> simd<i16, 16> { transfuse.mc.load16(s[at..at + 16], 0) }
+
+/// 8 samples from `at` and, if `paired`, from `at + step`, in the lower and upper lanes; or 4 and 4 in the
+/// lower ones.
+@inline(always) @overflow(wrap)
+fn narrow_rows(s: [i16], at: u64, step: u64, w: u64, paired: bool) -> simd<i16, 16> {
+    let z = 0i16
+    if w == 4 {
+        let p = s[at..at + 4]
+        if !paired { return std.simd.i16x16.from_array([p[0], p[1], p[2], p[3], z, z, z, z, z, z, z, z, z, z, z, z]) }
+        let q = s[at + step..at + step + 4]
+        return std.simd.i16x16.from_array([p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3], z, z, z, z, z, z, z, z])
+    }
+    let p = std.simd.i16x8.load_slice(s[at..at + 8], 0).to_array()
+    let q = if paired { std.simd.i16x8.load_slice(s[at + step..at + step + 8], 0).to_array() } else { [0i16; 8] }
+    std.simd.i16x16.from_array([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]])
+}

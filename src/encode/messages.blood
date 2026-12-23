@@ -1,0 +1,9 @@
+namespace transfuse.encode
+
+/// Appends an SEI message (7.3.2.3.1) of up to 254 bytes.
+pub fn push_message(mut out: Vec<u8>, kind: u8, move payload: transfuse.bits.BitWriter) {
+    let bytes = payload.into_payload()
+    out.push(kind)
+    out.push(bytes.len().to_u8())
+    out.push_bytes(bytes)
+}

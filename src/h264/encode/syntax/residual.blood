@@ -44,7 +44,7 @@ priv const CATS: [[u8; 4]; 3] = [[0, 1, 2, 5], [6, 7, 8, 9], [10, 11, 12, 13]]
 
 /// `residual()` (7.3.5.3).
 @overflow(wrap)
-priv fn put_residual<S: BinSink>(
+priv fn put_residual<S: transfuse.bits.BinSink + LevelSink>(
     mut s: S, p: CodeParams, left: MbBorder, top: MbBorder, mb: transfuse.h264.Mb, transform8: bool, levels: [i32], mut right: MbBorder, mut bottom: MbBorder
 ) {
     // Neighbours outside the slice count as coded for intra macroblocks (9.3.3.1.1.9).
@@ -62,7 +62,7 @@ priv fn put_residual<S: BinSink>(
 
 /// The DC block of a chroma plane that isn't coded like luma, `tall` in 4:2:2. Sets bit `plane` of `dc` if it has levels.
 @inline(always) @overflow(wrap)
-priv fn put_chroma_dc<S: BinSink>(mut s: S, left: MbBorder, top: MbBorder, plane: u64, absent: u8, tall: bool, levels: [i32], mut c: BlockCursor, mut dc: u8) {
+priv fn put_chroma_dc<S: transfuse.bits.BinSink + LevelSink>(mut s: S, left: MbBorder, top: MbBorder, plane: u64, absent: u8, tall: bool, levels: [i32], mut c: BlockCursor, mut dc: u8) {
     let index: [u8] = if tall { DC_INDEX_422[0..8] } else { DC_INDEX_420[0..4] }
     let coded = c.take(levels, (plane * 32).to_u32() + transfuse.h264.DC_BLOCK, index, 0)
     put_coded_block_flag(mut s, 3, dc_flag_inc(left, top, plane, absent), coded)
@@ -73,7 +73,7 @@ priv fn put_chroma_dc<S: BinSink>(mut s: S, left: MbBorder, top: MbBorder, plane
 
 /// The AC blocks of such a plane, which are two wide and `rows` high.
 @inline(always) @overflow(wrap)
-priv fn put_chroma_ac<S: BinSink>(
+priv fn put_chroma_ac<S: transfuse.bits.BinSink + LevelSink>(
     mut s: S, left: MbBorder, top: MbBorder, plane: u64, absent: u8, rows: u64, levels: [i32], mut c: BlockCursor, mut right: MbBorder, mut bottom: MbBorder
 ) {
     let l = left.near_flags(plane, absent, false)
@@ -93,7 +93,7 @@ priv fn put_chroma_ac<S: BinSink>(
 
 /// `residual_luma()` of luma or a 4:4:4 chroma plane. Sets bit `plane` of `dc` if it has a DC block.
 @inline(always) @overflow(wrap)
-priv fn put_like_luma<S: BinSink>(
+priv fn put_like_luma<S: transfuse.bits.BinSink + LevelSink>(
     mut s: S, p: CodeParams, left: MbBorder, top: MbBorder, mb: transfuse.h264.Mb, transform8: bool, plane: u64, levels: [i32],
     mut c: BlockCursor, mut dc: u8, mut right: MbBorder, mut bottom: MbBorder
 ) {

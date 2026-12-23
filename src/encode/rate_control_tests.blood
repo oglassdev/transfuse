@@ -1,7 +1,7 @@
-namespace transfuse.h264.encode
+namespace transfuse.encode
 
 priv fn pretend_step(i: u64, n: u64, harder: f64) -> RateStep {
-    let kind = if i % 250 == 0 { RateKind.Intra } else if i % 4 == 1 { RateKind.Forward } else { RateKind.Between }
+    let kind = if i % 250 == 0 { PictureKind.Intra } else if i % 4 == 1 { PictureKind.Forward } else { PictureKind.Between }
     RateStep { kind, cost: [100000.0f64, 40000.0, 20000.0][kind.index()] * (if i < n / 2 { 1.0 } else { harder }) }
 }
 

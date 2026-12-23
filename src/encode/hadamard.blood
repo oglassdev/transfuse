@@ -1,4 +1,4 @@
-namespace transfuse.h264.encode
+namespace transfuse.encode
 
 // Sums of absolute Hadamard coefficients, the usual guess at what a difference costs after its transform.
 
@@ -51,14 +51,14 @@ priv fn fold_ones(p: simd<i16, 16>, q: simd<i16, 16>) -> (simd<i16, 16>, simd<i1
 }
 /// Lanes 0-1 and 4-5 of every eight from `p` then `q`, and lanes 2-3 and 6-7.
 @inline(always)
-priv fn split_twos(p: simd<i16, 16>, q: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>) {
+fn split_twos(p: simd<i16, 16>, q: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>) {
     let a = p.to_array()
     let b = q.to_array()
     (std.simd.i16x16.from_array([a[0], a[1], b[0], b[1], a[4], a[5], b[4], b[5], a[8], a[9], b[8], b[9], a[12], a[13], b[12], b[13]]),
         std.simd.i16x16.from_array([a[2], a[3], b[2], b[3], a[6], a[7], b[6], b[7], a[10], a[11], b[10], b[11], a[14], a[15], b[14], b[15]]))
 }
 @inline(always)
-priv fn split_fours(p: simd<i16, 16>, q: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>) {
+fn split_fours(p: simd<i16, 16>, q: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>) {
     let a = p.to_array()
     let b = q.to_array()
     (std.simd.i16x16.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], a[8], a[9], a[10], a[11], b[8], b[9], b[10], b[11]]),
@@ -84,7 +84,7 @@ priv fn spread_beside(v: simd<i16, 16>) -> simd<i32, 8> {
         + std.simd.i32x8.from_array([positive(a[1]), positive(a[3]), positive(a[5]), positive(a[7]), positive(a[9]), positive(a[11]), positive(a[13]), positive(a[15])])
 }
 @inline(always) @overflow(wrap)
-priv fn positive(v: i16) -> i32 { v.to_i32() & 65535 }
+fn positive(v: i16) -> i32 { v.to_i32() & 65535 }
 
 @inline(always) @overflow(wrap)
 fn size16(v: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.max(v, transfuse.mc.splat16(0) - v) }

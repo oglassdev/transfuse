@@ -20,7 +20,7 @@ struct PictureContext {
     qp: i32
     qp_offsets: [i8]
     /// By list, a guess at each 16x16 block's vector to `ref_idx` 0, or empty.
-    hints: [[transfuse.h264.Mv]; 2]
+    hints: [[transfuse.encode.Shift]; 2]
     /// Contexts at the start of the slice.
     contexts: [u8; 256]
     /// List 1 has the same pictures as list 0.

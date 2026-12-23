@@ -93,7 +93,7 @@ priv fn Encoded.encode(mut e: Encoded, r: Recipe, parts: [Vec<u8>]) -> (u64, Opt
             if std.num.min(format.width, format.height) < 4 { format.signal.aspect = [0, 0] }
             signal = format.signal
             rate = format.rate
-            let options = transfuse.h264.encode.EncodeOptions { format, ..r.options }
+            let options = transfuse.encode.EncodeOptions { format, ..r.options }
             match r.codec {
                 .H264 => {
                     let encoder = transfuse.h264.encode.Encoder.new(options)
@@ -142,7 +142,7 @@ priv fn Encoded.encode(mut e: Encoded, r: Recipe, parts: [Vec<u8>]) -> (u64, Opt
     (sources.len(), error)
 }
 
-priv fn grey_chroma(codec: transfuse.Codec, f: transfuse.h264.encode.VideoFormat) -> Vec<u8> {
+priv fn grey_chroma(codec: transfuse.Codec, f: transfuse.encode.VideoFormat) -> Vec<u8> {
     if codec is .Hevc || !(f.chroma is .Mono) { return [] }
     let samples = 2 * ((f.width + 1) / 2) * ((f.height + 1) / 2)
     if f.bits == 8 { return Vec.filled(samples, 128u8) }
@@ -156,11 +156,11 @@ priv fn grey_chroma(codec: transfuse.Codec, f: transfuse.h264.encode.VideoFormat
 }
 
 /// What a first pass over the file `clip` learns, with some entries missing or added if `change` isn't 0.
-priv fn first_pass(r: Recipe, options: transfuse.h264.encode.EncodeOptions, change: i64) -> Vec<transfuse.h264.encode.RateStep> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
+priv fn first_pass(r: Recipe, options: transfuse.encode.EncodeOptions, change: i64) -> Vec<transfuse.encode.RateStep> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
     let fd = std.sys.Fs.open("clip", .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let input = transfuse.Input.open(fd, r.raw, r.rate)?
-    let draft = transfuse.h264.encode.EncodeOptions { draft: true, ..options }
+    let draft = transfuse.encode.EncodeOptions { draft: true, ..options }
     let out: Vec<u8> = []
     let learned = match r.codec {
         .H264 => {
@@ -194,7 +194,7 @@ priv fn every_picture(mut input: transfuse.Input, fd: std.os.Fd, each: |move tra
 
 /// A decoder's buffer that fills at the limit's rate must hold each picture by the time it is decoded (C.1),
 /// unless the encoder says that it doesn't.
-priv fn Encoded.check_buffer(mut e: Encoded, limit: transfuse.h264.encode.BufferLimit, rate: [u32; 2], stream: [u8]) {
+priv fn Encoded.check_buffer(mut e: Encoded, limit: transfuse.encode.BufferLimit, rate: [u32; 2], stream: [u8]) {
     let level = 0.9 * limit.bits
     let from = 0u64
     let number = 0u64

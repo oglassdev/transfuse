@@ -1,63 +1,11 @@
 namespace transfuse.h264.encode
 
-/// What a stream says about one access unit, and its size.
-@derive(Copy)
-pub struct TimedUnit {
-    pub bits: u64
-    /// `initial_cpb_removal_delay` and its offset, where a buffering period starts.
-    pub start: Option<[u64; 2]>
-    /// In clock ticks.
-    pub removal: u64
-    pub output: u64
-}
-
-/// Runs the hypothetical reference decoder (annex C of both codecs, with the same equations) over the times
-/// in a stream's messages. `picture` is the time between pictures and `tick` the clock tick, in seconds.
-pub fn check_times(h: transfuse.media.Hrd, units: [TimedUnit], tick: f64, picture: f64) {
-    let rate = h.bits_per_second.to_f64()
-    let shown: Vec<f64> = []
-    let start = 0.0
-    let window = 0.0
-    let arrived = 0.0
-    for n in 0..units.len() {
-        let u = units[n]
-        assert n > 0 || !u.start.is_none()
-        let removal = if n == 0 { 0.0 } else { start + tick * u.removal.to_f64() }
-        let earliest = removal - window
-        if u.start is .Some(s) {
-            let delay = s[0].to_f64() / 90000.0
-            if n == 0 { removal = delay } else {
-                // (C-15) in H.264, (C-18) in H.265.
-                assert s[0].to_f64() <= std.f64.ceil(90000.0 * (removal - arrived) - 0.0001)
-                assert std.f64.abs(window - (s[0] + s[1]).to_f64() / 90000.0) < 0.0000001
-            }
-            start = removal
-            window = (s[0] + s[1]).to_f64() / 90000.0
-            // What arrives in this time must fit into the buffer.
-            assert window * rate <= h.bits.to_f64() + 0.001
-            earliest = removal - delay
-        }
-        arrived = std.f64.max(arrived, earliest) + u.bits.to_f64() / rate
-        assert arrived <= removal + 0.0000001
-        shown.push(removal + tick * u.output.to_f64())
-    }
-    // One picture is shown after the other, without a gap.
-    shown.sort_by { (a: f64, b: f64) -> std.Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
-    for i in 1..shown.len() { assert std.f64.abs(shown[i] - shown[i - 1] - picture) < 0.0000001 }
-}
-
-/// The payload of the first message in an SEI NAL unit's `rbsp` from byte `at`, and where the next one starts.
-pub fn message_at(rbsp: [u8], at: u64) -> (u8, Vec<u8>, u64) {
-    let end = at + 2 + rbsp[at + 1].to_u64()
-    (rbsp[at], rbsp[at + 2..end].to_vec(), end)
-}
-
 /// The buffer that the sequence parameter sets describe, and every access unit.
-priv fn units_of(stream: [u8]) -> (transfuse.media.Hrd, Vec<TimedUnit>) fails { transfuse.media.Error } {
-    let units: Vec<TimedUnit> = []
+priv fn units_of(stream: [u8]) -> (transfuse.media.Hrd, Vec<transfuse.encode.TimedUnit>) fails { transfuse.media.Error } {
+    let units: Vec<transfuse.encode.TimedUnit> = []
     let h = transfuse.media.Hrd { bits_per_second: 1, bits: 0, initial_delay_len: 1, removal_delay_len: 1, output_delay_len: 1 }
     let from = 0u64
-    let next = TimedUnit { bits: 0, start: .None, removal: 0, output: 0 }
+    let next = transfuse.encode.TimedUnit { bits: 0, start: .None, removal: 0, output: 0 }
     for n in transfuse.bits.split_annexb(stream) {
         let kind = stream[n.from] & 31
         if kind == 7 { h = transfuse.h264.parse_sps(transfuse.bits.unescape(stream[n.from + 1..n.to]).bytes)?.hrd ?? h }
@@ -65,7 +13,7 @@ priv fn units_of(stream: [u8]) -> (transfuse.media.Hrd, Vec<TimedUnit>) fails { 
             let rbsp = transfuse.bits.unescape(stream[n.from + 1..n.to]).bytes
             let at = 0u64
             while rbsp[at] != 0x80 {
-                let (message, payload, end) = message_at(rbsp, at)
+                let (message, payload, end) = transfuse.encode.message_at(rbsp, at)
                 at = end
                 let r = transfuse.bits.Reader.new(payload)
                 if message == 0 {
@@ -78,7 +26,7 @@ priv fn units_of(stream: [u8]) -> (transfuse.media.Hrd, Vec<TimedUnit>) fails { 
             }
         }
         if kind > 5 { continue }
-        units.push(TimedUnit { bits: 8 * (n.to - from), ..next })
+        units.push(transfuse.encode.TimedUnit { bits: 8 * (n.to - from), ..next })
         from = n.to
         next.start = .None
     }
@@ -87,11 +35,11 @@ priv fn units_of(stream: [u8]) -> (transfuse.media.Hrd, Vec<TimedUnit>) fails { 
 
 test "the times in the stream keep the buffer from running empty" {
     provide { std.tasks.PoolTasks } {
-        let format = VideoFormat { width: 150, height: 86, rate: [30000, 1001] }
-        let pictures = [moving_scene(format, t) for t in 0..40u64]
+        let format = transfuse.encode.VideoFormat { width: 150, height: 86, rate: [30000, 1001] }
+        let pictures = [transfuse.encode.moving_scene(format, t) for t in 0..40u64]
         for bits in [60_000.0f64, 16_000.0] {
-            let limit = BufferLimit { bits_per_second: 300_000.0, bits }
-            let e = Encoder.new(EncodeOptions { format, rate: .Crf { crf: 14.0 }, limit: .Some(limit), hrd: true, effort: 1, max_key: 15 })
+            let limit = transfuse.encode.BufferLimit { bits_per_second: 300_000.0, bits }
+            let e = Encoder.new(transfuse.encode.EncodeOptions { format, rate: .Crf { crf: 14.0 }, limit: .Some(limit), hrd: true, effort: 1, max_key: 15 })
             let stream: Vec<u8> = []
             for p in pictures { e.push<std.tasks.NoError>(p.clone(), mut stream) { _ => {} } }
             e.finish<std.tasks.NoError>(mut stream) { _ => {} }
@@ -99,7 +47,7 @@ test "the times in the stream keep the buffer from running empty" {
             let (h, units) = units_of(stream)?
             assert h.bits_per_second <= 300_000 && h.bits_per_second > 299_900 && h.bits.to_f64() == bits
             assert units.len() == 40
-            check_times(h, units, 1001.0 / 60000.0, 1001.0 / 30000.0)
+            transfuse.encode.check_times(h, units, 1001.0 / 60000.0, 1001.0 / 30000.0)
         }
     }
 }

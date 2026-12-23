@@ -59,14 +59,14 @@ priv fn bit(c: bool) -> u32 { if c { 1 } else { 0 } }
 
 /// Truncated unary bypass bins, `max` at most 32.
 @inline @overflow(wrap)
-priv fn put_unary<S: transfuse.h264.encode.BinSink>(mut s: S, v: u32, max: u32) {
+priv fn put_unary<S: transfuse.bits.BinSink>(mut s: S, v: u32, max: u32) {
     assert v <= max
     if v < max { s.bypass(((1u32 << v) - 1) << 1, v + 1) } else { s.bypass(0xffffffff, max) }
 }
 
 /// `sao()` (7.3.8.3) of a coding tree block. `left` and `top` are the parameters of the blocks it can
 /// merge with, which it does when they are the same. Cb and Cr share their type and edge class.
-pub fn put_sao<S: transfuse.h264.encode.BinSink>(mut s: S, p: CodeParams, sao: [transfuse.hevc.Sao; 3], left: Option<[transfuse.hevc.Sao; 3]>, top: Option<[transfuse.hevc.Sao; 3]>) {
+pub fn put_sao<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, sao: [transfuse.hevc.Sao; 3], left: Option<[transfuse.hevc.Sao; 3]>, top: Option<[transfuse.hevc.Sao; 3]>) {
     if !p.sao[0] && !p.sao[1] { return }
     for near in [left, top] {
         if near is .Some(other) {
@@ -104,7 +104,7 @@ priv fn sao_type(s: transfuse.hevc.Sao) -> u32 { match s { .Off => 0, .Band { ..
 
 /// `part_mode` (table 9-45). `smallest` is whether the unit has the minimum size.
 @overflow(wrap)
-priv fn put_part_mode<S: transfuse.h264.encode.BinSink>(mut s: S, p: CodeParams, intra: bool, log2: u32, part: transfuse.hevc.PartMode) {
+priv fn put_part_mode<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, intra: bool, log2: u32, part: transfuse.hevc.PartMode) {
     let ctx = transfuse.hevc.CTX_PART_MODE.to_u32()
     let whole = part is .P2Nx2N
     s.bin(ctx, bit(whole))
@@ -126,7 +126,7 @@ priv fn put_part_mode<S: transfuse.h264.encode.BinSink>(mut s: S, p: CodeParams,
 
 /// The luma prediction modes of an intra unit: one, or four if it is split, given each one's candidates.
 @overflow(wrap)
-pub fn put_luma_modes<S: transfuse.h264.encode.BinSink>(mut s: S, modes: [u8], candidates: [[u8; 3]; 4]) {
+pub fn put_luma_modes<S: transfuse.bits.BinSink>(mut s: S, modes: [u8], candidates: [[u8; 3]; 4]) {
     for i in 0..modes.len() {
         let c = candidates[i]
         s.bin(transfuse.hevc.CTX_PREV_INTRA.to_u32(), bit(modes[i] == c[0] || modes[i] == c[1] || modes[i] == c[2]))
@@ -143,7 +143,7 @@ pub fn put_luma_modes<S: transfuse.h264.encode.BinSink>(mut s: S, modes: [u8], c
 }
 
 /// `intra_chroma_pred_mode` (table 9-46).
-pub fn put_chroma_mode<S: transfuse.h264.encode.BinSink>(mut s: S, coded: u8) {
+pub fn put_chroma_mode<S: transfuse.bits.BinSink>(mut s: S, coded: u8) {
     s.bin(transfuse.hevc.CTX_CHROMA_MODE.to_u32(), bit(coded != 4))
     if coded != 4 { s.bypass(coded.to_u32(), 2) }
 }
@@ -158,7 +158,7 @@ pub fn chroma_mode_code(mode: u8, luma: u8) -> Option<u8> {
 
 /// `cross_comp_pred()` (7.3.8.12) of plane `c + 1`: `ResScaleVal`, which is 0 or a power of 2 up to 8 with a sign.
 @overflow(wrap)
-pub fn put_res_scale<S: transfuse.h264.encode.BinSink>(mut s: S, c: u64, scale: i8) {
+pub fn put_res_scale<S: transfuse.bits.BinSink>(mut s: S, c: u64, scale: i8) {
     let ctx = (transfuse.hevc.CTX_RES_SCALE + 4 * c).to_u32()
     let size = if scale == 0 { 0u32 } else { 1 + scale.abs().to_u32().trailing_zeros() }
     for i in 0..std.num.min(size + 1, 4) { s.bin(ctx + i, bit(i < size)) }
@@ -167,7 +167,7 @@ pub fn put_res_scale<S: transfuse.h264.encode.BinSink>(mut s: S, c: u64, scale: 
 
 /// `merge_idx`, less than `max`.
 @overflow(wrap)
-pub fn put_merge_idx<S: transfuse.h264.encode.BinSink>(mut s: S, max: u32, v: u32) {
+pub fn put_merge_idx<S: transfuse.bits.BinSink>(mut s: S, max: u32, v: u32) {
     if max <= 1 { return }
     s.bin(transfuse.hevc.CTX_MERGE_IDX.to_u32(), bit(v > 0))
     if v > 0 && max > 2 { put_unary(mut s, v - 1, max - 2) }
@@ -175,7 +175,7 @@ pub fn put_merge_idx<S: transfuse.h264.encode.BinSink>(mut s: S, max: u32, v: u3
 
 /// `ref_idx_lX`, less than `count`.
 @overflow(wrap)
-pub fn put_ref_idx<S: transfuse.h264.encode.BinSink>(mut s: S, count: u32, v: u32) {
+pub fn put_ref_idx<S: transfuse.bits.BinSink>(mut s: S, count: u32, v: u32) {
     let ctx = transfuse.hevc.CTX_REF_IDX.to_u32()
     if count <= 1 { return }
     s.bin(ctx, bit(v > 0))
@@ -186,7 +186,7 @@ pub fn put_ref_idx<S: transfuse.h264.encode.BinSink>(mut s: S, count: u32, v: u3
 
 /// `inter_pred_idc` (table 9-47) of a `w`x`h` unit, given as a bit per list used.
 @overflow(wrap)
-pub fn put_inter_pred<S: transfuse.h264.encode.BinSink>(mut s: S, size: u32, depth: u32, lists: u32) {
+pub fn put_inter_pred<S: transfuse.bits.BinSink>(mut s: S, size: u32, depth: u32, lists: u32) {
     let ctx = transfuse.hevc.CTX_INTER_PRED.to_u32()
     // 8x4 and 4x8 units can't be bidirectional.
     assert size != 12 || lists != 3
@@ -196,7 +196,7 @@ pub fn put_inter_pred<S: transfuse.h264.encode.BinSink>(mut s: S, size: u32, dep
 
 /// `mvd_coding()` (7.3.8.9).
 @overflow(wrap)
-pub fn put_mvd<S: transfuse.h264.encode.BinSink>(mut s: S, d: transfuse.hevc.Mv) {
+pub fn put_mvd<S: transfuse.bits.BinSink>(mut s: S, d: transfuse.hevc.Mv) {
     let x = d.x.to_i32().abs().to_u32()
     let y = d.y.to_i32().abs().to_u32()
     s.bin(transfuse.hevc.CTX_MVD_GREATER0.to_u32(), bit(x > 0))
@@ -208,13 +208,13 @@ pub fn put_mvd<S: transfuse.h264.encode.BinSink>(mut s: S, d: transfuse.hevc.Mv)
 }
 
 @inline @overflow(wrap)
-priv fn put_mvd_rest<S: transfuse.h264.encode.BinSink>(mut s: S, abs: u32, negative: bool) {
-    if abs > 1 { transfuse.h264.encode.put_golomb_sign(mut s, 1, abs - 2, negative) } else if abs == 1 { s.bypass(bit(negative), 1) }
+priv fn put_mvd_rest<S: transfuse.bits.BinSink>(mut s: S, abs: u32, negative: bool) {
+    if abs > 1 { transfuse.bits.put_golomb_sign(mut s, 1, abs - 2, negative) } else if abs == 1 { s.bypass(bit(negative), 1) }
 }
 
 /// `prediction_unit()` (7.3.8.6) of a unit that isn't skipped, at `CtDepth` `depth`.
 @overflow(wrap)
-pub fn put_prediction_unit<S: transfuse.h264.encode.BinSink>(mut s: S, p: CodeParams, depth: u32, pu: transfuse.hevc.Pu) {
+pub fn put_prediction_unit<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, depth: u32, pu: transfuse.hevc.Pu) {
     s.bin(transfuse.hevc.CTX_MERGE_FLAG.to_u32(), bit(pu.merge))
     if pu.merge { return put_merge_idx(mut s, p.max_merge, pu.merge_idx.to_u32()) }
     let lists = bit(pu.refs[0] >= 0) + 2 * bit(pu.refs[1] >= 0)
@@ -229,13 +229,13 @@ pub fn put_prediction_unit<S: transfuse.h264.encode.BinSink>(mut s: S, p: CodePa
 
 /// `cu_qp_delta_abs` and `cu_qp_delta_sign_flag`.
 @overflow(wrap)
-pub fn put_qp_delta<S: transfuse.h264.encode.BinSink>(mut s: S, delta: i32) {
+pub fn put_qp_delta<S: transfuse.bits.BinSink>(mut s: S, delta: i32) {
     let ctx = transfuse.hevc.CTX_QP_DELTA.to_u32()
     let abs = delta.abs().to_u32()
     s.bin(ctx, bit(abs > 0))
     if abs == 0 { return }
     s.run(ctx + 1, std.num.min(abs, 5) - 1, abs < 5)
-    if abs < 5 { s.bypass(bit(delta < 0), 1) } else { transfuse.h264.encode.put_golomb_sign(mut s, 0, abs - 5, delta < 0) }
+    if abs < 5 { s.bypass(bit(delta < 0), 1) } else { transfuse.bits.put_golomb_sign(mut s, 0, abs - 5, delta < 0) }
 }
 
 /// The prefix of `last_sig_coeff_x_prefix` or `last_sig_coeff_y_prefix` for a position (7-74 to 7-77).
@@ -247,13 +247,13 @@ priv fn last_prefix(v: u32) -> u32 {
 }
 
 @inline(always) @overflow(wrap)
-priv fn put_last_prefix<S: transfuse.h264.encode.BinSink>(mut s: S, base: u32, shift: u32, max: u32, prefix: u32) {
+priv fn put_last_prefix<S: transfuse.bits.BinSink>(mut s: S, base: u32, shift: u32, max: u32, prefix: u32) {
     for i in 0..prefix { s.bin(base + (i >> shift), 1) }
     if prefix < max { s.bin(base + (prefix >> shift), 0) }
 }
 
 @inline(always) @overflow(wrap)
-priv fn put_last_suffix<S: transfuse.h264.encode.BinSink>(mut s: S, v: u32) {
+priv fn put_last_suffix<S: transfuse.bits.BinSink>(mut s: S, v: u32) {
     if v < 4 { return }
     let bits = 30 - v.leading_zeros()
     s.bypass(v & ((1 << bits) - 1), bits)
@@ -261,7 +261,7 @@ priv fn put_last_suffix<S: transfuse.h264.encode.BinSink>(mut s: S, v: u32) {
 
 /// `coeff_abs_level_remaining` (9.3.3.11).
 @inline(always) @overflow(wrap)
-priv fn put_remaining<S: transfuse.h264.encode.BinSink>(mut s: S, rice: u32, v: u32) {
+priv fn put_remaining<S: transfuse.bits.BinSink>(mut s: S, rice: u32, v: u32) {
     let prefix = v >> rice
     if prefix < 4 {
         s.bypass((((2u32 << prefix) - 2) << rice) | (v & ((1 << rice) - 1)), prefix + 1 + rice)
@@ -287,7 +287,7 @@ fn next_stat(stat: u8, v: u32) -> u8 {
 /// per nonzero coefficient, last in scan order first, as the decoder's `residual` leaves them. Where a sign is
 /// hidden, the parity of the sub-block's levels has to match it already.
 @overflow(wrap)
-pub fn put_residual<S: transfuse.h264.encode.BinSink>(mut s: S, levels: [i32], b: transfuse.hevc.Block) {
+pub fn put_residual<S: transfuse.bits.BinSink>(mut s: S, levels: [i32], b: transfuse.hevc.Block) {
     assert !levels.is_empty() && !b.align
     let log2 = b.log2
     let plane = bit(b.chroma)

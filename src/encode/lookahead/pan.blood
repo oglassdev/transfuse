@@ -1,4 +1,4 @@
-namespace transfuse.h264.encode
+namespace transfuse.encode
 
 /// Sums of columns and rows, less their average: enough to find the motion of the whole picture.
 struct Profile { columns: Vec<i32>, rows: Vec<i32> }

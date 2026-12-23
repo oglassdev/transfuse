@@ -51,7 +51,7 @@ fn check_pps(pps: transfuse.h264.Pps) fails { transfuse.media.Error } {
 }
 
 fn check_header(h: transfuse.h264.SliceHeader, sps: transfuse.h264.Sps, pps: transfuse.h264.Pps) fails { transfuse.media.Error } {
-    let w = BitWriter.new()
+    let w = transfuse.bits.BitWriter.new()
     write_slice_header(mut w, h, sps, pps)
     let payload = w.finish()
     let back = transfuse.h264.parse_slice_header(payload, if h.idr { 5 } else { 1 }, h.nal_ref_idc, [.Some(sps.clone())], [.Some(pps.clone())])?
