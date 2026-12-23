@@ -1,0 +1,79 @@
+namespace transfuse.h264
+
+/// Baseline, one macroblock wide and two high, with one reference: an IDR picture of I_PCM
+/// macroblocks, of which the first `coded` come.
+priv fn tall_idr(coded: u32) -> Vec<u8> {
+    let data: Vec<u8> = []
+    data.push_bytes(nal_of(0x67, [(8, 66), (8, 0), (8, 10), (0, 0), (0, 0), (0, 2), (0, 1), (1, 0), (0, 0), (0, 1), (1, 1), (1, 1), (1, 0), (1, 0)]))
+    data.push_bytes(nal_of(0x68, [(0, 0), (0, 0), (1, 0), (1, 0), (0, 0), (0, 0), (0, 0), (1, 0), (2, 0), (0, 0), (0, 0), (0, 0), (1, 1), (1, 0), (1, 0)]))
+    let w = BitWriter { bytes: [0, 0, 1, 0x65], bits: 32 }
+    w.ue(0); w.ue(7); w.ue(0); w.u(4, 0); w.ue(0); w.u(2, 0); w.ue(0); w.ue(1)
+    for mb in 0..coded {
+        w.ue(25)
+        while w.bits % 8 != 0 { w.u(1, 0) }
+        for i in 0..384u32 { w.u(8, 16 + 100 * mb + i % 60) }
+    }
+    w.u(1, 1)
+    data.push_bytes(w.bytes)
+    data
+}
+
+/// A P slice that skips the first `skipped` macroblocks.
+priv fn skipping(frame_num: u32, skipped: u32) -> Vec<u8> {
+    nal_of(0x41, [(0, 0), (0, 5), (0, 0), (4, frame_num), (1, 0), (1, 0), (1, 0), (0, 0), (0, 1), (0, skipped)])
+}
+
+priv fn concealed(data: [u8]) -> (Vec<Vec<u8>>, transfuse.media.Damage) needs { std.tasks.Tasks } fails { transfuse.media.Error } {
+    let shown: Vec<Vec<u8>> = []
+    let damage = decode_with<std.tasks.NoError>(data, true) { p =>
+        let raw = std.bytes.Bytes.new()
+        p.write_raw(mut raw)
+        shown.push(raw.into_vec())
+    }?
+    (shown, move damage)
+}
+
+test "h264 a missing macroblock is copied from the picture before, or fails in strict decoding" {
+    let data = tall_idr(2)
+    data.push_bytes(skipping(1, 1))
+    data.push_bytes(skipping(2, 2))
+    provide { std.tasks.PoolTasks } {
+        let (shown, damage) = concealed(data)?
+        assert shown.len() == 3 && shown[1] == shown[0] && shown[2] == shown[0]
+        assert damage.blocks == 1 && damage.pictures == 1 && damage.units == 0
+        let (strict, failure) = raw_pictures(data)
+        assert strict.len() == 1 && failure is .Some(_)
+    }
+}
+
+test "h264 a missing macroblock without a reference continues the samples above" {
+    provide { std.tasks.PoolTasks } {
+        let (shown, damage) = concealed(tall_idr(1))?
+        assert damage.blocks == 1 && shown.len() == 1
+        // The last luma row of the macroblock above.
+        let sum = 8u64
+        for i in 240..256u64 { sum += 16 + i % 60 }
+        for i in 256..512u64 { assert shown[0][i].to_u64() == sum / 16 }
+    }
+}
+
+test "h264 a lost picture is replaced by the one before it" {
+    let data = tall_idr(2)
+    data.push_bytes(skipping(3, 2))
+    provide { std.tasks.PoolTasks } {
+        let (shown, damage) = concealed(data)?
+        assert shown.len() == 2 && shown[1] == shown[0]
+        assert damage.blocks == 0 && damage.pictures == 1
+    }
+}
+
+test "h264 damaged units are left out, and a stream of nothing else fails" {
+    let data = tall_idr(2)
+    data.push_bytes([0, 0, 1, 0x41, 0x9a, 0x01])
+    data.push_bytes(skipping(1, 2))
+    provide { std.tasks.PoolTasks } {
+        let (shown, damage) = concealed(data)?
+        assert shown.len() == 2 && damage.units == 1 && damage.blocks == 0
+        assert (try concealed([0, 0, 1, 0x41, 0x9a, 0x01])).err() is .Some(_)
+    }
+}

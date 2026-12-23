@@ -9,14 +9,15 @@ priv const WORK_ROW: u64 = 64
 pub struct CtuSource {
     /// Rows `WORK_ROW` apart.
     luma: [i16; 4096]
-    /// Cb in the left half of the rows, Cr in the right half.
-    chroma: [i16; 2048]
+    /// Cb in the left half of the rows, Cr in the right half. There are two more rows than samples, which
+    /// `chroma_satd` may read.
+    chroma: [i16; 2176]
     /// Its luma position in the picture.
     pub x: u64
     pub y: u64
 }
 
-pub fn CtuSource.new() -> CtuSource { CtuSource { luma: [0; 4096], chroma: [0; 2048], x: 0, y: 0 } }
+pub fn CtuSource.new() -> CtuSource { CtuSource { luma: [0; 4096], chroma: [0; 2176], x: 0, y: 0 } }
 
 /// Copies the 64x64 block at `(x, y)`, or what the picture has of it.
 @overflow(wrap)
@@ -62,31 +63,36 @@ pub enum SearchPattern { Diamond, Hexagon, MultiHexagon, Exhaustive }
 @derive(Copy, Eq)
 pub struct SearchEffort {
     pub pattern: SearchPattern
+    /// Blocks with a shorter side than this use `Hexagon` in place of `MultiHexagon`.
+    pub wide_from: u64 = 0
     /// Farthest a pattern looks from the best candidate, in full samples.
     pub reach: i32
-    /// Most steps of the half and the quarter sample refinement.
-    pub half_steps: u32
+    /// Most steps of the half and the quarter sample refinement. Even without the latter, one quarter position
+    /// is tried where the errors of the half positions suggest it.
+    pub half_steps: u32 = 3
     pub quarter_steps: u32
-    /// Refine with all 8 neighbours instead of 4.
-    pub square: bool
+    /// Refine quarters with all 8 neighbours instead of 4.
+    pub square: bool = false
     /// How many starting vectors compete at their exact place too, the predictors first.
     pub exact: u64
     /// Count chroma error below full samples.
     pub chroma: bool
-    /// How often `search_pair` goes through the two vectors in turn, and how far it moves one by full samples.
+    /// How often `search_pair` goes through the two vectors in turn, how many quarter samples it moves one each
+    /// time, and before that how many full samples.
     pub pair_rounds: u32
+    pub pair_steps: u32
     pub pair_reach: i32
 }
 
 /// `level` from 0, the fastest, to 5, exhaustive.
 pub fn SearchEffort.of(level: u32) -> SearchEffort {
     match level {
-        0 => SearchEffort { pattern: .Diamond, reach: 8, half_steps: 1, quarter_steps: 1, square: false, exact: 1, chroma: false, pair_rounds: 1, pair_reach: 0 },
-        1 => SearchEffort { pattern: .Hexagon, reach: 16, half_steps: 1, quarter_steps: 1, square: false, exact: 2, chroma: false, pair_rounds: 2, pair_reach: 0 },
-        2 => SearchEffort { pattern: .Hexagon, reach: 16, half_steps: 2, quarter_steps: 2, square: false, exact: 4, chroma: true, pair_rounds: 2, pair_reach: 0 },
-        3 => SearchEffort { pattern: .MultiHexagon, reach: 16, half_steps: 2, quarter_steps: 3, square: false, exact: 16, chroma: true, pair_rounds: 4, pair_reach: 4 },
-        4 => SearchEffort { pattern: .MultiHexagon, reach: 32, half_steps: 3, quarter_steps: 4, square: true, exact: 16, chroma: true, pair_rounds: 6, pair_reach: 8 },
-        _ => SearchEffort { pattern: .Exhaustive, reach: 32, half_steps: 4, quarter_steps: 4, square: true, exact: 16, chroma: true, pair_rounds: 8, pair_reach: 8 },
+        0 => SearchEffort { pattern: .Diamond, reach: 8, quarter_steps: 0, exact: 1, chroma: false, pair_rounds: 1, pair_steps: 1, pair_reach: 0 },
+        1 => SearchEffort { pattern: .MultiHexagon, wide_from: 64, reach: 16, quarter_steps: 0, exact: 2, chroma: false, pair_rounds: 2, pair_steps: 2, pair_reach: 0 },
+        2 => SearchEffort { pattern: .MultiHexagon, wide_from: 32, reach: 16, quarter_steps: 1, exact: 4, chroma: true, pair_rounds: 2, pair_steps: 2, pair_reach: 0 },
+        3 => SearchEffort { pattern: .MultiHexagon, reach: 16, quarter_steps: 2, exact: 16, chroma: true, pair_rounds: 4, pair_steps: 2, pair_reach: 4 },
+        4 => SearchEffort { pattern: .MultiHexagon, reach: 32, quarter_steps: 4, square: true, exact: 16, chroma: true, pair_rounds: 6, pair_steps: 3, pair_reach: 8 },
+        _ => SearchEffort { pattern: .Exhaustive, reach: 32, quarter_steps: 4, square: true, exact: 16, chroma: true, pair_rounds: 8, pair_steps: 4, pair_reach: 8 },
     }
 }
 
@@ -138,9 +144,11 @@ pub struct SearchWork {
     kept_cr: [i16; 1024]
     /// What one side of a pair should predict, given the other: twice the source less the other.
     target: [i16; 4096]
+    /// Errors by tile where nobody needs them.
+    shares: [u32; 64]
 }
 pub fn SearchWork.new() -> SearchWork {
-    SearchWork { pred: [0; 4096], mid: [0; 1136], kept: [0; 4096], kept_cb: [0; 1024], kept_cr: [0; 1024], target: [0; 4096] }
+    SearchWork { pred: [0; 4096], mid: [0; 1136], kept: [0; 4096], kept_cb: [0; 1024], kept_cr: [0; 1024], target: [0; 4096], shares: [0; 64] }
 }
 
 /// The state of a full-sample search.
@@ -298,8 +306,9 @@ priv fn Hunt.exhaustive(mut t: Hunt, src: [i16], r: RefPlanes, reach: i32) {
 }
 
 /// Finds a vector for a square block of 16, 32 or 64, and notes in `seeds` what it learns about the
-/// smaller blocks inside. So search larger blocks first. The result costs no more than the vector 0 or, up to
-/// the effort's `exact`, the predictors and `candidates`, of which at most 10 count.
+/// smaller blocks inside. So search larger blocks first. The result costs no more than the first of the
+/// predictors, the vector 0, seeds and `candidates`, as many as the effort's `exact` says. At most 10 candidates
+/// count.
 pub fn search_square(
     src: CtuSource, r: RefPlanes, block: SearchBlock, goal: SearchGoal, effort: SearchEffort, candidates: [transfuse.hevc.Mv],
     mut seeds: SearchSeeds, mut work: SearchWork,
@@ -356,18 +365,17 @@ priv fn run_search(
     match effort.pattern {
         .Diamond => t.diamond(src.luma, r, effort.reach),
         .Hexagon => { let _ = t.hexagon(src.luma, r, effort.reach) }
-        .MultiHexagon => t.multi_hexagon(src.luma, r, effort.reach),
+        .MultiHexagon => { if std.num.min(block.w, block.h) >= effort.wide_from { t.multi_hexagon(src.luma, r, effort.reach) } else { let _ = t.hexagon(src.luma, r, effort.reach) } }
         .Exhaustive => t.exhaustive(src.luma, r, effort.reach),
     }
-    let f = Fine { block, goal, chroma: effort.chroma && r.cb.len() > 0, pair: false, x: 0, y: 0, cost: 4294967295, error: 0, colour: 0 }
-    let _ = f.offer(src, r, t.x * 4, t.y * 4, mut work)
-    let _ = f.offer(src, r, 0, 0, mut work)
+    let f = Fine { block, goal, chroma: effort.chroma && r.cb.len() > 0, x: 0, y: 0, cost: 4294967295, error: 0, colour: 0 }
+    let _ = f.offer(src, r, t.x * 4, t.y * 4, mut seeds, mut work)
     for k in 0..std.num.min(s.n, effort.exact) {
         let v = s.v[k & 15]
-        if v != vector(t.x * 4, t.y * 4) { let _ = f.offer(src, r, v.x.to_i32(), v.y.to_i32(), mut work) }
+        if v != vector(t.x * 4, t.y * 4) { let _ = f.offer(src, r, v.x.to_i32(), v.y.to_i32(), mut seeds, mut work) }
     }
-    f.refine(src, r, 2, effort.half_steps, effort.square, mut work)
-    f.refine(src, r, 1, effort.quarter_steps, effort.square, mut work)
+    let placed = f.halves(src, r, effort.half_steps, mut seeds, mut work)
+    f.refine(src, r, 1, if placed { effort.quarter_steps } else { std.num.max(effort.quarter_steps, 1) }, effort.square, mut seeds, mut work)
     if block.w == block.h { seeds.keep(cx, cy, block.w, vector(f.x, f.y), if square { .Some(t.parts) } else { .None }) }
     Found { mv: vector(f.x, f.y), mvp: goal.cheaper(f.x, f.y), cost: f.cost, error: f.error, chroma: f.colour }
 }
@@ -377,8 +385,6 @@ struct Fine {
     block: SearchBlock
     goal: SearchGoal
     chroma: bool
-    /// The prediction is the mean with the one kept in `SearchWork`.
-    pair: bool
     x: i32
     y: i32
     cost: u32
@@ -391,41 +397,121 @@ struct Fine {
 priv const NEAR_X: [i32; 8] = [-1, 1, 0, 0, -1, 1, -1, 1]
 priv const NEAR_Y: [i32; 8] = [0, 0, -1, 1, -1, 1, 1, -1]
 
+/// Moves to the best half sample position nearby, then to the quarter position where the errors around it
+/// suggest a minimum. Half positions cost much less to measure, as they are stored. A vector that already has
+/// quarters stays. Returns whether it looked at quarters.
 @overflow(wrap)
-fn Fine.refine(mut f: Fine, src: CtuSource, r: RefPlanes, step: i32, rounds: u32, square: bool, mut work: SearchWork) {
-    // The neighbour that was the middle before.
+priv fn Fine.halves(mut f: Fine, src: CtuSource, r: RefPlanes, rounds: u32, mut seeds: SearchSeeds, mut work: SearchWork) -> bool {
+    if (f.x | f.y) & 1 != 0 { return false }
+    let middle = f.error - f.colour
+    let before = middle
     let back = 8u64
     for _ in 0..rounds {
         let (x, y) = (f.x, f.y)
         let to = 8u64
-        for i in 0..(if square { 8u64 } else { 4 }) {
-            if i == back { continue }
-            if f.offer(src, r, x + step * NEAR_X[i], y + step * NEAR_Y[i], mut work) { to = i }
+        let near = [0u32; 4]
+        for i in 0..4u64 {
+            let (nx, ny) = (x + 2 * NEAR_X[i], y + 2 * NEAR_Y[i])
+            if i == back { near[i] = before; continue }
+            near[i] = single_luma(src, r, f.block, vector(nx, ny), mut seeds.luma, mut work)
+            if f.offer_measured(src, r, nx, ny, near[i], mut seeds, mut work) { to = i }
         }
-        if to == 8 { return }
+        if to == 8 {
+            let (dx, dy) = (leaning(near[0], middle, near[1]), leaning(near[2], middle, near[3]))
+            if dx != 0 || dy != 0 { let _ = f.offer(src, r, x + dx, y + dy, mut seeds, mut work) }
+            return true
+        }
         back = to ^ 1
+        before = middle
+        middle = f.error - f.colour
     }
+    false
+}
+
+/// Whether a curve through three equally spaced errors has its minimum nearer to halfway to one side: -1, 0 or 1.
+@inline(always) @overflow(wrap)
+priv fn leaning(before: u32, middle: u32, after: u32) -> i32 {
+    let slope = before.to_i32() - after.to_i32()
+    let bend = before.to_i32() + after.to_i32() - 2 * middle.to_i32()
+    if LEAN * slope > 2 * bend { 1 } else if -LEAN * slope > 2 * bend { -1 } else { 0 }
+}
+priv const LEAN: i32 = 6
+
+/// Walks to the best neighbour `step` away until none is better or the rounds are over.
+struct Walk {
+    step: i32
+    rounds: u32
+    count: u64
+    x: i32
+    y: i32
+    /// The next neighbour, the best one so far, and the one that was the middle before; 8 for none.
+    i: u64
+    to: u64
+    back: u64
+}
+fn Walk.of(f: Fine, step: i32, rounds: u32, square: bool) -> Walk {
+    Walk { step, rounds, count: if square { 8 } else { 4 }, x: f.x, y: f.y, i: 0, to: 8, back: 8 }
+}
+
+/// The next place to try.
+@overflow(wrap)
+fn Walk.next(mut w: Walk, f: Fine) -> Option<(i32, i32)> {
+    if w.i == w.back { w.i += 1 }
+    if w.i >= w.count {
+        if w.to == 8 || w.rounds <= 1 { return .None }
+        w.rounds -= 1
+        w.back = w.to ^ 1
+        w.x = f.x
+        w.y = f.y
+        w.i = if w.back == 0 { 1 } else { 0 }
+        w.to = 8
+    }
+    if w.rounds == 0 { return .None }
+    let i = w.i & 7
+    w.i += 1
+    .Some((w.x + w.step * NEAR_X[i], w.y + w.step * NEAR_Y[i]))
+}
+/// Says whether the place `next` returned is the best so far.
+@inline(always) @overflow(wrap)
+fn Walk.tell(mut w: Walk, better: bool) { if better { w.to = w.i - 1 } }
+
+priv fn Fine.refine(mut f: Fine, src: CtuSource, r: RefPlanes, step: i32, rounds: u32, square: bool, mut seeds: SearchSeeds, mut work: SearchWork) {
+    let w = Walk.of(f, step, rounds, square)
+    while w.next(f) is .Some((x, y)) { w.tell(f.offer(src, r, x, y, mut seeds, mut work)) }
 }
 
 /// Tries a vector, and returns whether it is the best so far.
+priv fn Fine.offer(mut f: Fine, src: CtuSource, r: RefPlanes, x: i32, y: i32, mut seeds: SearchSeeds, mut work: SearchWork) -> bool {
+    if f.bits(x, y) is .None { return false }
+    let luma = single_luma(src, r, f.block, vector(x, y), mut seeds.luma, mut work)
+    f.offer_measured(src, r, x, y, luma, mut seeds, mut work)
+}
+
+/// The same with luma's part of the error known.
 @overflow(wrap)
-fn Fine.offer(mut f: Fine, src: CtuSource, r: RefPlanes, x: i32, y: i32, mut work: SearchWork) -> bool {
-    if x < -32768 || x > 32767 || y < -32768 || y > 32767 { return false }
+priv fn Fine.offer_measured(mut f: Fine, src: CtuSource, r: RefPlanes, x: i32, y: i32, luma: u32, mut seeds: SearchSeeds, mut work: SearchWork) -> bool {
+    let .Some(extra) = f.bits(x, y) else { return false }
+    if !f.promising(luma + extra) { return false }
+    f.take(x, y, extra, luma, if f.chroma { single_chroma(src, r, f.block, vector(x, y), mut seeds.chroma, mut work) } else { 0 })
+}
+
+/// The cost of a vector's bits, unless that alone rules it out.
+@inline(always) @overflow(wrap)
+fn Fine.bits(f: Fine, x: i32, y: i32) -> Option<u32> {
+    if x < -32768 || x > 32767 || y < -32768 || y > 32767 { return .None }
     let extra = f.goal.vector_cost(x, y)
-    if extra >= f.cost { return false }
-    let (px, py) = r.hold(f.block.x.to_i32() * 4 + x, f.block.y.to_i32() * 4 + y, f.block.w, f.block.h)
-    let error = extra + (if f.pair { double_luma(src, r, f.block, px, py, mut work) } else { single_luma(src, r, f.block, px, py, mut work) })
-    if error >= f.cost { return false }
-    let colour = 0u32
-    if f.chroma {
-        colour = if f.pair { double_chroma(src, r, f.block, px, py, mut work) } else { single_chroma(src, r, f.block, px, py, mut work) }
-        error += colour
-        if error >= f.cost { return false }
-    }
+    if extra >= f.cost { .None } else { .Some(extra) }
+}
+/// Whether a cost without chroma leaves room for some, which mostly differs little between neighbours.
+@inline(always) @overflow(wrap)
+fn Fine.promising(f: Fine, cost: u32) -> bool { cost + f.colour / 4 * 3 < f.cost }
+@inline(always) @overflow(wrap)
+fn Fine.take(mut f: Fine, x: i32, y: i32, extra: u32, luma: u32, colour: u32) -> bool {
+    if luma + colour + extra >= f.cost { return false }
     f.x = x
     f.y = y
-    f.cost = error
-    f.error = error - extra
+    f.cost = luma + colour + extra
+    f.error = luma + colour
     f.colour = colour
     true
 }

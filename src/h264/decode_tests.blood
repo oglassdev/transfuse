@@ -1,9 +1,9 @@
 namespace transfuse.h264
 
 /// Writes the syntax elements of a hand-made stream.
-priv struct BitWriter { bytes: Vec<u8>, bits: u64 }
+struct BitWriter { bytes: Vec<u8>, bits: u64 }
 
-priv fn BitWriter.u(mut w: BitWriter, n: u32, v: u32) {
+fn BitWriter.u(mut w: BitWriter, n: u32, v: u32) {
     for i in 0..n {
         if w.bits % 8 == 0 { w.bytes.push(0) }
         let bit = (v >> (n - 1 - i)) & 1
@@ -12,7 +12,7 @@ priv fn BitWriter.u(mut w: BitWriter, n: u32, v: u32) {
     }
 }
 
-priv fn BitWriter.ue(mut w: BitWriter, v: u32) {
+fn BitWriter.ue(mut w: BitWriter, v: u32) {
     let len = 32 - (v + 1).leading_zeros()
     w.u(len - 1, 0)
     w.u(len, v + 1)

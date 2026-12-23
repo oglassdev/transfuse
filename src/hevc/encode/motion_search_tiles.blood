@@ -1,0 +1,63 @@
+namespace transfuse.hevc.encode
+
+/// One side of a prediction. `slot` is the reference's index among all planes.
+@derive(Copy, Eq)
+struct Side { slot: u64, mv: transfuse.hevc.Mv }
+
+@inline(always) @overflow(wrap)
+fn Side.key(s: Side) -> u64 { (s.slot << 32) | ((s.mv.x.to_u64() & 65535) << 16) | (s.mv.y.to_u64() & 65535) }
+
+priv const SLOTS: u64 = 64
+
+/// Errors of predictions for the 8x8 luma blocks of a coding tree block, so that blocks that overlap
+/// measure each prediction once. A prediction's slot follows from its vectors, and a later one takes it over.
+struct TileErrors {
+    key: [[u64; 2]; 64]
+    /// A bit for each block that is known, by rows of 8.
+    known: [u64; 64]
+    errors: [u32; 4096]
+}
+fn TileErrors.new() -> TileErrors { TileErrors { key: [[0; 2]; 64], known: [0; 64], errors: [0; 4096] } }
+fn TileErrors.clear(mut t: TileErrors) { t.known = [0; 64] }
+
+@inline(always)
+fn is_tiled(b: SearchBlock) -> bool { (b.x | b.y | b.w | b.h) & 7 == 0 }
+
+/// The blocks that `b` covers.
+@inline(always) @overflow(wrap)
+priv fn tiles_of(b: SearchBlock) -> u64 {
+    let row = ((1u64 << (b.w / 8).to_u32()) - 1) << (b.x / 8 & 7).to_u32()
+    (row * (0x0101010101010101u64 >> (64 - b.h).to_u32())) << (b.y & 56).to_u32()
+}
+
+/// Where a prediction's errors for a block are. If they aren't known yet, the caller has to write them now.
+@derive(Copy)
+struct TileSpot { at: u64, known: bool }
+
+@inline @overflow(wrap)
+fn TileErrors.find(mut t: TileErrors, key: [u64; 2], b: SearchBlock) -> TileSpot {
+    let slot = (((key[0] ^ key[1].rotate_left(23)) * 0x9e3779b97f4a7c15u64) >> 32) % SLOTS
+    if t.key[slot] != key { t.key[slot] = key; t.known[slot] = 0 }
+    let need = tiles_of(b)
+    let known = t.known[slot] & need == need
+    t.known[slot] = t.known[slot] | need
+    TileSpot { at: slot * 64 + (b.y & 56) + (b.x / 8 & 7), known }
+}
+
+@inline @overflow(wrap)
+fn TileErrors.sum(t: TileErrors, at: u64, b: SearchBlock) -> u32 {
+    let sum = 0u32
+    for y in 0..b.h / 8 { for x in 0..b.w / 8 { sum += t.errors[at + y * 8 + x] } }
+    sum
+}
+@inline @overflow(wrap)
+fn TileErrors.reset(mut t: TileErrors, at: u64, b: SearchBlock) { for y in 0..b.h / 8 { for x in 0..b.w / 8 { t.errors[at + y * 8 + x] = 0 } } }
+
+/// Errors of pairs of vectors in one coding tree block. Start each with a new or cleared one.
+pub struct PairErrors { luma: TileErrors, chroma: TileErrors }
+
+pub fn PairErrors.new() -> PairErrors { PairErrors { luma: TileErrors.new(), chroma: TileErrors.new() } }
+pub fn PairErrors.clear(mut p: PairErrors) {
+    p.luma.clear()
+    p.chroma.clear()
+}

@@ -21,6 +21,8 @@ pub enum Cli {
         threads: Option<u64>,
         @cli.Command(help: "Fail at the first H.265 picture that differs from the hash its stream carries")
         verify: bool,
+        @cli.Command(help: "Fail at the first damage instead of concealing it (H.264; H.265 always does)")
+        strict: bool,
     },
     @cli.Command(help: "Encode a video to a raw H.264 or H.265 stream")
     Encode { request: EncodeRequest },
@@ -35,9 +37,9 @@ pub enum Cli {
 pub fn run(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     try {
         match c {
-            .Decode { file, output, format, threads, verify } => {
+            .Decode { file, output, format, threads, verify, strict } => {
                 if threads is .Some(n) && rerun_with_threads(n)? is .Some(status) { return status }
-                decode_file(file, output, format, verify)?
+                decode_file(file, output, format, verify, strict)?
             },
             .Encode { request } => {
                 if request.threads is .Some(n) && rerun_with_threads(n)? is .Some(status) { return status }
@@ -131,7 +133,7 @@ priv fn detect(data: [u8]) -> Codec fails { transfuse.media.Error } {
     detect_codec(data, transfuse.bits.split_annexb(data)) ?? fail .Malformed { what: "no H.264 or H.265 parameter sets" }
 }
 
-priv fn decode_file(file: str, output: Option<str>, format: OutputFormat, verify: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
+priv fn decode_file(file: str, output: Option<str>, format: OutputFormat, verify: bool, strict: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
     if output is .None && !verify && format != OutputFormat.Null { fail std.sys.io(.Invalid, "no output, give -o OUT") }
     let data = std.sys.Fs.read(file)?
     let codec = detect(data)?
@@ -147,7 +149,10 @@ priv fn decode_file(file: str, output: Option<str>, format: OutputFormat, verify
         return
     }
     match codec {
-        .H264 => transfuse.h264.decode<std.tasks.NoError>(data) { p => sink.put_or_exit(p, fd) }?,
+        .H264 => {
+            let damage = transfuse.h264.decode_with<std.tasks.NoError>(data, !strict) { p => sink.put_or_exit(p, fd) }?
+            if damage.message() is .Some(m) { complain(m) }
+        },
         .Hevc => transfuse.hevc.decode<std.tasks.NoError>(data) { p => sink.put_or_exit(p, fd) }?,
     }
 }

@@ -25,7 +25,7 @@ priv fn field_bits(s: Structure) -> u8 {
     match s { .Frame => 3, .Top => 1, .Bottom => 2 }
 }
 
-/// `slot` of a frame inferred for a gap in `frame_num`, which has no samples.
+/// `slot` of a frame that has no samples.
 priv const NO_SLOT: u16 = 0xffff
 
 /// A frame, complementary field pair or single field in the decoded picture buffer.
@@ -43,6 +43,9 @@ priv struct Entry {
     poc: [i32; 2]
     /// "Needed for output".
     waiting: bool = false
+    /// Inferred for a gap in `frame_num`. `slot` is that of another entry then, whose picture it
+    /// repeats, or `NO_SLOT`.
+    missing: bool = false
 }
 
 /// `PicOrderCnt` over the decoded fields.
@@ -77,6 +80,10 @@ pub struct Dpb {
     size: u64
     /// `Max(max_num_ref_frames, 1)`.
     max_refs: u64
+    /// Use the nearest picture for a missing one, rather than a grey one.
+    conceal: bool = false
+    /// The current picture follows a gap in `frame_num` that the stream doesn't allow.
+    lost: bool = false
 }
 
 pub fn Dpb.new() -> Dpb {
@@ -138,6 +145,7 @@ pub fn Dpb.begin(mut d: Dpb, sps: Sps, h: SliceHeader, mut out: Vec<Action>) -> 
     }
     d.size = std.num.max(dpb_frames(sps), 1)
     d.max_refs = std.num.max(sps.max_ref_frames.to_u64(), 1)
+    d.lost = false
     if d.prev_ref_frame_num is .Some(prev) { d.fill_gap(sps, prev, h.frame_num, mut out) }
 
     let poc = d.poc.advance(sps, input)
@@ -172,17 +180,52 @@ priv fn Dpb.fill_gap(mut d: Dpb, sps: Sps, prev: u32, frame_num: u32, mut out: V
     let mask = (1u32 << sps.frame_num_bits) - 1
     if frame_num == prev { return }
     let missing = (frame_num - prev - 1) & mask
+    if missing == 0 { return }
     let skipped = if missing.to_u64() > d.max_refs { missing - d.max_refs.to_u32() } else { 0 }
+    d.lost = !sps.gaps_allowed
+    let copy = d.last_shown()
     if skipped > 0 && sps.poc_type != 0 { d.poc.advance(sps, PocInput { frame_num: (prev + skipped) & mask }) }
     for i in skipped..missing {
         let num = (prev + 1 + i) & mask
         d.slide_window(num, d.max_refs - 1, d.entries.len())
         // Picture order count type 0 has no counts for these frames and doesn't let them affect others.
-        let poc: [i32; 2] = if sps.poc_type == 0 { [0, 0] } else { d.poc.advance(sps, PocInput { frame_num: num }) }
+        let poc: [i32; 2] = if sps.poc_type == 0 { copy.poc } else { d.poc.advance(sps, PocInput { frame_num: num }) }
         d.make_room(-1, mut out)
-        d.entries.push(Entry { slot: NO_SLOT, id: d.take_id(), fields: 3, short: 3, frame_num: num, poc })
+        d.entries.push(Entry { slot: copy.slot, id: d.take_id(), fields: 3, short: 3, frame_num: num, poc, missing: true })
         d.prev_ref_frame_num = .Some(num)
     }
+}
+
+/// The last complete frame in output order when concealing, which lost ones most likely follow.
+priv fn Dpb.last_shown(d: Dpb) -> Entry {
+    let best = Entry { slot: NO_SLOT, id: 0, frame_num: 0, poc: [0, 0] }
+    if !d.conceal { return best }
+    for e in d.entries {
+        if e.slot != NO_SLOT && e.fields == 3 && (best.slot == NO_SLOT || e.order() >= best.order()) { best = e }
+    }
+    best
+}
+
+/// The picture closest to `target` in output order, for what is missing of it. The other field of
+/// the same frame is the last resort.
+fn Dpb.nearest(d: Dpb, target: RefPic) -> Option<RefPic> {
+    let bits = field_bits(target.structure)
+    let best: Option<Item> = .None
+    let least = 0u64
+    for i in 0..d.entries.len() {
+        let e = d.entries[i]
+        let own = e.slot == target.slot
+        let fields = if own { e.fields & (3 - bits) } else { bits }
+        if e.slot == NO_SLOT || fields == 0 || (e.fields & fields) != fields { continue }
+        let poc = order_of(e.poc, fields).to_i64()
+        let distance = if own { 1 << 40 } else { std.num.max(poc - target.poc.to_i64(), target.poc.to_i64() - poc).to_u64() }
+        if best is .None || distance <= least {
+            best = .Some(Item { entry: i, fields, long: false })
+            least = distance
+        }
+    }
+    let .Some(item) = best else { return .None }
+    .Some(d.ref_pic(item))
 }
 
 /// `FrameNumWrap` (8-27).
@@ -222,7 +265,8 @@ priv fn Dpb.forget_references(mut d: Dpb) {
 }
 
 /// Builds the reference lists of a slice of the current picture (8.2.4). A missing reference becomes a
-/// grey picture, which `out` may have to create before the slice is decoded.
+/// grey picture, which `out` may have to create before the slice is decoded, or the nearest one when
+/// concealing.
 pub fn Dpb.slice_refs(mut d: Dpb, sps: Sps, h: SliceHeader, mut out: Vec<Action>) -> SliceRefs {
     let refs = SliceRefs { lists: [[], []] }
     let .Some(target) = d.current else { return refs }
@@ -235,6 +279,7 @@ pub fn Dpb.slice_refs(mut d: Dpb, sps: Sps, h: SliceHeader, mut out: Vec<Action>
         for i in 0..count {
             let item = lists[l][i]
             let missing = item.fields == 0 || d.entries[item.entry].slot == NO_SLOT
+            if d.conceal && (missing || d.entries[item.entry].missing) { refs.stand_ins[l] |= 1 << i.to_u32() }
             refs.lists[l].push(if missing { d.substitute(h, target.pic, mut out) } else { d.ref_pic(item) })
         }
     }
@@ -253,8 +298,9 @@ priv fn Dpb.ref_pic(d: Dpb, item: Item) -> RefPic {
     RefPic { slot: e.slot, structure, id: e.id + parity, long_term: item.long, poc: order_of(e.poc, item.fields), field_poc: e.poc }
 }
 
-/// The grey picture, as a reference at the current picture's place in time.
+/// The nearest picture when concealing, or a grey one at the current picture's place in time.
 priv fn Dpb.substitute(mut d: Dpb, h: SliceHeader, target: RefPic, mut out: Vec<Action>) -> RefPic {
+    if d.conceal && d.nearest(target) is .Some(r) { return r }
     let slot = if d.grey is .Some(s) { s } else {
         let s = d.free_slot()
         out.push(.Grey { slot: s })
@@ -290,7 +336,7 @@ priv fn Dpb.initial_p(d: Dpb, sps: Sps, h: SliceHeader) -> Vec<Item> {
 /// The initial lists of a B slice (8.2.4.2.3, 8.2.4.2.4).
 priv fn Dpb.initial_b(d: Dpb, sps: Sps, h: SliceHeader, poc: i32) -> [Vec<Item>; 2] {
     let bits = field_bits(h.structure)
-    let usable = [i for i in 0..d.entries.len() if holds(d.entries[i].short, bits) && !(sps.poc_type == 0 && d.entries[i].slot == NO_SLOT)]
+    let usable = [i for i in 0..d.entries.len() if holds(d.entries[i].short, bits) && !(sps.poc_type == 0 && d.entries[i].missing)]
     // A field may refer to the other field of its frame even when that has the same count.
     let before = [i for i in usable if d.entries[i].order() < poc || (bits != 3 && d.entries[i].order() == poc)]
     let after = [i for i in usable if !before.contains(i)]

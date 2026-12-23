@@ -49,16 +49,33 @@ fn PartBests.better(mut p: PartBests, i: u64, cost: simd<i32, 8>, x: i32, y: i32
     }
 }
 
-/// Vectors that larger blocks' searches of one coding tree block in one reference leave for the smaller
-/// ones. Start each block and reference with a new one.
+/// What searches of one coding tree block in one reference tell each other: vectors that larger blocks
+/// leave for smaller ones, and the errors measured. Start each block and reference with a new or
+/// cleared one.
 pub struct SearchSeeds {
     /// Places as in `PartBests` for the square of 64, the 4 of 32 and the 16 of 16, in raster order.
     parts: [[i32; 32]; 21]
     /// The vectors found for squares of 64, 32, 16 and 8.
     whole: [transfuse.hevc.Mv; 85]
+    luma: TileErrors
+    /// Of both planes together.
+    chroma: TileErrors
 }
 
-pub fn SearchSeeds.new() -> SearchSeeds { SearchSeeds { parts: [[0; 32]; 21], whole: [transfuse.hevc.Mv { x: 0, y: 0 }; 85] } }
+pub fn SearchSeeds.new() -> SearchSeeds {
+    SearchSeeds {
+        parts: [[0; 32]; 21], whole: [vector(0, 0); 85],
+        luma: TileErrors.new(),
+        chroma: TileErrors.new(),
+    }
+}
+
+pub fn SearchSeeds.clear(mut s: SearchSeeds) {
+    for i in 0..21u64 { s.parts[i] = [0; 32] }
+    s.whole = [vector(0, 0); 85]
+    s.luma.clear()
+    s.chroma.clear()
+}
 
 /// Index of the square of `side` that covers `(x, y)`.
 @inline(always) @overflow(wrap)

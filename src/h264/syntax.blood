@@ -142,7 +142,11 @@ pub struct RefPic {
     pub field_poc: [i32; 2]
 }
 
-pub struct SliceRefs { pub lists: [Vec<RefPic>; 2] }
+pub struct SliceRefs {
+    pub lists: [Vec<RefPic>; 2]
+    /// Bits of the entries of each list that stand in for a missing picture. Only set when concealing.
+    pub stand_ins: [u32; 2] = [0; 2]
+}
 
 /// Motion of a decoded picture, kept for deblocking and for later pictures' direct prediction.
 /// `mvs[list][mb * 16 + raster]`; `refs` and `pics` are `[list][mb * 4 + quadrant]`. Vectors of an

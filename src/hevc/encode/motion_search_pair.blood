@@ -5,24 +5,29 @@ namespace transfuse.hevc.encode
 pub struct FoundPair { pub mvs: [transfuse.hevc.Mv; 2], pub mvps: [u8; 2], pub cost: u32, pub error: u32, pub chroma: u32 }
 
 /// Refines the vectors of a bi-predicted block, one by one with the other held. The result costs no more
-/// than `start`, which best comes from a search in each reference.
+/// than `start`, which best comes from a search in each reference. `slots` are their indices in `planes`.
+/// If `start` costs more than `limit`, it is returned as it is.
 @overflow(wrap)
 pub fn search_pair(
-    src: CtuSource, r0: RefPlanes, r1: RefPlanes, block: SearchBlock, goals: [SearchGoal; 2], effort: SearchEffort, start: [transfuse.hevc.Mv; 2],
-    mut work: SearchWork,
+    src: CtuSource, planes: [RefPlanes], slots: [u64; 2], block: SearchBlock, goals: [SearchGoal; 2], effort: SearchEffort, start: [transfuse.hevc.Mv; 2], limit: u32,
+    mut pairs: PairErrors, mut work: SearchWork,
 ) -> FoundPair {
     let f = Fine {
-        block, goal: goals[1], chroma: effort.chroma && r0.cb.len() > 0, pair: true, x: start[1].x.to_i32(), y: start[1].y.to_i32(),
+        block, goal: goals[1], chroma: effort.chroma && planes[slots[0]].cb.len() > 0, x: start[1].x.to_i32(), y: start[1].y.to_i32(),
         cost: 4294967295, error: 0, colour: 0,
     }
+    let sides = [Side { slot: slots[0], mv: start[0] }, Side { slot: slots[1], mv: start[1] }]
+    let kept = Kept { luma: false, chroma: false }
+    let _ = f.offer_pair(src, planes, sides, f.x, f.y, mut kept, mut pairs, mut work)
     let mvs = start
-    for round in 0..std.num.max(effort.pair_rounds, 1).to_u64() {
+    let near = f.cost + goals[0].vector_cost(start[0].x.to_i32(), start[0].y.to_i32()) <= limit
+    for round in 0..(if near { effort.pair_rounds.to_u64() } else { 0 }) {
         let l = (round + 1) & 1
         f.goal = goals[l]
         f.x = mvs[l].x.to_i32()
         f.y = mvs[l].y.to_i32()
         if round > 0 { f.cost = f.error + goals[l].vector_cost(f.x, f.y) }
-        if l == 1 { f.turn(src, r1, r0, mvs[0], effort, round, mut work) } else { f.turn(src, r0, r1, mvs[1], effort, round, mut work) }
+        f.turn(src, planes, Side { slot: slots[1 - l], mv: mvs[1 - l] }, slots[l], effort, round, mut pairs, mut work)
         let to = vector(f.x, f.y)
         // The other vector already suits this one.
         if round > 0 && to == mvs[l] { break }
@@ -38,27 +43,43 @@ pub fn search_pair(
     FoundPair { mvs, mvps, cost, error: f.error, chroma: f.colour }
 }
 
-/// Moves this vector while `held` in `other` stays.
+/// Moves this vector, in the reference `slot`, while the other side stays.
 @overflow(wrap)
-priv fn Fine.turn(mut f: Fine, src: CtuSource, r: RefPlanes, other: RefPlanes, held: transfuse.hevc.Mv, effort: SearchEffort, round: u64, mut work: SearchWork) {
-    let b = f.block
-    let (hx, hy) = other.place(b, held)
-    keep_luma(other, b, hx, hy, mut work)
-    if f.chroma { keep_chroma(other, b, hx, hy, mut work) }
-    if round == 0 { let _ = f.offer(src, r, f.x, f.y, mut work) }
-    if round < 2 {
-        if effort.pair_reach > 0 {
-            draw_single(other.full, other.luma_strip(hx, hy, b.h), b.w, mut work.mid, mut work.pred)
-            aim(src.luma[src.from(b)..], work.pred, b.w, b.h, mut work.target)
-            // Differences from the target are twice those of the mean.
-            let t = Hunt.of(r, b, 0, SearchGoal { lambda: 2 * f.goal.lambda, ..f.goal }, false)
-            t.around(work.target, r, (f.x + 2) >> 2, (f.y + 2) >> 2, [0, -1, 1, 0], [0, 0, 0, -1])
-            t.diamond(work.target, r, effort.pair_reach)
-            let _ = f.offer(src, r, t.x * 4, t.y * 4, mut work)
-        }
-        f.refine(src, r, 2, effort.half_steps, effort.square, mut work)
+priv fn Fine.turn(mut f: Fine, src: CtuSource, planes: [RefPlanes], held: Side, slot: u64, effort: SearchEffort, round: u64, mut pairs: PairErrors, mut work: SearchWork) {
+    let sides = [held, Side { slot, mv: vector(0, 0) }]
+    let kept = Kept { luma: false, chroma: false }
+    if round < 2 && effort.pair_reach > 0 {
+        let (x, y) = best_mate(src, planes[held.slot], planes[slot], f, held.mv, effort.pair_reach, mut work)
+        let _ = f.offer_pair(src, planes, sides, x, y, mut kept, mut pairs, mut work)
     }
-    f.refine(src, r, 1, effort.quarter_steps, effort.square, mut work)
+    let w = Walk.of(f, 1, effort.pair_steps, effort.square)
+    while w.next(f) is .Some((x, y)) { w.tell(f.offer_pair(src, planes, sides, x, y, mut kept, mut pairs, mut work)) }
+}
+
+/// Tries a vector for the second side.
+@overflow(wrap)
+priv fn Fine.offer_pair(
+    mut f: Fine, src: CtuSource, planes: [RefPlanes], sides: [Side; 2], x: i32, y: i32, mut kept: Kept, mut pairs: PairErrors, mut work: SearchWork,
+) -> bool {
+    let .Some(extra) = f.bits(x, y) else { return false }
+    let both = [sides[0], Side { mv: vector(x, y), ..sides[1] }]
+    let luma = double_luma(src, planes, f.block, both, mut kept, mut pairs.luma, mut work)
+    if !f.promising(luma + extra) { return false }
+    f.take(x, y, extra, luma, if f.chroma { double_chroma(src, planes, f.block, both, mut kept, mut pairs.chroma, mut work) } else { 0 })
+}
+
+/// The full-sample place near `f` that with the held vector comes nearest to the source.
+@overflow(wrap)
+priv fn best_mate(src: CtuSource, other: RefPlanes, r: RefPlanes, f: Fine, held: transfuse.hevc.Mv, reach: i32, mut work: SearchWork) -> (i32, i32) {
+    let b = f.block
+    let (x, y) = other.place(b, held)
+    draw_single(other.full, other.luma_strip(x, y, b.h), b.w, mut work.mid, mut work.pred)
+    aim(src.luma[src.from(b)..], work.pred, b.w, b.h, mut work.target)
+    // Differences from the target are twice those of the mean.
+    let t = Hunt.of(r, b, 0, SearchGoal { lambda: 2 * f.goal.lambda, ..f.goal }, false)
+    t.around(work.target, r, (f.x + 2) >> 2, (f.y + 2) >> 2, [0, -1, 1, 0], [0, 0, 0, -1])
+    t.diamond(work.target, r, reach)
+    (t.x * 4, t.y * 4)
 }
 
 @inline @overflow(wrap)

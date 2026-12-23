@@ -1,0 +1,39 @@
+namespace transfuse.media
+
+/// What a decoder had to make up for in a damaged stream.
+pub struct Damage {
+    /// Pictures with something missing.
+    pub pictures: u64 = 0
+    /// Macroblocks or coding tree blocks that were filled in.
+    pub blocks: u64 = 0
+    /// NAL units that were left out or only used in part.
+    pub units: u64 = 0
+    /// Any picture has a block that was decoded.
+    pub decoded: bool = false
+    /// The first problem in decoding order, and the byte of the stream it belongs to.
+    pub first: Option<(u64, Error)> = .None
+}
+
+pub fn Damage.note(mut d: Damage, at: u64, e: Error) {
+    if d.first is .Some((before, _)) && before <= at { return }
+    d.first = .Some((at, e.clone()))
+}
+
+pub fn Damage.add(mut d: Damage, other: Damage) {
+    d.pictures += other.pictures
+    d.blocks += other.blocks
+    d.units += other.units
+    d.decoded = d.decoded || other.decoded
+    if other.first is .Some((at, e)) { d.note(at, e) }
+}
+
+/// Fails with the first problem if nothing at all could be decoded.
+pub fn Damage.check(d: Damage) fails { Error } {
+    if !d.decoded && d.first is .Some((_, e)) { fail e.clone() }
+}
+
+/// One line about the damage, if there is any.
+pub fn Damage.message(d: Damage) -> Option<str> {
+    let .Some((at, e)) = d.first else { return .None }
+    .Some("damaged stream: concealed ${d.blocks} blocks, ${d.pictures} pictures affected, ${d.units} NAL units unusable; first at byte $at: ${e.message()}")
+}

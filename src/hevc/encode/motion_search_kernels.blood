@@ -22,6 +22,68 @@ pub fn block_satd(a: [i16], a_at: u64, a_stride: u64, b: [i16], b_at: u64, b_str
     if (w | h) & 7 == 0 { (measure(k, w, h, .Satd8) + 1) >> 1 } else { measure(k, w, h, .Satd4) }
 }
 
+/// Twice `block_satd` of a block whose sides are multiples of 8. Also writes the share of each 8x8 block to
+/// `out`, with 8 entries per row.
+@overflow(wrap)
+fn tile_satds(a: [i16], a_at: u64, a_stride: u64, b: [i16], b_at: u64, b_stride: u64, w: u64, h: u64, mut out: [u32]) -> u32 {
+    let k = Blocks { a: a[a_at..], b: b[b_at..], a_step: a_stride & 65535, b_step: b_stride & 65535 }
+    let sum = 0u32
+    let y = 0u64
+    while y < h {
+        let x = 0u64
+        while x < w {
+            let v = if w - x >= 16 { k.tile(x, y, 16, 8, .Satd8) } else { k.tile(x, y, 8, 8, .Satd8) }
+            let s = v.to_array()
+            let left = (s[0] + s[1] + s[2] + s[3]).to_u32()
+            sum += left
+            out[y + x / 8] = left
+            if w - x >= 16 {
+                let right = (s[4] + s[5] + s[6] + s[7]).to_u32()
+                sum += right
+                out[y + x / 8 + 1] = right
+            }
+            x += 16
+        }
+        y += 8
+    }
+    sum
+}
+
+/// `block_satd` by 4x4 blocks whatever the sides, the measure for chroma. Adds the share of each 4x4 block
+/// to `out`, with 8 entries per row.
+@overflow(wrap)
+fn tile_satds4(a: [i16], a_at: u64, a_stride: u64, b: [i16], b_at: u64, b_stride: u64, w: u64, h: u64, mut out: [u32]) -> u32 {
+    let k = Blocks { a: a[a_at..], b: b[b_at..], a_step: a_stride & 65535, b_step: b_stride & 65535 }
+    let sum = 0u32
+    let y = 0u64
+    while y < h {
+        let x = 0u64
+        while x < w {
+            let wide = if w - x >= 16 { 16u64 } else if w - x >= 8 { 8 } else { 4 }
+            let v = if wide == 16 { k.fours(x, y, 16) } else if wide == 8 { k.fours(x, y, 8) } else { k.fours(x, y, 4) }
+            let s = v.to_array()
+            for i in 0..wide / 4 {
+                let part = s[[0u64, 1, 8, 9][i]].to_u32()
+                sum += part
+                out[y * 2 + x / 4 + i] = out[y * 2 + x / 4 + i] + part
+            }
+            x += wide
+        }
+        y += 4
+    }
+    sum
+}
+/// Lanes 0, 1, 8 and 9 have the measures of up to four 4x4 blocks side by side.
+@inline(always) @overflow(wrap)
+priv fn Blocks.fours(k: Blocks, x: u64, y: u64, w: u64) -> simd<i16, 16> {
+    let i = y * k.a_step + x
+    let j = y * k.b_step + x
+    let t = Blocks { a: k.a[i..i + 3 * k.a_step + w], b: k.b[j..j + 3 * k.b_step + w], ..k }
+    let v = transfuse.h264.encode.transformed4(t.difference(0, w), t.difference(1, w), t.difference(2, w), t.difference(3, w))
+    let s = beside(v, v)
+    beside(s, s)
+}
+
 @derive(Copy, Eq)
 priv enum Measure { Sad, Ssd, Satd4, Satd8 }
 

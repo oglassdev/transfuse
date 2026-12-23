@@ -1,12 +1,8 @@
 namespace transfuse.h264
 
-/// Most pictures that may wait for another plane. The planes' decoders are never this far apart:
-/// each holds back at most two batches and a full picture buffer.
-priv const MOST_WAITING: u64 = 64
-
 /// With `separate_colour_plane_flag`, a 4:4:4 picture is three monochrome pictures that share
-/// nothing but their parameter sets (7.4.2.1.1). Each has a decoder of its own, and this puts
-/// their output together again.
+/// nothing but their headers (7.4.2.1.1). Each has a decoder of its own, and this puts their output
+/// together again.
 priv struct PlaneMerger {
     /// Pictures that still lack a plane, in output order.
     waiting: Vec<transfuse.media.Picture>
@@ -14,7 +10,7 @@ priv struct PlaneMerger {
     filled: [u64; 3]
     /// Buffers to use again.
     spare: Vec<transfuse.media.Picture>
-    /// The first failure of a plane, or why they can't be put together.
+    /// The first failure of a plane.
     failure: Option<transfuse.media.Error>
 }
 
@@ -29,8 +25,8 @@ fn has_separate_planes(data: [u8], spans: [transfuse.bits.NalSpan]) -> bool {
 }
 
 /// Like `decode`, for a stream with separate colour planes.
-fn decode_planes<E>(data: [u8], spans: [transfuse.bits.NalSpan], emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
-    let decoders = [Decoder.new(std.tasks.Tasks.width(), .Some(c)) for c in 0..3u32]
+fn decode_planes<E>(data: [u8], spans: [transfuse.bits.NalSpan], conceal: bool, emit: |transfuse.media.Picture| -> () from {} fails E) -> transfuse.media.Damage needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+    let decoders = [Decoder.new(std.tasks.Tasks.width(), conceal, .Some(c)) for c in 0..3u32]
     let m = PlaneMerger { waiting: [], filled: [0; 3], spare: [], failure: .None }
     for span in spans {
         take_in_planes(mut decoders, mut m, data, span)
@@ -40,7 +36,14 @@ fn decode_planes<E>(data: [u8], spans: [transfuse.bits.NalSpan], emit: |transfus
     finish_planes(mut decoders, mut m, data)
     PlaneMerger.hand_over<E>(mut m, emit)?
     if m.failure is .Some(e) { fail e.clone() }
-    if !m.waiting.is_empty() { fail .Malformed { what: "missing colour plane" } }
+    let damage = transfuse.media.Damage {}
+    let pictures = 0u64
+    for d in decoders {
+        damage.add(d.damage)
+        pictures = std.num.max(pictures, d.damage.pictures)
+    }
+    damage.check()?
+    transfuse.media.Damage { pictures, ..damage }
 }
 
 /// Gives every plane the next NAL unit.
@@ -59,23 +62,16 @@ priv fn finish_planes(mut decoders: [Decoder], mut m: PlaneMerger, data: [u8]) n
     }
 }
 
-/// Takes the next picture of plane `c`.
+/// Takes the next picture of plane `c`. The planes have the same pictures in the same order.
 priv fn PlaneMerger.put(mut m: PlaneMerger, c: u64, p: transfuse.media.Picture) {
     let bits = p.layout.format.luma_bits
     let format = transfuse.media.Format { chroma: .C444, chroma_bits: bits, ..p.layout.format }
     let at = m.filled[c]
-    if at == MOST_WAITING {
-        if m.failure is .None { m.failure = .Some(.Malformed { what: "missing colour plane" }) }
-        return
-    }
     if at == m.waiting.len() {
         let fresh = m.spare.pop() ?? transfuse.media.Picture.new(format, p.crop)
         if fresh.layout.format != format { fresh = transfuse.media.Picture.new(format, p.crop) }
         fresh.crop = p.crop
         m.waiting.push(move fresh)
-    } else if m.waiting[at].layout.format != format {
-        if m.failure is .None { m.failure = .Some(.Malformed { what: "colour planes of different sizes" }) }
-        return
     }
     let from = p.layout.planes[0]
     let to = m.waiting[at].layout.planes[c]

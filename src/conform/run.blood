@@ -105,7 +105,7 @@ fn verify_hashes(s: Stream, setup: Setup) -> (u64, u64, str) needs { std.sys.Pro
 
 priv fn decoder_args(s: Stream, setup: Setup, format: str) -> Vec<str> {
     let args = [a.clone() for a in setup.decoder[1..]]
-    for a in ["decode", s.path.clone(), "-o", "-", "-f", format.clone(), "-t", "${setup.threads}"] { args.push(a.clone()) }
+    for a in ["decode", s.path.clone(), "-o", "-", "-f", format.clone(), "-t", "${setup.threads}", "--strict"] { args.push(a.clone()) }
     args
 }
 

@@ -46,7 +46,7 @@ priv fn merge_guesses(c: PictureContext, cur: Current, job: RowJob, mut w: Workb
         let seen = false
         for g in 0..count { seen = seen || out[g].unit == unit }
         if seen { continue }
-        let cost = motion_error(w.search, c.planes, c.slots, p.blocks[i], unit, c.effort.search.chroma, 0xffff_ffff, mut w.work) + p.bits(k.to_u32() + 1)
+        let cost = motion_error(w.search, c.planes, c.slots, p.blocks[i], unit, c.effort.search.chroma, 0xffff_ffff, mut w.seeds, mut w.pairs, mut w.work) + p.bits(k.to_u32() + 1)
         let at = count
         while at > 0 && out[at - 1].cost > cost {
             out[at] = out[at - 1]
@@ -87,8 +87,8 @@ priv fn search_guess(c: PictureContext, cur: Current, job: RowJob, mut w: Workbe
             let goal = SearchGoal { preds, lambda: p.price.lambda.sad }
             let square = p.part is .P2Nx2N && block.w > 8
             let slot = target.slot.to_u64()
-            let f = if square { search_square(w.search, c.planes[slot], block, goal, c.effort.search, starts[0..count], mut w.seeds[l][r], mut w.work) }
-                else { search_part(w.search, c.planes[slot], block, goal, c.effort.part_search, starts[0..count], mut w.seeds[l][r], mut w.work) }
+            let f = if square { search_square(w.search, c.planes[slot], block, goal, c.effort.search, starts[0..count], mut w.seeds[slot], mut w.work) }
+                else { search_part(w.search, c.planes[slot], block, goal, c.effort.part_search, starts[0..count], mut w.seeds[slot], mut w.work) }
             let cost = f.cost + p.bits(2 + (if pair { 2 } else { 0 }) + ref_bits(list.len(), r))
             if cost >= sides[l].cost { continue }
             sides[l] = Guess { pu: best.pu, unit: transfuse.hevc.NO_MOTION, cost }
@@ -103,7 +103,8 @@ priv fn search_guess(c: PictureContext, cur: Current, job: RowJob, mut w: Workbe
     let refs = [sides[0].unit.refs[0].to_u64(), sides[1].unit.refs[1].to_u64()]
     let targets = [c.slice.refs.lists[0][refs[0]], c.slice.refs.lists[1][refs[1]]]
     let f = search_pair(
-        w.search, c.planes[targets[0].slot.to_u64()], c.planes[targets[1].slot.to_u64()], block, goals, c.effort.search, [sides[0].unit.mvs[0], sides[1].unit.mvs[1]], mut w.work,
+        w.search, c.planes, [targets[0].slot.to_u64(), targets[1].slot.to_u64()], block, goals, c.effort.search, [sides[0].unit.mvs[0], sides[1].unit.mvs[1]],
+        best.cost + best.cost / 32, mut w.pairs, mut w.work,
     )
     let cost = f.cost + p.bits(4 + ref_bits(c.slice.refs.lists[0].len(), refs[0]) + ref_bits(c.slice.refs.lists[1].len(), refs[1]))
     if cost >= best.cost { return best }

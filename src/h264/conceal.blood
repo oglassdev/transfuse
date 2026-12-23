@@ -1,0 +1,62 @@
+namespace transfuse.h264
+
+/// Fills in the macroblocks that no slice covered and returns how many there were. They copy
+/// `stand_in` as skipped macroblocks of a P slice of their own, whose vectors are therefore zero.
+/// Without a picture to copy they are predicted from the samples to their left and above.
+fn conceal_missing(mut p: PictureSyntax, mut slices: Vec<Slice>, stand_in: Option<RefPic>, slice_groups: bool) -> u64 {
+    let missing = p.mbs.count { mb => mb.kind is .Missing }
+    if missing == 0 { return 0 }
+    let first = slices[0].header
+    let own = slices.len().to_u16()
+    let head = Mb {
+        slice: own, field: !(first.structure is .Frame), qp: first.qp.to_i8(),
+        levels_at: p.levels.len().to_u32(), mvds_at: p.mvds.len().to_u32(),
+    }
+    let copied = Mb { kind: .Inter, skip: true, refs: [[0; 4], [-1; 4]], ..head }
+    // Prediction mode 2 is DC, the only one that works without neighbours.
+    let filled = Mb { kind: .I16x16, luma16_mode: 2, ..head }
+    let refs: Vec<RefPic> = []
+    if stand_in is .Some(r) { refs.push(r) }
+    for addr in 0..p.mbs.len() {
+        if !(p.mbs[addr].kind is .Missing) { continue }
+        let mb = if refs.is_empty() { filled } else { copied }
+        if refs.is_empty() && !slice_groups && neighbour_of(p, addr, first.mbaff) is .Some(at) { mb.slice = p.mbs[at].slice }
+        // Both macroblocks of a pair are of the same kind.
+        if first.mbaff && (addr & 1) == 1 { mb.field = p.mbs[addr - 1].field }
+        p.mbs[addr] = mb
+    }
+    let header = SliceHeader {
+        kind: if refs.is_empty() { .I } else { .P }, switching: .None, num_ref: [refs.len().to_u32(), 0], ref_changes: [[], []],
+        weights: .None, mmco: [], ..first.clone()
+    }
+    slices.push(Slice { header, refs: SliceRefs { lists: [refs, []] } })
+    missing
+}
+
+/// The macroblock to the left, or else above, whose slice a filled one joins to be predicted from it.
+/// With slice groups that slice may go on after the gap and must not see it filled.
+priv fn neighbour_of(p: PictureSyntax, addr: u64, mbaff: bool) -> Option<u64> {
+    if !mbaff {
+        if addr % p.mbs_wide > 0 { return .Some(addr - 1) }
+        return if addr >= p.mbs_wide { .Some(addr - p.mbs_wide) } else { .None }
+    }
+    let pair = addr / 2
+    if (addr & 1) == 1 { return .Some(addr - 1) }
+    if pair % p.mbs_wide > 0 { return .Some(addr - 2) }
+    if pair >= p.mbs_wide { .Some(addr - 2 * p.mbs_wide) } else { .None }
+}
+
+/// Whether a macroblock is predicted from a picture that only stands in for a missing one.
+fn uses_stand_ins(p: PictureSyntax, slices: [Slice]) -> bool {
+    if !slices.any({ s => (s.refs.stand_ins[0] | s.refs.stand_ins[1]) != 0 }) { return false }
+    p.mbs.any { mb =>
+        let s = slices[mb.slice.to_u64()]
+        // A field macroblock of a frame counts both fields of each picture.
+        let halve: u32 = if s.header.mbaff && mb.field { 1 } else { 0 }
+        let used = false
+        for l in 0..2u64 {
+            for r in mb.refs[l] { if r >= 0 && ((s.refs.stand_ins[l] >> (r.to_u32() >> halve)) & 1) != 0 { used = true } }
+        }
+        used
+    }
+}

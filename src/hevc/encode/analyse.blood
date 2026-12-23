@@ -124,7 +124,8 @@ struct Workbench {
     order: Vec<transfuse.hevc.Tb>
     search: CtuSource
     /// By list and reference.
-    seeds: [Vec<SearchSeeds>; 2]
+    seeds: Vec<SearchSeeds>
+    pairs: PairErrors
     work: SearchWork
     scratch: QuantScratch
     /// The contexts as if the row were coded so far, and prices with those before the current block.
@@ -173,7 +174,7 @@ fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
 
     let start = if y > 0 { front.contexts_of(y - 1) } else { c.contexts }
     let w = Workbench {
-        s: [0; 14704], source: [0; 14704], probe: [0; 4096], held: [[0; 1024]; 4], leaves: [0; 64], order: [], search: CtuSource.new(), seeds: [[], []],
+        s: [0; 14704], source: [0; 14704], probe: [0; 4096], held: [[0; 1024]; 4], leaves: [0; 64], order: [], search: CtuSource.new(), seeds: [], pairs: PairErrors.new(),
         work: SearchWork.new(), scratch: QuantScratch.new(), running: AdaptiveCost { ctx: start }, frozen: FrozenCost { ctx: start }, costs: ResidualCosts.build(start),
         near: Neighbours.start(), run: QpState.start(c.qp),
     }
@@ -247,10 +248,9 @@ priv fn Workbench.enter(mut w: Workbench, c: PictureContext, cur: Current, above
     }
     if c.slice.header.kind is .I { return }
     w.search.load(c.source, cur.x, cur.y)
-    for l in 0..2u64 {
-        w.seeds[l].clear()
-        for _ in 0..c.slice.refs.lists[l].len() { w.seeds[l].push(SearchSeeds.new()) }
-    }
+    while w.seeds.len() < c.planes.len() { w.seeds.push(SearchSeeds.new()) }
+    for l in 0..2u64 { for r in c.slice.refs.lists[l] { w.seeds[r.slot.to_u64()].clear() } }
+    w.pairs.clear()
 }
 
 /// Stores the reconstruction in the row's part of the picture.
