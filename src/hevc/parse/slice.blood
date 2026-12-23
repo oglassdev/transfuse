@@ -32,7 +32,7 @@ pub struct ParseState {
 pub fn ParseState.new() -> ParseState {
     let empty = Contexts { states: [0; 256], rice_stats: [0; 4] }
     ParseState {
-        row_contexts: empty, segment_contexts: empty, row_palette: PalettePredictor.new(), segment_palette: PalettePredictor.new(), next_ts: 0, slice: NO_SLICE, last_qp: 0,
+        row_contexts: empty.clone(), segment_contexts: move empty, row_palette: PalettePredictor.new(), segment_palette: PalettePredictor.new(), next_ts: 0, slice: NO_SLICE, last_qp: 0,
         top_depth: [], top_skip: [], left_depth: [0; 8], left_skip: [0; 8], top_mode: [1; 16], left_mode: [1; 16],
         levels_used: 0, substreams: [], end: 0,
     }
@@ -50,7 +50,6 @@ pub fn ParseState.reset(mut st: ParseState, sps: Sps) {
 }
 
 /// The parameters of the SPS, PPS and slice header that block parsing uses.
-@derive(Copy)
 struct SliceConfig {
     width: u64
     height: u64
@@ -220,13 +219,13 @@ pub fn parse_slice(
     let k = SliceConfig.of(sps, pps, h)
     let init = Contexts.new(init_type(h.kind, h.cabac_init), h.qp)
     let w = Walk {
-        e: Entropy { c: transfuse.bits.Cabac.start(payload, h.data_at), ctx: init, bad: false }, palette: PalettePredictor.new(),
+        e: Entropy { c: transfuse.bits.Cabac.start(payload, h.data_at), ctx: init.clone(), bad: false }, palette: PalettePredictor.new(),
         qp: h.qp, qp_pred: h.qp, qp_last: h.qp, delta_coded: false, offset_coded: false, cu_offsets: [0, 0],
         tb_qps: [0; 3], edge_left: false, edge_top: false,
     }
     w.palette.reset(sps, pps)
     if h.dependent {
-        w.e.ctx = st.segment_contexts
+        w.e.ctx = st.segment_contexts.clone()
         w.palette.set(st.segment_palette)
         w.qp_last = st.last_qp
     }
@@ -243,12 +242,12 @@ pub fn parse_slice(
         if p.ctbs[rs].slice != NO_SLICE { fail .Malformed { what: "coding tree block coded twice" } }
         // What a tile or row starts with (9.3.1), and the QP its first quantization group predicts from (8.6.1).
         if !at.left_tile && !at.top_tile {
-            w.e.ctx = init
+            w.e.ctx = init.clone()
             w.palette.reset(sps, pps)
             w.qp_last = h.qp
         } else if pps.wavefront && !at.left_tile {
             let synced = at.x + 1 < wide && p.ctbs[rs - wide + 1].slice == slice && p.ctbs[rs - wide + 1].tile == tile
-            w.e.ctx = if synced { st.row_contexts } else { init }
+            w.e.ctx = if synced { st.row_contexts.clone() } else { init.clone() }
             if synced { w.palette.set(st.row_palette) } else { w.palette.reset(sps, pps) }
             w.qp_last = h.qp
         }
@@ -272,7 +271,7 @@ pub fn parse_slice(
         }
 
         if pps.wavefront && at.left_tile && (at.x == 1 || p.ctbs[rs - 2].tile != tile) {
-            st.row_contexts = w.e.ctx
+            st.row_contexts = w.e.ctx.clone()
             st.row_palette.set(w.palette)
         }
         ts += 1
@@ -287,7 +286,7 @@ pub fn parse_slice(
             w.e.c.restart(start)
         }
     }
-    st.segment_contexts = w.e.ctx
+    st.segment_contexts = w.e.ctx.clone()
     st.segment_palette.set(w.palette)
     st.last_qp = w.qp_last
     st.next_ts = ts

@@ -60,7 +60,7 @@ priv fn run_all(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process
 
     let made = std.tasks.for_n_bounded(clips.len(), std.num.min(jobs, 3), |i: u64| -> Result<str, std.sys.IoError> { try clips[i].prepare(c.corpus, "${c.cache}/enc_clips") })
     let inputs: Vec<str> = []
-    for m in move made { inputs.push((move m)?) }
+    for path in move made { inputs.push((move path)?) }
     if c.speed { return compare_speed(clips, inputs, encoders, threads, paths)? }
 
     let points = c.points.split(",")
@@ -69,17 +69,14 @@ priv fn run_all(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process
         let j = todo[i]
         j.run(encoders[j.encoder], clips[j.clip], inputs[j.clip], threads, j.encoder == 0, paths)
     })
-    let (text, table, failures) = report(clips, encoders, todo, results, threads)
-    std.sys.write_text(c.table, table)?
-    std.sys.Stdio.write_out(text)?
+    std.sys.write_text(c.table, table(clips, encoders, todo, results))?
+    let (notes, failures) = failures_text(clips, encoders, todo, results)
+    std.sys.Stdio.write_out("tested: ${encoders[0].name}, $threads thread(s) per encode\n$notes${summary(clips, encoders, todo, results)}")?
     if failures > 0 { 1 } else { 0 }
 }
 
 priv fn is_chosen(k: Clip, c: Cli) -> bool {
-    if c.quick && !k.quick { return false }
-    if c.filters.is_empty() { return true }
-    for f in c.filters { if k.name.contains(f) { return true } }
-    false
+    (k.quick || !c.quick) && (c.filters.is_empty() || c.filters.any { f => k.name.contains(f) })
 }
 
 /// Every encode, those that take longest first so the last ones to finish are short. An encoder
@@ -98,34 +95,4 @@ priv fn plan(clips: [Clip], encoders: [Encoder], points: [str]) -> Vec<Job> {
         }
     }
     todo
-}
-
-/// Times crf 27 encodes one after another, so no other encode of ours disturbs them.
-priv fn compare_speed(clips: [Clip], inputs: [str], encoders: [Encoder], threads: u64, paths: Paths) -> u8 needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("frames/s at q 27, $threads thread(s), each encode alone, best of 2\n${pad("clip", 12)}")?
-    for e in encoders { std.sys.Stdio.write_out(pad_left(e.short_name(), 14))? }
-    std.sys.Stdio.write_out("\n")?
-    let logs: Vec<f64> = [0.0 for _ in encoders]
-    let stream = "${paths.streams}/speed.264"
-    for i in 0..clips.len() {
-        std.sys.Stdio.write_out(pad(clips[i].name, 12))?
-        for k in 0..encoders.len() {
-            let words = [w.replace("{in}", inputs[i]).replace("{out}", stream).replace("{q}", "27").replace("{tune}", "psnr").replace("{threads}", "$threads") for w in encoders[k].command]
-            let best = 1.0e9
-            for _ in 0..2u32 {
-                match run_timed(words)? {
-                    .Ok(t) => { best = std.f64.min(best, std.f64.max(t.0, 0.001)) },
-                    .Err(why) => { std.sys.Stdio.eprintln("${encoders[k].name}: $why"); return 1 },
-                }
-            }
-            let fps = clips[i].frames.to_f64() / best
-            logs[k] += fps.ln()
-            std.sys.Stdio.write_out(pad_left(fixed(fps, 1), 14))?
-        }
-        std.sys.Stdio.write_out("\n")?
-    }
-    std.sys.Stdio.write_out(pad("speed ratio", 12))?
-    for k in 0..encoders.len() { std.sys.Stdio.write_out(pad_left(if k == 0 { "1" } else { "${fixed(((logs[0] - logs[k]) / clips.len().to_f64()).exp(), 2)}x" }, 14))? }
-    std.sys.Stdio.write_out("\n")?
-    0
 }

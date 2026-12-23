@@ -2,7 +2,7 @@ namespace transfuse.h264
 
 /// Scaling lists in raster order, after every fall-back rule. The six 4x4 lists are Intra Y, Cb, Cr
 /// then Inter Y, Cb, Cr; the six 8x8 lists are Intra Y, Inter Y, Intra Cb, Inter Cb, Intra Cr, Inter Cr.
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct ScalingLists { pub l4: [[u8; 16]; 6], pub l8: [[u8; 64]; 6] }
 
 /// One transmitted scaling list, still in zig-zag order, before fall-back.

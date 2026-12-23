@@ -1,6 +1,7 @@
 namespace transfuse.h264
 
 /// xorshift numbers for reproducible test data.
+@derive(Copy)
 struct Noise { state: u64 }
 
 @overflow(wrap)

@@ -46,6 +46,7 @@ priv fn matrix_entry(n: u64, dst: bool, i: u64, j: u64) -> i64 {
     if row % 2 == 0 { v } else { -v }
 }
 
+@derive(Copy)
 pub struct Rand { state: u64 }
 @overflow(wrap)
 pub fn Rand.next(mut r: Rand, below: u64) -> u64 {

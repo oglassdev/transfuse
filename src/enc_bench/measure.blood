@@ -30,9 +30,11 @@ pub fn Encoder.parse(text: str) -> Encoder {
 /// A name for tables and files.
 pub fn Encoder.short_name(e: Encoder) -> str { if e.cached { e.name.replace("x264 ", "x264:") } else { "tested" } }
 
-pub fn Encoder.uses_tune(e: Encoder) -> bool {
-    for w in e.command { if w.contains("{tune}") { return true } }
-    false
+pub fn Encoder.uses_tune(e: Encoder) -> bool { e.command.any { w => w.contains("{tune}") } }
+
+/// The command that encodes the y4m file `input` to `output`.
+pub fn Encoder.words(e: Encoder, input: str, output: str, q: str, tune: Tune, threads: u64) -> Vec<str> {
+    [w.replace("{in}", input).replace("{out}", output).replace("{q}", q).replace("{tune}", tune.name()).replace("{threads}", "$threads") for w in e.command]
 }
 
 /// One encode to run.
@@ -76,7 +78,7 @@ priv fn file_safe(s: str) -> str { s.replace(" ", "_").replace("/", "_").replace
 priv fn Job.encode_and_measure(
     j: Job, e: Encoder, clip: Clip, input: str, stream: str, threads: u64, check: bool, paths: Paths, kept: str,
 ) -> Result<Point, str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    let words = [w.replace("{in}", input).replace("{out}", stream).replace("{q}", j.q).replace("{tune}", j.tune.name()).replace("{threads}", "$threads") for w in e.command]
+    let words = e.words(input, stream, j.q, j.tune, threads)
     let (wall, cpu) = match run_timed(words)? { .Ok(t) => t, .Err(why) => return .Err("encoder: $why") }
     let data = std.sys.Fs.read(stream)?
     let nals = transfuse.bits.split_annexb(data)

@@ -50,26 +50,35 @@ priv fn series(todo: [Job], results: [Result<Point, str>], clip: u64, encoder: u
     s
 }
 
-/// The printed summary, the table of every encode, and the number of failed encodes.
-priv fn report(clips: [Clip], encoders: [Encoder], todo: [Job], results: [Result<Point, str>], threads: u64) -> (str, str, u64) {
-    let table = "clip\tencoder\ttune\tq\tbytes\tpsnr_y\tpsnr\tssim_y\twall_s\tcpu_s\n"
-    let text = "tested: ${encoders[0].name}, $threads thread(s) per encode\n"
-    let failures = 0u64
+/// Every encode as tab-separated text.
+priv fn table(clips: [Clip], encoders: [Encoder], todo: [Job], results: [Result<Point, str>]) -> str {
+    let out = "clip\tencoder\ttune\tq\tbytes\tpsnr_y\tpsnr\tssim_y\twall_s\tcpu_s\n"
     for i in 0..todo.len() {
         let j = todo[i]
-        let line = "${clips[j.clip].name}\t${encoders[j.encoder].short_name()}\t${j.tune.name()}\t${j.q}\t"
-        table.push(line)
-        match results[i] {
-            .Ok(p) => table.push("${p.line()}\n"),
-            .Err(why) => {
-                table.push("failed: ${why.replace("\n", " ")}\n")
-                failures += 1
-                if failures <= 8 { text.push("FAILED ${line.replace("\t", " ")}${why.replace("\n", " ")}\n") }
-            },
-        }
+        out.push("${clips[j.clip].name}\t${encoders[j.encoder].short_name()}\t${j.tune.name()}\t${j.q}\t")
+        out.push(match results[i] { .Ok(p) => "${p.line()}\n", .Err(why) => "failed: ${why.replace("\n", " ")}\n" })
     }
-    if failures == 0 { text.push("our decoder and FFmpeg agree on every frame of the tested streams\n") } else { text.push("$failures encodes failed\n") }
+    out
+}
 
+/// What went wrong, if anything, and the number of failed encodes.
+priv fn failures_text(clips: [Clip], encoders: [Encoder], todo: [Job], results: [Result<Point, str>]) -> (str, u64) {
+    let out = ""
+    let count = 0u64
+    for i in 0..todo.len() {
+        let .Err(why) = results[i] else { continue }
+        count += 1
+        if count > 8 { continue }
+        let j = todo[i]
+        out.push("FAILED ${clips[j.clip].name} ${encoders[j.encoder].short_name()} ${j.tune.name()} ${j.q} ${why.replace("\n", " ")}\n")
+    }
+    out.push(if count == 0 { "our decoder and FFmpeg agree on every frame of the tested streams\n" } else { "$count encodes failed\n" })
+    (out, count)
+}
+
+/// BD-rates and speeds against each libx264 preset, by clip and on average.
+priv fn summary(clips: [Clip], encoders: [Encoder], todo: [Job], results: [Result<Point, str>]) -> str {
+    let text = ""
     let anchors = encoders.len() - 1
     text.push("\nBD-rate, % more bits than libx264 at equal quality (negative is better); speed from CPU time, above 1 is faster\n")
     let head = pad("", 12)
@@ -121,7 +130,7 @@ priv fn report(clips: [Clip], encoders: [Encoder], todo: [Job], results: [Result
     }
     text.push(pad("average", 12))
     push_cells(mut text, means, anchors, width)
-    (text, table, failures)
+    text
 }
 
 /// A percentage with its sign, or a plain zero when it rounds to one.

@@ -29,7 +29,7 @@ pub fn PixelLayout.parse(name: str) -> Option<PixelLayout> {
 }
 
 /// The first differing sample in raster order of blocks, with counts per plane.
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct Difference {
     pub plane: u64
     /// In samples of that plane, inside the cropped picture.

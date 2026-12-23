@@ -2,7 +2,6 @@ namespace transfuse.hevc
 
 /// The adaptive state of entropy decoding: what wavefronts and dependent slice segments save and
 /// restore (9.3.2.4).
-@derive(Copy)
 pub struct Contexts {
     /// One state per context, at the `CTX_*` offsets.
     pub states: [u8; 256]
@@ -67,12 +66,14 @@ pub fn Entropy.sao_type(mut e: Entropy) -> u32 {
     if e.bypass() { 2 } else { 1 }
 }
 
-/// `part_mode` of a coding unit (table 9-45). `smallest` is whether it has the minimum size.
-pub fn Entropy.part_mode(mut e: Entropy, intra: bool, log2: u32, smallest: bool, amp: bool) -> PartMode {
+/// `part_mode` of an intra coding unit of the smallest size (table 9-45).
+pub fn Entropy.intra_part_mode(mut e: Entropy) -> PartMode { if e.bin(CTX_PART_MODE) { .P2Nx2N } else { .PNxN } }
+
+/// `part_mode` of an inter coding unit. `log2_min` is the smallest size, and `amp` allows asymmetric partitions.
+pub fn Entropy.inter_part_mode(mut e: Entropy, log2: u32, log2_min: u32, amp: bool) -> PartMode {
     if e.bin(CTX_PART_MODE) { return .P2Nx2N }
-    if intra { return .PNxN }
     let horizontal = e.bin(CTX_PART_MODE + 1)
-    if smallest {
+    if log2 == log2_min {
         if horizontal { return .P2NxN }
         if log2 == 3 || e.bin(CTX_PART_MODE + 2) { return .PNx2N }
         return .PNxN

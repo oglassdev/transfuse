@@ -97,7 +97,8 @@ priv fn parse_coding_unit(
     let intra = !skip && (k.intra_only || w.e.bin(CTX_PRED_MODE))
     let palette = if k.palette is .Some(_) { intra && log2 <= k.log2_max_tb && w.e.bin(CTX_PALETTE) } else { false }
     let part: PartMode = if skip || palette || (intra && log2 != k.log2_min_cb) { .P2Nx2N }
-        else { w.e.part_mode(intra, log2, log2 == k.log2_min_cb, k.amp) }
+        else if intra { w.e.intra_part_mode() }
+        else { w.e.inter_part_mode(log2, k.log2_min_cb, k.amp) }
     let cu = CodingUnit {
         x, y, log2, intra, bypass, part, luma_modes: [1; 4], chroma_modes: [1; 4], derived: [false; 4],
         max_depth: if intra { k.depth_intra + (if part is .PNxN { 1 } else { 0 }) } else { k.depth_inter },

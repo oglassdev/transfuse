@@ -33,10 +33,10 @@ fn Writer.ueg(mut w: Writer, value: u32, max_prefix: u32, k: u32, ctx: [u32]) {
         if one == 0 { return }
     }
     let rest = value - max_prefix
-    let k = k
-    while rest >= 1 << k { w.bin(BYPASS, 1); rest -= 1 << k; k += 1 }
+    let bits = k
+    while rest >= 1 << bits { w.bin(BYPASS, 1); rest -= 1 << bits; bits += 1 }
     w.bin(BYPASS, 0)
-    while k > 0 { k -= 1; w.bin(BYPASS, (rest >> k) & 1) }
+    while bits > 0 { bits -= 1; w.bin(BYPASS, (rest >> bits) & 1) }
 }
 
 /// Table 9-36 with the contexts of tables 9-39 and 9-41. PCM is left out: it ends the codeword.

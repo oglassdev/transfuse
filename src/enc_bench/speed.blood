@@ -1,0 +1,31 @@
+namespace transfuse.enc_bench
+
+/// Times crf 27 encodes one after another, so no other encode of ours disturbs them.
+priv fn compare_speed(clips: [Clip], inputs: [str], encoders: [Encoder], threads: u64, paths: Paths) -> u8 needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("frames/s at q 27, $threads thread(s), each encode alone, best of 2\n${pad("clip", 12)}")?
+    for e in encoders { std.sys.Stdio.write_out(pad_left(e.short_name(), 14))? }
+    std.sys.Stdio.write_out("\n")?
+    let logs: Vec<f64> = [0.0 for _ in encoders]
+    let stream = "${paths.streams}/speed.264"
+    for i in 0..clips.len() {
+        std.sys.Stdio.write_out(pad(clips[i].name, 12))?
+        for k in 0..encoders.len() {
+            let words = encoders[k].words(inputs[i], stream, "27", .Psnr, threads)
+            let best = 1.0e9
+            for _ in 0..2u32 {
+                match run_timed(words)? {
+                    .Ok(t) => { best = std.f64.min(best, std.f64.max(t.0, 0.001)) },
+                    .Err(why) => { std.sys.Stdio.eprintln("${encoders[k].name}: $why"); return 1 },
+                }
+            }
+            let fps = clips[i].frames.to_f64() / best
+            logs[k] += fps.ln()
+            std.sys.Stdio.write_out(pad_left(fixed(fps, 1), 14))?
+        }
+        std.sys.Stdio.write_out("\n")?
+    }
+    std.sys.Stdio.write_out(pad("speed ratio", 12))?
+    for k in 0..encoders.len() { std.sys.Stdio.write_out(pad_left(if k == 0 { "1" } else { "${fixed(((logs[0] - logs[k]) / clips.len().to_f64()).exp(), 2)}x" }, 14))? }
+    std.sys.Stdio.write_out("\n")?
+    0
+}

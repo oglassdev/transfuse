@@ -205,13 +205,13 @@ pub fn Cabac.bypass_bits(mut c: Cabac, n: u32) -> u32 {
 @inline(never) @overflow(wrap)
 pub fn Core.exp_golomb(mut c: Core, data: [u8], k: u32) -> u32 {
     let v = 0u32
-    let k = k
+    let bits = k
     c.refill(data)
     // At most 21 bits here and 21 below, so each half needs one refill.
-    while k < 21 && c.bypass() != 0 { v += 1 << k; k += 1 }
+    while bits < 21 && c.bypass() != 0 { v += 1 << bits; bits += 1 }
     c.refill(data)
     let rest = 0u32
-    for _ in 0..k { rest = (rest << 1) | c.bypass() }
+    for _ in 0..bits { rest = (rest << 1) | c.bypass() }
     v + rest
 }
 
