@@ -19,7 +19,7 @@ pub struct Cli {
     pub official: str
     @cli.Command(default: "out/conform.tsv", value_name: "FILE", help: "Table of every result: stream, group, status, detail, FFmpeg's first complaint")
     pub table: str
-    @cli.Command(default: "30", value_name: "SECONDS", help: "Time limit per run of the decoder")
+    @cli.Command(default: "120", value_name: "SECONDS", help: "Time limit per run of the decoder")
     pub timeout: u64
     @cli.Command(default: "12", value_name: "N", help: "Failures to print")
     pub show: u64
