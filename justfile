@@ -21,28 +21,13 @@ lint:
 test *args:
     {{dev_cpu}} blood test {{args}}
 
-# Build the optimized program to out/transfuse, and out/conform, out/bench-encode and out/fuzz
-[parallel]
-build: build-transfuse build-conform build-bench-encode build-fuzz
-
-[private]
-build-transfuse:
+# Build the optimized program to out/transfuse, and the tools beside it. One at a time: Blood
+# cancels a build of changed source when another one starts, so don't make this parallel.
+build:
     mkdir -p out
     blood build transfuse.main --release -o out/transfuse
-
-[private]
-build-conform:
-    mkdir -p out
     blood build transfuse.conform.main --release -o out/conform
-
-[private]
-build-bench-encode:
-    mkdir -p out
     blood build transfuse.enc_bench.main --release -o out/bench-encode
-
-[private]
-build-fuzz:
-    mkdir -p out
     blood build transfuse.fuzz.main --release -o out/fuzz
 
 # Compare out/transfuse with FFmpeg on every conformance stream, or those matching a filter,

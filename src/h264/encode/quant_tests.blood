@@ -211,15 +211,15 @@ test "the trellis finds the cheapest levels and never loses to a dead zone" {
         let q = quants.for4(0, qp)
         let t = QuantScratch.new()
         let x = [0.0f32; 16]
-        // In steps; one block in eight has levels past the escape code.
+        // In steps; one block in eight has levels past the escape code, and two have none above 1.
         for _ in 0..1 + r.below(6) {
-            let size = if round % 8 == 0 { 2400 } else { 260 }
+            let size = if round % 8 == 0 { 2400 } else if round % 4 == 1 { 149 } else { 260 }
             x[r.below(16)] = r.around(size).to_f32() / 100.0
         }
         let rule = QuantRule { lambda: 0.85 * std.f32.exp2((qp.to_f32() - 12.0) / 3.0), trellis: true, keep: 0.0 }
         for i in 0..16u64 { t.x[i] = x[i] / (q.per[i] * q.down) }
         let raw = t.x
-        let p = t.pick(rule, costs, q, 0, 16, CELL_INDEX_4, CELLS_4, 0)
+        let p = t.pick(rule, costs, q, 0, 16, CELL_INDEX_4, CELLS_4, 0, std.f32.INFINITY)
 
         let scale = q.up * 256.0 / rule.lambda
         let map = 0u64
@@ -235,7 +235,7 @@ test "the trellis finds the cheapest levels and never loses to a dead zone" {
         }
         for keep in [0.16f32, 0.33, 0.5] {
             t.x = raw
-            let d = t.pick(QuantRule { trellis: false, keep, ..rule }, costs, q, 0, 16, CELL_INDEX_4, CELLS_4, 0)
+            let d = t.pick(QuantRule { trellis: false, keep, ..rule }, costs, q, 0, 16, CELL_INDEX_4, CELLS_4, 0, std.f32.INFINITY)
             if d.map != 0 { assert p.bits + p.error <= (d.bits + d.error) * 1.0001 + 0.01 }
         }
     }

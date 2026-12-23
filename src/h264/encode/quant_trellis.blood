@@ -118,6 +118,61 @@ fn LevelCosts.search(c: LevelCosts, mut t: QuantScratch, at: u64, cells: [u8], f
     Picked { map: kept, bits: total - error, error, energy }
 }
 
+/// `search` where all magnitudes are 1, which leaves states 0 to 3. Gives up on levels that cost over
+/// `limit` more than none.
+@inline(never) @overflow(wrap)
+fn LevelCosts.search_ones(c: LevelCosts, mut t: QuantScratch, at: u64, cells: [u8], first: u64, square: [f32], scale: f32, map: u64, limit: f32) -> Picked {
+    let none = std.f32.INFINITY
+    let level = std.simd.f32x4.load_slice(c.level, 8)
+    let best = std.simd.f32x4.from_array([0.0, none, none, none])
+    let energy = 0.0f32
+    let left = map
+    let row = 0u64
+    while left != 0 {
+        let k = 63 - left.leading_zeros()
+        left ^= 1u64 << k
+        let cell = cells[k + first].to_u64()
+        let u = std.f32.abs(t.x[(at + cell) & 255])
+        let w = square[cell] * scale
+        let d = u - 1.0
+        let lost = w * u * u
+        let gap = w * d * d
+        energy += lost
+        let also = c.also[k & 63]
+        let one = std.simd.f32x4.to_array(best + std.simd.f32x4.from_array([c.enter[k & 63], also, also, also]) + level + std.simd.f32x4.splat(gap))
+        let zero = best + std.simd.f32x4.splat(lost)
+        let last = one[3] < one[2]
+        let taken = std.simd.f32x4.from_array([none, one[0], one[1], if last { one[3] } else { one[2] }])
+        t.steps[row & 63] = (std.simd.boolx4.bitmask(taken < zero) | (one_if(last) << 4)).to_u8()
+        t.trace[(2 * row) & 2047] = lost
+        t.trace[(2 * row + 1) & 2047] = gap
+        best = std.simd.f32x4.min(zero, taken)
+        row += 1
+    }
+
+    let ends = std.simd.f32x4.to_array(best)
+    let state = 1u32
+    for s in 2..4u32 { if ends[s.to_u64()] < ends[state.to_u64() & 3] { state = s } }
+    let total = ends[state.to_u64() & 3]
+    // Leaves the caller those too close for rounding.
+    if total > energy + limit + 1.0 { return Picked { map: 0, bits: 0.0, error: energy, energy } }
+    let error = 0.0f32
+    let kept = 0u64
+    left = map
+    while left != 0 {
+        let k = left.trailing_zeros()
+        left &= left - 1
+        row -= 1
+        let step = t.steps[row & 63].to_u32()
+        let coded = (step >> state) & 1
+        error += t.trace[(2 * row + coded.to_u64()) & 2047]
+        t.l[(at + cells[k + first].to_u64()) & 255] = coded.to_f32()
+        kept |= coded.to_u64() << k
+        state -= coded & ~(one_if(state == 3) & (step >> 4))
+    }
+    Picked { map: kept, bits: total - error, error, energy }
+}
+
 /// `search` for a single coefficient, in cell `cell` of the scratch.
 @inline(always) @overflow(wrap)
 priv fn LevelCosts.search_one(c: LevelCosts, mut t: QuantScratch, cell: u64, w: f32, map: u64) -> Picked {

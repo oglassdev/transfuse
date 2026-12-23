@@ -17,7 +17,7 @@ pub struct EncodeOptions {
     /// Reference frames.
     pub refs: u32 = 3
     /// Longest run of B pictures.
-    pub max_b: u64 = 0
+    pub max_b: u64 = 3
     /// Pictures between IDR pictures, at most.
     pub max_key: u64 = 250
     /// From 0, the fastest, to 5, the smallest files.
