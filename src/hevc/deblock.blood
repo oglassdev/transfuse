@@ -13,6 +13,9 @@ priv const TC_PRIME: [u8; 54] = [
 ]
 /// `QpC` for `qPi` 30 to 43 in 4:2:0, table 8-10.
 priv const CHROMA_QP: [u8; 14] = [29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37, 37]
+/// `QpC` for 4:2:0 by `qPi`.
+@inline(always) @overflow(wrap)
+fn chroma_qp(qpi: i32) -> i32 { if qpi < 30 { qpi } else if qpi > 43 { qpi - 6 } else { CHROMA_QP[(qpi - 30).to_u64()].to_i32() } }
 
 /// The highest bit depth whose luma sums fit 16-bit lanes.
 priv const LANE_BITS: u32 = 12
@@ -53,7 +56,7 @@ priv fn EdgeLimits.fill(mut l: EdgeLimits, f: transfuse.media.Format, pps: Pps, 
         for k in 0..2u64 {
             l.tc[k][i] = TC_PRIME[std.num.clamp(qp + 2 * k.to_i32() + header.tc_offset, 0, 53).to_u64()].to_i16() << (f.luma_bits - 8).to_i16()
             let qpi = qp + (if k == 0 { pps.cb_qp_offset } else { pps.cr_qp_offset })
-            let qpc = if !(f.chroma is .C420) { std.num.min(qpi, 51) } else if qpi < 30 { qpi } else if qpi > 43 { qpi - 6 } else { CHROMA_QP[(qpi - 30).to_u64()].to_i32() }
+            let qpc = if !(f.chroma is .C420) { std.num.min(qpi, 51) } else { chroma_qp(qpi) }
             l.chroma_tc[k][i] = TC_PRIME[std.num.clamp(qpc + 2 + header.tc_offset, 0, 53).to_u64()].to_i16() << (f.chroma_bits - 8).to_i16()
         }
     }

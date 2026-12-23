@@ -1,7 +1,7 @@
 namespace transfuse.enc_bench
 
 @derive(cli.Command)
-@cli.Command(name: "bench-encode", about: "Compares an H.264 encoder with libx264: BD-rate, speed, and whether two decoders agree on its streams")
+@cli.Command(name: "bench-encode", about: "Compares an H.264 or H.265 encoder with libx264: BD-rate, speed, and whether two decoders agree on its streams")
 pub struct Cli {
     @cli.Command(positional: true, value_name: "FILTER", help: "Only clips whose name contains one of these")
     pub filters: Vec<str>

@@ -365,9 +365,7 @@ priv fn Walk.set_qp(mut w: Walk, k: SliceConfig, qp: i32) {
 priv fn SliceConfig.chroma_qp(k: SliceConfig, sum: i32) -> i8 {
     let i = std.num.clamp(sum, -k.qp_bd[1], 57)
     let qp = if !(k.chroma is .C420) { std.num.min(i, 51) }
-        else if i < 30 { i }
-        else if i > 43 { i - 6 }
-        else { CHROMA_QP[(i - 30).to_u64()].to_i32() }
+        else { chroma_qp(i) }
     (qp + k.qp_bd[1]).to_i8()
 }
 

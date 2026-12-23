@@ -53,25 +53,40 @@ fn gather_stats(ctx: transfuse.hevc.FilterContext, row: u64, source: [i16], samp
 
 @inline(never) @overflow(wrap)
 priv fn add_bands(source: [i16], samples: [i16], b: StatsBlock, bits: u32, step: u64, kept: [u64; 64], mut out: SaoStats) {
-    // The count in the high half and the sum in the low half of one word.
-    let both = [0i64; 32]
+    // The count in the high half and the sum in the low half of one word. Neighbours are often in the same
+    // band, so each of four columns has its own words: no addition waits for the one before it.
+    let both = [0i64; 128]
     let shift = (bits - 5).to_i16()
+    let one = 1i64 << 32
     let y = 0u64
     while y < b.h {
         let r = samples[b.at + y * b.stride..b.at + y * b.stride + b.w]
         let s = source[b.at + y * b.stride..b.at + y * b.stride + b.w]
         let skip = kept[y & 63]
-        for x in 0..b.w {
-            if skip != 0 && (skip >> x) & 1 != 0 { continue }
-            let band = (r[x] >> shift).to_u64() & 31
-            both[band] = both[band] + (1i64 << 32) + s[x].to_i64() - r[x].to_i64()
-        }
         y += step
+        if skip != 0 {
+            for x in 0..b.w {
+                if (skip >> x) & 1 != 0 { continue }
+                let band = (r[x] >> shift).to_u64() & 31
+                both[band] = both[band] + one + (s[x] - r[x]).to_i64()
+            }
+            continue
+        }
+        // Coding units are at least 8 wide, so widths are multiples of 4 even in chroma.
+        let x = 0u64
+        while x < b.w {
+            for i in 0..4u64 {
+                let band = i * 32 + ((r[x + i] >> shift).to_u64() & 31)
+                both[band] = both[band] + one + (s[x + i] - r[x + i]).to_i64()
+            }
+            x += 4
+        }
     }
     for k in 0..32u64 {
-        let count = (both[k] + (1i64 << 31)) >> 32
+        let sum = both[k] + both[k + 32] + both[k + 64] + both[k + 96]
+        let count = (sum + (1i64 << 31)) >> 32
         out.band_counts[k] = count.to_i32() * step.to_i32()
-        out.band_sums[k] = (both[k] - (count << 32)).to_i32() * step.to_i32()
+        out.band_sums[k] = (sum - (count << 32)).to_i32() * step.to_i32()
     }
 }
 
@@ -79,10 +94,11 @@ priv fn add_bands(source: [i16], samples: [i16], b: StatsBlock, bits: u32, step:
 priv fn add_edges(source: [i16], samples: [i16], b: StatsBlock, class: u64, usable: u32, step: u64, kept: [u64; 64], mut out: SaoStats) {
     let .Edge { rows, shift, usable: spans } = transfuse.hevc.edge_kind(class.to_u8(), usable) else { return }
     let zero = std.simd.i16x16.splat(0)
-    let ramp = std.simd.i16x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
-    // A block has at most 256 samples per lane, so counts fit 16 bits.
-    let counts = [zero; 4]
-    let sums = [std.simd.i32x8.splat(0); 4]
+    let none = std.simd.i32x8.splat(0)
+    // A block has at most 256 samples per lane, so counts fit 16 bits. By `edgeIdx`.
+    let (count1, count2, count3, count4) = (zero, zero, zero, zero)
+    let (sum1, sum2, sum3, sum4) = (none, none, none, none)
+    let wide = (b.w + 15) / 16 * 16
     let y = 0u64
     while y < b.h {
         let at = b.at + y * b.stride
@@ -94,29 +110,46 @@ priv fn add_edges(source: [i16], samples: [i16], b: StatsBlock, class: u64, usab
         // The row above or below may be outside the picture.
         if ok == 0 { continue }
         let whole = ok == transfuse.hevc.SPAN_FIRST | transfuse.hevc.SPAN_MIDDLE | transfuse.hevc.SPAN_LAST && skip == 0
+        let v = samples[at..at + wide]
+        let a = samples[first..first + wide]
+        let c = samples[second..second + wide]
+        let s = source[at..at + wide]
         let x = 0u64
-        while x < b.w {
-            let v = std.simd.i16x16.load_slice(samples, at + x)
-            let k = side_of(v, std.simd.i16x16.load_slice(samples, first + x)) + side_of(v, std.simd.i16x16.load_slice(samples, second + x))
-            let d = std.simd.i16x16.load_slice(source, at + x) - v
-            if !whole || x + 16 > b.w { k = k & allowed_lanes(ramp, x, b.w, ok, skip) }
-            for i in 0..4u64 {
-                // -1 in the lanes of this category.
-                let m = std.simd.i16x16.select(k == std.simd.i16x16.splat(CATEGORY[i]), std.simd.i16x16.splat(-1), zero)
-                counts[i] = counts[i] - m
-                sums[i] = sums[i] - std.simd.i16x16.madd(d, m)
-            }
+        while x + 16 <= wide {
+            let r = std.simd.i16x16.load_slice(v, x)
+            let k = side_of(r, std.simd.i16x16.load_slice(a, x)) + side_of(r, std.simd.i16x16.load_slice(c, x))
+            let d = std.simd.i16x16.load_slice(s, x) - r
+            if !whole || x + 16 > b.w { k = k & allowed_lanes(x, b.w, ok, skip) }
+            // -1 in the lanes of each category, whose neighbours' signs have this sum.
+            let m1 = lanes_of(k, -2)
+            let m2 = lanes_of(k, -1)
+            let m3 = lanes_of(k, 1)
+            let m4 = lanes_of(k, 2)
+            count1 = count1 - m1
+            count2 = count2 - m2
+            count3 = count3 - m3
+            count4 = count4 - m4
+            sum1 = sum1 - std.simd.i16x16.madd(d, m1)
+            sum2 = sum2 - std.simd.i16x16.madd(d, m2)
+            sum3 = sum3 - std.simd.i16x16.madd(d, m3)
+            sum4 = sum4 - std.simd.i16x16.madd(d, m4)
             x += 16
         }
     }
+    let ones = std.simd.i16x16.splat(1)
+    let counts = [count1, count2, count3, count4]
+    let sums = [sum1, sum2, sum3, sum4]
     for i in 0..4u64 {
-        out.edge_counts[class][i] = std.simd.i32x8.reduce_add(std.simd.i16x16.madd(counts[i], std.simd.i16x16.splat(1))) * step.to_i32()
-        out.edge_sums[class][i] = std.simd.i32x8.reduce_add(sums[i]) * step.to_i32()
+        out.edge_counts[class & 3][i] = std.simd.i32x8.reduce_add(std.simd.i16x16.madd(counts[i], ones)) * step.to_i32()
+        out.edge_sums[class & 3][i] = std.simd.i32x8.reduce_add(sums[i]) * step.to_i32()
     }
 }
 
-/// The sum of both neighbours' signs for `edgeIdx` 1, 2, 3 and 4.
-priv const CATEGORY: [i16; 4] = [-2, -1, 1, 2]
+/// -1 in the lanes that equal `v`.
+@inline(always)
+priv fn lanes_of(k: simd<i16, 16>, v: i16) -> simd<i16, 16> {
+    std.simd.i16x16.select(k == std.simd.i16x16.splat(v), std.simd.i16x16.splat(-1), std.simd.i16x16.splat(0))
+}
 
 /// `Sign(a - b)`.
 @inline(always) @overflow(wrap)
@@ -126,14 +159,14 @@ priv fn side_of(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
     std.simd.i16x16.select(a < b, minus, zero) - std.simd.i16x16.select(a > b, minus, zero)
 }
 
-/// -1 in the lanes from `x` that are inside the block and have both neighbours.
-@overflow(wrap)
-priv fn allowed_lanes(ramp: simd<i16, 16>, x: u64, w: u64, ok: u8, kept: u64) -> simd<i16, 16> {
-    let lanes = ramp.to_array()
+/// -1 in the lanes from `x` that are inside the block, have both neighbours and aren't kept from filtering.
+@inline(never) @overflow(wrap)
+priv fn allowed_lanes(x: u64, w: u64, ok: u8, kept: u64) -> simd<i16, 16> {
+    let lanes = [0i16; 16]
     for i in 0..16u64 {
-        let at = x + lanes[i].to_u64()
+        let at = x + i
         let part = if at == 0 { transfuse.hevc.SPAN_FIRST } else if at + 1 == w { transfuse.hevc.SPAN_LAST } else { transfuse.hevc.SPAN_MIDDLE }
-        lanes[i] = if at < w && (ok & part) != 0 && (kept >> (at & 63)) & 1 == 0 { -1 } else { 0 }
+        if at < w && (ok & part) != 0 && (kept >> (at & 63)) & 1 == 0 { lanes[i] = -1 }
     }
     std.simd.i16x16.from_array(lanes)
 }

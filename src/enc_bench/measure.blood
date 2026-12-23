@@ -5,7 +5,7 @@ pub enum Tune { Psnr, Ssim }
 
 pub fn Tune.name(t: Tune) -> str { match t { .Psnr => "psnr", .Ssim => "ssim" } }
 
-/// A program that writes an H.264 stream. `{in}`, `{out}`, `{q}`, `{tune}` and `{threads}` in
+/// A program that writes an H.264 or H.265 stream. `{in}`, `{out}`, `{q}`, `{tune}` and `{threads}` in
 /// `command` stand for the y4m file, the stream, the quality level, `psnr` or `ssim`, and the thread count.
 pub struct Encoder {
     pub name: str
@@ -79,20 +79,26 @@ priv fn Job.encode_and_measure(
     let words = [w.replace("{in}", input).replace("{out}", stream).replace("{q}", j.q).replace("{tune}", j.tune.name()).replace("{threads}", "$threads") for w in e.command]
     let (wall, cpu) = match run_timed(words)? { .Ok(t) => t, .Err(why) => return .Err("encoder: $why") }
     let data = std.sys.Fs.read(stream)?
+    let nals = transfuse.bits.split_annexb(data)
+    let codec = transfuse.detect_codec(data, nals) ?? return .Err("the encoder wrote neither H.264 nor H.265")
+    let hevc = codec is .Hevc
     let bytes = 0u64
-    for n in transfuse.bits.split_annexb(data) { if (data[n.from] & 31) != 6 { bytes += n.to - n.from + 3 } }
+    for n in nals {
+        let sei = if hevc { ((data[n.from] >> 1) & 63) is 39 | 40 } else { (data[n.from] & 31) == 6 }
+        if !sei { bytes += n.to - n.from + 3 }
+    }
 
     let cmd = std.sys.command("ffmpeg")
     let same_clock = "settb=1/25,setpts=N"
     let graph = "[0:v]$same_clock,split=3[a][b][c];[1:v]$same_clock,split=2[x][y];[a][x]psnr[p];[b][y]ssim[s]"
-    for a in ["-hide_banner", "-nostdin", "-nostats", "-threads", "1", "-f", "h264", "-i", stream.clone(), "-threads", "1", "-i", input.clone(),
+    for a in ["-hide_banner", "-nostdin", "-nostats", "-threads", "1", "-f", (if hevc { "hevc" } else { "h264" }), "-i", stream.clone(), "-threads", "1", "-i", input.clone(),
         "-filter_complex_threads", "1", "-lavfi", graph, "-map", "[c]", "-fps_mode", "passthrough", "-f", "framemd5", "-",
         "-map", "[p]", "-f", "null", "/dev/null", "-map", "[s]", "-f", "null", "/dev/null"] { cmd.args.push(a.clone()) }
     std.sys.timeout(mut cmd, 600_000_000_000)
     let run = std.sys.Process.run_status(cmd)?
     let theirs = transfuse.conform.parse_framemd5(run.stdout)
     if theirs.len() != clip.frames { return .Err("FFmpeg decodes ${theirs.len()} frames instead of ${clip.frames}") }
-    for line in run.stderr.lines() { if line.starts_with("[h264 @") { return .Err("FFmpeg complains: $line") } }
+    for line in run.stderr.lines() { if line.starts_with("[h264 @") || line.starts_with("[hevc @") { return .Err("FFmpeg complains: $line") } }
     let (psnr_y, psnr) = (value_after(run.stderr, "PSNR y:"), value_after(run.stderr, " average:"))
     let ssim = value_after(run.stderr, "SSIM Y:")
     let point = Point { bytes: bytes.to_f64(), psnr_y: psnr_y ?? 100.0, psnr: psnr ?? 100.0, ssim: ssim ?? return .Err("FFmpeg printed no SSIM: ${run.stderr.trim()}"), wall, cpu }

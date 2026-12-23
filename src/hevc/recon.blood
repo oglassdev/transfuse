@@ -420,7 +420,7 @@ priv fn z_order(cx: u64, cy: u64) -> u32 {
 
 /// Copies `count` samples (a multiple of 4) down the column at `src[0]` into the left part of `line`.
 @inline(always) @overflow(wrap)
-priv fn gather_left(src: [i16], stride: u64, count: u64, mut line: [i16; 160]) {
+fn gather_left(src: [i16], stride: u64, count: u64, mut line: [i16; 160]) {
     if count == 4 {
         std.simd.i16x8.from_array([0, 0, 0, 0, src[3 * stride], src[2 * stride], src[stride], src[0]]).store_slice(mut line, CORNER - 8)
         return
@@ -438,7 +438,7 @@ priv fn gather_left(src: [i16], stride: u64, count: u64, mut line: [i16; 160]) {
 
 /// Copies the row at `src` into the top part of `line`: `count` samples, rounded up to whole vectors.
 @inline(always) @overflow(wrap)
-priv fn copy_top(src: [i16], count: u64, mut line: [i16; 160]) {
+fn copy_top(src: [i16], count: u64, mut line: [i16; 160]) {
     if count <= 8 { std.simd.i16x8.load_slice(src, 0).store_slice(mut line, CORNER + 1) }
     else { for k in 0..(count + 15) / 16 { std.simd.i16x16.load_slice(src, 16 * k).store_slice(mut line, CORNER + 1 + 16 * k) } }
 }
@@ -446,7 +446,7 @@ priv fn copy_top(src: [i16], count: u64, mut line: [i16; 160]) {
 /// Fills in unavailable neighbours (8.4.4.2.2). `below` and `right` count the available samples of
 /// the outer halves.
 @overflow(wrap)
-priv fn substitute(n: u64, left: bool, corner: bool, up: bool, below: u64, right: u64, bits: u32, mut line: [i16; 160]) {
+fn substitute(n: u64, left: bool, corner: bool, up: bool, below: u64, right: u64, bits: u32, mut line: [i16; 160]) {
     let from = CORNER - 2 * n
     let end = CORNER + 2 * n + 1
     let first = if left { CORNER - n - below } else if corner { CORNER } else if up { CORNER + 1 }

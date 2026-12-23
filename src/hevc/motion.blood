@@ -16,10 +16,10 @@ pub fn Motion.reset(mut m: Motion, sps: Sps) {
 
 /// A prediction block in 4x4 units.
 @derive(Copy)
-priv struct PredBlock { x: i32, y: i32, w: i32, h: i32 }
+struct PredBlock { x: i32, y: i32, w: i32, h: i32 }
 
 /// What one slice contributes to vector prediction.
-priv struct SliceMotion {
+struct SliceMotion {
     bipred: bool
     refs: [[RefPic; 16]; 2]
     /// Reference indices that zero merging candidates cycle through.
@@ -35,11 +35,11 @@ priv struct SliceMotion {
     /// `Log2ParMrgLevel - 2`: parallel merge regions in units.
     merge_level: i32
 }
-priv const NO_COL: u64 = 0xffff_ffff
+const NO_COL: u64 = 0xffff_ffff
 
 /// The coding tree block being derived and which blocks around it may be read.
 @derive(Copy)
-priv struct MotionScope {
+struct MotionScope {
     wide: i32
     high: i32
     ctb_x: i32
@@ -49,6 +49,8 @@ priv struct MotionScope {
     /// Bit `3 * dy + dx` for the block at `(ctb_x + dx - 1, ctb_y + dy - 1)`: same slice, same tile
     /// and not later in decoding order.
     open: u32
+    /// Unit position of the first entry in the motion passed along.
+    first: i32
 }
 
 /// Vector prediction for a whole picture (8.5.3.2), after `Motion.reset`.
@@ -88,7 +90,7 @@ priv fn no_slice_motion() -> SliceMotion {
     }
 }
 
-priv fn slice_motion(s: Slice, pps: Pps, poc: i32, stored: [StoredMotion], m: Motion) -> SliceMotion {
+fn slice_motion(s: Slice, pps: Pps, poc: i32, stored: [StoredMotion], m: Motion) -> SliceMotion {
     let h = s.header
     let out = no_slice_motion()
     out.bipred = h.kind is .B
@@ -131,20 +133,20 @@ priv fn ctb_scope(ctbs: [Ctb], rs: u64, sps: Sps, m: Motion) -> MotionScope {
     }
     MotionScope {
         wide: m.units_wide.to_i32(), high: (sps.height / 4).to_i32(),
-        ctb_x: x.to_i32(), ctb_y: y.to_i32(), shift: (sps.log2_ctb - 2).to_i32(), open,
+        ctb_x: x.to_i32(), ctb_y: y.to_i32(), shift: (sps.log2_ctb - 2).to_i32(), open, first: 0,
     }
 }
 priv fn same_region(a: Ctb, b: Ctb) -> bool { a.slice == b.slice && a.tile == b.tile }
 
 @inline(always) @overflow(wrap)
-priv fn is_inter(u: MotionUnit) -> bool { (u.refs[0] & u.refs[1]) >= 0 }
+fn is_inter(u: MotionUnit) -> bool { (u.refs[0] & u.refs[1]) >= 0 }
 @inline(always) @overflow(wrap)
 priv fn is_long(u: MotionUnit, list: u64) -> bool { (u.long >> list.to_u8()) & 1 != 0 }
 @inline(always) @overflow(wrap)
 priv fn same_mv(a: Mv, b: Mv) -> bool { a.x == b.x && a.y == b.y }
 /// Within one slice equal indices mean equal references.
 @inline(always) @overflow(wrap)
-priv fn same_motion(a: MotionUnit, b: MotionUnit) -> bool {
+fn same_motion(a: MotionUnit, b: MotionUnit) -> bool {
     a.refs[0] == b.refs[0] && a.refs[1] == b.refs[1] && same_mv(a.mvs[0], b.mvs[0]) && same_mv(a.mvs[1], b.mvs[1])
 }
 
@@ -155,7 +157,7 @@ priv fn neighbour(units: [MotionUnit], s: MotionScope, x: i32, y: i32) -> Motion
     let dx = (x >> s.shift) - s.ctb_x + 1
     let dy = (y >> s.shift) - s.ctb_y + 1
     if (s.open >> (3 * dy + dx).to_u32()) & 1 == 0 || x >= s.wide || y >= s.high { return NO_MOTION }
-    units[(y * s.wide + x).to_u64()]
+    units[(y * s.wide + x - s.first).to_u64()]
 }
 
 priv fn pu_motion(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [MotionUnit], pu: Pu, b: PredBlock) -> MotionUnit {
@@ -204,7 +206,7 @@ priv const COMBINED_L0: [u8; 12] = [0, 1, 0, 2, 1, 2, 0, 3, 1, 3, 2, 3]
 priv const COMBINED_L1: [u8; 12] = [1, 0, 2, 0, 2, 1, 3, 0, 3, 1, 3, 2]
 
 /// Merge mode (8.5.3.2.2). Builds the candidate list only up to `merge_idx`.
-priv fn merge(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [MotionUnit], pu: Pu, block: PredBlock) -> MotionUnit {
+fn merge(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [MotionUnit], pu: Pu, block: PredBlock) -> MotionUnit {
     let level = sm.merge_level
     let b = block
     let second = pu.part == 1
@@ -295,7 +297,7 @@ priv fn merge_neighbour(units: [MotionUnit], s: MotionScope, level: i32, b: Pred
 }
 
 /// Motion vector prediction (8.5.3.2.6 and 8.5.3.2.7) for `list` and its reference `target`.
-priv fn predict_mv(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [MotionUnit], b: PredBlock, list: u64, target: RefPic, want: u64) -> Mv {
+fn predict_mv(units: [MotionUnit], s: MotionScope, sm: SliceMotion, col: [MotionUnit], b: PredBlock, list: u64, target: RefPic, want: u64) -> Mv {
     let a0 = neighbour(units, s, b.x - 1, b.y + b.h)
     let a1 = neighbour(units, s, b.x - 1, b.y + b.h - 1)
     let left = is_inter(a0) || is_inter(a1)

@@ -32,8 +32,12 @@ priv struct UnitJob {
     header: view SliceHeader
     /// Weighting is explicit.
     weighted: bool
-    chunk_at: u64
+    to: ChunkSpot
 }
+
+/// Where a unit's first sample is in the chunk, and how far rows are apart, by plane.
+@derive(Copy)
+pub struct ChunkSpot { pub at: [u64; 3], pub stride: [u64; 3] }
 
 /// Writes the prediction of `pu` into every plane (8.5.3.3). `chunk[0]` is buffer index `chunk_at`.
 ///
@@ -45,10 +49,26 @@ pub fn predict_pu(
     mut chunk: [i16], chunk_at: u64,
 ) {
     let unit = motion.units[(pu.y >> 2).to_u64() * motion.units_wide + (pu.x >> 2).to_u64()]
+    let to = ChunkSpot { at: [0; 3], stride: [0; 3] }
+    for p in 0..3u64 {
+        let plane = layout.planes[p]
+        let x = pu.x.to_u64() >> (if p == 0 { 0 } else { layout.format.chroma.shift_x() })
+        let y = pu.y.to_u64() >> (if p == 0 { 0 } else { layout.format.chroma.shift_y() })
+        to.at[p] = plane.at + y * plane.stride + x - chunk_at
+        to.stride[p] = plane.stride
+    }
+    predict_unit(frames, slice, pps, unit, layout, pu, to, mut chunk)
+}
+
+/// `predict_pu` for the motion `unit` and a chunk of any shape. `layout` is that of the references.
+@inline @overflow(wrap)
+pub fn predict_unit(
+    frames: [transfuse.media.Picture], slice: Slice, pps: Pps, unit: MotionUnit, layout: transfuse.media.Layout, pu: Pu, to: ChunkSpot, mut chunk: [i16],
+) {
     let s0 = source(slice.refs.lists[0], unit.refs[0], unit.mvs[0])
     let s1 = source(slice.refs.lists[1], unit.refs[1], unit.mvs[1])
     let weighted = if slice.header.kind is .P { pps.weighted_pred } else { pps.weighted_bipred }
-    let j = UnitJob { frames, header: slice.header, weighted, layout, pu, chunk_at }
+    let j = UnitJob { frames, header: slice.header, weighted, layout, pu, to }
     if s0 is .Some(a) {
         if s1 is .Some(b) {
             // Averaging a prediction with itself gives the prediction.
@@ -83,18 +103,17 @@ priv fn UnitJob.block(j: UnitJob, p: u64) -> PlaneBlock {
     let sy = if p == 0 { 0 } else { f.chroma.shift_y() }
     let x = j.pu.x.to_u64() >> sx
     let y = j.pu.y.to_u64() >> sy
-    let plane = j.layout.planes[p]
     PlaneBlock {
         p, x: x.to_i32(), y: y.to_i32(), w: j.pu.w.to_u64() >> sx, h: j.pu.h.to_u64() >> sy,
         bits: if p == 0 { f.luma_bits } else { f.chroma_bits }, chroma: p != 0,
-        to: plane.at + y * plane.stride + x - j.chunk_at, row: plane.stride,
+        to: j.to.at[p], row: j.to.stride[p],
     }
 }
 
 /// The same block in Cr, given the one in Cb.
 @inline(always) @overflow(wrap)
 priv fn UnitJob.next_block(j: UnitJob, b: PlaneBlock) -> PlaneBlock {
-    PlaneBlock { p: 2, to: b.to + j.layout.planes[2].at - j.layout.planes[1].at, ..b }
+    PlaneBlock { p: 2, to: j.to.at[2], ..b }
 }
 
 /// Finds room for the filters' first pass, which only vectors with two fractions need.

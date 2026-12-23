@@ -115,7 +115,7 @@ priv fn PictureJob.gather(mut j: PictureJob, wide: u64, high: u64) {
     }
 }
 
-priv fn copy_into<T: std.Copy>(mut to: Vec<T>, at: u64, from: [T]) {
+fn copy_into<T: std.Copy>(mut to: Vec<T>, at: u64, from: [T]) {
     let d = to.slice_mut(at, at + from.len())
     for i in 0..from.len() { d[i] = from[i] }
 }
