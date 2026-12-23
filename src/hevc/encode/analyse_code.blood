@@ -16,24 +16,24 @@ priv fn spec_of(c: PictureContext, price: Price, b: PlaneSpot, intra: u8) -> TbS
 }
 
 @inline
-priv fn rule_of(price: Price, b: PlaneSpot, trellis: bool) -> QuantRule {
-    QuantRule { lambda: if b.plane == 0 { price.lambda.ssd } else { price.lambda.ssd / price.lambda.chroma }, trellis, keep: 0.17 }
+priv fn rule_of(price: Price, b: PlaneSpot) -> QuantRule {
+    QuantRule { lambda: if b.plane == 0 { price.lambda.ssd } else { price.lambda.ssd / price.lambda.chroma }, trellis: true, keep: 0.0 }
 }
 
 /// Codes one block, whose prediction is in place, and reconstructs it. Appends its levels, and its record if it needs one.
 fn code_block(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, price: Price, b: PlaneSpot, intra: u8) -> Coded {
-    let coded = code_levels(c, cur, mut job, mut w, price, b, intra, true)
+    let coded = code_levels(c, cur, mut job, mut w, price, b, intra)
     if !(coded.residual is .None) { reconstruct(c, cur, mut w, job.tbs[job.tbs.len() - 1], job.levels) }
     coded
 }
 
 /// Codes one block without reconstructing it.
 @overflow(wrap)
-priv fn code_levels(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, price: Price, b: PlaneSpot, intra: u8, trellis: bool) -> Coded {
+priv fn code_levels(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, price: Price, b: PlaneSpot, intra: u8) -> Coded {
     let at = canvas_at(b.plane, b.x, b.y)
     let stride = CANVAS_ROW[b.plane]
     let first = job.levels.len()
-    let q = Quantizer { costs: w.costs, rule: rule_of(price, b, trellis) }
+    let q = Quantizer { costs: w.costs, rule: rule_of(price, b) }
     let coded = q.code(mut w.scratch, spec_of(c, price, b, intra), Samples { data: w.source, at, stride }, Samples { data: w.s, at, stride }, mut job.levels)
     if coded.residual is .None && intra == transfuse.hevc.INTER { return coded }
     let h = half_for(b.plane)
@@ -82,12 +82,13 @@ priv fn code_luma_tree(c: PictureContext, cur: Current, mut job: RowJob, mut w: 
     let whole = HUGE
     let base = job.marks()
     if b.log2 <= c.sps.log2_max_tb {
-        let coded = code_levels(c, cur, mut job, mut w, price, b, transfuse.hevc.INTER, c.effort.trellis)
+        let coded = code_levels(c, cur, mut job, mut w, price, b, transfuse.hevc.INTER)
         whole = cost_of(coded, price)
         if b.log2 >= 3 {
             for y in 0..1u64 << (b.log2 - 3).to_u64() { for x in 0..1u64 << (b.log2 - 3).to_u64() { w.leaves[(((b.y >> 3) + y) * 8 + (b.x >> 3) + x) & 63] = b.log2.to_u8() } }
         }
-        if coded.residual is .None || b.log2 == c.sps.log2_min_tb || b.depth >= c.sps.max_transform_depth_inter { return whole }
+        // A few levels are never cheaper apart.
+        if coded.levels_len <= 3 || b.log2 == c.sps.log2_min_tb || b.depth >= c.sps.max_transform_depth_inter { return whole }
         let flag = w.costs.bins[(transfuse.hevc.CTX_SPLIT_TU + 5 - b.log2.to_u64()) & 255]
         whole += (flag[0] - flag[1]) / 256.0
     }

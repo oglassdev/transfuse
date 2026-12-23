@@ -140,7 +140,7 @@ priv fn set_side(mut g: Guess, l: u64, r: u64, target: transfuse.hevc.RefPic, mv
     g.unit.pocs[l] = target.poc
 }
 
-/// Tries a node as an inter unit: whole, then divided if estimates say so.
+/// Tries a node as an inter unit. Everything is estimated first; the best few get a residual.
 @overflow(wrap)
 fn try_inter(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad, base: Marks, mut best: Best) {
     let block = whole_of(cur, n)
@@ -148,65 +148,103 @@ fn try_inter(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench,
     let zero = Guess { pu: whole.pu(cur, 0), unit: transfuse.hevc.NO_MOTION, cost: 0xffff_ffff }
     let merges = [zero; 5]
     let count = merge_guesses(c, cur, job, mut w, whole, 0, mut merges)
-    best.estimate = merges[0].cost
-    let residuals = c.effort.merge_residuals
     for i in 0..std.num.min(c.effort.merge_tries, count) {
-        if merges[i].cost.to_u64() * 16 > merges[0].cost.to_u64() * c.effort.merge_margin { break }
-        if !try_merge(c, cur, mut job, mut w, n, base, merges[i], i < residuals, mut best) { residuals = 0 }
+        if !comes_close(merges[i].cost, merges[0].cost, c.effort.merge_margin) { break }
+        try_skip(c, cur, mut job, mut w, n, base, merges[i], mut best)
     }
+    let f = Finalists { limit: merges[0].cost, refs: whole.refs, list: [Finalist { part: .P2Nx2N, units: [zero, zero], cost: 0xffff_ffff, coded: false }; 4] }
+    f.offer(.P2Nx2N, [merges[0], merges[0]], merges[0].cost)
+    if !c.effort.doubt_skip { f.finish(c, cur, mut job, mut w, whole, base, 1, mut best) }
     if best.skip && !c.effort.doubt_skip { return }
-
     let (own, chosen) = search_guess(c, cur, job, mut w, whole, 0, merges[0..count])
-    best.estimate = std.num.min(best.estimate, own.cost)
     let known = false
     for i in 0..count { known = known || merges[i].unit == own.unit }
-    if !known && own.cost.to_u64() * 16 <= merges[0].cost.to_u64() * c.effort.search_margin { code_guesses(c, cur, mut job, mut w, whole, base, [own, own], mut best) }
-    if best.skip && !c.effort.divide_skipped || c.effort.settle && job.cus[job.cus.len() - 1].tbs_len == 0 { return }
-
-    // Parts of the block look only where the whole of it found something.
-    let refs = [0u32; 2]
-    for l in 0..2u64 {
-        if chosen[l] >= 0 { refs[l] |= 1u32 << chosen[l].to_u32() }
-        for g in merges[0..count] { if g.unit.refs[l] >= 0 { refs[l] |= 1u32 << g.unit.refs[l].to_u32() } }
+    if !known { f.offer(.P2Nx2N, [own, own], own.cost) }
+    f.limit = std.num.min(f.limit, own.cost)
+    if !c.effort.divide_skipped { f.finish(c, cur, mut job, mut w, whole, base, 1, mut best) }
+    if n.log2 >= c.effort.divide_from && (!best.skip || c.effort.divide_skipped) {
+        // Parts of the block look only where the whole of it found something.
+        f.refs = [0, 0]
+        for l in 0..2u64 {
+            if chosen[l] >= 0 { f.refs[l] |= 1u32 << chosen[l].to_u32() }
+            for g in merges[0..count] { if g.unit.refs[l] >= 0 { f.refs[l] |= 1u32 << g.unit.refs[l].to_u32() } }
+        }
+        if c.mirrored { f.refs = [f.refs[0] | f.refs[1]; 2] }
+        f.divide(c, cur, mut job, mut w, n)
     }
-    if c.mirrored { refs = [refs[0] | refs[1]; 2] }
-    // Divisions need a lead in their estimates, which leave out how residuals change.
-    let limit = best.estimate
-    let across = try_division(c, cur, mut job, mut w, n, base, .P2NxN, refs, limit, mut best)
-    let down = try_division(c, cur, mut job, mut w, n, base, .PNx2N, refs, limit, mut best)
-    if !c.sps.amp || n.log2 <= c.sps.log2_min_cb { return }
-    if best.part is .P2NxN || across < limit && across < down {
-        let _ = try_division(c, cur, mut job, mut w, n, base, .P2NxnU, refs, std.num.min(limit, across), mut best)
-        let _ = try_division(c, cur, mut job, mut w, n, base, .P2NxnD, refs, std.num.min(limit, across), mut best)
-    } else if best.part is .PNx2N || down < limit {
-        let _ = try_division(c, cur, mut job, mut w, n, base, .PnLx2N, refs, std.num.min(limit, down), mut best)
-        let _ = try_division(c, cur, mut job, mut w, n, base, .PnRx2N, refs, std.num.min(limit, down), mut best)
+    f.finish(c, cur, mut job, mut w, whole, base, c.effort.full_tries, mut best)
+}
+
+/// A way to predict a unit, with its estimated cost. An undivided one has the same guess twice.
+@derive(Copy)
+priv struct Finalist { part: transfuse.hevc.PartMode, units: [Guess; 2], cost: u32, coded: bool }
+
+/// The best ways so far, best first.
+priv struct Finalists {
+    list: [Finalist; 4]
+    /// The best estimate without a division.
+    limit: u32
+    /// The references that divisions search, as bits by list.
+    refs: [u32; 2]
+}
+
+priv fn Finalists.offer(mut f: Finalists, part: transfuse.hevc.PartMode, units: [Guess; 2], cost: u32) {
+    if cost >= f.list[3].cost { return }
+    let i = 3u64
+    while i > 0 && f.list[i - 1].cost > cost {
+        f.list[i] = f.list[i - 1]
+        i -= 1
+    }
+    f.list[i] = Finalist { part, units, cost, coded: false }
+}
+
+/// Codes the best `count` in full if they come close to the best of all.
+priv fn Finalists.finish(mut f: Finalists, c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, whole: Prospect, base: Marks, count: u64, mut best: Best) {
+    best.estimate = f.list[0].cost
+    for i in 0..std.num.min(count, 4) {
+        let g = f.list[i]
+        if !comes_close(g.cost, f.list[0].cost, c.effort.full_margin) { break }
+        if g.coded { continue }
+        f.list[i].coded = true
+        let (_, blocks) = blocks_of(cur, whole.n, g.part)
+        code_guesses(c, cur, mut job, mut w, Prospect { part: g.part, blocks, ..whole }, base, g.units, mut best)
     }
 }
 
-/// Estimates a division into two units and codes it if that comes close to `limit`. Returns the estimate.
+/// Estimates divisions into halves, then those into unequal parts in the better direction.
+priv fn Finalists.divide(mut f: Finalists, c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad) {
+    let across = f.estimate(c, cur, mut job, mut w, n, .P2NxN)
+    let down = f.estimate(c, cur, mut job, mut w, n, .PNx2N)
+    if n.log2 > c.effort.amp_to || n.log2 <= c.sps.log2_min_cb || !comes_close(std.num.min(across, down), f.limit, c.effort.amp_margin) { return }
+    for part in (if across <= down { [transfuse.hevc.PartMode.P2NxnU, .P2NxnD] } else { [transfuse.hevc.PartMode.PnLx2N, .PnRx2N] }) { let _ = f.estimate(c, cur, mut job, mut w, n, part) }
+}
+
+/// Whether a cost is at most `margin` 16ths of another.
+@inline @overflow(wrap)
+priv fn comes_close(cost: u32, of: u32, margin: u64) -> bool { cost != 0xffff_ffff && cost.to_u64() * 16 <= of.to_u64() * margin }
+
+/// Estimates a division into two units. Returns its cost, or part of it if that is too much already.
 @overflow(wrap)
-priv fn try_division(
-    c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad, base: Marks, part: transfuse.hevc.PartMode, refs: [u32; 2], limit: u32, mut best: Best,
-) -> u32 {
+priv fn Finalists.estimate(mut f: Finalists, c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad, part: transfuse.hevc.PartMode) -> u32 {
     let (_, blocks) = blocks_of(cur, n, part)
-    let p = Prospect { n, price: c.price(n.qp), part, blocks, refs }
+    let p = Prospect { n, price: c.price(n.qp), part, blocks, refs: f.refs }
     let zero = Guess { pu: p.pu(cur, 0), unit: transfuse.hevc.NO_MOTION, cost: 0xffff_ffff }
-    let chosen = [zero; 2]
+    let units = [zero; 2]
     let total = p.bits(2)
     for i in 0..2u64 {
         let merges = [zero; 5]
         let count = merge_guesses(c, cur, job, mut w, p, i, mut merges)
         let (own, _) = search_guess(c, cur, job, mut w, p, i, merges[0..count])
-        chosen[i] = if own.cost < merges[0].cost { own } else { merges[0] }
-        total += chosen[i].cost
-        if total.to_u64() * 16 > limit.to_u64() * c.effort.division_margin { break }
+        units[i] = if own.cost < merges[0].cost { own } else { merges[0] }
+        total += units[i].cost
         // The second unit's candidates depend on the first.
-        if i == 0 { fill_motion(mut job.motion, cur, blocks[0], chosen[0].unit) }
+        if i == 0 {
+            if !comes_close(total, f.limit, c.effort.division_margin) { return total }
+            fill_motion(mut job.motion, cur, blocks[0], units[0].unit)
+        }
     }
     fill_motion(mut job.motion, cur, blocks[0], transfuse.hevc.NO_MOTION)
-    if total.to_u64() * 16 <= limit.to_u64() * c.effort.division_margin { code_guesses(c, cur, mut job, mut w, p, base, chosen, mut best) }
-    best.estimate = std.num.min(best.estimate, total)
+    f.offer(part, units, total)
     total
 }
 
@@ -215,28 +253,23 @@ priv fn code_guesses(c: PictureContext, cur: Current, mut job: RowJob, mut w: Wo
     let from = job.marks()
     let cu = new_unit(cur, p.n, false)
     cu.part = p.part
-    for i in 0..(if p.part is .P2Nx2N { 1u64 } else { 2 }) {
+    let whole = p.part is .P2Nx2N
+    for i in 0..(if whole { 1u64 } else { 2 }) {
         predict_block(c, cur, mut w, g[i])
         job.pus.push(g[i].pu)
     }
     code_inter_residual(c, cur, mut job, mut w, p.n)
+    // A merged unit without a residual is a skipped one.
+    if whole && g[0].pu.merge && job.tbs.len() == from.tbs { job.cut(from); return }
     consider(c, cur, mut job, mut w, p.n, base, from, cu, [g[0].unit, g[1].unit], mut best)
 }
 
-/// Tries a merge candidate without and, if asked, with a residual. Returns whether it has a residual.
-priv fn try_merge(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad, base: Marks, g: Guess, residual: bool, mut best: Best) -> bool {
+/// Tries a merge candidate without a residual.
+priv fn try_skip(c: PictureContext, cur: Current, mut job: RowJob, mut w: Workbench, n: Quad, base: Marks, g: Guess, mut best: Best) {
     let cu = new_unit(cur, n, false)
     let from = job.marks()
     predict_block(c, cur, mut w, g)
     job.pus.push(g.pu)
     cu.skip = true
     consider(c, cur, mut job, mut w, n, base, from, cu, [g.unit, g.unit], mut best)
-    if !residual { return false }
-    let from = job.marks()
-    job.pus.push(g.pu)
-    code_inter_residual(c, cur, mut job, mut w, n)
-    if job.tbs.len() == from.tbs { job.cut(from); return false }
-    cu.skip = false
-    consider(c, cur, mut job, mut w, n, base, from, cu, [g.unit, g.unit], mut best)
-    true
 }
