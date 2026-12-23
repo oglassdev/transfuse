@@ -49,7 +49,7 @@ struct RateControl {
     /// Bits per picture to aim for.
     target: f64
     frame_rate: f64
-    /// Added to constant quality QPs for what `Tree` offsets take away on average.
+    /// Added to constant quality QPs for what offsets by later use take away on average.
     shift: f64
     /// Bits times `2^(qp / 6)` per unit of cost, as a ratio of sums over coded pictures.
     bits: [f64; 3]

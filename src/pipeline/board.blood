@@ -1,0 +1,332 @@
+namespace transfuse.pipeline
+
+/// Rows of one picture that may be on their way at once. What rows leave for the next one is kept in rings of
+/// this many.
+pub const KEPT_ROWS: u64 = 4
+/// The ring place of row `y`.
+@inline(always) @overflow(wrap)
+pub fn kept(y: u64) -> u64 { y & (KEPT_ROWS - 1) }
+
+/// Waits until `counts[at]` is at least `need`. For rows that follow the one above them.
+@inline
+pub fn wait_for(counts: [std.sync.Atomic<u64>], at: u64, need: u64) {
+    if counts[at].load(.Acquire) < need { wait_long(counts, at, need) }
+}
+
+@cold
+priv fn wait_long(counts: [std.sync.Atomic<u64>], at: u64, need: u64) {
+    for _ in 0..4000u64 { if counts[at].load(.Acquire) >= need { return } }
+    let nap = std.sync.WaitFlag.new()
+    while counts[at].load(.Acquire) < need { let _ = nap.wait_timeout(20_000) }
+    std.sync.WaitFlag.close(move nap)
+}
+
+@derive(Copy, Eq)
+enum Stage {
+    Empty, Planned, Parsing, Parsed, Moving, Drawing,
+    /// Its rows are all final.
+    Done,
+    /// It can't be decoded; nothing after it is.
+    Failed,
+}
+
+/// Where a picture on its way is.
+struct Slot {
+    stage: Stage
+    deps: Vec<Dep>
+    cols: Vec<Dep>
+    /// Lines of each field the pictures in `deps` must have ready, by row.
+    needs: Vec<u64>
+    /// Rows taken and rows finished, both from the top.
+    taken: u64
+    finished: u64
+}
+
+/// A picture whose rows are being drawn. Workers share it, and only atomics in it change.
+struct Drawn<J, S, M> { job: std.sync.Shared<Job<J>>, sets: std.sync.Shared<S>, motion: std.sync.Shared<M> }
+
+/// Which work can be done. Pictures `first..end` in decoding order are on their way, each in slot
+/// `number % slots.len()`. Only one thread has a job until it is drawn.
+///
+/// Nothing on the board waits: work is only handed out once what it reads is final. All of a
+/// picture's sources come before it in decoding order, so the first picture always has work left.
+struct Board<J, S, M> {
+    slots: Vec<Slot>
+    jobs: Vec<Option<std.sync.Shared<Job<J>>>>
+    sets: Vec<Option<std.sync.Shared<S>>>
+    drawn: Vec<Option<std.sync.Shared<Drawn<J, S, M>>>>
+    /// By buffer.
+    motions: Vec<Option<std.sync.Shared<M>>>
+    spare: Vec<std.sync.Shared<M>>
+    first: u64
+    end: u64
+    /// Workers and the control thread asleep.
+    idle: u64
+    control_idle: bool
+    quit: bool
+}
+
+// A variant with a linear field and others clones those when it is matched, so they travel as one.
+struct Parse<J, S> { job: std.sync.Shared<Job<J>>, sets: std.sync.Shared<S> }
+/// `greys` has the empty motion of the picture's grey buffers, and `spare` memory for one more motion. The control
+/// thread makes them, since methods of a type parameter can't run under the lock.
+struct Planned<J, S, M> { parse: Parse<J, S>, greys: Vec<std.sync.Shared<M>>, spare: Vec<std.sync.Shared<M>> }
+struct Move<J, S, M> { job: std.sync.Shared<Job<J>>, sets: std.sync.Shared<S>, cols: Vec<std.sync.Shared<M>>, buffers: Vec<u64>, motion: Option<std.sync.Shared<M>> }
+struct Moved<J, S, M> { drawn: std.sync.Shared<Drawn<J, S, M>>, motion: std.sync.Shared<M>, to: u64, needs: Vec<u64>, failure: Option<transfuse.media.Error> }
+
+enum Work<J, S, M> {
+    Parse { at: u64, planned: Parse<J, S> },
+    Move { at: u64, next: Move<J, S, M> },
+    Row { at: u64, y: u64, drawn: std.sync.Shared<Drawn<J, S, M>> },
+    Idle,
+    Quit,
+}
+
+/// What a worker did.
+enum Report<J, S, M> {
+    Parsed { at: u64, job: std.sync.Shared<Job<J>> },
+    Moved { at: u64, done: Moved<J, S, M> },
+    Row { at: u64 },
+    /// A picture the control thread has planned.
+    New { planned: Planned<J, S, M> },
+}
+
+@derive(Copy)
+struct Wake { worker: bool, control: bool }
+struct Next<J, S, M> { work: Work<J, S, M>, wake: Wake }
+
+fn Board.new<J: std.Portable, S: std.Portable, M: std.Portable>(window: u64, buffers: u64, first: u64, move motions: Vec<Option<std.sync.Shared<M>>>) -> Board<J, S, M> {
+    let jobs: Vec<Option<std.sync.Shared<Job<J>>>> = Vec.new_linear()
+    let sets: Vec<Option<std.sync.Shared<S>>> = Vec.new_linear()
+    let drawn: Vec<Option<std.sync.Shared<Drawn<J, S, M>>>> = Vec.new_linear()
+    let spare: Vec<std.sync.Shared<M>> = Vec.new_linear()
+    for _ in 0..window {
+        jobs.push_linear(.None)
+        sets.push_linear(.None)
+        drawn.push_linear(.None)
+    }
+    while motions.len() < buffers { motions.push_linear(.None) }
+    let slots: Vec<Slot> = [Slot { stage: .Empty, deps: [], cols: [], needs: [], taken: 0, finished: 0 } for _ in 0..window]
+    Board { slots: move slots, jobs: move jobs, sets: move sets, drawn: move drawn, motions: move motions, spare: move spare, first, end: first, idle: 0, control_idle: false, quit: false }
+}
+
+fn Board.close<J: std.Portable, S: std.Portable, M: std.Portable>(move b: Board<J, S, M>) -> Vec<Option<std.sync.Shared<M>>> {
+    let Board { jobs, sets, drawn, motions, spare, .. } = move b
+    spare.drain_with { move m => std.sync.Shared.release(move m) }
+    jobs.drain_with { move x => if move x is .Some(s) { std.sync.Shared.release(move s) } }
+    sets.drain_with { move x => if move x is .Some(s) { std.sync.Shared.release(move s) } }
+    drawn.drain_with { move x => if move x is .Some(s) { drop_drawn<J, S, M>(move s) } }
+    motions
+}
+
+fn drop_motions<M>(move m: Vec<Option<std.sync.Shared<M>>>) {
+    m.drain_with { move x => if move x is .Some(s) { std.sync.Shared.release(move s) } }
+}
+
+fn drop_drawn<J, S, M>(move s: std.sync.Shared<Drawn<J, S, M>>) {
+    std.sync.Shared.release_with(move s) { move d =>
+        let Drawn { job, sets, motion } = move d
+        std.sync.Shared.release(move job)
+        std.sync.Shared.release(move sets)
+        std.sync.Shared.release(move motion)
+    }
+}
+
+/// Whether picture `writer - 1` is finished.
+@inline
+fn Board.is_over<J: std.Portable, S: std.Portable, M: std.Portable>(b: Board<J, S, M>, writer: u64) -> bool { writer <= b.first }
+
+/// Whether everything row `y` predicts from is final.
+@overflow(wrap)
+fn Board.sources_ready<J: std.Portable, S: std.Portable, M: std.Portable>(b: Board<J, S, M>, s: Slot, y: u64, pool: [transfuse.media.Canvas]) -> bool {
+    for d in s.deps {
+        if !b.is_over(d.writer) && !pool[d.at].has_lines(d.top, d.bottom, s.needs[y]) { return false }
+    }
+    true
+}
+
+@derive(Copy)
+struct Found { at: u64, stage: Stage }
+
+/// The oldest work there is. Rows whose upper neighbour is still being drawn come last, since they
+/// have to follow it.
+fn Board.find<J: std.Portable, S: std.Portable, M: std.Portable>(b: Board<J, S, M>, pool: [transfuse.media.Canvas]) -> Option<Found> {
+    let follow: Option<Found> = .None
+    for n in b.first..b.end {
+        let at = n % b.slots.len()
+        let s = b.slots[at]
+        match s.stage {
+            .Planned => { return .Some(Found { at, stage: .Planned }) },
+            .Parsed => {
+                if s.cols.all({ c => b.is_over(c.writer) || b.slots[(c.writer - 1) % b.slots.len()].stage is .Drawing | .Done }) {
+                    return .Some(Found { at, stage: .Parsed })
+                }
+            },
+            .Drawing => {
+                if s.taken < s.needs.len() && s.taken - s.finished + 1 < KEPT_ROWS && (s.taken == s.finished || follow is .None) && b.sources_ready(s, s.taken, pool) {
+                    if s.taken == s.finished { return .Some(Found { at, stage: .Drawing }) }
+                    follow = .Some(Found { at, stage: .Drawing })
+                }
+            },
+            .Failed => { return follow },
+            .Empty | .Parsing | .Moving | .Done => {},
+        }
+    }
+    follow
+}
+
+fn Board.take<J: std.Portable, S: std.Portable, M: std.Portable>(mut b: Board<J, S, M>, f: Found) -> Work<J, S, M> from {} {
+    let at = f.at
+    if f.stage is .Drawing {
+        let y = b.slots[at].taken
+        b.slots[at].taken += 1
+        if b.drawn[at] is .Some(d) { return .Row { at, y, drawn: d.share() } }
+        return .Idle
+    }
+    let old = std.mem.replace(mut b.jobs[at], .None)
+    let .Some(job) = move old else { return .Idle }
+    let .Some(shared) = b.sets[at] else { std.sync.Shared.release(move job); return .Idle }
+    let sets = shared.share()
+    if f.stage is .Planned {
+        b.slots[at].stage = .Parsing
+        return .Parse { at, planned: Parse { job: move job, sets: move sets } }
+    }
+    b.slots[at].stage = .Moving
+    let cols: Vec<std.sync.Shared<M>> = Vec.new_linear()
+    let buffers: Vec<u64> = []
+    for i in 0..b.slots[at].cols.len() {
+        let c = b.slots[at].cols[i].at
+        if b.motions[c] is .Some(m) { cols.push_linear(m.share()); buffers.push(c) }
+    }
+    let motion: Option<std.sync.Shared<M>> = try { .Some(b.spare.pop_linear()?) } catch { std.NotFound { .. } => .None }
+    .Move { at, next: Move { job: move job, sets: move sets, cols: move cols, buffers: move buffers, motion: move motion } }
+}
+
+fn Board.apply<J: std.Portable, S: std.Portable, M: std.Portable>(mut b: Board<J, S, M>, move r: Report<J, S, M>) {
+    match move r {
+        .Parsed { at, job } => {
+            let told = job.with { j => Told.of(j.ticket) }
+            let Told { deps, failed, .. } = move told
+            // Concealing may have added one.
+            b.slots[at].deps = move deps
+            b.slots[at].stage = if failed { .Failed } else { .Parsed }
+            b.set_job(at, move job)
+        },
+        .Moved { at, done } => {
+            let Moved { drawn, motion, to, needs, failure } = move done
+            b.slots[at].taken = 0
+            b.slots[at].finished = 0
+            b.slots[at].stage = if !(failure is .None) { .Failed } else if needs.is_empty() { .Done } else { .Drawing }
+            b.slots[at].needs = move needs
+            b.set_motion(to, move motion)
+            let old = std.mem.replace(mut b.drawn[at], .Some(move drawn))
+            if move old is .Some(d) { drop_drawn<J, S, M>(move d) }
+        },
+        .New { planned } => b.add(move planned),
+        .Row { at } => {
+            b.slots[at].finished += 1
+            if b.slots[at].finished == b.slots[at].needs.len() { b.slots[at].stage = .Done }
+        },
+    }
+}
+
+fn Board.set_job<J: std.Portable, S: std.Portable, M: std.Portable>(mut b: Board<J, S, M>, at: u64, move j: std.sync.Shared<Job<J>>) {
+    let old = std.mem.replace(mut b.jobs[at], .Some(move j))
+    if move old is .Some(o) { std.sync.Shared.release(move o) }
+}
+
+fn Board.set_motion<J: std.Portable, S: std.Portable, M: std.Portable>(mut b: Board<J, S, M>, at: u64, move m: std.sync.Shared<M>) {
+    let old = std.mem.replace(mut b.motions[at], .Some(move m))
+    if move old is .Some(o) {
+        // Alone here, nobody can share it again.
+        if o.strong_count() == 1 { b.spare.push_linear(move o) } else { std.sync.Shared.release(move o) }
+    }
+}
+
+/// The part of a ticket the board keeps.
+struct Told { deps: Vec<Dep>, cols: Vec<Dep>, greys: Vec<u64>, failed: bool }
+fn Told.of(t: Ticket) -> Told { Told { deps: t.deps.clone(), cols: t.cols.clone(), greys: t.greys.clone(), failed: !(t.failure is .None) } }
+
+fn Board.add<J: std.Portable, S: std.Portable, M: std.Portable>(mut b: Board<J, S, M>, move p: Planned<J, S, M>) {
+    let Planned { parse, greys, spare } = move p
+    let Parse { job, sets } = move parse
+    let at = b.end % b.slots.len()
+    b.end += 1
+    let t = job.with { j => Told.of(j.ticket) }
+    let Told { deps, cols, greys: grey_buffers, failed } = move t
+    for g in grey_buffers { try { b.set_motion(g, greys.pop_linear()?) } catch { std.NotFound { .. } => {} } }
+    greys.drain_with { move g => std.sync.Shared.release(move g) }
+    spare.drain_with { move m => b.spare.push_linear(move m) }
+    b.slots[at].deps = move deps
+    b.slots[at].cols = move cols
+    b.slots[at].stage = if failed { .Failed } else { .Planned }
+    b.set_job(at, move job)
+    let old = std.mem.replace(mut b.sets[at], .Some(move sets))
+    if move old is .Some(s) { std.sync.Shared.release(move s) }
+}
+
+/// Whether another picture needs memory for its motion.
+fn Board.lacks_motion<J: std.Portable, S: std.Portable, M: std.Portable>(b: Board<J, S, M>) -> bool { b.spare.len() <= b.slots.count({ x => x.stage is .Planned | .Parsing | .Parsed }) }
+
+/// Whether the first picture can leave.
+fn Board.can_leave<J: std.Portable, S: std.Portable, M: std.Portable>(b: Board<J, S, M>) -> bool { b.first < b.end && b.slots[b.first % b.slots.len()].stage is .Done | .Failed }
+
+/// Who else to wake now that there may be more work.
+fn Board.wake<J: std.Portable, S: std.Portable, M: std.Portable>(mut b: Board<J, S, M>, pool: [transfuse.media.Canvas]) -> Wake {
+    let w = Wake { worker: false, control: b.control_idle && b.can_leave() }
+    if (b.idle > 0 || (b.control_idle && !w.control)) && b.find(pool) is .Some(_) {
+        if b.idle > 0 { b.idle -= 1; w.worker = true } else { w.control = true }
+    }
+    if w.control { b.control_idle = false }
+    w
+}
+
+/// Takes in what was reported and gives out something new.
+fn Board.turn<J: std.Portable, S: std.Portable, M: std.Portable>(mut b: Board<J, S, M>, reports: std.sync.Channel<Report<J, S, M>>, pool: [transfuse.media.Canvas]) -> Next<J, S, M> from {} {
+    b.apply_all(reports)
+    if b.quit { return Next { work: .Quit, wake: Wake { worker: false, control: false } } }
+    let found = b.find(pool)
+    let work: Work<J, S, M> = if found is .Some(f) { b.take(f) } else { .Idle }
+    let wake = b.wake(pool)
+    if found is .None { b.idle += 1 }
+    Next { work: move work, wake }
+}
+
+/// `turn` for the control thread. `.Idle` may also mean there is a picture to hand over.
+fn Board.turn_control<J: std.Portable, S: std.Portable, M: std.Portable>(mut b: Board<J, S, M>, reports: std.sync.Channel<Report<J, S, M>>, pool: [transfuse.media.Canvas]) -> Next<J, S, M> from {} {
+    b.apply_all(reports)
+    b.control_idle = true
+    if b.can_leave() { return Next { work: .Idle, wake: b.wake(pool) } }
+    let found = b.find(pool)
+    if found is .Some(f) {
+        b.control_idle = false
+        let w = b.take(f)
+        return Next { work: move w, wake: b.wake(pool) }
+    }
+    Next { work: .Idle, wake: Wake { worker: false, control: false } }
+}
+
+fn Board.apply_all<J: std.Portable, S: std.Portable, M: std.Portable>(mut b: Board<J, S, M>, reports: std.sync.Channel<Report<J, S, M>>) {
+    loop {
+        let r = reports.try_recv()
+        match move r {
+            .Ok(x) => b.apply(move x),
+            .Err(_) => { return },
+        }
+    }
+}
+
+enum Gone<J, S, M> { Nobody, Failed { job: std.sync.Shared<Job<J>> }, Whole { drawn: std.sync.Shared<Drawn<J, S, M>> } }
+
+fn Board.take_first<J: std.Portable, S: std.Portable, M: std.Portable>(mut b: Board<J, S, M>) -> Gone<J, S, M> from {} {
+    if !b.can_leave() { return .Nobody }
+    let at = b.first % b.slots.len()
+    if b.slots[at].stage is .Failed {
+        let failed = std.mem.replace(mut b.jobs[at], .None)
+        if move failed is .Some(job) { return .Failed { job: move job } }
+    }
+    b.first += 1
+    b.slots[at].stage = .Empty
+    let old = std.mem.replace(mut b.drawn[at], .None)
+    if move old is .Some(drawn) { .Whole { drawn: move drawn } } else { .Nobody }
+}

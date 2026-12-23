@@ -204,7 +204,7 @@ test "decisions don't depend on threads, timing or bit depth" {
         for i in 0..a.len() {
             let .Some(c) = la.next() else { assert false; return }
             for other in [b[i].clone(), move c] {
-                assert a[i].frame == other.frame && a[i].cost == other.cost && a[i].qp == other.qp
+                assert a[i].frame == other.frame && a[i].qp == other.qp
                 assert a[i].qp_offsets == other.qp_offsets
             }
         }
@@ -251,6 +251,6 @@ test "every reference is still stored when it is used" {
             assert at(plans, 27).idr
             check_references(plans, refs)
         }
-        check_references(plan_all(LookaheadOptions { adaptive_b: false, max_b: 2, ..standard() }, two_scenes()), 3)
+        check_references(plan_all(LookaheadOptions { max_b: 2, ..standard() }, two_scenes()), 3)
     }
 }

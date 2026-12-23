@@ -46,7 +46,6 @@ pub fn BitWriter.finish(move w: BitWriter) -> Vec<u8> {
 pub fn BitWriter.into_payload(move w: BitWriter) -> Vec<u8> { if w.count == 0 { w.bytes } else { w.finish() } }
 
 /// The lowest `n` bits of `v`.
-@overflow(wrap)
 pub fn BitWriter.long(mut w: BitWriter, n: u32, v: u64) { w.u(n, (v & 0xffff_ffff).to_u32()) }
 
 /// Fills up the last byte with copies of `bit`, as before CABAC slice data, and returns the bytes.

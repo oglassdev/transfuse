@@ -232,7 +232,7 @@ priv fn Current.search_quads(cur: Current, c: PictureContext, mut w: Workbench, 
 /// The bits of a part's list 0 vector as absolute error.
 @overflow(wrap)
 priv fn Current.vector_cost(cur: Current, f: PartFound) -> u32 {
-    SearchGoal { pred: f.pred[0], lambda: cur.lambda.sad, range: MvRange { min_x: 0, max_x: 0, min_y: 0, max_y: 0 } }.vector_cost(f.mv[0].x.to_i32(), f.mv[0].y.to_i32())
+    mv_cost(f.pred[0], cur.lambda.sad, f.mv[0].x.to_i32(), f.mv[0].y.to_i32())
 }
 
 /// Part `n` of a quadrant by `sub_mb_type` in P slices, and how many there are.
@@ -288,7 +288,7 @@ priv fn Current.try_division(cur: Current, c: PictureContext, mut w: Workbench, 
     let large = true
     for i in 0..4u64 { if !(d.mb.sub[i] is .S8x8) && ((d.mb.direct >> i.to_u8()) & 1) == 0 { large = false } }
     if large {
-        let inc = one_if(cur.left.available && cur.left.transform8) + one_if(cur.top.available && cur.top.transform8)
+        let inc = transform8_inc(cur.left, cur.top)
         let r4 = q.luma4(mut w.scratch, cur.source, t.s, mut t.levels)
         let levels: Vec<i32> = Vec.with_capacity(MOST_LEVELS)
         let r8 = q.luma8(mut w.scratch, cur.source, t.s, mut levels)

@@ -188,16 +188,6 @@ fn RefPlanes.spot(r: RefPlanes, x: i32, y: i32) -> Spot {
     }
 }
 
-/// Writes the prediction of a part from one reference, exactly as `predict_inter` does without weights.
-/// `scratch` and `at` are as there; `(x, y)` is the macroblock's luma position. The vector is in range.
-@overflow(wrap)
-pub fn RefPlanes.predict(r: RefPlanes, x: u64, y: u64, part: SearchPart, mv: transfuse.h264.Mv, mut scratch: [i16], at: [u64; 3]) {
-    let s = r.spot((x + part.x).to_i32() * 4 + mv.x.to_i32(), (y + part.y).to_i32() * 4 + mv.y.to_i32())
-    r.luma_to(s, part.w, part.h, mut scratch, at[0] + part.y * transfuse.h264.PRED_STRIDE + part.x)
-    let to = r.chroma_offset(part)
-    r.chroma_to(x, y, part, mv.x.to_i32(), mv.y.to_i32(), mut scratch, at[1] + to, at[2] + to)
-}
-
 /// Where a part's chroma starts in a macroblock's plane of rows `PRED_STRIDE` apart.
 @inline(always) @overflow(wrap)
 fn RefPlanes.chroma_offset(r: RefPlanes, part: SearchPart) -> u64 {

@@ -122,8 +122,8 @@ fn Current.try_blocks(cur: Current, c: PictureContext, mut w: Workbench, eight: 
     let flags = [FlagGrid.of(cur.left, cur.top, false, 0, eight); 3]
     for p in 1..planes { flags[p] = FlagGrid.of(cur.left, cur.top, false, p, eight) }
     let modes = [0i8; 40]
-    let l = cur.left.predictors(false)
-    let u = cur.top.predictors(false)
+    let l = cur.left.predictors()
+    let u = cur.top.predictors()
     for k in 0..4u64 {
         modes[8 + 8 * k] = l[k]
         modes[1 + k] = u[k]

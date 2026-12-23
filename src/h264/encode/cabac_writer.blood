@@ -39,14 +39,15 @@ pub fn push_samples(mut bytes: Vec<u8>, values: [i32], bits: u32) {
 }
 
 /// One slice as a complete NAL unit with its start code: the slice of `syn` that starts at `h.first_mb` and goes
-/// on for as long as `Mb.slice` stays the same. It needs CABAC and frames without MBAFF. See
+/// on for as long as `Mb.slice` stays the same. The parameter sets must have what `Encoder` uses: see the asserts, and
 /// `put_macroblock` for what the syntax has to respect.
 pub fn write_slice(syn: transfuse.h264.PictureSyntax, sps: transfuse.h264.Sps, pps: transfuse.h264.Pps, h: transfuse.h264.SliceHeader) -> Vec<u8> {
     assert pps.cabac && !sps.separate_planes && h.structure is .Frame && !h.mbaff
+    assert pps.transform_8x8 && sps.direct_8x8_inference && !pps.constrained_intra
     let head = BitWriter.new()
     write_slice_header(mut head, h, sps, pps)
     let w = SliceWriter.start(head.into_aligned(1), h.kind, h.cabac_init_idc, h.qp)
-    let _ = put_slice(mut w, syn, CodeParams.of(sps, pps, h), h.first_mb.to_u64(), h.qp)
+    let _ = put_slice(mut w, syn, CodeParams.of(sps, h), h.first_mb.to_u64(), h.qp)
     nal(if h.idr { 5 } else { 1 }, h.nal_ref_idc, w.c.bytes)
 }
 

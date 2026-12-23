@@ -23,10 +23,6 @@ priv fn Current.search_both(cur: Current, c: PictureContext, s: Search, one: [Pa
     PartFound { mv: f.mv, pred: [one[0].pred[0], one[1].pred[1]], ref: [one[0].ref[0], one[1].ref[1]], cost: f.cost + extra }
 }
 
-/// `mb_type` of a B macroblock in halves by the lists each uses (table 7-14).
-@overflow(wrap)
-priv fn halves_type(wide: bool, first: u32, second: u32) -> u32 { (if wide { 4u32 } else { 5 }) + 2 * B_TYPE[(first | (second << 2)).to_u64() & 15].to_u32() }
-
 @overflow(wrap)
 priv fn Current.search_b_halves(cur: Current, c: PictureContext, mut w: Workbench, s: Search, grids: [transfuse.h264.Grid; 2], wide: bool, masks: [u32; 2]) -> Division {
     let d = cur.division(if wide { .P16x8 } else { .P8x16 })

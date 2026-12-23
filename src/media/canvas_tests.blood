@@ -1,0 +1,112 @@
+namespace transfuse.media
+
+/// The same random samples as a canvas and as a picture.
+priv struct Pair { canvas: Canvas, picture: Picture }
+
+priv fn a_pair(f: Format, crop: Crop, mut r: std.rand.Rng) -> Pair {
+    let canvas = Canvas.new(f)
+    let picture = Picture.new(f, crop)
+    for i in 0..3u64 {
+        let bits = if i == 0 { f.luma_bits } else { f.chroma_bits }
+        let from = picture.layout.planes[i]
+        for y in 0..from.height {
+            let line: Vec<i16> = [(r.below(1u64 << bits.to_u64()).to_i32() - sample_offset(bits)).to_i16() for _ in 0..(from.width + 15) / 16 * 16]
+            for x in 0..from.width { picture.samples[from.at + y * from.stride + x] = line[x] }
+            canvas.put(canvas.line(i, y), line)
+        }
+    }
+    Pair { canvas, picture }
+}
+
+priv fn a_format(width: u64, height: u64, chroma: Chroma, bits: u32) -> Format { Format { width, height, chroma, luma_bits: bits, chroma_bits: bits } }
+
+/// The lines of one field of a plane, or the plane itself.
+priv fn field_of(p: Plane, bottom: Option<bool>) -> Plane {
+    let .Some(b) = bottom else { return p }
+    Plane { at: if b { p.at + p.stride } else { p.at }, stride: 2 * p.stride, width: p.width, height: p.height / 2 }
+}
+
+priv fn clamped(p: Picture, plane: Plane, x: i64, y: i64) -> i16 {
+    let xx = std.num.min(std.num.max(x, 0), plane.width.to_i64() - 1).to_u64()
+    let yy = std.num.min(std.num.max(y, 0), plane.height.to_i64() - 1).to_u64()
+    p.samples[plane.at + yy * plane.stride + xx]
+}
+
+test "blocks read from a canvas are the picture's samples, clamped at its edges" {
+    let r = std.rand.seeded(1)
+    let row = 128u64
+    for bits in [8u32, 10, 16] {
+        for chroma in [Chroma.C420, .C422, .C444] {
+            let f = a_format(200, 96, chroma, bits)
+            let both = a_pair(f, Crop { left: 0, top: 0, width: 200, height: 96 }, mut r)
+            for _ in 0..600u64 {
+                let i = r.below(3)
+                let field: Option<bool> = match r.below(3) { 0 => .None, 1 => .Some(false), _ => .Some(true) }
+                let from = field_of(both.canvas.planes[i], field)
+                let same = field_of(both.picture.layout.planes[i], field)
+                let (w, h) = (1 + r.below(80), 1 + r.below(40))
+                // Some blocks are far outside.
+                let around = if r.below(8) == 0 { 5000u64 } else { 90 }
+                let x = r.below(from.width + 2 * around).to_i32() - around.to_i32()
+                let y = r.below(from.height + 2 * around).to_i32() - around.to_i32()
+                let out: Vec<i16> = Vec.filled(row * 41, 0i16)
+                let first = both.canvas.window(from, x, y, w, h, mut out, row)
+                assert first < 8
+                for v in 0..h {
+                    for u in 0..w { assert out[v * row + first + u] == clamped(both.picture, same, x.to_i64() + u.to_i64(), y.to_i64() + v.to_i64()) }
+                }
+                let inside = x >= 0 && y >= 0 && x.to_u64() + w <= from.width && y.to_u64() + h <= from.height
+                let direct: Vec<i16> = Vec.filled(row * 41, 0i16)
+                assert both.canvas.copy_block(from, x, y, w, h, mut direct, 3, row) == inside
+                if !inside { continue }
+                for v in 0..h {
+                    for u in 0..w { assert direct[v * row + 3 + u] == out[v * row + first + u] }
+                }
+            }
+        }
+    }
+}
+
+test "a canvas writes the same raw video as a picture" {
+    let r = std.rand.seeded(2)
+    for bits in [8u32, 10, 16] {
+        for chroma in [Chroma.Mono, .C420, .C422, .C444] {
+            let f = a_format(56, 48, chroma, bits)
+            let both = a_pair(f, Crop { left: 6, top: 4, width: 44, height: 36 }, mut r)
+            for single in [Option<bool>.None, .Some(false), .Some(true)] {
+                if single is .Some(bottom) { both.picture.repeat_field(bottom) }
+                let (want, got) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+                both.picture.write_raw(mut want)
+                both.canvas.write_raw(both.picture.crop, single, mut got)
+                assert got.view_of() == want.view_of()
+                if !(single is .None) { both = a_pair(f, both.picture.crop, mut r) }
+            }
+            both.picture.fill_grey()
+            both.canvas.fill_grey()
+            let (want, got) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+            both.picture.write_raw(mut want)
+            both.canvas.write_raw(both.picture.crop, .None, mut got)
+            assert got.view_of() == want.view_of()
+            assert both.canvas.has_lines(true, true, 48)
+        }
+    }
+}
+
+test "lines are final by field" {
+    let c = Canvas.new(a_format(16, 16, .C420, 8))
+    assert !c.has_lines(true, false, 1)
+    c.set_lines(4, 0)
+    c.set_field(true, 2)
+    assert c.has_lines(true, false, 4) && !c.has_lines(true, false, 5)
+    assert c.has_lines(true, true, 2) && !c.has_lines(true, true, 3)
+}
+
+test "samples kept for another thread come back" {
+    let r = std.rand.seeded(3)
+    let samples: Vec<i16> = [(r.below(65536).to_i32() - 32768).to_i16() for _ in 0..40u64]
+    let words = std.Vec.zeroed_atomic_u64(13)
+    keep_samples(samples, words, 3)
+    let back: Vec<i16> = Vec.filled(40, 0i16)
+    load_samples(words, 3, mut back)
+    assert back == samples
+}

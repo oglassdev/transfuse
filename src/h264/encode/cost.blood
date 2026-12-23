@@ -29,11 +29,6 @@ pub struct AdaptiveCost {
     pub bits: u64 = 0
 }
 
-/// Contexts as at the start of a slice.
-pub fn AdaptiveCost.start(kind: transfuse.h264.SliceKind, init_idc: u32, qp: i32) -> AdaptiveCost {
-    AdaptiveCost { ctx: transfuse.h264.initial_contexts(kind, init_idc, qp) }
-}
-
 impl BinSink for AdaptiveCost {
     @inline(always) @overflow(wrap)
     fn bin(mut s: Self, ctx: u32, bin: u32) {
@@ -134,116 +129,9 @@ priv fn rest_cost(m: u32, step: u32, stop: u32) -> u32 {
     13 * step + (2 * zeros + 1) * BYPASS_COST
 }
 
-/// Highest level list index of a block by ctxBlockCat.
-priv const LAST_INDEX: [u8; 16] = [15, 14, 15, 3, 14, 63, 15, 14, 15, 63, 15, 14, 15, 63, 7, 0]
-
-/// The costs of everything in the residual blocks of one ctxBlockCat, with the contexts as they were. For
-/// estimating many blocks and for trellis quantisation. Levels sit at their level list index: the scan
-/// position, less one in the AC categories, which leave out the DC coefficient.
-@derive(Copy)
-pub struct BlockCosts {
-    cat: u32
-    /// A level of 0 at index `i` before the last nonzero one.
-    pub zero: [u16; 64]
-    /// The flags of a nonzero level that isn't the last, and of the last one.
-    pub inner: [u16; 64]
-    pub last: [u16; 64]
-    /// `zeros[i]` is the sum of the first `i` of `zero`.
-    zeros: [u32; 128]
-    /// By `LevelState.one`: a level of magnitude 1 with its sign, and the first bin and sign of a larger one.
-    ones: [u16; 8]
-    larger: [u16; 8]
-    /// By `LevelState.more`: another bin of 1, and the closing 0.
-    step: [u16; 16]
-    stop: [u16; 16]
-}
-
-@overflow(wrap)
-pub fn BlockCosts.of(ctx: [u8; 1024], cat: u32) -> BlockCosts {
-    let c = BlockCosts {
-        cat, zero: [0; 64], inner: [0; 64], last: [0; 64], zeros: [0; 128], ones: [0; 8], larger: [0; 8], step: [0; 16], stop: [0; 16],
-    }
-    let end = LAST_INDEX[(cat & 15).to_u64()].to_u32()
-    for i in 0..end {
-        let at = (i & 63).to_u64()
-        let sig = significant_ctx(cat, i)
-        let one = bin_cost(ctx, sig, 1)
-        let to = last_ctx(cat, i)
-        c.zero[at] = bin_cost(ctx, sig, 0).to_u16()
-        c.inner[at] = (one + bin_cost(ctx, to, 0)).to_u16()
-        c.last[at] = (one + bin_cost(ctx, to, 1)).to_u16()
-        c.zeros[at + 1] = c.zeros[at] + c.zero[at].to_u32()
-    }
-    c.zeros[(end + 1).to_u64()] = c.zeros[end.to_u64()]
-    let base = transfuse.h264.ABS_LEVEL[(cat & 15).to_u64()].to_u32()
-    for t in 0..5u32 {
-        let at = (t & 7).to_u64()
-        c.ones[at] = (bin_cost(ctx, base + t, 0) + BYPASS_COST).to_u16()
-        c.larger[at] = (bin_cost(ctx, base + t, 1) + BYPASS_COST).to_u16()
-    }
-    for t in 5..(if cat == 3 || cat == DC_422 { 9u32 } else { 10 }) {
-        let at = (t & 15).to_u64()
-        c.step[at] = bin_cost(ctx, base + t, 1).to_u16()
-        c.stop[at] = bin_cost(ctx, base + t, 0).to_u16()
-    }
-    c
-}
-
-/// The cost of a nonzero level of magnitude `m` and its sign, without its significance flags. `t` starts
-/// as `LevelState {}` at the block's highest frequency and moves on with `LevelState.after`.
+/// The cost of a nonzero level of magnitude `m` with its sign, given the block's first context for levels.
 @inline(always) @overflow(wrap)
-pub fn BlockCosts.level(c: BlockCosts, t: LevelState, m: u32) -> u32 {
-    let one = (t.one & 7).to_u64()
-    let more = (t.more & 15).to_u64()
-    if m == 1 { return c.ones[one].to_u32() }
-    c.larger[one].to_u32() + rest_cost(m, c.step[more].to_u32(), c.stop[more].to_u32())
-}
-
-/// The cost of a whole block by level list index, without its `coded_block_flag`; 0 if all levels are.
-@inline @overflow(wrap)
-pub fn BlockCosts.block(c: BlockCosts, levels: [i16]) -> u32 {
-    let map = 0u64
-    let bits = 0u32
-    for i in 0..std.num.min(levels.len(), 64) {
-        let coded = one_if(levels[i] != 0)
-        map |= coded.to_u64() << i
-        let zero = c.zero[i].to_u32()
-        bits += zero ^ ((zero ^ c.inner[i].to_u32()) & (0 - coded))
-    }
-    if map == 0 { return 0 }
-    // Take back what the loop added from the last nonzero level on.
-    let last = 63 - map.leading_zeros()
-    bits += c.last[last & 63].to_u32() - c.inner[last & 63].to_u32() - (c.zeros[levels.len() & 127] - c.zeros[(last + 1) & 127])
-    let t = LevelState {}
-    while map != 0 {
-        let at = 63 - map.leading_zeros()
-        map ^= 1u64 << at
-        let v = levels[at].to_i32()
-        let m = (if v < 0 { -v } else { v }).to_u32()
-        let big = one_if(m > 1)
-        let one = (t.one & 7).to_u64()
-        let more = (t.more & 15).to_u64()
-        bits += if big != 0 { c.larger[one] } else { c.ones[one] }.to_u32()
-        bits += rest_cost(m, c.step[more].to_u32(), c.stop[more].to_u32()) & (0 - big)
-        t = t.after(c.cat, m)
-    }
-    bits
-}
-
-/// `BlockCosts.block` for a single block. Building the tables pays off from a few blocks on.
-pub fn residual_cost(ctx: [u8; 1024], cat: u32, levels: [i16]) -> u32 { BlockCosts.of(ctx, cat).block(levels) }
-
-/// The same with contexts that adapt within the block, from and into `s`.
-@overflow(wrap)
-pub fn residual_cost_adaptive(mut s: AdaptiveCost, cat: u32, levels: [i16]) -> u32 {
-    let list = [0i32; 64]
-    let map = 0u64
-    for i in 0..std.num.min(levels.len(), 64) {
-        list[i] = levels[i].to_i32()
-        if levels[i] != 0 { map |= 1u64 << i }
-    }
-    if map == 0 { return 0 }
-    let before = s.bits
-    put_levels(mut s, cat, (levels.len() - 1).to_u32(), map, list)
-    (s.bits - before).to_u32()
+priv fn level_cost(ctx: [u8; 1024], base: u32, t: LevelState, m: u32) -> u32 {
+    if m == 1 { return bin_cost(ctx, base + t.one, 0) + BYPASS_COST }
+    bin_cost(ctx, base + t.one, 1) + BYPASS_COST + rest_cost(m, bin_cost(ctx, base + t.more, 1), bin_cost(ctx, base + t.more, 0))
 }

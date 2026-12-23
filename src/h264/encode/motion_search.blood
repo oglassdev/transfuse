@@ -58,7 +58,7 @@ pub struct SearchGoal {
 
 /// How full-sample positions are searched, after the candidates.
 @derive(Copy, Eq)
-pub enum SearchPattern { Diamond, Hexagon, MultiHexagon, Exhaustive }
+pub enum SearchPattern { Diamond, Hexagon, MultiHexagon }
 
 @derive(Copy, Eq)
 pub struct SearchEffort {
@@ -78,15 +78,14 @@ pub struct SearchEffort {
     pub plain_halves: bool = false
 }
 
-/// `level` from 0, the fastest, to 5, exhaustive.
+/// `level` from 0, the fastest, to 4.
 pub fn SearchEffort.of(level: u32) -> SearchEffort {
     match level {
         0 => SearchEffort { pattern: .Diamond, reach: 8, half_steps: 1, quarter_steps: 1, square: false, chroma: false },
         1 => SearchEffort { pattern: .Hexagon, reach: 16, half_steps: 1, quarter_steps: 1, square: false, chroma: false },
         2 => SearchEffort { pattern: .Hexagon, reach: 16, half_steps: 2, quarter_steps: 2, square: false, chroma: true },
         3 => SearchEffort { pattern: .MultiHexagon, reach: 16, half_steps: 2, quarter_steps: 3, square: false, chroma: true },
-        4 => SearchEffort { pattern: .MultiHexagon, reach: 24, half_steps: 3, quarter_steps: 4, square: true, chroma: true },
-        _ => SearchEffort { pattern: .Exhaustive, reach: 24, half_steps: 4, quarter_steps: 4, square: true, chroma: true },
+        _ => SearchEffort { pattern: .MultiHexagon, reach: 24, half_steps: 3, quarter_steps: 4, square: true, chroma: true },
     }
 }
 
@@ -124,11 +123,14 @@ priv fn mvd_bits(d: i32) -> u32 {
     MVD_BITS[near.to_u64()].to_u32() + MVD_BITS[far.to_u64()].to_u32()
 }
 
-/// Cost of the vector `(x, y)`.
+/// The bits of the vector `(x, y)` where `pred` is predicted, as absolute error. `lambda` is that of `SearchGoal`.
 @inline(always) @overflow(wrap)
-fn SearchGoal.vector_cost(g: SearchGoal, x: i32, y: i32) -> u32 {
-    ((mvd_bits(x - g.pred.x.to_i32()) + mvd_bits(y - g.pred.y.to_i32())) * g.lambda + 32768) >> 16
+fn mv_cost(pred: transfuse.h264.Mv, lambda: u32, x: i32, y: i32) -> u32 {
+    ((mvd_bits(x - pred.x.to_i32()) + mvd_bits(y - pred.y.to_i32())) * lambda + 32768) >> 16
 }
+
+@inline(always)
+fn SearchGoal.vector_cost(g: SearchGoal, x: i32, y: i32) -> u32 { mv_cost(g.pred, g.lambda, x, y) }
 
 /// Costs of four full-sample vectors.
 @inline(always) @overflow(wrap)
@@ -332,18 +334,6 @@ priv fn Hunt.multi_hexagon(mut t: Hunt, src: [i16], r: RefPlanes, reach: i32) {
     if t.x != x || t.y != y { let _ = t.hexagon(src, r, reach) }
 }
 
-@overflow(wrap)
-priv fn Hunt.exhaustive(mut t: Hunt, src: [i16], r: RefPlanes, reach: i32) {
-    let (x, y) = (t.x, t.y)
-    for dy in -reach..reach + 1 {
-        let dx = -reach
-        while dx <= reach {
-            t.around(src, r, x, y, [dx, dx + 1, dx + 2, dx + 3], [dy, dy, dy, dy])
-            dx += 4
-        }
-    }
-}
-
 /// Finds a vector for one partition. Unless the effort has `plain_halves`, the result costs no more than any
 /// of the `candidates`, the predicted vector or the zero vector, each moved into the goal's range. At most 14
 /// candidates count.
@@ -400,7 +390,6 @@ priv fn run_search(
         .Diamond => t.diamond(src.samples, r, effort.reach),
         .Hexagon => { let _ = t.hexagon(src.samples, r, effort.reach) }
         .MultiHexagon => t.multi_hexagon(src.samples, r, effort.reach),
-        .Exhaustive => t.exhaustive(src.samples, r, effort.reach),
     }
     seeds = t.seeds
     let f = Fine { src, part, goal, chroma: effort.chroma && part.w >= 8 && part.h >= 8 && !(r.chroma is .Mono), x: 0, y: 0, cost: 4294967295, error: 0 }

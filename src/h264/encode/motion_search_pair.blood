@@ -122,8 +122,8 @@ priv fn PairHunt.offer(mut p: PairHunt, r: RefPlanes, held: [i16], list: u64, v:
                 error += blended_satd(p.src.samples, p.src.at[k] + c, r.samples, at.in_plane(r, k), r.row, held, PAIR_CB + 16 * (k - 1), blend, max, p.part.w, p.part.h)
             }
         } else {
-            let other = ChromaBlend { samples: held, at: PAIR_CB, weight: blend, max }
-            error += r.blended_chroma_error(p.src.samples, p.src.at[1] + c, p.src.at[2] + c, r.chroma_spot(p.src.x, p.src.y, p.part, vx, vy), p.part.w >> 1, other)
+            let blended = ChromaBlend { samples: held, at: PAIR_CB, weight: blend, max }
+            error += r.blended_chroma_error(p.src.samples, p.src.at[1] + c, p.src.at[2] + c, r.chroma_spot(p.src.x, p.src.y, p.part, vx, vy), p.part.w >> 1, blended)
         }
         if error + extra >= p.cost { return false }
     }

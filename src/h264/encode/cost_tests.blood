@@ -1,29 +1,40 @@
 namespace transfuse.h264.encode
 
+/// `FrozenCost` without its shortcuts.
+struct BinByBin { ctx: [u8; 1024], bits: u64 }
+
+impl BinSink for BinByBin {
+    fn bin(mut s: Self, ctx: u32, bin: u32) { s.bits += bin_cost(s.ctx, ctx, bin).to_u64() }
+    fn run(mut s: Self, ctx: u32, ones: u32, stop: bool) {
+        for _ in 0..ones { s.bin(ctx, 1) }
+        if stop { s.bin(ctx, 0) }
+    }
+    fn bypass(mut s: Self, bins: u32, count: u32) { s.bits += 256 * count.to_u64() }
+    fn terminate(mut s: Self, bin: bool) {}
+    fn samples(mut s: Self, values: [i32], bits: u32) {}
+}
+
 test "frozen residual costs add up the bins a block would take" {
     let d = Dice { state: 7 }
-    let start = AdaptiveCost.start(.P, 1, 30)
-    let sizes: [u64; 6] = [16, 15, 16, 4, 15, 64]
+    let ctx = transfuse.h264.initial_contexts(.P, 1, 30)
+    let ends: [u32; 6] = [15, 14, 15, 3, 14, 63]
     for round in 0..600u32 {
         let cat = round % 6
-        let size = sizes[cat.to_u64()]
-        let levels: [i16; 64] = [0; 64]
+        let end = ends[cat.to_u64()]
         let list = [0i32; 64]
         let map = 0u64
         let sparse = 1 + d.roll(20)
-        for i in 0..size {
+        for i in 0..(end + 1).to_u64() {
             if d.roll(sparse) != 0 { continue }
-            levels[i] = d.value(20000).to_i16()
-            list[i] = levels[i].to_i32()
-            if levels[i] != 0 { map |= 1u64 << i }
+            list[i] = d.value(20000)
+            if list[i] != 0 { map |= 1u64 << i }
         }
-        let bins = FrozenCost { ctx: start.ctx }
-        if map != 0 { put_levels(mut bins, cat, (size - 1).to_u32(), map, list) }
-        assert residual_cost(start.ctx, cat, levels[0..size]).to_u64() == bins.bits
-        // Adapting changes the estimate of one block, but not by much.
-        let running = start
-        let adaptive = residual_cost_adaptive(mut running, cat, levels[0..size]).to_u64()
-        assert adaptive == running.bits && adaptive <= bins.bits * 3 / 2 && bins.bits <= adaptive * 3 / 2 + 1024
+        if map == 0 { continue }
+        let fast = FrozenCost { ctx }
+        let slow = BinByBin { ctx, bits: 0 }
+        fast.levels(cat, end, map, list)
+        slow.levels(cat, end, map, list)
+        assert fast.bits == slow.bits
     }
 }
 
@@ -38,8 +49,8 @@ test "adaptive costs match the size of written slices" {
         h.kind = match round % 3 { 0 => .I, 1 => .P, _ => .B }
         h.num_ref = match round % 3 { 0 => [0, 0], 1 => [3, 0], _ => [2, 2] }
         let picture = random_picture(mut d, sps, h, 35)
-        let cost = AdaptiveCost.start(h.kind, 0, h.qp)
-        put_slice(mut cost, picture, CodeParams.of(sps, pps, h), 0, h.qp)
+        let cost = AdaptiveCost { ctx: transfuse.h264.initial_contexts(h.kind, 0, h.qp) }
+        put_slice(mut cost, picture, CodeParams.of(sps, h), 0, h.qp)
         let real = write_slice(picture, sps, pps, h).len() * 8
         let bits = cost.bits / 256
         assert bits * 100 > real * 98 && bits * 100 < real * 102

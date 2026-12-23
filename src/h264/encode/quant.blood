@@ -98,8 +98,8 @@ pub struct QuantRule {
 /// Puts all blocks of a plane before those of the next one, which is the coding order.
 @overflow(wrap)
 fn group_planes(mut levels: Vec<i32>) {
-    let from = levels.clone()
-    levels.clear()
+    let from = std.mem.take(mut levels)
+    levels.reserve(from.len())
     for plane in 0..3u32 {
         let at = 0u64
         while at < from.len() {

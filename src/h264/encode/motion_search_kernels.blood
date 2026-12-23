@@ -51,13 +51,6 @@ pub fn block_ssd(a: [i16], b: [i16], at: u64, w: u64, h: u64) -> u32 {
     std.simd.i32x8.reduce_add(sum).to_u32()
 }
 
-/// A quarter of the sum of absolute 8x8 Hadamard coefficients. Both sides are multiples of 8.
-pub fn block_satd8(src: [i16], from: u64, ref: [i16], s: Spot, stride: u64, w: u64, h: u64) -> u32 {
-    if w == 16 {
-        if h == 16 { measure8(Compared.at(src, from, ref, s, stride, 16, 16), 16, 16) } else { measure8(Compared.at(src, from, ref, s, stride, 16, 8), 16, 8) }
-    } else if h == 16 { measure8(Compared.at(src, from, ref, s, stride, 8, 16), 8, 16) } else { measure8(Compared.at(src, from, ref, s, stride, 8, 8), 8, 8) }
-}
-
 /// Gives every size its own kernel, where bounds of the source are known.
 @inline(always)
 priv fn measure_sized(src: [i16], from: u64, ref: [i16], s: Spot, stride: u64, w: u64, h: u64, m: Metric) -> u32 {
@@ -119,20 +112,6 @@ priv fn spread_beside(v: simd<i16, 16>) -> simd<i32, 8> {
 }
 @inline(always) @overflow(wrap)
 priv fn positive(v: i16) -> i32 { v.to_i32() & 65535 }
-
-@inline(always) @overflow(wrap)
-priv fn measure8(c: Compared, w: u64, h: u64) -> u32 {
-    let sum = eight_rows(c, 0, w)
-    if h == 16 { sum = sum + eight_rows(c, 8, w) }
-    ((std.simd.i32x8.reduce_add(sum) + 1) >> 1).to_u32()
-}
-@inline(always) @overflow(wrap)
-priv fn eight_rows(c: Compared, y: u64, w: u64) -> simd<i32, 8> {
-    transformed8([
-        c.difference(y, w, false), c.difference(y + 1, w, false), c.difference(y + 2, w, false), c.difference(y + 3, w, false),
-        c.difference(y + 4, w, false), c.difference(y + 5, w, false), c.difference(y + 6, w, false), c.difference(y + 7, w, false),
-    ])
-}
 
 /// Source less prediction for row `y`; for narrow blocks with row `y + 4` in the upper lanes if `paired`.
 @inline(always) @overflow(wrap)

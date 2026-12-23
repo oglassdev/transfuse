@@ -40,9 +40,9 @@ test "a decoder builds the planned reference lists and shows pictures in order" 
         for refs in [1u64, 2, 3, 5] {
             // Forward prediction only is what a decoder expects anyway.
             assert follow(LookaheadOptions { max_b: 0, refs, max_key: 17, ..standard() }, 40) == (0, 0)
-            for levels in [0u64, 1, 2] { let _ = follow(LookaheadOptions { max_b: 7, pyramid: levels, adaptive_b: false, refs, ..standard() }, 40) }
+            for levels in [0u64, 1, 2] { let _ = follow(LookaheadOptions { max_b: 7, pyramid: levels, refs, ..standard() }, 40) }
         }
-        let (changed, marked) = follow(LookaheadOptions { max_b: 3, adaptive_b: false, refs: 4, ..standard() }, 40)
+        let (changed, marked) = follow(LookaheadOptions { max_b: 3, refs: 4, ..standard() }, 40)
         assert changed > 0 && marked > 0
     }
 }

@@ -1,0 +1,320 @@
+namespace transfuse.media
+
+/// A picture that is read while it is still being written. Samples sit in words of eight 8-bit or
+/// four 16-bit samples, and `lines` says how many of each field's luma lines are final.
+pub struct Canvas {
+    pub layout: Layout
+    /// Where the planes are in `words`, in samples.
+    pub planes: [Plane; 3]
+    priv words: Vec<std.sync.Atomic<u64>>
+    priv deep: bool
+    /// Top field, or all of a picture without fields, at 0; bottom field at `FIELD_STEP`.
+    priv lines: Vec<std.sync.Atomic<u64>>
+}
+
+/// Keeps rows of wide pictures from sharing cache sets, and vector loads inside the buffer.
+priv const ROW_GAP: u64 = 64
+/// Keeps the counters in separate cache lines.
+priv const FIELD_STEP: u64 = 16
+
+pub fn Canvas.new(f: Format) -> Canvas {
+    let layout = Layout.of(f)
+    let deep = f.luma_bits > 8 || f.chroma_bits > 8
+    let planes = layout.planes
+    let at = 0u64
+    for p in 0..3u64 {
+        let stride = (layout.planes[p].width + 15) / 16 * 16 + ROW_GAP
+        planes[p] = Plane { at, stride, ..layout.planes[p] }
+        at += layout.planes[p].height * stride
+    }
+    let words = std.Vec.zeroed_atomic_u64((at + ROW_GAP) / (if deep { 4 } else { 8 }))
+    Canvas { layout, planes, words, deep, lines: std.Vec.zeroed_atomic_u64(2 * FIELD_STEP) }
+}
+
+/// Where line `l` of plane `p` starts.
+@inline(always) @overflow(wrap)
+pub fn Canvas.line(c: Canvas, p: u64, l: u64) -> u64 { c.planes[p].at + l * c.planes[p].stride }
+
+/// Copies `w` by `h` samples from `(x, y)` of plane `p`, which may be the lines of one field, to rows `row`
+/// apart. Coordinates are clamped into the plane, and `w` is at most 96. Returns where in each row the first
+/// sample is, at most 7. What is around the samples, up to a multiple of 16, is overwritten.
+@inline @overflow(wrap)
+pub fn Canvas.window(c: Canvas, p: Plane, x: i32, y: i32, w: u64, h: u64, mut out: [i16], row: u64) -> u64 {
+    if x < 0 || x + w.to_i32() > p.width.to_i32() { return c.window_padded(p, x, y, w, h, mut out, row) }
+    let bottom = p.height.to_i32() - 1
+    let first = p.at + x.to_u64()
+    if y >= 0 && y + h.to_i32() <= bottom + 1 {
+        if c.deep { c.deep_rows(first + y.to_u64() * p.stride, p.stride, w, h, mut out, 0, row) }
+        else { c.byte_rows(first + y.to_u64() * p.stride, p.stride, w, h, mut out, 0, row) }
+    } else {
+        for j in 0..h {
+            let yy = y + j.to_i32()
+            let line = if yy < 0 { 0i32 } else if yy > bottom { bottom } else { yy }
+            if c.deep { c.deep_rows(first + line.to_u64() * p.stride, p.stride, w, 1, mut out, j * row, row) }
+            else { c.byte_rows(first + line.to_u64() * p.stride, p.stride, w, 1, mut out, j * row, row) }
+        }
+    }
+    first & (if c.deep { 3 } else { 7 })
+}
+
+// Both go down one column of vectors after the other: the processor then sees loads a constant distance apart and
+// fetches the next rows ahead of time.
+@inline(always) @overflow(wrap)
+priv fn Canvas.byte_rows(c: Canvas, first: u64, stride: u64, w: u64, h: u64, mut out: [i16], to: u64, row: u64) {
+    let words: [std.sync.Atomic<u64>] = c.words
+    let n = ((first & 7) + w + 15) >> 4
+    for k in 0..n {
+        let at = (first >> 3) + 2 * k
+        let d = to + 16 * k
+        for _ in 0..h {
+            let r = words[at..at + 2]
+            std.simd.i16x16.store_slice(widen(r[0].load(.Relaxed), r[1].load(.Relaxed)), mut out, d)
+            at += stride >> 3
+            d += row
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn Canvas.deep_rows(c: Canvas, first: u64, stride: u64, w: u64, h: u64, mut out: [i16], to: u64, row: u64) {
+    let words: [std.sync.Atomic<u64>] = c.words
+    let n = ((first & 3) + w + 15) >> 4
+    for k in 0..n {
+        let at = (first >> 2) + 4 * k
+        let d = to + 16 * k
+        for _ in 0..h {
+            let r = words[at..at + 4]
+            put_eight(r[0].load(.Relaxed), r[1].load(.Relaxed), mut out, d)
+            put_eight(r[2].load(.Relaxed), r[3].load(.Relaxed), mut out, d + 8)
+            at += stride >> 2
+            d += row
+        }
+    }
+}
+
+/// `window` for blocks that reach over the left or right edge.
+@inline(never) @overflow(wrap)
+priv fn Canvas.window_padded(c: Canvas, p: Plane, x: i32, y: i32, w: u64, h: u64, mut out: [i16], row: u64) -> u64 {
+    if p.width == 0 || p.height == 0 { return 0 }
+    let last = p.width.to_i32() - 1
+    // The columns to take samples from, inside the plane.
+    let from = if x < 0 { 0i32 } else if x > last { last } else { x }
+    let span = std.num.min(w, (last + 1 - from).to_u64())
+    let t = [0i16; 112]
+    for j in 0..h {
+        let off = c.window(p, from, y + j.to_i32(), span, 1, mut t, 112)
+        for i in 0..w {
+            let col = x + i.to_i32()
+            let k = if col < 0 { 0i32 } else if col > last { last } else { col }
+            out[j * row + i] = t[off + (k - from).to_u64()]
+        }
+    }
+    0
+}
+
+@inline(always)
+priv fn widen(a: u64, b: u64) -> simd<i16, 16> {
+    let t = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut t, 0, a)
+    std.bytes.store_u64_le_slice(mut t, 8, b)
+    std.simd.i16x16.widen_u8(std.simd.u8x16.load(t, 0))
+}
+
+/// Stores two words of four 16-bit samples.
+@inline(always)
+priv fn put_eight(a: u64, b: u64, mut out: [i16], to: u64) {
+    let t = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut t, 0, a)
+    std.bytes.store_u64_le_slice(mut t, 8, b)
+    std.simd.i16x8.store_slice(std.simd.i16x8.load(t, 0), mut out, to)
+}
+
+/// Copies a block straight to `to`, rows `row` apart, unless part of it is outside the plane: then it returns
+/// false. Overwrites what is right of the block, up to a multiple of 8, or of 16 if it is wider than 8.
+@inline @overflow(wrap)
+pub fn Canvas.copy_block(c: Canvas, p: Plane, x: i32, y: i32, w: u64, h: u64, mut out: [i16], to: u64, row: u64) -> bool {
+    if x < 0 || y < 0 || x + w.to_i32() > p.width.to_i32() || y + h.to_i32() > p.height.to_i32() { return false }
+    let words: [std.sync.Atomic<u64>] = c.words
+    let first = p.at + y.to_u64() * p.stride + x.to_u64()
+    if c.deep {
+        let s = (first & 3) * 16
+        let up = 48 - s
+        let i = 0u64
+        while i < w {
+            let at = (first + i) >> 2
+            let d = to + i
+            for _ in 0..h {
+                let r = words[at..at + 3]
+                let b = r[1].load(.Relaxed)
+                put_eight((r[0].load(.Relaxed) >> s) | ((b << 16) << up), (b >> s) | ((r[2].load(.Relaxed) << 16) << up), mut out, d)
+                at += p.stride >> 2
+                d += row
+            }
+            i += 8
+        }
+        return true
+    }
+    let s = (first & 7) * 8
+    let up = 56 - s
+    let i = 0u64
+    while i < w {
+        let at = (first + i) >> 3
+        let d = to + i
+        for _ in 0..h {
+            if w - i <= 8 {
+                let r = words[at..at + 2]
+                let v = widen((r[0].load(.Relaxed) >> s) | ((r[1].load(.Relaxed) << 8) << up), 0)
+                let t = [0u8; 32]
+                std.simd.i16x16.store(v, mut t, 0)
+                std.simd.i16x8.store_slice(std.simd.i16x8.load(t, 0), mut out, d)
+            } else {
+                let r = words[at..at + 3]
+                let b = r[1].load(.Relaxed)
+                std.simd.i16x16.store_slice(widen((r[0].load(.Relaxed) >> s) | ((b << 8) << up), (b >> s) | ((r[2].load(.Relaxed) << 8) << up)), mut out, d)
+            }
+            at += p.stride >> 3
+            d += row
+        }
+        i += 16
+    }
+    true
+}
+
+/// Stores a run of samples whose length and place are multiples of eight.
+@inline @overflow(wrap)
+pub fn Canvas.put(c: Canvas, at: u64, s: [i16]) {
+    let words: [std.sync.Atomic<u64>] = c.words
+    if c.deep {
+        let to = words[at / 4..at / 4 + s.len() / 4]
+        let i = 0u64
+        while i + 1 < to.len() {
+            let v = [0u8; 16]
+            std.simd.i16x8.store(std.simd.i16x8.load_slice(s, 4 * i), mut v, 0)
+            to[i].store(std.bytes.load_u64_le(v, 0), .Relaxed)
+            to[i + 1].store(std.bytes.load_u64_le(v, 8), .Relaxed)
+            i += 2
+        }
+        return
+    }
+    let to = words[at / 8..at / 8 + s.len() / 8]
+    let i = 0u64
+    let t = [0u8; 16]
+    let even = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 128, 128, 128, 128, 128, 128, 128, 128])
+    while i + 1 < to.len() {
+        let v = [0u8; 32]
+        std.simd.i16x16.store(std.simd.i16x16.load_slice(s, 8 * i), mut v, 0)
+        std.simd.u8x16.store(std.simd.u8x16.load(v, 0).swizzle(even), mut t, 0)
+        to[i].store(std.bytes.load_u64_le(t, 0), .Relaxed)
+        std.simd.u8x16.store(std.simd.u8x16.load(v, 16).swizzle(even), mut t, 0)
+        to[i + 1].store(std.bytes.load_u64_le(t, 0), .Relaxed)
+        i += 2
+    }
+    if i < to.len() {
+        let v = 0u64
+        for k in 0..8u64 { v = v | (s[8 * i + k].to_u64() << (8 * k)) }
+        to[i].store(v, .Relaxed)
+    }
+}
+
+@overflow(wrap)
+priv fn Canvas.sample(c: Canvas, at: u64) -> i16 {
+    let words: [std.sync.Atomic<u64>] = c.words
+    if c.deep {
+        let v = words[at / 4].load(.Relaxed)
+        return ((v >> (16 * (at & 3))) & 0xffff).to_i16()
+    }
+    let v = words[at / 8].load(.Relaxed)
+    ((v >> (8 * (at & 7))) & 255).to_i16()
+}
+
+/// Makes a picture mid-grey and final. Nobody else may be using it.
+@overflow(wrap)
+pub fn Canvas.fill_grey(c: Canvas) {
+    let words: [std.sync.Atomic<u64>] = c.words
+    for i in 0..3u64 {
+        let v = (mid_sample(if i == 0 { c.layout.format.luma_bits } else { c.layout.format.chroma_bits }).to_i32() & 0xffff).to_u64()
+        let all = if c.deep { v * 0x0001_0001_0001_0001 } else { v * 0x0101_0101_0101_0101 }
+        let p = c.planes[i]
+        let shift: u64 = if c.deep { 2 } else { 3 }
+        for k in (p.at >> shift)..((p.at + p.height * p.stride) >> shift) { words[k].store(all, .Relaxed) }
+    }
+    c.set_lines(c.layout.format.height, c.layout.format.height)
+}
+
+/// Whether `need` luma lines are final in each field that `top` and `bottom` ask for.
+@inline @overflow(wrap)
+pub fn Canvas.has_lines(c: Canvas, top: bool, bottom: bool, need: u64) -> bool {
+    let l: [std.sync.Atomic<u64>] = c.lines
+    (!top || l[0].load(.Acquire) >= need) && (!bottom || l[FIELD_STEP].load(.Acquire) >= need)
+}
+
+/// How many lines of each field are final now. A picture without fields counts all its lines as the top one's.
+@overflow(wrap)
+pub fn Canvas.set_lines(c: Canvas, top: u64, bottom: u64) {
+    let l: [std.sync.Atomic<u64>] = c.lines
+    l[0].store(top, .Release)
+    l[FIELD_STEP].store(bottom, .Release)
+}
+
+@overflow(wrap)
+pub fn Canvas.set_field(c: Canvas, bottom: bool, n: u64) {
+    let l: [std.sync.Atomic<u64>] = c.lines
+    if bottom { l[FIELD_STEP].store(n, .Release) } else { l[0].store(n, .Release) }
+}
+
+/// Appends the cropped picture like `Picture.write_raw`. With `single`, the lines of that field, the bottom one if
+/// true, stand in for the other's.
+@overflow(wrap)
+pub fn Canvas.write_raw(c: Canvas, crop: Crop, single: Option<bool>, mut out: std.bytes.Bytes) {
+    let f = c.layout.format
+    let words: [std.sync.Atomic<u64>] = c.words
+    let size = if c.deep { 2u64 } else { 1 }
+    for i in 0..3u64 {
+        let p = c.planes[i]
+        if p.width == 0 { continue }
+        let sx = if i == 0 { 0 } else { f.chroma.shift_x() }
+        let sy = if i == 0 { 0 } else { f.chroma.shift_y() }
+        let offset = sample_offset(if i == 0 { f.luma_bits } else { f.chroma_bits })
+        let n = (crop.width >> sx) * size
+        let line: Vec<u8> = Vec.filled(n + 16, 0u8)
+        for y in (crop.top >> sy)..(crop.top + crop.height) >> sy {
+            let l = if single is .Some(bottom) { if bottom { y | 1 } else { y & 0xffff_fffe } } else { y }
+            let first = c.line(i, l) + (crop.left >> sx)
+            if offset != 0 {
+                for x in 0..n / 2 {
+                    let v = c.sample(first + x).to_i32() + offset
+                    line[2 * x] = (v & 255).to_u8()
+                    line[2 * x + 1] = ((v >> 8) & 255).to_u8()
+                }
+                out.push_bytes(line[0..n])
+                continue
+            }
+            let from = first * size
+            let skip = from & 7
+            for k in 0..(skip + n + 7) / 8 { std.bytes.store_u64_le_slice(mut line, 8 * k, words[(from >> 3) + k].load(.Relaxed)) }
+            out.push_bytes(line[skip..skip + n])
+        }
+    }
+}
+
+/// Keeps samples for another thread, four to a word. Their number is a multiple of eight.
+@overflow(wrap)
+pub fn keep_samples(s: [i16], words: [std.sync.Atomic<u64>], at: u64) {
+    let to = words[at..at + s.len() / 4]
+    let i = 0u64
+    let v = [0u8; 16]
+    while i + 1 < to.len() {
+        std.simd.i16x8.store(std.simd.i16x8.load_slice(s, 4 * i), mut v, 0)
+        to[i].store(std.bytes.load_u64_le(v, 0), .Relaxed)
+        to[i + 1].store(std.bytes.load_u64_le(v, 8), .Relaxed)
+        i += 2
+    }
+}
+
+/// Gets samples back from `keep_samples`.
+@overflow(wrap)
+pub fn load_samples(words: [std.sync.Atomic<u64>], at: u64, mut out: [i16]) {
+    let from = words[at..at + out.len() / 4]
+    let i = 0u64
+    while i + 1 < from.len() { put_eight(from[i].load(.Relaxed), from[i + 1].load(.Relaxed), mut out, 4 * i); i += 2 }
+}

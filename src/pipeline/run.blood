@@ -1,0 +1,273 @@
+namespace transfuse.pipeline
+
+/// Pictures on their way at once, at most. More of them are a little faster but take more memory: with 16 threads
+/// 14 instead of 10 made HEVC 3% faster and took 25% more. Fewer threads get two more pictures than threads.
+priv const MOST_PICTURES: u64 = 10
+
+/// How threads that ran out of work sleep.
+struct Gate<J, S, M> { reports: std.sync.Channel<Report<J, S, M>>, workers: std.sync.Semaphore, control: std.sync.Semaphore }
+
+fn Gate.open<J, S, M>(g: Gate<J, S, M>, w: Wake) {
+    if w.worker { std.sync.Semaphore.release(g.workers, 1) }
+    if w.control { std.sync.Semaphore.release(g.control, 1) }
+}
+
+/// The only thing that ever fills this is `window` pictures and a report from every worker.
+fn Gate.report<J, S, M>(g: Gate<J, S, M>, move r: Report<J, S, M>) {
+    match g.reports.try_send(move r) {
+        .Ok(_) => {},
+        .Err(.Full { item }) | .Err(.Closed { item }) => drop_report<J, S, M>(move item),
+    }
+}
+
+fn drop_report<J, S, M>(move r: Report<J, S, M>) {
+    match move r {
+        .Row { .. } => {},
+        .Parsed { job, .. } => std.sync.Shared.release(move job),
+        .Moved { done, .. } => { let Moved { drawn, motion, .. } = move done; drop_drawn<J, S, M>(move drawn); std.sync.Shared.release(move motion) },
+        .New { planned } => {
+            let Planned { parse, greys, spare } = move planned
+            spare.drain_with { move m => std.sync.Shared.release(move m) }
+            let Parse { job, sets } = move parse
+            std.sync.Shared.release(move job)
+            std.sync.Shared.release(move sets)
+            greys.drain_with { move g => std.sync.Shared.release(move g) }
+        },
+    }
+}
+
+/// Decodes a stream: `d` plans its pictures, which are drawn as far as their sources allow and handed to `emit`
+/// in output order. Of several failures the first in decoding order counts, and pictures before it are handed over.
+pub fn run<P: Source<J, S>, J: Body<S, M> + std.Portable + std.Shareable, S: std.Portable + std.Shareable, M: std.Portable + std.Shareable, E>(mut d: P, data: [u8], emit: |transfuse.media.Canvas, Due| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+    run_on<P, J, S, M, E>(mut d, data, std.tasks.Tasks.width(), emit)?
+}
+
+/// `run` on `width` threads.
+fn run_on<P: Source<J, S>, J: Body<S, M> + std.Portable + std.Shareable, S: std.Portable + std.Shareable, M: std.Portable + std.Shareable, E>(mut d: P, data: [u8], width: u64, emit: |transfuse.media.Canvas, Due| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+    let pool: Vec<transfuse.media.Canvas> = []
+    let buffers = Buffers.new()
+    let motions: Vec<Option<std.sync.Shared<M>>> = Vec.new_linear()
+    defer drop_motions<M>(move motions)
+    let sets: Option<std.sync.Shared<S>> = .None
+    defer drop_option<S>(move sets)
+    let window = if width < 2 { 1u64 } else { std.num.min(width + 2, MOST_PICTURES) }
+    loop {
+        let ended = run_session<P, J, S, M, E>(mut d, data, mut buffers, pool, mut motions, mut sets, window, width, emit)?
+        if ended is .Some(end) {
+            for x in end.rest { emit(pool[x.at], x)? }
+            if end.failure is .Some(e) { fail e.clone() }
+            return
+        }
+        buffers.refill(mut pool, window)
+    }
+}
+
+fn drop_option<S: std.Portable + std.Shareable>(move x: Option<std.sync.Shared<S>>) { if move x is .Some(s) { std.sync.Shared.release(move s) } }
+
+/// What to hand over at the end of the stream, and why it ended early.
+struct End { rest: Vec<Due>, failure: Option<transfuse.media.Error> }
+
+/// Runs the control thread and the workers until the stream ends, or there is no buffer for the next picture.
+/// No picture is on its way then.
+fn run_session<P: Source<J, S>, J: Body<S, M> + std.Portable + std.Shareable, S: std.Portable + std.Shareable, M: std.Portable + std.Shareable, E>(mut d: P, data: [u8], mut buffers: Buffers, pool: [transfuse.media.Canvas], mut motions: Vec<Option<std.sync.Shared<M>>>, mut sets: Option<std.sync.Shared<S>>, window: u64, width: u64, emit: |transfuse.media.Canvas, Due| -> () from {} fails E) -> Option<End> needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+    let old: Vec<Option<std.sync.Shared<M>>> = std.mem.replace(mut motions, Vec.new_linear())
+    let start: Board<J, S, M> = Board.new<J, S, M>(window, pool.len(), buffers.planned, move old)
+    let board: std.sync.Mutex<Board<J, S, M>> = std.sync.Mutex.new(move start)
+    let reports: std.sync.Channel<Report<J, S, M>> = std.sync.Channel.new(window + width + 1)
+    let gate: Gate<J, S, M> = Gate { reports: move reports, workers: std.sync.Semaphore.new(0), control: std.sync.Semaphore.new(0) }
+    defer {
+        let last = std.mem.replace(mut motions, Board.close<J, S, M>(std.sync.Mutex.into_inner(move board)))
+        drop_motions<M>(move last)
+        let Gate { reports, .. } = move gate
+        std.sync.Channel.close_drain(move reports) { move r => drop_report<J, S, M>(move r) }
+    }
+    if width < 2 { return control<P, J, S, M, E>(mut d, data, mut buffers, pool, board, gate, mut sets, window, emit)? }
+    let ended: Option<End> = .None
+    scope {
+        let workers = fork { std.tasks.run_workers(width - 1) { _ => work<J, S, M>(board, gate, data, pool) } }
+        defer {
+            board.with { mut b => b.quit = true }
+            std.sync.Semaphore.release(gate.workers, width)
+            let _ = std.tasks.Task.join_ok(move workers)
+        }
+        ended = control<P, J, S, M, E>(mut d, data, mut buffers, pool, board, gate, mut sets, window, emit)?
+    }
+    ended
+}
+
+fn work<J: Body<S, M> + std.Portable + std.Shareable, S: std.Portable + std.Shareable, M: std.Portable + std.Shareable>(board: std.sync.Mutex<Board<J, S, M>>, gate: Gate<J, S, M>, data: [u8], pool: [transfuse.media.Canvas]) -> u64 {
+    let scratch = Scratch.new()
+    loop {
+        let next: Next<J, S, M> = board.with { mut b => Board.turn<J, S, M>(mut b, gate.reports, pool) }
+        let Next { work: w, wake } = move next
+        gate.open(wake)
+        match move w {
+            .Quit => { return 0 },
+            .Idle => std.sync.Semaphore.acquire(gate.workers, 1),
+            w => carry_out<J, S, M>(move w, gate, data, pool, mut scratch),
+        }
+    }
+}
+
+fn carry_out<J: Body<S, M> + std.Portable + std.Shareable, S: std.Portable + std.Shareable, M: std.Portable + std.Shareable>(move w: Work<J, S, M>, gate: Gate<J, S, M>, data: [u8], pool: [transfuse.media.Canvas], mut scratch: Scratch) {
+    match move w {
+        .Idle | .Quit => {},
+        .Parse { at, planned } => {
+            let Parse { job, sets } = move planned
+            let .Some(own) = sole<Job<J>>(move job) else { std.sync.Shared.release(move sets); return }
+            let parsed = std.sync.Shared.with(sets) { s => parse<J, S, M>(mut own, data, s) }
+            if parsed.err() is .Some(e) { own.ticket.failure = .Some(e.clone()) }
+            std.sync.Shared.release(move sets)
+            gate.report(.Parsed { at, job: std.sync.Shared.new<Job<J>>(move own) })
+        },
+        .Move { at, next } => {
+            let Move { job, sets, cols, buffers, motion: spare } = move next
+            let .Some(own) = sole<Job<J>>(move job) else {
+                std.sync.Shared.release(move sets)
+                cols.drain_with { move c => std.sync.Shared.release(move c) }
+                if move spare is .Some(m) { std.sync.Shared.release(move m) }
+                return
+            }
+            let old: Option<M> = if move spare is .Some(m) { sole<M>(move m) } else { .None }
+            let motion = move old ?? own.body.no_motion()
+            let made: Result<Vec<u64>, transfuse.media.Error> = std.sync.Shared.with(sets) { s => derive<J, S, M>(mut own, s, MotionStore { buffers, motions: cols }, mut motion, pool) }
+            cols.drain_with { move c => std.sync.Shared.release(move c) }
+            let needs: Vec<u64> = []
+            let failure: Option<transfuse.media.Error> = .None
+            match move made {
+                .Ok(n) => { needs = move n },
+                .Err(e) => { failure = .Some(move e) },
+            }
+            let m = std.sync.Shared.new<M>(move motion)
+            let to = own.ticket.to
+            own.ticket.failure = failure.clone()
+            let kept = m.share()
+            let whole: Drawn<J, S, M> = Drawn { job: std.sync.Shared.new<Job<J>>(move own), sets: move sets, motion: move m }
+            let drawn = std.sync.Shared.new<Drawn<J, S, M>>(move whole)
+            gate.report(.Moved { at, done: Moved { drawn: move drawn, motion: move kept, to, needs: move needs, failure: move failure } })
+        },
+        .Row { at, y, drawn } => {
+            std.sync.Shared.with(drawn) { d =>
+                std.sync.Shared.with(d.job) { j => std.sync.Shared.with(d.sets) { s => std.sync.Shared.with(d.motion) { m => j.body.draw_row(j.ticket, s, m, y, pool, mut scratch) } } }
+            }
+            drop_drawn<J, S, M>(move drawn)
+            gate.report(.Row { at })
+        },
+    }
+}
+
+/// The value of a handle nobody else has.
+fn sole<T: std.Portable + std.Shareable>(move s: std.sync.Shared<T>) -> Option<T> {
+    match std.sync.Shared.try_unwrap(move s) {
+        .Ok(x) => .Some(move x),
+        .Err(still) => { std.sync.Shared.release(move still); .None },
+    }
+}
+
+fn parse<J: Body<S, M>, S, M>(mut j: Job<J>, data: [u8], sets: S) -> Result<(), transfuse.media.Error> { try j.body.parse(mut j.ticket, data, sets) }
+
+fn derive<J: Body<S, M>, S, M>(mut j: Job<J>, sets: S, store: MotionStore<M>, mut m: M, pool: [transfuse.media.Canvas]) -> Result<Vec<u64>, transfuse.media.Error> {
+    try j.body.derive(j.ticket, sets, store, mut m, pool)
+}
+
+/// Plans pictures, hands over finished ones, and works like the others otherwise.
+fn control<P: Source<J, S>, J: Body<S, M> + std.Portable + std.Shareable, S: std.Portable + std.Shareable, M: std.Portable + std.Shareable, E>(mut d: P, data: [u8], mut buffers: Buffers, pool: [transfuse.media.Canvas], board: std.sync.Mutex<Board<J, S, M>>, gate: Gate<J, S, M>, mut sets: Option<std.sync.Shared<S>>, window: u64, emit: |transfuse.media.Canvas, Due| -> () from {} fails E) -> Option<End> fails { transfuse.media.Error, E } {
+    let scratch = Scratch.new()
+    let first = 0u64
+    let left = 0u64
+    let ready: Vec<Job<J>> = []
+    let refill = false
+    let ended: Option<End> = .None
+    loop {
+        // Hand over what is finished.
+        loop {
+            let gone = leave<P, J, S, M, E>(mut d, mut buffers, pool, board, emit)?
+            if !gone { break }
+            first += 1
+        }
+        if ready.is_empty() && !refill && ended is .None {
+            let step: Step<J, S> = d.plan_picture(data, mut buffers, pool)
+            match move step {
+                .Picture { planned } => {
+                    let Fresh { job, sets: fresh } = move planned
+                    ready.push(move job)
+                    if move fresh is .Some(f) {
+                        let old = std.mem.replace(mut sets, .Some(std.sync.Shared.new<S>(move f)))
+                        if move old is .Some(o) { std.sync.Shared.release(move o) }
+                    }
+                },
+                .Refill => { refill = true },
+                .End { rest, failure } => { ended = .Some(End { rest: move rest, failure: move failure }) },
+            }
+        }
+        if !ready.is_empty() && left - first < window {
+            let job = ready.pop() ?? continue
+            if sets is .Some(s) { start<J, S, M>(move job, s, pool, board, gate) }
+            left += 1
+            gate.open(board.with { mut b => b.apply_all(gate.reports); b.wake(pool) })
+            continue
+        }
+        if first == left && ready.is_empty() { return std.mem.take(mut ended) }
+        let next: Next<J, S, M> = board.with { mut b => Board.turn_control<J, S, M>(mut b, gate.reports, pool) }
+        let Next { work: w, wake } = move next
+        gate.open(wake)
+        match move w {
+            .Quit => { return .None },
+            .Idle => std.sync.Semaphore.acquire(gate.control, 1),
+            w => {
+                carry_out<J, S, M>(move w, gate, data, pool, mut scratch)
+                gate.open(board.with { mut b => b.apply_all(gate.reports); b.wake(pool) })
+            },
+        }
+    }
+}
+
+/// Puts a planned picture on the board.
+fn start<J: Body<S, M> + std.Portable + std.Shareable, S: std.Portable + std.Shareable, M: std.Portable + std.Shareable>(move job: Job<J>, sets: std.sync.Shared<S>, pool: [transfuse.media.Canvas], board: std.sync.Mutex<Board<J, S, M>>, gate: Gate<J, S, M>) {
+    let greys: Vec<std.sync.Shared<M>> = Vec.new_linear()
+    for _ in job.ticket.greys { greys.push_linear(std.sync.Shared.new<M>(job.body.no_motion())) }
+    let spare: Vec<std.sync.Shared<M>> = Vec.new_linear()
+    if board.with({ mut b => b.apply_all(gate.reports); b.lacks_motion() }) {
+        let m = job.body.no_motion()
+        std.sync.Shared.with(sets) { x => job.body.size_motion(x, mut m) }
+        spare.push_linear(std.sync.Shared.new<M>(move m))
+    }
+    gate.report(.New { planned: Planned { parse: Parse { job: std.sync.Shared.new<Job<J>>(move job), sets: sets.share() }, greys: move greys, spare: move spare } })
+}
+
+/// Hands over the first picture if it is finished.
+fn leave<P: Source<J, S>, J: std.Portable, S: std.Portable, M: std.Portable, E>(mut d: P, mut buffers: Buffers, pool: [transfuse.media.Canvas], board: std.sync.Mutex<Board<J, S, M>>, emit: |transfuse.media.Canvas, Due| -> () from {} fails E) -> bool fails { transfuse.media.Error, E } {
+    let gone: Gone<J, S, M> = board.with { mut b => b.take_first() }
+    let s = match move gone {
+        .Nobody => { return false },
+        .Failed { job } => {
+            let own = sole<Job<J>>(move job) ?? return true
+            return give_up<E>(own.ticket, pool, emit)?
+        },
+        .Whole { drawn } => drawn,
+    }
+    match std.sync.Shared.try_unwrap(move s) {
+        .Ok(x) => {
+            let Drawn { job, sets, motion } = move x
+            std.sync.Shared.release(move sets)
+            std.sync.Shared.release(move motion)
+            let one = sole<Job<J>>(move job) ?? return true
+            let Job { ticket, body } = move one
+            if ticket.failure is .None {
+                let settled = try d.settle(move body)
+                if settled.err() is .Some(e) { ticket.failure = .Some(e.clone()) }
+            }
+            if !(ticket.failure is .None) { return give_up<E>(ticket, pool, emit)? }
+            for x in ticket.due { emit(pool[x.at], x)? }
+            for b in ticket.freed { buffers.release(b, pool) }
+        },
+        .Err(still) => drop_drawn<J, S, M>(move still),
+    }
+    true
+}
+
+/// Hands over what decoded before a picture that can't be, and fails.
+fn give_up<E>(t: Ticket, pool: [transfuse.media.Canvas], emit: |transfuse.media.Canvas, Due| -> () from {} fails E) -> bool fails { transfuse.media.Error, E } {
+    for x in t.lost { emit(pool[x.at], x)? }
+    fail t.failure.clone() ?? .Malformed { what: "a picture can't be decoded" }
+}

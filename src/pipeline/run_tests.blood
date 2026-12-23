@@ -1,0 +1,241 @@
+namespace transfuse.pipeline
+
+// A codec whose pictures are 16 samples wide, in rows of 16 lines. All samples of a line are the same number, made
+// from the picture's own, its motion, its sources and the line above.
+
+priv const ROW: u64 = 16
+priv const SLOTS: u64 = 4
+
+@derive(Copy, Eq)
+priv enum Break { No, Parse, Derive, Settle }
+
+/// A picture of the test stream. Pictures are named by their number in decoding order.
+priv struct Toy {
+    rows: u64
+    slot: u64
+    /// Slots it predicts from, how many lines below its own it reads, and whose motion it uses.
+    refs: Vec<u64>
+    reach: u64
+    col: Option<u64>
+    /// What it only predicts from once parsing says so.
+    late: Option<u64>
+    /// It predicts from a missing picture, which takes this slot.
+    grey: Option<u64>
+    /// Whether the picture that was in its slot is shown before it, and it itself at once.
+    show_old: bool
+    show_own: bool
+    breaks: Break
+}
+
+priv struct ToyBody { number: u64, toy: Toy, refs: Vec<u64>, col: Option<u64>, late: bool, needs: u64 }
+
+priv struct ToyPlanner {
+    toys: Vec<Toy>
+    next: u64
+    /// Which slots have a picture.
+    live: [bool; 4]
+    /// Fails after the last picture.
+    broken: bool
+    settled: Vec<u64>
+    /// Slots with a picture that hasn't been shown.
+    waiting: [bool; 4]
+}
+
+priv fn toy_format(rows: u64) -> transfuse.media.Format { transfuse.media.Format { width: 16, height: rows * ROW, chroma: .Mono, luma_bits: 8, chroma_bits: 8 } }
+priv fn toy_error(number: u64, step: str) -> transfuse.media.Error { .Malformed { what: "$step $number" } }
+
+impl Source<ToyBody, u64> for ToyPlanner {
+    fn plan_picture(mut p: ToyPlanner, data: [u8], mut b: Buffers, pool: [transfuse.media.Canvas]) -> Step<ToyBody, u64> {
+        let number = p.next
+        if number == p.toys.len() {
+            let rest = [b.due(s, .None) for s in 0..SLOTS if p.waiting[s]]
+            return .End { rest, failure: if p.broken { .Some(toy_error(number, "plan")) } else { .None } }
+        }
+        let toy = p.toys[number].clone()
+        if !b.fits(toy_format(toy.rows), SLOTS, if toy.grey is .None { 1 } else { 2 }) { return .Refill }
+        p.next += 1
+        let crop = transfuse.media.Crop { left: 0, top: 0, width: 16, height: toy.rows * ROW }
+        let t = Ticket {}
+        if toy.grey is .Some(slot) {
+            let to = b.take(slot, crop, mut t)
+            pool[to].fill_grey()
+            t.greys.push(to)
+            p.live[slot] = true
+        }
+        let refs = [b.name(r) for r in toy.refs]
+        for at in refs { b.refer(mut t, at, true, false) }
+        let col: Option<u64> = .None
+        if toy.col is .Some(slot) { col = .Some(b.name(slot)); b.refer_motion(mut t, b.name(slot)) }
+        if toy.late is .Some(slot) { b.offer(mut t, b.name(slot), true, false) }
+        if toy.show_old { t.due.push(b.due(toy.slot, .None)); t.lost.push(b.due(toy.slot, .None)) }
+        p.waiting[toy.slot] = false
+        for s in 0..SLOTS { if p.waiting[s] { t.lost.push(b.due(s, .None)) } }
+        t.to = b.take(toy.slot, crop, mut t)
+        pool[t.to].set_lines(0, 0)
+        b.begin(t)
+        if toy.show_own { t.due.push(b.due(toy.slot, .None)) }
+        p.live[toy.slot] = true
+        p.waiting[toy.slot] = !toy.show_own
+        b.keep(p.live, mut t)
+        .Picture { planned: Fresh { job: Job { ticket: move t, body: ToyBody { number, toy, refs, col, late: false, needs: 0 } }, sets: if number % 3 == 0 { .Some(number / 3) } else { .None } } }
+    }
+    fn settle(mut p: ToyPlanner, move body: ToyBody) fails { transfuse.media.Error } {
+        p.settled.push(body.number)
+        if body.toy.breaks is .Settle { fail toy_error(body.number, "settle") }
+    }
+}
+
+impl Body<u64, Vec<u64>> for ToyBody {
+    fn no_motion(b: ToyBody) -> Vec<u64> { [0] }
+    fn size_motion(b: ToyBody, sets: u64, mut m: Vec<u64>) {}
+    fn parse(mut b: ToyBody, mut t: Ticket, data: [u8], sets: u64) fails { transfuse.media.Error } {
+        if b.toy.breaks is .Parse { fail toy_error(b.number, "parse") }
+        if t.stand_in is .Some(d) { b.refs.push(d.at); t.use_stand_in() }
+    }
+    fn derive(mut b: ToyBody, t: Ticket, sets: u64, store: MotionStore<Vec<u64>>, mut m: Vec<u64>, pool: [transfuse.media.Canvas]) -> Vec<u64> fails { transfuse.media.Error } {
+        if b.toy.breaks is .Derive { fail toy_error(b.number, "derive") }
+        m[0] = b.number
+        if b.col is .Some(at) { if store.buffers.find_index({ x => x == at }) is .Some(i) { std.sync.Shared.with(store.motions[i]) { c => m[0] += 3 * c[0] } } }
+        [std.num.min((y + 1) * ROW + b.toy.reach, b.toy.rows * ROW) for y in 0..b.toy.rows]
+    }
+    fn draw_row(b: ToyBody, t: Ticket, sets: u64, m: Vec<u64>, y: u64, pool: [transfuse.media.Canvas], mut scratch: Scratch) {
+        let canvas = pool[t.to]
+        let above = 0u64
+        if y > 0 {
+            while !canvas.has_lines(true, false, y * ROW) { std.tasks.fiber_yield() }
+            above = line_of(canvas, y * ROW - 1)
+        }
+        for l in y * ROW..(y + 1) * ROW {
+            let from = std.num.min(l + b.toy.reach, b.toy.rows * ROW - 1)
+            let read = [line_of(pool[at], from) for at in b.refs]
+            above = toy_line(m[0] + sets, above, read)
+            let samples: Vec<i16> = Vec.filled(16, above.to_i16())
+            canvas.put(canvas.line(0, l), samples)
+        }
+        canvas.set_field(false, (y + 1) * ROW)
+    }
+}
+
+priv fn toy_line(own: u64, above: u64, refs: [u64]) -> u64 {
+    let sum = own * 31 + above * 7 + 1
+    for r in refs { sum = sum * 5 + r }
+    sum % 251
+}
+
+priv fn line_of(c: transfuse.media.Canvas, l: u64) -> u64 {
+    let out: [i16; 32] = [0; 32]
+    let first = c.window(c.planes[0], 0, l.to_i32(), 16, 1, mut out, 32)
+    out[first].to_u64()
+}
+
+/// What the pictures' lines and motion should be, worked out one picture after the other.
+priv struct Known { lines: Vec<u64>, motion: u64 }
+
+/// What a stream hands over, and how it ends.
+priv struct Shown { pictures: Vec<Vec<u64>>, failure: str }
+
+priv fn expected(p: ToyPlanner) -> Shown {
+    let slots: Vec<Known> = [Known { lines: [], motion: 0 } for _ in 0..SLOTS]
+    let waiting: [bool; 4] = [false; 4]
+    let pictures: Vec<Vec<u64>> = []
+    for number in 0..p.toys.len() {
+        let toy = p.toys[number]
+        if toy.grey is .Some(s) { slots[s] = Known { lines: Vec.filled(toy.rows * ROW, 128u64), motion: 0 } }
+        if toy.show_old { pictures.push(slots[toy.slot].lines.clone()) }
+        waiting[toy.slot] = false
+        let step: str = match toy.breaks { .No => "", .Parse => "parse", .Derive => "derive", .Settle => "settle" }
+        if step != "" {
+            for s in 0..SLOTS { if waiting[s] { pictures.push(slots[s].lines.clone()) } }
+            return Shown { pictures, failure: toy_error(number, step).message() }
+        }
+        let motion = number
+        if toy.col is .Some(s) { motion += 3 * slots[s].motion }
+        let refs = toy.refs.clone()
+        if toy.late is .Some(s) { refs.push(s) }
+        let lines: Vec<u64> = []
+        let above = 0u64
+        for l in 0..toy.rows * ROW {
+            let from = std.num.min(l + toy.reach, toy.rows * ROW - 1)
+            let read = [slots[s].lines[from] for s in refs]
+            above = toy_line(motion + number / 3, above, read)
+            lines.push(above)
+        }
+        if toy.show_own { pictures.push(lines.clone()) }
+        waiting[toy.slot] = !toy.show_own
+        slots[toy.slot] = Known { lines, motion }
+    }
+    for s in 0..SLOTS { if waiting[s] { pictures.push(slots[s].lines.clone()) } }
+    Shown { pictures, failure: if p.broken { toy_error(p.toys.len(), "plan").message() } else { "" } }
+}
+
+priv fn decoded(mut p: ToyPlanner, width: u64) -> Shown needs { std.tasks.Tasks } {
+    let pictures: Vec<Vec<u64>> = []
+    let failure = ""
+    try {
+        run_on<ToyPlanner, ToyBody, u64, Vec<u64>, std.tasks.NoError>(mut p, [], width) { c, d => pictures.push([line_of(c, l) for l in 0..d.crop.height]) }?
+    } catch { e => { if e is .Malformed { .. } { failure = e.message() } } }
+    Shown { pictures, failure }
+}
+
+/// A random stream. Pictures of different sizes never predict from each other, but may wait in slots beside each other.
+priv fn a_stream(mut r: std.rand.Rng, pictures: u64) -> ToyPlanner {
+    let toys: Vec<Toy> = []
+    // Rows of the picture in each slot, 0 without one, and whether it has been shown.
+    let sizes: [u64; 4] = [0; 4]
+    let shown: [bool; 4] = [true; 4]
+    let rows = 1 + r.below(8)
+    for _ in 0..pictures {
+        if r.below(12) == 0 { rows = 1 + r.below(8) }
+        let slot = r.below(SLOTS)
+        let grey: Option<u64> = .None
+        let other = (slot + 1) % SLOTS
+        if shown[other] && r.below(10) == 0 { grey = .Some(other); sizes[other] = rows; shown[other] = true }
+        let usable = [s for s in 0..SLOTS if sizes[s] == rows]
+        let refs = [s for s in usable if r.below(3) > 0]
+        let show_own = r.below(2) == 0
+        toys.push(Toy {
+            rows, slot, refs, reach: r.below(40), col: one_of(usable, 2, mut r), late: one_of(usable, 4, mut r), grey, show_old: !shown[slot], show_own, breaks: .No,
+        })
+        sizes[slot] = rows
+        shown[slot] = show_own
+    }
+    ToyPlanner { toys, next: 0, live: [false; 4], broken: false, settled: [], waiting: [false; 4] }
+}
+
+/// Any of `slots` once in `odds` times.
+priv fn one_of(slots: [u64], odds: u64, mut r: std.rand.Rng) -> Option<u64> { if slots.is_empty() || r.below(odds) > 0 { .None } else { .Some(slots[r.below(slots.len())]) } }
+
+priv fn widths() -> Vec<u64> needs { std.tasks.Tasks } { [w for w in [1u64, 2, 3, 8, 16] if w <= std.tasks.Tasks.width()] }
+
+test "pictures that predict from each other come out right and in order on any number of threads" {
+    provide { std.tasks.PoolTasks } {
+        for seed in 0..40u64 {
+            for width in widths() {
+                let r = std.rand.seeded(seed)
+                let p = a_stream(mut r, 60)
+                let want = expected(p)
+                let got = decoded(mut p, width)
+                assert got.failure == ""
+                assert got.pictures == want.pictures
+                assert p.settled == [i for i in 0..60u64]
+            }
+        }
+    }
+}
+
+test "the first failure in decoding order counts, after everything before it was handed over" {
+    provide { std.tasks.PoolTasks } {
+        for seed in 0..40u64 {
+            for width in widths() {
+                let r = std.rand.seeded(100 + seed)
+                let p = a_stream(mut r, 30)
+                p.broken = true
+                for _ in 0..r.below(4) { p.toys[r.below(30)].breaks = match r.below(3) { 0 => .Parse, 1 => .Derive, _ => .Settle } }
+                let want = expected(p)
+                let got = decoded(mut p, width)
+                assert got.failure == want.failure
+                assert got.pictures == want.pictures
+            }
+        }
+    }
+}

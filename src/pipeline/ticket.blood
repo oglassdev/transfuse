@@ -1,0 +1,174 @@
+// Decoding pictures that depend on each other at the same time. This part knows no codec.
+namespace transfuse.pipeline
+
+/// A buffer that another picture writes: number `writer - 1` in decoding order, or none any more if 0.
+/// `top` and `bottom` name its fields. A picture without fields counts all its lines as the top one's.
+@derive(Copy)
+pub struct Dep { pub at: u64, pub writer: u64, pub top: bool, pub bottom: bool }
+
+/// A picture to hand over. With `single`, only that field was decoded, the bottom one if true.
+@derive(Copy)
+pub struct Due { pub at: u64, pub crop: transfuse.media.Crop, pub single: Option<bool> }
+
+/// What the board knows about a picture. All buffers are indices into the pool.
+pub struct Ticket {
+    /// The buffer it goes into.
+    pub to: u64 = 0
+    /// What it predicts from, and whose motion it needs. All of them come earlier in decoding order.
+    pub deps: Vec<Dep> = []
+    pub cols: Vec<Dep> = []
+    /// The picture to copy missing parts from. It only becomes one of `deps` if parsing finds any, but has to be
+    /// known before: by then its buffer may have another name.
+    pub stand_in: Option<Dep> = .None
+    /// Buffers that became grey for it, and those that nobody needs once it is finished.
+    pub greys: Vec<u64> = []
+    pub freed: Vec<u64> = []
+    /// What to hand over after it, or if it fails.
+    pub due: Vec<Due> = []
+    pub lost: Vec<Due> = []
+    /// Why it can't be decoded, if that is known.
+    pub failure: Option<transfuse.media.Error> = .None
+}
+
+pub struct Job<J> { pub ticket: Ticket, pub body: J }
+
+/// One picture on its way: what a codec does with it. `S` is what many pictures share, such as parameter
+/// sets, and `M` the motion that later pictures predict theirs from.
+pub trait Body<S, M> {
+    fn no_motion(b: Self) -> M
+    /// Makes the large buffers of the motion.
+    fn size_motion(b: Self, sets: S, mut m: M)
+    /// Entropy decoding, which needs no other picture. It may call `t.use_stand_in`.
+    fn parse(mut b: Self, mut t: Ticket, data: [u8], sets: S) fails { transfuse.media.Error }
+    /// Derives the motion and prepares drawing. Returns how many lines (of each field) of its sources each row
+    /// may read.
+    fn derive(mut b: Self, t: Ticket, sets: S, store: MotionStore<M>, mut m: M, pool: [transfuse.media.Canvas]) -> Vec<u64> fails { transfuse.media.Error }
+    /// Draws row `y` into its buffer and publishes the lines that are final. It may wait for the row above,
+    /// which another worker has begun, and for nothing else.
+    fn draw_row(b: Self, t: Ticket, sets: S, m: M, y: u64, pool: [transfuse.media.Canvas], mut scratch: Scratch)
+}
+
+/// Reads headers and manages references. It alone hands out buffers.
+pub trait Source<J, S> {
+    fn plan_picture(mut p: Self, data: [u8], mut b: Buffers, pool: [transfuse.media.Canvas]) -> Step<J, S>
+    /// Takes back a picture that decoded, in decoding order and before it is handed over. If this fails, the picture
+    /// counts as one that can't be decoded.
+    fn settle(mut p: Self, move body: J) fails { transfuse.media.Error }
+}
+
+/// `fresh` is the shared part, if it differs from that of the picture before.
+pub enum Step<J, S> {
+    Picture { planned: Fresh<J, S> },
+    /// There are not enough buffers: finish the planned pictures, then ask again.
+    Refill,
+    End { rest: Vec<Due>, failure: Option<transfuse.media.Error> },
+}
+pub struct Fresh<J, S> { pub job: Job<J>, pub sets: Option<S> }
+
+/// Memory of one worker, for a codec to use as it likes.
+pub struct Scratch { pub part: Vec<i16>, pub line: Vec<i16>, pub kept: Vec<i16>, pub pads: [Vec<i16>; 2] }
+pub fn Scratch.new() -> Scratch { Scratch { part: [], line: [], kept: [], pads: [[], []] } }
+
+/// Motion of earlier pictures by buffer.
+@derive(Copy)
+pub struct MotionStore<M> { pub buffers: [u64], pub motions: [std.sync.Shared<M>] }
+
+/// Which buffer each slot of the decoded picture buffer names, and which are free.
+pub struct Buffers {
+    priv names: Vec<u64>
+    /// By buffer: its cropping and `Dep.writer`.
+    priv crops: Vec<transfuse.media.Crop>
+    priv writers: Vec<u64>
+    /// Those nobody needs, the last used first.
+    priv free: Vec<u64>
+    priv format: Option<transfuse.media.Format>
+    /// Free buffers to have after a refill.
+    priv need: u64
+    /// Pictures planned so far.
+    priv planned: u64
+}
+priv const NO_BUFFER: u64 = 0xffff_ffff
+
+fn Buffers.new() -> Buffers { Buffers { names: [], crops: [], writers: [], free: [], format: .None, need: 0, planned: 0 } }
+
+/// Asks for buffers of `format`, enough for `frames` pictures besides those on their way, `now` of them at
+/// once. False if there aren't, and `Step.Refill` must follow.
+pub fn Buffers.fits(mut b: Buffers, format: transfuse.media.Format, frames: u64, now: u64) -> bool {
+    let same = b.format == .Some(format)
+    if same && b.free.len() >= now { return true }
+    b.format = .Some(format)
+    b.need = std.num.max(if same { b.need } else { 0 }, frames + now)
+    false
+}
+
+/// The buffer a slot names.
+pub fn Buffers.name(b: Buffers, slot: u64) -> u64 { if slot < b.names.len() { b.names[slot] } else { NO_BUFFER } }
+
+/// Gives a slot a new buffer.
+pub fn Buffers.take(mut b: Buffers, slot: u64, crop: transfuse.media.Crop, mut t: Ticket) -> u64 {
+    let to = b.free.pop() ?? 0
+    b.crops[to] = crop
+    b.writers[to] = 0
+    while b.names.len() <= slot { b.names.push(NO_BUFFER) }
+    b.drop_name(slot, mut t)
+    b.names[slot] = to
+    to
+}
+
+/// Takes the buffers of the slots that aren't `live` back once the picture is finished.
+pub fn Buffers.keep(mut b: Buffers, live: [bool], mut t: Ticket) {
+    for i in 0..b.names.len() { if i >= live.len() || !live[i] { b.drop_name(i, mut t) } }
+}
+
+priv fn Buffers.drop_name(mut b: Buffers, slot: u64, mut t: Ticket) {
+    if b.names[slot] != NO_BUFFER { t.freed.push(b.names[slot]) }
+    b.names[slot] = NO_BUFFER
+}
+
+/// Records that a picture reads buffer `at`.
+pub fn Buffers.refer(b: Buffers, mut t: Ticket, at: u64, top: bool, bottom: bool) { add_dep(mut t.deps, Dep { at, writer: b.writers[at], top, bottom }) }
+/// The same for its motion.
+pub fn Buffers.refer_motion(b: Buffers, mut t: Ticket, at: u64) { add_dep(mut t.cols, Dep { at, writer: b.writers[at], top: true, bottom: true }) }
+
+priv fn add_dep(mut deps: Vec<Dep>, d: Dep) {
+    if deps.find_index({ x => x.at == d.at }) is .Some(i) {
+        deps[i].top = deps[i].top || d.top
+        deps[i].bottom = deps[i].bottom || d.bottom
+    } else { deps.push(d) }
+}
+
+/// Names the picture that may be copied from.
+pub fn Buffers.offer(b: Buffers, mut t: Ticket, at: u64, top: bool, bottom: bool) { t.stand_in = .Some(Dep { at, writer: b.writers[at], top, bottom }) }
+pub fn Ticket.use_stand_in(mut t: Ticket) { if t.stand_in is .Some(d) { add_dep(mut t.deps, d) } }
+
+/// The next picture in decoding order is the one that writes `t.to`. Call it after `refer`
+/// and `offer`, so that all sources of a picture have lower numbers than its own and none can wait for itself.
+pub fn Buffers.begin(mut b: Buffers, t: Ticket) {
+    b.planned += 1
+    b.writers[t.to] = b.planned
+}
+
+pub fn Buffers.due(b: Buffers, slot: u64, single: Option<bool>) -> Due {
+    let at = b.name(slot)
+    Due { at, crop: b.crops[at], single }
+}
+
+/// Takes a buffer back. One of an earlier format stays unused until `refill` replaces it.
+fn Buffers.release(mut b: Buffers, at: u64, pool: [transfuse.media.Canvas]) { if b.format == .Some(pool[at].layout.format) { b.free.push(at) } }
+
+/// Makes sure there are enough buffers. No task is running and no picture on its way.
+fn Buffers.refill(mut b: Buffers, mut pool: Vec<transfuse.media.Canvas>, window: u64) {
+    let .Some(format) = b.format else { return }
+    b.free.clear()
+    for i in 0..pool.len() {
+        if b.names.contains(i) { continue }
+        if pool[i].layout.format != format { pool[i] = transfuse.media.Canvas.new(format) }
+        b.free.push(i)
+    }
+    while b.free.len() < b.need + window + 1 {
+        b.free.push(pool.len())
+        pool.push(transfuse.media.Canvas.new(format))
+        b.crops.push(transfuse.media.Crop { left: 0, top: 0, width: 0, height: 0 })
+        b.writers.push(0)
+    }
+}

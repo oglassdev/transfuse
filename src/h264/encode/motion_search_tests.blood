@@ -5,14 +5,14 @@ fn direct_reference(ref: [i16], s: Spot, stride: u64, x: u64, y: u64) -> i32 {
     (ref[s.a + y * stride + x].to_i32() + ref[s.b + y * stride + x].to_i32() + 1) >> 1
 }
 
-/// Sum of absolute coefficients of the `n` by `n` Hadamard transform at a block position, by definition.
-fn direct_hadamard(d: [i32; 256], bx: u64, by: u64, n: u64) -> i32 {
+/// Sum of absolute coefficients of the 4x4 Hadamard transform at a block position, by definition.
+fn direct_hadamard(d: [i32; 256], bx: u64, by: u64) -> i32 {
     let sum = 0i32
-    for v in 0..n {
-        for u in 0..n {
+    for v in 0..4u64 {
+        for u in 0..4u64 {
             let c = 0i32
-            for y in 0..n {
-                for x in 0..n {
+            for y in 0..4u64 {
+                for x in 0..4u64 {
                     let odd = ((u & x).popcount() + (v & y).popcount()) % 2 == 1
                     c += if odd { -d[(by + y) * 16 + bx + x] } else { d[(by + y) * 16 + bx + x] }
                 }
@@ -23,8 +23,8 @@ fn direct_hadamard(d: [i32; 256], bx: u64, by: u64, n: u64) -> i32 {
     sum
 }
 
-/// SAD, 4x4 SATD and 8x8 SATD of a difference, by definition.
-fn direct_distances(d: [i32; 256], w: u64, h: u64) -> [u32; 3] {
+/// SAD and 4x4 SATD of a difference, by definition.
+fn direct_distances(d: [i32; 256], w: u64, h: u64) -> [u32; 2] {
     let sad = 0i32
     for y in 0..h {
         for x in 0..w {
@@ -33,10 +33,8 @@ fn direct_distances(d: [i32; 256], w: u64, h: u64) -> [u32; 3] {
         }
     }
     let four = 0i32
-    for y in 0..h / 4 { for x in 0..w / 4 { four += direct_hadamard(d, x * 4, y * 4, 4) } }
-    let eight = 0i32
-    if w >= 8 && h >= 8 { for y in 0..h / 8 { for x in 0..w / 8 { eight += direct_hadamard(d, x * 8, y * 8, 8) } } }
-    [sad.to_u32(), (four / 2).to_u32(), ((eight / 2 + 1) / 2).to_u32()]
+    for y in 0..h / 4 { for x in 0..w / 4 { four += direct_hadamard(d, x * 4, y * 4) } }
+    [sad.to_u32(), (four / 2).to_u32()]
 }
 
 /// Values up to `max`, with many at the ends.
@@ -66,7 +64,6 @@ test "distances match their definitions for every size and depth" (seed: u64) {
             let want = direct_distances(d, w, h)
             assert block_sad(src, from, ref, s, stride, w, h) == want[0]
             assert block_satd(src, from, ref, s, stride, w, h) == want[1]
-            if w >= 8 && h >= 8 { assert block_satd8(src, from, ref, s, stride, w, h) == want[2] }
             if w >= 8 {
                 let sum = 0i32
                 for y in 0..h { for x in 0..w { let v = (src[from + y * 32 + x] - held[from + y * 32 + x]).to_i32(); sum += v * v } }
@@ -129,6 +126,14 @@ fn planes_of(c: transfuse.h264.Scene, list: u64) -> RefPlanes needs { std.tasks.
 
 fn vector_within(g: MvRange, mut r: std.rand.Rng) -> transfuse.h264.Mv { vector(r.range_i32(g.min_x, g.max_x), r.range_i32(g.min_y, g.max_y)) }
 
+/// Writes the prediction of a part of the macroblock at luma position `(x, y)`, laid out like `decoder_prediction`.
+fn RefPlanes.predict(r: RefPlanes, x: u64, y: u64, part: SearchPart, mv: transfuse.h264.Mv, mut out: [i16]) {
+    let s = r.spot((x + part.x).to_i32() * 4 + mv.x.to_i32(), (y + part.y).to_i32() * 4 + mv.y.to_i32())
+    r.luma_to(s, part.w, part.h, mut out, SCRATCH_AT[0] + part.y * transfuse.h264.PRED_STRIDE + part.x)
+    let to = r.chroma_offset(part)
+    r.chroma_to(x, y, part, mv.x.to_i32(), mv.y.to_i32(), mut out, SCRATCH_AT[1] + to, SCRATCH_AT[2] + to)
+}
+
 test "planes give the decoder's prediction at every fraction, inside and across the edges" {
     provide { std.tasks.PoolTasks } {
         let r = std.rand.seeded(3)
@@ -146,7 +151,7 @@ test "planes give the decoder's prediction at every fraction, inside and across 
                     let got: Vec<i16> = Vec.filled(PREDICTED, 0i16)
                     for y in 0..16 / size[1] {
                         for x in 0..16 / size[0] {
-                            planes.predict(c.mb_x * 16, c.mb_y * 16, SearchPart { x: x * size[0], y: y * size[1], w: size[0], h: size[1] }, mv, mut got, SCRATCH_AT)
+                            planes.predict(c.mb_x * 16, c.mb_y * 16, SearchPart { x: x * size[0], y: y * size[1], w: size[0], h: size[1] }, mv, mut got)
                         }
                     }
                     assert got == want
@@ -176,7 +181,7 @@ test "a search reports its true cost, stays in range and never loses to its cand
         let format = FORMATS[seed % 4]
         let c = frames_scene(format, if r.below(3) == 0 { 10 } else { 8 }, mut r)
         let planes = planes_of(c, 0)
-        for level in 0..6u32 {
+        for level in 0..5u32 {
             let effort = SearchEffort.of(level)
             effort.reach = std.num.min(effort.reach, 8)
             c.mb_x = r.below(3)
@@ -227,7 +232,7 @@ test "a pair search reports the true cost of both predictions blended and never 
             let start = [range.clamp(vector(truth[0].x.to_i32() + 2, truth[0].y.to_i32() - 1)), range.clamp(vector(truth[1].x.to_i32(), truth[1].y.to_i32() + 3))]
             for size in PART_SIZES {
                 let part = SearchPart { x: r.below(16 / size[0]) * size[0], y: r.below(16 / size[1]) * size[1], w: size[0], h: size[1] }
-                let effort = SearchEffort.of((poc % 6).to_u32())
+                let effort = SearchEffort.of((poc % 5).to_u32())
                 let f = search_pair(src, planes[0], planes[1], part, [goal, goal], PairWeight { second: poc * 8 }, effort, start)
                 let error = direct_error(source, decoder_prediction(mut c, [.Some(f.mv[0]), .Some(f.mv[1])]), part, format, effort.chroma)
                 assert f.error == error
@@ -268,7 +273,7 @@ test "every effort finds a whole-sample shift of a textured picture, and the tho
         let planes = RefPlanes.new(p.layout.format)
         planes.build(p)
         let r = std.rand.seeded(12)
-        for level in 0..6u32 {
+        for level in 0..5u32 {
             for i in 0..24u64 {
                 let effort = SearchEffort.of(level)
                 let reach = if level == 0 { 2i32 } else if level < 3 { 4 } else { 7 }
@@ -276,7 +281,7 @@ test "every effort finds a whole-sample shift of a textured picture, and the tho
                 let whole = !effort.square || i % 2 == 0
                 if !whole { truth = vector(r.range_i32(-28, 28), r.range_i32(-28, 28)) }
                 let source: Vec<i16> = Vec.filled(PREDICTED, 0i16)
-                planes.predict(48, 48, WHOLE_PART, truth, mut source, SCRATCH_AT)
+                planes.predict(48, 48, WHOLE_PART, truth, mut source)
                 let src = SearchSource { samples: source, at: SCRATCH_AT, x: 48, y: 48 }
                 let goal = SearchGoal { pred: vector(0, 0), lambda: 16, range: MvRange.of(31, planes, 48, 48) }
                 let seeds = PartSeeds.new()

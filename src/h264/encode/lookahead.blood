@@ -13,8 +13,6 @@ pub struct LookaheadOptions {
     pub max_b: u64 = 7
     /// The lowest `QPY` there is: 0, or less above 8 bits.
     pub least_qp: i32 = 0
-    /// Choose run lengths by cost. Otherwise every run is as long as it can be.
-    pub adaptive_b: bool = true
     /// Levels of B pictures that others refer to. Capped at `refs - 2`.
     pub pyramid: u64 = 3
     /// `max_num_ref_frames`.
@@ -23,18 +21,14 @@ pub struct LookaheadOptions {
     pub min_key: u64 = 25
     pub max_key: u64 = 250
     pub scene_cuts: bool = true
-    pub weighted: bool = true
     /// The error, summed over the 64 samples of a block, up to which its motion isn't searched further.
     pub settled: i32 = 64
     /// Strength of QP offsets by texture: 3 follows SSIM fully, 0 is best for PSNR.
     pub texture: f64 = 2.0
     /// QP decrease per doubling of a macroblock's value to later pictures.
     pub tree: f64 = 2.0
-    /// Quantiser step ratios of P to I and of the last level of B to P pictures.
-    pub ip_ratio: f64 = 1.4
+    /// Quantiser step ratio of the last level of B pictures to P pictures.
     pub pb_ratio: f64 = 1.3
-    /// Without `tree`, 1 keeps QP constant and 0 the bits per picture.
-    pub complexity_share: f64 = 0.6
 }
 
 /// One picture to code. Plans come in coding order; pictures are named by display number.
@@ -60,8 +54,6 @@ pub struct Plan {
     pub qp_offsets: Vec<i8>
     /// By list: every macroblock's estimated motion to the first reference, as a starting point.
     pub hints: [Vec<transfuse.h264.Mv>; 2]
-    /// Estimated SATD at half size.
-    pub cost: u64
 }
 
 /// A picture's place in the coding order. `lo` and `hi` are the nearest references around it.
@@ -218,7 +210,6 @@ priv fn Lookahead.analyse(mut la: Lookahead) needs { std.tasks.Tasks } {
     }
 
     // Each task follows one picture outwards in one direction, so motion can start from the nearer reference.
-    let weighted = la.o.weighted
     let settled = la.o.settled
     let jobs: Vec<u64> = [2 * i for i in from..n]
     for i in from - std.num.min(from, la.o.max_b)..n { jobs.push(2 * i + 1) }
@@ -226,7 +217,7 @@ priv fn Lookahead.analyse(mut la: Lookahead) needs { std.tasks.Tasks } {
     let before = la.before.view_of()
     let after = la.after.view_of()
     let found = std.tasks.par_map_dynamic(jobs.view_of(), 1) { j =>
-        if j & 1 == 0 { search_before(views, j / 2, before, weighted, size, settled) } else { search_after(views, j / 2, after, size, settled) }
+        if j & 1 == 0 { search_before(views, j / 2, before, size, settled) } else { search_after(views, j / 2, after, size, settled) }
     }
     let i = 0u64
     for result in move found {
@@ -243,7 +234,7 @@ priv fn Lookahead.analyse(mut la: Lookahead) needs { std.tasks.Tasks } {
     la.analysed = n
 }
 
-priv fn search_before(frames: [LowFrame], i: u64, distances: [u64], weighted: bool, size: LowSize, settled: i32) -> (Vec<Inter>, Vec<Faded>) {
+priv fn search_before(frames: [LowFrame], i: u64, distances: [u64], size: LowSize, settled: i32) -> (Vec<Inter>, Vec<Faded>) {
     let f = frames[i]
     let inters: Vec<Inter> = []
     let faded: Vec<Faded> = []
@@ -252,9 +243,7 @@ priv fn search_before(frames: [LowFrame], i: u64, distances: [u64], weighted: bo
         let ref = frames[i - d]
         let pan = find_pan(f.profile, ref.profile)
         let inter = inter_costs(f.luma.view_of(), ref.luma.view_of(), f.intra.view_of(), size, inters.view_of(), d, pan, settled)
-        if weighted {
-            if faded_costs(f, ref, size, inter, inters.view_of(), pan, settled) is .Some(w) { faded.push(move w) }
-        }
+        if faded_costs(f, ref, size, inter, inters.view_of(), pan, settled) is .Some(w) { faded.push(move w) }
         inters.push(move inter)
     }
     (move inters, move faded)
@@ -403,8 +392,7 @@ priv fn Lookahead.arrange_scene(la: Lookahead, from: u64, last: u64, mut out: Ve
         let choice = 0u64
         for r in 0..la.runs.len() {
             let b = la.runs[r].length
-            let longest = r + 1 == la.runs.len() || la.runs[r + 1].length >= j
-            if b >= j || (!la.o.adaptive_b && !longest) { continue }
+            if b >= j { continue }
             let hi = from + j
             let between = la.runs[r].steps.fold(0u64) { a, s => a + la.pair_cost(hi - b - 1, s) }
             let c = best[j - b - 1] + la.frames[hi - la.base].best_before(b + 1).sum + between * B_PERCENT / 100
@@ -481,18 +469,22 @@ priv fn Lookahead.window_complexity(la: Lookahead, end: u64) -> f64 {
         sum += if f.before.is_empty() { f.intra_sum } else { f.best_before(1).sum }
     }
     let average = sum.to_f64() / ((end - la.start) * la.size.wide * la.size.high).to_f64()
-    6.0 * (1.0 - la.o.complexity_share) * std.f64.log2((average + 1.0) / TYPICAL_COST)
+    6.0 * (1.0 - COMPLEXITY_SHARE) * std.f64.log2((average + 1.0) / TYPICAL_COST)
 }
 /// Cost of an average macroblock of ordinary video at half size.
 priv const TYPICAL_COST: f64 = 100.0
+/// 1 would keep QP constant and 0 the bits per picture.
+priv const COMPLEXITY_SHARE: f64 = 0.6
+
+/// Quantiser step ratio of P to I pictures.
+priv const IP_RATIO: f64 = 1.4
 
 priv fn Lookahead.emit(mut la: Lookahead, s: Step, offsets: Vec<f32>) -> Plan {
-    let cost = la.step_cost(s)
     let base = la.rate.base_qp(la.ahead, la.complexity)
     // Room that the last P picture didn't have is worth more to the next one.
     if s.kind is .B && !la.rate.buffer.is_none() { base = std.f64.max(base, la.rate.anchor) }
     let precise = base + match s.kind {
-        .I => -6.0 * std.f64.log2(la.o.ip_ratio),
+        .I => -6.0 * std.f64.log2(IP_RATIO),
         .P => 0.0,
         .B => 6.0 * std.f64.log2(la.o.pb_ratio) * s.level,
     }
@@ -502,7 +494,7 @@ priv fn Lookahead.emit(mut la: Lookahead, s: Step, offsets: Vec<f32>) -> Plan {
     if rounded.all({ v => v == 0 }) { rounded.clear() }
     la.ahead.steps.drop_front(1)
     let least = rounded.fold(0i32) { a, v => std.num.min(a, v.to_i32()) }
-    la.rate.planned(RateStep { kind: rate_kind(s.kind), cost: cost.to_f64() }, base, 51 - qp.to_i32() - least)
+    la.rate.planned(RateStep { kind: rate_kind(s.kind), cost: la.step_cost(s).to_f64() }, base, 51 - qp.to_i32() - least)
 
     if s.idr {
         la.last_idr = s.frame
@@ -527,7 +519,7 @@ priv fn Lookahead.emit(mut la: Lookahead, s: Step, offsets: Vec<f32>) -> Plan {
     let plan = Plan {
         frame: s.frame, kind: s.kind, idr: s.idr, reference: s.reference, poc: 2 * (s.frame - la.last_idr).to_i32(),
         frame_num: la.frame_num, drop: .None, weights: if s.kind is .P { la.weights(s, refs[0].view_of()) } else { .None },
-        refs: move refs, qp: qp.to_i32(), qp_offsets: move rounded, hints: move hints, cost,
+        refs: move refs, qp: qp.to_i32(), qp_offsets: move rounded, hints: move hints,
     }
     if s.reference {
         la.frame_num += 1

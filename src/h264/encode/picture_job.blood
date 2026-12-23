@@ -62,7 +62,7 @@ fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.h264.Frame], pl
     let c = PictureContext {
         sps: s.sps, pps, slice: j.slices[0], target, frames: pool, planes, plane_of: j.plane_of, hints: [j.hints[0], j.hints[1]],
         source: j.source, scales: s.scales, quants: s.quants, lambdas: if s.sps.lossless { [LOSSLESS; 64] } else { lambdas(pps, s.sps.luma_bits) }, qp_lead: qp_lead(s.sps.luma_bits), effort: s.effort,
-        params: CodeParams.of(s.sps, pps, h), shape: transfuse.h264.Shape.of(layout.format),
+        params: CodeParams.of(s.sps, h), shape: transfuse.h264.Shape.of(layout.format),
         motion: transfuse.h264.slice_motion(j.slices[0], .All, s.sps, target, pool, j.work.motion),
         contexts, qp: h.qp, qp_offsets: j.qp_offsets,
     }

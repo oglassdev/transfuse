@@ -128,8 +128,7 @@ fn check_macroblocks(seed: u64, trellis: bool, flat: bool, format: transfuse.med
             }
 
             let params = CodeParams {
-                kind: if way == 2 { .I } else { .P }, transform_8x8: true, direct_8x8_inference: true, constrained_intra: false,
-                num_ref: [1, 1], chroma: format, luma_bits: 8, chroma_bits: 8,
+                kind: if way == 2 { .I } else { .P }, num_ref: [1, 1], chroma: format, luma_bits: 8, chroma_bits: 8,
             }
             let sink = ResidualBits { ctx, bits: 0.0, whole: way == 2 }
             let run = QpRun { qp }
