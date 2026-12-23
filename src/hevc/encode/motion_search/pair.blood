@@ -9,7 +9,7 @@ struct FoundPair { mvs: [transfuse.hevc.Mv; 2], mvps: [u8; 2], cost: u32 }
 /// If `start` costs more than `limit`, it is returned as it is.
 @overflow(wrap)
 fn search_pair(
-    src: CtuSource, planes: [RefPlanes], slots: [u64; 2], block: SearchBlock, goals: [SearchGoal; 2], effort: PairEffort, start: [transfuse.hevc.Mv; 2], limit: u32,
+    src: CtuSource, planes: [std.sync.Shared<RefPlanes>], slots: [u64; 2], block: SearchBlock, goals: [SearchGoal; 2], effort: PairEffort, start: [transfuse.hevc.Mv; 2], limit: u32,
     mut pairs: TileErrors, mut work: SearchWork,
 ) -> FoundPair {
     let mvs = start
@@ -36,11 +36,11 @@ fn search_pair(
 
 /// Moves this vector, in the reference `slot`, while the other side stays.
 @overflow(wrap)
-priv fn Fine.turn(mut f: Fine, planes: [RefPlanes], held: Side, slot: u64, effort: PairEffort, round: u64, mut pairs: TileErrors, mut work: SearchWork) {
+priv fn Fine.turn(mut f: Fine, planes: [std.sync.Shared<RefPlanes>], held: Side, slot: u64, effort: PairEffort, round: u64, mut pairs: TileErrors, mut work: SearchWork) {
     let sides = [held, Side { slot, mv: vector(0, 0) }]
     let kept = false
     if round < 2 && effort.reach > 0 {
-        let (x, y) = f.best_mate(planes[held.slot], held.mv, planes[slot], effort.reach, mut work)
+        let (x, y) = planes[held.slot].with { other => planes[slot].with { r => f.best_mate(other, held.mv, r, effort.reach, mut work) } }
         let _ = f.offer_pair(planes, sides, x, y, mut kept, mut pairs, mut work)
     }
     let w = Walk.of(f, effort.steps)
@@ -49,7 +49,7 @@ priv fn Fine.turn(mut f: Fine, planes: [RefPlanes], held: Side, slot: u64, effor
 
 /// Tries a vector for the second side.
 @overflow(wrap)
-priv fn Fine.offer_pair(mut f: Fine, planes: [RefPlanes], sides: [Side; 2], x: i32, y: i32, mut kept: bool, mut pairs: TileErrors, mut work: SearchWork) -> bool {
+priv fn Fine.offer_pair(mut f: Fine, planes: [std.sync.Shared<RefPlanes>], sides: [Side; 2], x: i32, y: i32, mut kept: bool, mut pairs: TileErrors, mut work: SearchWork) -> bool {
     if f.bits(x, y) is .None { return false }
     let both = [sides[0], Side { mv: vector(x, y), ..sides[1] }]
     f.offer_measured(x, y, double_luma(f.src, planes, f.block, both, mut kept, mut pairs, mut work))

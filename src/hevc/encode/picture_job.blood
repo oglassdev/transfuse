@@ -2,124 +2,118 @@ namespace transfuse.hevc.encode
 
 /// One picture on its way through the encoder. Buffers stay for the next picture.
 struct PictureJob {
+    sheet: Sheet
+    rows: Vec<RowWork>
+    edges: Vec<RowEdge>
+    tail: Tail
+    progress: Progress
+}
+
+/// What is settled about a picture before its blocks are coded.
+struct Sheet {
     /// Display number.
     frame: u64
     source: transfuse.media.Picture
     qp_offsets: Vec<i8>
     hints: [Vec<transfuse.encode.Shift>; 2]
-    weights: Option<Vec<[transfuse.encode.PlaneWeight; 3]>>
-    /// The only slice.
+    /// The only slice. Its references are named by shelf.
     slices: Vec<transfuse.hevc.Slice>
     target: transfuse.hevc.Target
-    /// Where the encoder keeps the planes of each reference, by list and `ref_idx`.
+    /// The shelves of all references, and those to make weighted copies of, by their place in `refs`. The copies count after
+    /// the references.
+    refs: Vec<u64>
+    weighed: Vec<WeighedRef>
+    /// The place of each reference, by list and `ref_idx`.
     plane_of: [[u8; 16]; 2]
+    /// How many rows of coding tree blocks further than its own a row needs of the references.
+    ahead: u64
+    /// Where other pictures find it, if any refer to it, and the shelf that nobody needs after it.
+    shelf: Option<u64>
+    left: Option<u64>
     /// What the decoder's picture buffer does before and after this picture.
     before: Vec<transfuse.hevc.Action>
     after: Vec<transfuse.hevc.Action>
-    /// The reconstruction.
-    picture: transfuse.media.Picture
-    motion: transfuse.hevc.Motion
-    rows: Vec<RowJob>
-    syntax: transfuse.hevc.PictureSyntax
-    cus: Vec<CodingUnit>
-    /// The coded slice.
-    stream: Vec<u8>
 }
 
-fn PictureJob.new(s: Setup, move source: transfuse.media.Picture, target: transfuse.hevc.Target) -> PictureJob {
+@derive(Copy)
+struct WeighedRef { of: u64, weights: [transfuse.encode.PlaneWeight; 3] }
+
+fn PictureJob.new(s: Setup, target: transfuse.hevc.Target) -> PictureJob {
+    let (wide, high) = (s.sps.ctbs_wide, s.sps.ctbs_high)
+    let source = transfuse.media.Picture.new(transfuse.media.Format { width: 0, height: 0, ..s.sps.format() }, s.sps.crop)
     PictureJob {
-        frame: 0, picture: transfuse.media.Picture.new(source.layout.format, source.crop), source: move source, qp_offsets: [], hints: [[], []], weights: .None, slices: [], target, plane_of: [[0; 16]; 2], before: [], after: [],
-        motion: transfuse.hevc.Motion.new(), rows: [RowJob.new() for _ in 0..s.sps.ctbs_high], syntax: transfuse.hevc.PictureSyntax.new(), cus: [], stream: [],
+        rows: [RowWork.new() for _ in 0..high], edges: [RowEdge.new(wide) for _ in 0..high], tail: Tail.new(s.sps.format(), s.sps.crop), progress: Progress.new(wide, high),
+        sheet: Sheet { frame: 0, source: move source, qp_offsets: [], hints: [[], []], slices: [], target, refs: [], weighed: [], plane_of: [[0; 16]; 2], ahead: 1, shelf: .None, left: .None, before: [], after: [] },
     }
 }
 
-/// Takes on another picture. The planes of a reference are `first` places after its slot.
-fn PictureJob.begin(mut j: PictureJob, move plan: transfuse.encode.Plan, target: transfuse.hevc.Target, move slice: transfuse.hevc.Slice, first: u64) {
+/// Takes on another picture, whose references are complete once the jobs in `writers`, by shelf, are.
+fn PictureJob.begin(mut j: PictureJob, move plan: transfuse.encode.Plan, target: transfuse.hevc.Target, move slice: transfuse.hevc.Slice, writers: [u64]) {
+    let refs: Vec<u64> = []
     for l in 0..2u64 {
-        let list = slice.refs.lists[l]
-        for r in 0..std.num.min(list.len(), 16) { j.plane_of[l][r] = first.to_u8() + list[r].slot.to_u8() }
-    }
-    j.slices.clear()
-    j.slices.push(move slice)
-    j.target = target
-    j.frame = plan.frame
-    j.qp_offsets = move plan.qp_offsets
-    j.hints = move plan.hints
-    j.weights = move plan.weights
-}
-
-/// Analyses, reconstructs and filters the picture and writes its slice to `stream`. `pool` and `motions` hold the
-/// pictures it can refer to and their motion by slot, `planes` what the search needs of them by `plane_of`.
-fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.media.Canvas], motions: [transfuse.hevc.Motion], planes: [RefPlanes]) needs { std.tasks.Tasks } {
-    j.motion.reset(s.sps)
-    let h = j.slices[0].header
-    let pps = s.pps[(h.pps_id & 1).to_u64()]
-    let motion = transfuse.hevc.slice_motion(j.slices[0], pps, j.target.poc)
-    let none: [transfuse.hevc.MotionUnit] = []
-    let contexts = initial_states(h)
-    let table = prices(s.sps.luma_bits, s.sps.chroma, pps.cb_qp_offset)
-    // Without loss the error is all that costs bits, whatever the QP.
-    if pps.transquant_bypass { for p in mut table { p.lambda.sad = LOSSLESS_LAMBDA << (s.sps.luma_bits - 8) } }
-    let c = PictureContext {
-        sps: s.sps, pps, slice: j.slices[0], frames: pool, planes, col: if motion.col_slot == transfuse.hevc.NO_COL { none } else { motions[motion.col_slot].units.view_of() },
-        motion, source: j.source, params: CodeParams.of(s.sps, pps, h), shape: PlaneShape.of(s.sps.chroma), plane_of: j.plane_of, prices: table, qp: h.qp, qp_offsets: j.qp_offsets,
-        hints: [j.hints[0], j.hints[1]],
-        mirrored: h.kind is .B && !j.slices[0].refs.lists[1].is_empty() && j.slices[0].refs.lists[1][0].slot == j.slices[0].refs.lists[0][0].slot,
-        contexts, effort: s.effort,
-    }
-    analyse_rows(c, mut j.rows)
-    let lambda = c.price(h.qp).lambda
-    j.gather(s)
-    // Offsets are counted dearer than they are: later pictures smooth out part of what they repair.
-    // In a picture that no other refers to they gain nothing.
-    let offsets: Option<[f32; 2]> = if s.sps.sao && h.nal_type != 0 { .Some([2.0 * lambda.ssd, 2.0 * lambda.ssd / lambda.chroma]) } else { .None }
-    filter_picture(s.sps, pps, mut j.slices, mut j.syntax, j.motion, j.source, offsets, mut j.picture)
-    j.stream = write_slice(j.syntax, j.cus, s.sps, pps, j.slices[0].header)
-}
-
-/// Each row is a task that waits for the one above.
-priv fn analyse_rows(c: PictureContext, mut rows: Vec<RowJob>) needs { std.tasks.Tasks } {
-    let (wide, high) = (c.sps.ctbs_wide, c.sps.ctbs_high)
-    let edges = [std.sync.Mutex.new(NO_EDGE.clone()) for _ in 0..wide * high]
-    let contexts = [std.sync.Mutex.new(c.contexts) for _ in 0..high]
-    let front = Wavefront { edges, contexts, progress: std.Vec.zeroed_atomic_u64(high * transfuse.h264.PROGRESS_STEP), wide }
-    std.tasks.par_for_chunks_mut(mut rows, 1) { y, mut one => for job in mut one { analyse_row(c, front, y, mut job) } }
-    for m in move contexts { let _ = std.sync.Mutex.into_inner(move m) }
-    for m in move edges { let _ = std.sync.Mutex.into_inner(move m) }
-}
-
-/// `Lambda.sad` for 8 bits without loss.
-priv const LOSSLESS_LAMBDA: u32 = 384
-
-/// Joins the rows into one picture.
-@overflow(wrap)
-priv fn PictureJob.gather(mut j: PictureJob, s: Setup) {
-    let layout = j.picture.layout
-    let units_wide = s.sps.width / 4
-    let size = 1u64 << s.sps.log2_ctb.to_u64()
-    j.syntax.reset(s.sps, s.geometry)
-    j.syntax.levels.clear()
-    j.cus.clear()
-    for y in 0..s.sps.ctbs_high {
-        let row = j.rows[y]
-        let pus = j.syntax.pus.len().to_u32()
-        let tbs = j.syntax.tbs.len().to_u32()
-        let levels = j.syntax.levels.len().to_u32()
-        for x in 0..row.ctbs.len() {
-            let from = row.ctbs[x]
-            let to = y * s.sps.ctbs_wide + x
-            let ctb = j.syntax.ctbs[to]
-            j.syntax.ctbs[to] = transfuse.hevc.Ctb { slice: 0, pus_at: from.pus_at + pus, pus_len: from.pus_len, tbs_at: from.tbs_at + tbs, tbs_len: from.tbs_len, ..ctb }
+        for r in 0..std.num.min(slice.refs.lists[l].len(), 16) {
+            let shelf = slice.refs.lists[l][r].slot.to_u64()
+            let at = refs.find_index { x => x == shelf } ?? refs.len()
+            if at == refs.len() { refs.push(shelf) }
+            j.sheet.plane_of[l][r] = at.to_u8()
         }
-        for cu in row.cus { j.cus.push(CodingUnit { pus_at: cu.pus_at + pus, tbs_at: cu.tbs_at + tbs, ..cu }) }
-        for t in row.tbs { j.syntax.tbs.push(transfuse.hevc.Tb { levels_at: t.levels_at + levels, ..t }) }
-        j.syntax.pus.append_copy(row.pus)
-        j.syntax.levels.append_copy(row.levels)
-        let at = y * size / 4 * units_wide
-        transfuse.encode.copy_into(mut j.syntax.units, at, row.units)
-        transfuse.encode.copy_into(mut j.motion.units, at, row.motion.view_of()[units_wide..units_wide + row.units.len()])
-        transfuse.encode.copy_into(mut j.picture.samples, (transfuse.media.LEAD_ROWS + y * size) * layout.row, row.samples)
     }
-    let h = j.slices[0].header
-    settle_qps(CodeParams.of(s.sps, s.pps[0], h), h.qp, units_wide, mut j.cus, j.syntax.tbs, mut j.syntax.qps)
+    j.sheet.weighed.clear()
+    if plan.weights is .Some(weights) {
+        for r in 0..std.num.min(weights.len(), slice.refs.lists[0].len()) {
+            if weights[r] == [transfuse.encode.UNWEIGHTED; 3] { continue }
+            let of = j.sheet.plane_of[0][r].to_u64()
+            j.sheet.plane_of[0][r] = (refs.len() + j.sheet.weighed.len()).to_u8()
+            j.sheet.weighed.push(WeighedRef { of, weights: weights[r] })
+        }
+    }
+    j.sheet.ahead = rows_ahead(plan.hints)
+    j.progress.begin([RefNeed { shelf, writer: writers[shelf] } for shelf in refs], j.sheet.ahead, j.sheet.weighed.len(), j.sheet.shelf is .Some(_))
+    j.sheet.refs = move refs
+    j.sheet.slices.clear()
+    j.sheet.slices.push(move slice)
+    j.sheet.target = target
+    j.sheet.frame = plan.frame
+    j.sheet.qp_offsets = move plan.qp_offsets
+    j.sheet.hints = move plan.hints
+}
+
+/// How many rows further than its own to let a row refer to: fewer let more pictures be coded at once, but all but a few
+/// blocks should reach the places that `hints` lead to. That decides while pages scroll.
+priv fn rows_ahead(hints: [Vec<transfuse.encode.Shift>; 2]) -> u64 {
+    let most = 1u64
+    for list in hints {
+        let n = most
+        loop {
+            let reach = (64 * n).to_i32() - AROUND_HINT
+            if list.count({ v => v.y > reach }) <= list.len() / 64 { break }
+            n += 1
+        }
+        most = n
+    }
+    most
+}
+
+/// How much of `rows_ahead` is no use: 8 lines that aren't there yet, and room to search.
+priv const AROUND_HINT: i32 = 16
+
+fn Setup.pps_of(s: Setup, h: transfuse.hevc.SliceHeader) -> view transfuse.hevc.Pps { s.pps[(h.pps_id & 1).to_u64()] }
+
+/// What coding a block needs to know. `frames` holds pictures by shelf and `planes` those that `plane_of` names. `col` is the
+/// motion of the picture at `Sheet.col`, or empty.
+fn Sheet.context(j: Sheet, s: Setup, frames: [transfuse.media.Canvas], planes: [std.sync.Shared<RefPlanes>], col: [transfuse.hevc.MotionUnit]) -> PictureContext {
+    let h: view transfuse.hevc.SliceHeader = j.slices[0].header
+    let pps = s.pps_of(h)
+    let lists: view [Vec<transfuse.hevc.RefPic>; 2] = j.slices[0].refs.lists
+    PictureContext {
+        sps: s.sps, pps, slice: j.slices[0], frames, planes, col, motion: transfuse.hevc.slice_motion(j.slices[0], pps, j.target.poc), source: j.source, params: CodeParams.of(s.sps, pps, h),
+        shape: PlaneShape.of(s.sps.chroma), plane_of: j.plane_of, prices: s.prices, qp: h.qp, qp_offsets: j.qp_offsets, hints: [j.hints[0], j.hints[1]],
+        contexts: initial_states(h), ahead: j.ahead, mirrored: h.kind is .B && !lists[1].is_empty() && lists[1][0].slot == lists[0][0].slot, effort: s.effort,
+    }
+}
+
+/// Which of the references has the motion that vectors are predicted from.
+fn Sheet.col(j: Sheet, s: Setup) -> Option<u64> {
+    let slot = transfuse.hevc.slice_motion(j.slices[0], s.pps_of(j.slices[0].header), j.target.poc).col_slot
+    j.refs.find_index { x => x == slot }
 }

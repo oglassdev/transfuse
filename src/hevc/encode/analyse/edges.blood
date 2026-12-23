@@ -11,34 +11,12 @@ const NO_EDGE: CtbEdge = CtbEdge {
     samples: [0; 192], motion: [transfuse.hevc.NO_MOTION; 16], near: NO_NEIGHBOUR,
 }
 
-/// How the coding tree block rows of a picture hand edges down. Rows run on different threads; a row
-/// publishes its progress after its edges, so a lock is never contended.
-@derive(Copy)
-struct Wavefront {
-    edges: [std.sync.Mutex<CtbEdge>]
-    /// By row: contexts after its second block, where the row below starts from.
-    contexts: [std.sync.Mutex<[u8; 256]>]
-    /// Blocks done by row, `transfuse.h264.PROGRESS_STEP` apart.
-    progress: [std.sync.Atomic<u64>]
-    wide: u64
+/// What a row of coding tree blocks hands down to the next.
+struct RowEdge {
+    /// By block.
+    blocks: Vec<CtbEdge>
+    /// Contexts after its second block, where the row below starts from.
+    contexts: [u8; 256]
 }
 
-/// The contexts that row `y` left for the next, once the row's first two blocks are done.
-fn Wavefront.contexts_of(w: Wavefront, y: u64) -> [u8; 256] {
-    transfuse.h264.wait_for(w.progress, y, std.num.min(2, w.wide))
-    w.contexts[y].with { mut ctx => ctx }
-}
-
-/// Call this before the edge of the row's second block is put.
-fn Wavefront.leave_contexts(w: Wavefront, y: u64, now: [u8; 256]) { w.contexts[y].with { mut ctx => ctx = now } }
-
-/// The edge of block `x` of row `y`, once it is there.
-fn Wavefront.take(w: Wavefront, x: u64, y: u64) -> CtbEdge {
-    transfuse.h264.wait_for(w.progress, y, x + 1)
-    w.edges[y * w.wide + x].with { mut e => e }
-}
-
-fn Wavefront.put(w: Wavefront, x: u64, y: u64, move edge: CtbEdge) {
-    w.edges[y * w.wide + x].with { mut e => e = move edge }
-    w.progress[y * transfuse.h264.PROGRESS_STEP].store(x + 1, .Release)
-}
+fn RowEdge.new(wide: u64) -> RowEdge { RowEdge { blocks: [NO_EDGE.clone() for _ in 0..wide], contexts: [0; 256] } }

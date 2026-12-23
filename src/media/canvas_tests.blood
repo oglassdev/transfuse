@@ -13,7 +13,7 @@ priv fn a_pair(f: Format, crop: Crop, mut r: std.rand.Rng) -> Pair {
             for x in 0..from.width { picture.samples[from.at + y * from.stride + x] = (r.below(1u64 << bits.to_u64()).to_i32() - sample_offset(bits)).to_i16() }
         }
     }
-    canvas.fill_from(picture)
+    canvas.fill_lines(picture, 0, f.height)
     Pair { canvas, picture }
 }
 

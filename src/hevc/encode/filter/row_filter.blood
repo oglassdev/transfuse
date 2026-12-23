@@ -1,0 +1,85 @@
+namespace transfuse.hevc.encode
+
+/// The in-loop filters of one picture. They take its rows of coding tree blocks one after another, soon after they are
+/// reconstructed, so that other pictures can refer to the first rows while the last are coded.
+struct RowFilter {
+    /// Whether to look for sample adaptive offsets, and the squared error, at the coded bit depth, that is worth one bit
+    /// at the slice QP in luma and chroma.
+    lambda: Option<[f32; 2]>
+    offsets: OffsetChoice
+    /// The last `HEAD_ROWS` of the row above and the row itself, then without offsets those of this row.
+    part: Vec<i16>
+    bottom: Vec<i16>
+    /// The line above the row before offsets, and room for `sao_row`.
+    line: Vec<i16>
+    kept: Vec<i16>
+}
+
+/// The luma lines of a picture that became final.
+@derive(Copy)
+struct FinalLines { from: u64, to: u64 }
+
+fn RowFilter.new() -> RowFilter { RowFilter { lambda: .None, offsets: OffsetChoice.new(), part: [], bottom: [], line: [], kept: [] } }
+
+/// Begins a picture. Call this before the first row.
+fn RowFilter.start(mut f: RowFilter, h: transfuse.hevc.SliceHeader, lambda: Option<[f32; 2]>) {
+    f.lambda = lambda
+    f.offsets.start(h)
+}
+
+/// Turns row `y` of the reconstruction in `picture` into what a decoder shows: deblocks it, chooses the offsets that bring
+/// it closest to `source` for their bits, and applies them. The last lines have to wait for the next row. The offsets go
+/// into `syntax`.
+@overflow(wrap)
+fn RowFilter.take_row(
+    mut f: RowFilter, sps: transfuse.hevc.Sps, pps: transfuse.hevc.Pps, slices: [transfuse.hevc.Slice], mut syntax: transfuse.hevc.PictureSyntax,
+    motion: transfuse.hevc.Motion, source: transfuse.media.Picture, y: u64, mut picture: transfuse.media.Picture,
+) -> FinalLines {
+    let l = picture.layout
+    let size = 1u64 << sps.log2_ctb
+    let (y0, y1) = (y * size, std.num.min((y + 1) * size, sps.height))
+    let last = y1 == sps.height
+    let head = transfuse.hevc.HEAD_ROWS * l.row
+    let first_row = transfuse.media.LEAD_ROWS + y0 - transfuse.hevc.HEAD_ROWS
+    let len = head + size * l.row + 64
+    if f.part.len() != len { f.part = Vec.filled(len, 0i16); f.bottom = Vec.filled(head, 0i16) }
+    transfuse.encode.copy_into(mut f.part, 0, f.bottom)
+    transfuse.encode.copy_into(mut f.part, head, picture.samples[(transfuse.media.LEAD_ROWS + y0) * l.row..(transfuse.media.LEAD_ROWS + y1) * l.row])
+    {
+        let ctx = transfuse.hevc.FilterContext { sps, pps, slices, syntax, motion, layout: l.clone() }
+        if transfuse.hevc.needs_deblocking(ctx) {
+            transfuse.hevc.deblock_vertical_edges(ctx, y, mut f.part[head..])
+            transfuse.hevc.deblock_horizontal_edges(ctx, y, mut f.part[head - transfuse.media.LEAD_ROWS * l.row..])
+        }
+        transfuse.encode.copy_into(mut f.bottom, 0, f.part[size * l.row..size * l.row + head])
+        if f.lambda is .Some(lambda) { f.offsets.choose(ctx, y, source.samples, f.part, first_row, lambda) }
+    }
+    if !(f.lambda is .None) {
+        for x in 0..sps.ctbs_wide { syntax.ctbs[y * sps.ctbs_wide + x].sao = f.offsets.row[x] }
+        let ctx = transfuse.hevc.FilterContext { sps, pps, slices, syntax, motion, layout: l.clone() }
+        if y > 0 {
+            let wide = 3 * transfuse.hevc.line_length(l)
+            if f.line.len() != wide { f.line = Vec.filled(wide, 0i16) }
+            transfuse.hevc.keep_edge_lines(ctx, y, .Above, f.part, first_row, mut f.line)
+            transfuse.hevc.sao_row(ctx, y - 1, .Lower, mut f.part, first_row, [], [], mut f.kept)
+        }
+        transfuse.hevc.sao_row(ctx, y, if last { .Whole } else { .Upper }, mut f.part, first_row, f.line, [], mut f.kept)
+    }
+    let done = FinalLines { from: if y == 0 { 0 } else { y0 - transfuse.hevc.HELD_ROWS }, to: if last { sps.height } else { y1 - transfuse.hevc.HELD_ROWS } }
+    for p in 0..3u64 {
+        let plane = l.planes[p]
+        if plane.width == 0 { continue }
+        let sy = if p == 0 { 0 } else { l.format.chroma.shift_y() }
+        for line in (done.from >> sy)..(done.to >> sy) {
+            let at = plane.at + line * plane.stride
+            transfuse.encode.copy_into(mut picture.samples, at, f.part[at - first_row * l.row..at - first_row * l.row + plane.width])
+        }
+    }
+    done
+}
+
+/// Sets the slice flags for the offsets a picture has.
+fn allow_offsets(syntax: transfuse.hevc.PictureSyntax, mut h: transfuse.hevc.SliceHeader) {
+    h.sao_luma = syntax.ctbs.any { c => !(c.sao[0] is .Off) }
+    h.sao_chroma = syntax.ctbs.any { c => !(c.sao[1] is .Off) || !(c.sao[2] is .Off) }
+}

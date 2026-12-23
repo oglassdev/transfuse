@@ -350,9 +350,6 @@ priv fn filter_formats(luma_bits: u32, chroma_bits: u32) -> [transfuse.media.For
     ]
 }
 
-/// What the encoder does with a whole picture.
-priv fn deblock_picture(ctx: FilterContext, mut samples: [i16]) needs { std.tasks.Tasks } { if needs_deblocking(ctx) { transfuse.hevc.encode.deblock_picture(ctx, mut samples) } }
-
 /// What the decoder does with its reconstruction, one row after the other. The lines that each row says are final
 /// must be those of `want`.
 priv fn finish_rows(s: FilterScene, want: [i16]) -> Vec<i16> {
@@ -376,56 +373,43 @@ priv fn finish_rows(s: FilterScene, want: [i16]) -> Vec<i16> {
     transfuse.media.Decoded { canvas, crop: s.sps.crop }.to_picture().samples
 }
 
+/// A scene for every block size.
+priv fn filter_scenes(f: transfuse.media.Format, seed: u64) -> Vec<FilterScene> needs { std.tasks.Tasks } {
+    std.tasks.par_map([4u32, 5, 6]) { log2_ctb =>
+        let d = FilterDice { state: seed + log2_ctb.to_u64() }
+        random_filter_scene(mut d, f, log2_ctb)
+    }
+}
+
 test "deblocking and sample adaptive offset match the equations at every bit depth and chroma format" {
     provide { std.tasks.PoolTasks } {
-        let d = FilterDice { state: 265 }
+        let seed = 265u64
         for bits in [[8u32, 8], [10, 10], [12, 12], [8, 10], [14, 14], [16, 16], [15, 8]] {
             for f in filter_formats(bits[0], bits[1]) {
-                for log2_ctb in 4..7u32 {
-                    let s = random_filter_scene(mut d, f, log2_ctb)
-                    let want = s.samples.clone()
-                    reference_deblock(s, true, mut want)
-                    reference_deblock(s, false, mut want)
-                    let got = s.samples.clone()
-                    deblock_picture(s.context(), mut got)
-                    assert changed_samples(s.samples, want) > f.width
-                    assert first_filter_difference(s.layout, got, want) == .None
+                for s in filter_scenes(f, seed) {
+                    let deblocked = s.samples.clone()
+                    reference_deblock(s, true, mut deblocked)
+                    reference_deblock(s, false, mut deblocked)
+                    assert changed_samples(s.samples, deblocked) > f.width
 
                     assert needs_sao(s.context())
-                    let want_sao = [0i16 for _ in 0..s.layout.len]
-                    for i in 0..3u64 { reference_sao(s, i, want, mut want_sao) }
-                    transfuse.hevc.encode.sao_picture(s.context(), mut got)
-                    assert first_filter_difference(s.layout, got, want_sao) == .None
-                    assert first_filter_difference(s.layout, finish_rows(s, want_sao), want_sao) == .None
+                    let want = [0i16 for _ in 0..s.layout.len]
+                    for i in 0..3u64 { reference_sao(s, i, deblocked, mut want) }
+                    assert first_filter_difference(s.layout, finish_rows(s, want), want) == .None
                 }
+                seed += 100
             }
         }
     }
 }
 
-test "one thread filters like many" {
-    let d = FilterDice { state: 7 }
-    let s = random_filter_scene(mut d, transfuse.media.Format { width: 264, height: 264, chroma: .C420, luma_bits: 8, chroma_bits: 8 }, 4)
-    let many = s.samples.clone()
-    let one = s.samples.clone()
-    provide { std.tasks.PoolTasks } {
-        deblock_picture(s.context(), mut many)
-        transfuse.hevc.encode.sao_picture(s.context(), mut many)
-    }
-    provide { std.tasks.Tasks.Deterministic } {
-        deblock_picture(s.context(), mut one)
-        transfuse.hevc.encode.sao_picture(s.context(), mut one)
-    }
-    assert many == one
-}
-
 test "a picture without offsets or deblocking is left alone" {
-    let d = FilterDice { state: 3 }
-    let s = random_filter_scene(mut d, transfuse.media.Format { width: 64, height: 64, chroma: .C420, luma_bits: 8, chroma_bits: 8 }, 5)
-    for c in mut s.syntax.ctbs { c.sao = [.Off; 3] }
-    for h in mut s.slices { h.header.deblocking_disabled = true }
-    let samples = s.samples.clone()
-    provide { std.tasks.PoolTasks } { deblock_picture(s.context(), mut samples) }
-    assert !needs_sao(s.context())
-    assert samples == s.samples
+    provide { std.tasks.PoolTasks } {
+        let scenes = filter_scenes(transfuse.media.Format { width: 64, height: 64, chroma: .C420, luma_bits: 8, chroma_bits: 8 }, 3)
+        for s in mut scenes {
+            for c in mut s.syntax.ctbs { c.sao = [.Off; 3] }
+            for h in mut s.slices { h.header.deblocking_disabled = true }
+            assert first_filter_difference(s.layout, finish_rows(s, s.samples), s.samples) == .None
+        }
+    }
 }

@@ -7,6 +7,8 @@ struct Workbench {
     job: RowJob
     /// Reconstruction in progress.
     s: [i16; 28128]
+    /// The best way so far to code a block, by depth.
+    saved: Vec<[i16; 28128]>
     /// Samples of references that a unit is predicted from.
     pads: [Vec<i16>; 2]
     /// Source samples in the same places.
@@ -38,10 +40,19 @@ struct Workbench {
 /// For a row whose contexts start as `ctx`. It has no block and no buffers for results yet.
 fn Workbench.new(c: PictureContext, ctx: [u8; 256]) -> Workbench {
     Workbench {
-        cur: Current.of(c.sps, 0, 0), job: RowJob.new(), s: [0; 28128], pads: [[], []], source: [0; 28128], probe: [0; 4096], held: [[0; 1024]; 4], leaves: [0; 64], order: [],
+        cur: Current.of(c.sps, 0, 0), job: RowJob.new(), s: [0; 28128], saved: [[0; 28128] for _ in 0..5], pads: [[], []], source: [0; 28128], probe: [0; 4096], held: [[0; 1024]; 4], leaves: [0; 64], order: [],
         crossing: [0; 1024], plain: [0; 1024], search: CtuSource.new(), seeds: [], pairs: PairErrors.new(), work: SearchWork.new(), scratch: QuantScratch.new(),
         running: AdaptiveCost { ctx }, frozen: FrozenCost { ctx }, costs: ResidualCosts.of(c.params, ctx), near: Neighbours.start(), run: QpState.start(c.qp),
     }
+}
+
+/// The same for another row. What it worked with stays.
+fn Workbench.restart(mut w: Workbench, c: PictureContext, ctx: [u8; 256]) {
+    w.running = AdaptiveCost { ctx }
+    w.frozen = FrozenCost { ctx }
+    w.costs = ResidualCosts.of(c.params, ctx)
+    w.near = Neighbours.start()
+    w.run = QpState.start(c.qp)
 }
 
 /// Moves on to a coding tree block, given those above it. `corner` holds the samples above to the left.

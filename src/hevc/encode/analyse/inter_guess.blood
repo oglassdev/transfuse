@@ -56,7 +56,7 @@ fn Workbench.merge_guesses(mut w: Workbench, c: PictureContext, p: Prospect, i: 
         let unit = transfuse.hevc.pu_motion(w.job.motion.view_of(), w.cur.scope, c.motion, c.col, pu, block_in_units(p.blocks[i]))
         let seen = false
         for g in 0..count { seen = seen || out[g].unit == unit }
-        if seen { continue }
+        if seen || !c.allows(p.blocks[i], unit) { continue }
         let cost = motion_error(w.search, c.planes, c.plane_of, p.blocks[i], unit, c.effort.chroma, mut w.seeds, mut w.pairs, mut w.work) + p.bits(k.to_u32() + 1)
         let at = count
         while at > 0 && out[at - 1].cost > cost {
@@ -118,7 +118,7 @@ priv fn Workbench.search_ref(mut w: Workbench, c: PictureContext, p: Prospect, i
         transfuse.hevc.predict_mv(w.job.motion.view_of(), w.cur.scope, c.motion, c.col, units, l, target, 0),
         transfuse.hevc.predict_mv(w.job.motion.view_of(), w.cur.scope, c.motion, c.col, units, l, target, 1),
     ]
-    let goal = SearchGoal { preds, lambda: p.price.lambda.sad }
+    let goal = SearchGoal { preds, lambda: p.price.lambda.sad, max_y: c.lowest(block) }
     let f = Found { mv: STILL, mvp: 0, cost: NEVER, full: NEVER, divided: [NEVER; 6] }
     let earlier = false
     // List 0 has the same picture.
@@ -133,7 +133,7 @@ priv fn Workbench.search_ref(mut w: Workbench, c: PictureContext, p: Prospect, i
         } else if one.sides[l].unit.refs[l] >= 0 { starts[count] = one.sides[l].unit.mvs[l]; count += 1 }
         let slot = c.plane_of[l][r & 15].to_u64()
         let effort = if p.part is .P2Nx2N && block.w > 8 { c.effort.search } else { c.effort.part_search }
-        f = search(w.search, c.planes[slot], block, goal, effort, starts[0..count], mut w.seeds[slot], mut w.work)
+        f = c.planes[slot].with { r => search(w.search, r, block, goal, effort, starts[0..count], mut w.seeds[slot], mut w.work) }
         if c.mirrored { one.tried.push((r, goal, f)) }
     }
     one.full = std.num.min(one.full, f.full)

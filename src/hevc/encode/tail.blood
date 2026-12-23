@@ -1,0 +1,92 @@
+namespace transfuse.hevc.encode
+
+/// What becomes of a picture's rows once their blocks are coded.
+struct Tail {
+    /// The reconstruction.
+    picture: transfuse.media.Picture
+    motion: transfuse.hevc.Motion
+    syntax: transfuse.hevc.PictureSyntax
+    cus: Vec<CodingUnit>
+    qps: QpState
+    filter: RowFilter
+    /// The coded slice.
+    stream: Vec<u8>
+}
+
+fn Tail.new(f: transfuse.media.Format, crop: transfuse.media.Crop) -> Tail {
+    Tail {
+        picture: transfuse.media.Picture.new(f, crop), motion: transfuse.hevc.Motion.new(), syntax: transfuse.hevc.PictureSyntax.new(), cus: [], qps: QpState.start(0),
+        filter: RowFilter.new(), stream: [],
+    }
+}
+
+/// Adds row `y` to the picture, filters it, and puts the lines that become final into `canvas` if others refer to the picture.
+fn Tail.take_row(mut t: Tail, s: Setup, j: Sheet, row: RowJob, y: u64, canvas: [transfuse.media.Canvas]) {
+    let h = j.slices[0].header
+    if y == 0 { t.start(s, h) }
+    t.gather(s, h, row, y)
+    let lines = t.filter.take_row(s.sps, s.pps_of(h), j.slices, mut t.syntax, t.motion, j.source, y, mut t.picture)
+    for c in canvas { c.fill_lines(t.picture, lines.from, lines.to) }
+}
+
+priv fn Tail.start(mut t: Tail, s: Setup, h: transfuse.hevc.SliceHeader) {
+    t.motion.reset(s.sps)
+    t.syntax.reset(s.sps, s.geometry)
+    t.syntax.levels.clear()
+    t.cus.clear()
+    // Filters look at the row below before it is there.
+    for c in mut t.syntax.ctbs { c.slice = 0 }
+    t.qps = QpState.start(h.qp)
+    // Offsets are counted dearer than they are: later pictures smooth out part of what they repair.
+    // In a picture that no other refers to they gain nothing.
+    let lambda = s.prices[((h.qp + 6 * (s.sps.luma_bits.to_i32() - 8)) & 63).to_u64()].lambda
+    t.filter.start(h, if s.sps.sao && h.nal_type != 0 { .Some([2.0 * lambda.ssd, 2.0 * lambda.ssd / lambda.chroma]) } else { .None })
+}
+
+/// Appends the row's syntax to that of the rows above and puts its samples and motion in place.
+@overflow(wrap)
+priv fn Tail.gather(mut t: Tail, s: Setup, h: transfuse.hevc.SliceHeader, row: RowJob, y: u64) {
+    let units_wide = s.sps.width / 4
+    let size = 1u64 << s.sps.log2_ctb.to_u64()
+    let first = t.cus.len()
+    let pus = t.syntax.pus.len().to_u32()
+    let tbs = t.syntax.tbs.len().to_u32()
+    let levels = t.syntax.levels.len().to_u32()
+    for x in 0..row.ctbs.len() {
+        let from = row.ctbs[x]
+        let to = y * s.sps.ctbs_wide + x
+        let ctb = t.syntax.ctbs[to]
+        t.syntax.ctbs[to] = transfuse.hevc.Ctb { pus_at: from.pus_at + pus, pus_len: from.pus_len, tbs_at: from.tbs_at + tbs, tbs_len: from.tbs_len, ..ctb }
+    }
+    for cu in row.cus { t.cus.push(CodingUnit { pus_at: cu.pus_at + pus, tbs_at: cu.tbs_at + tbs, ..cu }) }
+    for b in row.tbs { t.syntax.tbs.push(transfuse.hevc.Tb { levels_at: b.levels_at + levels, ..b }) }
+    t.syntax.pus.append_copy(row.pus)
+    t.syntax.levels.append_copy(row.levels)
+    let at = y * size / 4 * units_wide
+    transfuse.encode.copy_into(mut t.syntax.units, at, row.units)
+    transfuse.encode.copy_into(mut t.motion.units, at, row.motion.view_of()[units_wide..units_wide + row.units.len()])
+    transfuse.encode.copy_into(mut t.picture.samples, (transfuse.media.LEAD_ROWS + y * size) * t.picture.layout.row, row.samples)
+    settle_qps(CodeParams.of(s.sps, s.pps[0], h), mut t.qps, units_wide, mut t.cus[first..], t.syntax.tbs, mut t.syntax.qps)
+}
+
+/// Writes the slice of a finished picture to `stream`.
+fn Tail.write(mut t: Tail, s: Setup, j: Sheet) {
+    let h = j.slices[0].header.clone()
+    allow_offsets(t.syntax, mut h)
+    t.stream = write_slice(t.syntax, t.cus, s.sps, s.pps_of(h), h)
+}
+
+/// Adds what follows from the filtered rows `from..to` of coding tree blocks to `r`.
+@overflow(wrap)
+fn Tail.extend(t: Tail, s: Setup, mut r: RefPlanes, from: u64, to: u64) {
+    r.extend(t.picture, s.final_lines(from), s.final_lines(to))
+    let units = std.num.min(to << (s.sps.log2_ctb - 2).to_u64(), s.sps.height / 4) * t.motion.units_wide
+    let first = (from << (s.sps.log2_ctb - 2).to_u64()) * t.motion.units_wide
+    transfuse.encode.copy_into(mut r.motion, first, t.motion.units.view_of()[first..units])
+}
+
+/// How many luma lines are final after `rows` filtered rows of coding tree blocks.
+@overflow(wrap)
+fn Setup.final_lines(s: Setup, rows: u64) -> u64 {
+    if rows == s.sps.ctbs_high { s.sps.height } else if rows == 0 { 0 } else { (rows << s.sps.log2_ctb.to_u64()) - transfuse.hevc.HELD_ROWS }
+}

@@ -1,27 +1,58 @@
 namespace transfuse.hevc.encode
 
-/// Chooses modes for row `y` of coding tree blocks, codes and reconstructs it.
-@overflow(wrap)
-fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
+/// A row of coding tree blocks on its way. It can stop after every block and go on in another thread.
+struct RowWork {
+    job: RowJob
+    /// One from the first block to the last, none otherwise. It has the job then.
+    bench: Vec<Workbench>
+    /// The edge above the next block, and the samples above it to the left.
+    above: CtbEdge
+    corner: [i16; 3]
+}
+
+fn RowWork.new() -> RowWork { RowWork { job: RowJob.new(), bench: [], above: NO_EDGE.clone(), corner: [0; 3] } }
+
+/// Buffers that no row is using.
+struct SpareRows { benches: Vec<Vec<Workbench>>, jobs: Vec<RowJob> }
+
+/// Chooses modes for block `x` of row `y`, codes and reconstructs it. The blocks of a row come one after another, each once
+/// the row above has done the one above to the right.
+fn RowWork.code_block(mut r: RowWork, c: PictureContext, x: u64, y: u64, edges: [std.sync.Mutex<RowEdge>], spare: std.sync.Mutex<SpareRows>) {
     let wide = c.sps.ctbs_wide
-    job.reset(c.sps, y, c.source.layout.row)
-    let w = Workbench.new(c, if y > 0 { front.contexts_of(y - 1) } else { c.contexts })
-    std.mem.swap(mut w.job, mut job)
-    let above = if y > 0 { front.take(0, y - 1) } else { NO_EDGE }
-    let corner = [0i16; 3]
-    for x in 0..wide {
-        let above_right = if y > 0 && x + 1 < wide { front.take(x + 1, y - 1) } else { NO_EDGE }
-        w.enter(c, Current.of(c.sps, x, y), above, above_right, mut corner)
-        let from = w.job.marks()
-        let _ = w.choose_tree(c, Quad { x: 0, y: 0, size: w.cur.size, log2: c.sps.log2_ctb, depth: 0, qp: c.qp_at(w.cur.x, w.cur.y, w.cur.size) })
-        w.job.ctbs.push(transfuse.hevc.Ctb {
-            slice: 0, pus_at: from.pus.to_u32(), pus_len: (w.job.pus.len() - from.pus).to_u32(), tbs_at: from.tbs.to_u32(), tbs_len: (w.job.tbs.len() - from.tbs).to_u32(),
-        })
-        if x == std.num.min(1, wide - 1) { front.leave_contexts(y, w.running.ctx) }
-        w.leave(c)
-        front.put(x, y, w.edge(c.shape))
-        above = above_right
+    if x == 0 {
+        let contexts = if y > 0 { edges[y - 1].with { mut e => e.contexts } } else { c.contexts }
+        let (bench, job) = spare.with { mut s => (s.benches.try_pop() ?? [], s.jobs.try_pop() ?? RowJob.new()) }
+        r.bench = move bench
+        r.job = move job
+        if r.bench.is_empty() { r.bench.push(Workbench.new(c, contexts)) } else { r.bench[0].restart(c, contexts) }
+        r.job.reset(c.sps, y, c.source.layout.row)
+        std.mem.swap(mut r.bench[0].job, mut r.job)
+        r.above = if y > 0 { edges[y - 1].with { mut e => e.blocks[0].clone() } } else { NO_EDGE.clone() }
+        r.corner = [0; 3]
     }
-    std.mem.swap(mut w.job, mut job)
-    mark_units(c, mut job, y << c.sps.log2_ctb.to_u64())
+    let above_right = if y > 0 && x + 1 < wide { edges[y - 1].with { mut e => e.blocks[x + 1].clone() } } else { NO_EDGE.clone() }
+    r.bench[0].code_ctb(c, x, y, r.above, above_right, mut r.corner)
+    let edge = r.bench[0].edge(c.shape)
+    let contexts = r.bench[0].running.ctx
+    edges[y].with { mut e =>
+        e.blocks[x] = edge.clone()
+        if x == std.num.min(1, wide - 1) { e.contexts = contexts }
+    }
+    r.above = move above_right
+    if x + 1 < wide { return }
+    std.mem.swap(mut r.bench[0].job, mut r.job)
+    let bench = std.mem.take(mut r.bench)
+    spare.with { mut s => s.benches.push(std.mem.take(mut bench)) }
+    mark_units(c, mut r.job, y << c.sps.log2_ctb.to_u64())
+}
+
+@overflow(wrap)
+priv fn Workbench.code_ctb(mut w: Workbench, c: PictureContext, x: u64, y: u64, above: CtbEdge, above_right: CtbEdge, mut corner: [i16; 3]) {
+    w.enter(c, Current.of(c.sps, x, y), above, above_right, mut corner)
+    let from = w.job.marks()
+    let _ = w.choose_tree(c, Quad { x: 0, y: 0, size: w.cur.size, log2: c.sps.log2_ctb, depth: 0, qp: c.qp_at(w.cur.x, w.cur.y, w.cur.size) })
+    w.job.ctbs.push(transfuse.hevc.Ctb {
+        slice: 0, pus_at: from.pus.to_u32(), pus_len: (w.job.pus.len() - from.pus).to_u32(), tbs_at: from.tbs.to_u32(), tbs_len: (w.job.tbs.len() - from.tbs).to_u32(),
+    })
+    w.leave(c)
 }

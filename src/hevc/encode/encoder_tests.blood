@@ -61,6 +61,17 @@ test "reordered pictures come out in order" {
     }
 }
 
+test "pictures that nobody needs any more make room for others" {
+    provide { std.tasks.PoolTasks } {
+        let e = Encoder.new(transfuse.encode.EncodeOptions { format: FORMAT })
+        let out: Vec<u8> = []
+        for p in moving_scenes(FORMAT, 90) { e.push<std.tasks.NoError>(p.clone(), mut out) { _ => } }
+        e.finish<std.tasks.NoError>(mut out) { _ => }
+        assert e.shelf_of.len() < 9
+        assert e.writers.len() < 9 + AHEAD
+    }
+}
+
 test "fading pictures are predicted with weights that decoders apply the same way" {
     provide { std.tasks.PoolTasks } {
         for bits in [8u32, 10] {

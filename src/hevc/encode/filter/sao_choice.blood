@@ -3,57 +3,50 @@ namespace transfuse.hevc.encode
 /// Everything known about one coding tree block before its neighbours' choices.
 struct SaoBlockWork { stats: [SaoStats; 3], options: SaoOptions }
 
-/// Chooses the offsets of every block of a deblocked picture, with the least squared error plus lambda times bits.
-/// Returns them with the slice flags for luma and chroma, all off when nothing pays for itself.
-fn choose_sao(ctx: transfuse.hevc.FilterContext, source: [i16], samples: [i16], lambda: [f32; 2]) -> (Vec<[transfuse.hevc.Sao; 3]>, [bool; 2]) needs { std.tasks.Tasks } {
-    let wide = ctx.sps.ctbs_wide
-    let work = [SaoBlockWork { stats: [NO_STATS.clone(), NO_STATS.clone(), NO_STATS.clone()], options: SaoOptions { luma: NO_OPTION, chroma: NO_OPTION, per_error: [0.0; 2] } } for _ in 0..wide * ctx.sps.ctbs_high]
-    std.tasks.par_for_chunks_mut(mut work, wide) { row, mut blocks =>
-        for x in 0..blocks.len() {
-            gather_stats(ctx, x, row, source, samples, mut blocks[x].stats)
-            blocks[x].options = block_options(ctx.layout.format, lambda, lambda_scale(ctx, row * wide + x), blocks[x].stats)
-        }
-    }
-    let best: Vec<[transfuse.hevc.Sao; 3]> = []
-    let best_cost = 0f32
-    let best_on = [false, false]
-    for on in [[true, true], [true, false], [false, true]] {
-        if on[1] && ctx.layout.format.chroma is .Mono { continue }
-        let (chosen, cost) = settle(ctx, work, on)
-        if cost < best_cost {
-            best = move chosen
-            best_cost = cost
-            best_on = on
-        }
-    }
-    (move best, best_on)
+/// Chooses the offsets of a picture row by row.
+struct OffsetChoice {
+    /// Contexts as if the rows were coded so far.
+    running: AdaptiveCost
+    /// The choices for this row and the one above.
+    row: Vec<[transfuse.hevc.Sao; 3]>
+    above: Vec<[transfuse.hevc.Sao; 3]>
 }
 
-/// Picks the cheapest of its choices for each block, in coding order. The cost is in bits, relative to a picture
-/// without offsets.
-priv fn settle(ctx: transfuse.hevc.FilterContext, work: [SaoBlockWork], on: [bool; 2]) -> (Vec<[transfuse.hevc.Sao; 3]>, f32) {
+fn OffsetChoice.new() -> OffsetChoice { OffsetChoice { running: AdaptiveCost { ctx: [0; 256] }, row: [], above: [] } }
+
+fn OffsetChoice.start(mut o: OffsetChoice, h: transfuse.hevc.SliceHeader) {
+    o.running = AdaptiveCost { ctx: initial_states(h) }
+    o.row.clear()
+}
+
+/// Leaves the offsets with the least squared error plus lambda times bits for each block of row `y` in `row`, chosen in
+/// coding order. `part` starts at buffer row `first_row` and is deblocked but for the row's last lines.
+@overflow(wrap)
+fn OffsetChoice.choose(mut o: OffsetChoice, ctx: transfuse.hevc.FilterContext, y: u64, source: [i16], part: [i16], first_row: u64, lambda: [f32; 2]) {
     let wide = ctx.sps.ctbs_wide
-    let header: view transfuse.hevc.SliceHeader = ctx.slices[0].header
-    let params = CodeParams { sao: on, ..CodeParams.of(ctx.sps, ctx.pps, header) }
-    let out: Vec<[transfuse.hevc.Sao; 3]> = Vec.filled(work.len(), [.Off; 3])
-    let total = 0f32
-    let running = AdaptiveCost { ctx: initial_states(header) }
-    for at in 0..work.len() {
-        let left: Option<[transfuse.hevc.Sao; 3]> = if at % wide > 0 { .Some(out[at - 1]) } else { .None }
-        let top: Option<[transfuse.hevc.Sao; 3]> = if at >= wide { .Some(out[at - wide]) } else { .None }
-        running.bits = 0
+    std.mem.swap(mut o.row, mut o.above)
+    o.row.clear()
+    let on = [true, !(ctx.layout.format.chroma is .Mono)]
+    let params = CodeParams { sao: on, ..CodeParams.of(ctx.sps, ctx.pps, ctx.slices[0].header) }
+    let stats = [NO_STATS.clone(), NO_STATS.clone(), NO_STATS.clone()]
+    for x in 0..wide {
+        gather_stats(ctx, x, y, source, part, first_row, mut stats)
+        let work = SaoBlockWork { stats: stats.clone(), options: block_options(ctx.layout.format, lambda, lambda_scale(ctx, y * wide + x), stats) }
+        let left: Option<[transfuse.hevc.Sao; 3]> = if x > 0 { .Some(o.row[x - 1]) } else { .None }
+        let top: Option<[transfuse.hevc.Sao; 3]> = if y > 0 { .Some(o.above[x]) } else { .None }
+        o.running.bits = 0
+        let best: [transfuse.hevc.Sao; 3] = [.Off; 3]
         let best_cost = std.f32.INFINITY
         for i in 0..CHOICES {
-            let .Some((sao, error)) = work[at].choice(i, on, left, top) else { continue }
-            let coded = running.clone()
+            let .Some((sao, error)) = work.choice(i, on, left, top) else { continue }
+            let coded = o.running.clone()
             put_sao(mut coded, params, sao, left, top)
             let cost = error + coded.bits.to_f32() / 256.0
-            if cost < best_cost { out[at] = sao; best_cost = cost }
+            if cost < best_cost { best = sao; best_cost = cost }
         }
-        put_sao(mut running, params, out[at], left, top)
-        total += best_cost
+        put_sao(mut o.running, params, best, left, top)
+        o.row.push(best)
     }
-    (move out, total)
 }
 
 /// No offsets, those for luma, for chroma or for both, and those of the block to the left or above.

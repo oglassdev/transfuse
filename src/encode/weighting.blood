@@ -14,16 +14,18 @@ pub fn weigh(p: transfuse.media.Picture, weights: [PlaneWeight; 3]) -> transfuse
     for i in 0..3u64 {
         let plane = p.layout.planes[i]
         let bits = if i == 0 { f.luma_bits } else { f.chroma_bits }
-        let offset = weights[i].offset << (bits - 8).to_i32()
         for y in 0..plane.height {
             let at = plane.at + y * plane.stride
-            weigh_row(mut out.samples.slice_mut(at, at + plane.width), weights[i].scale, offset, (1i32 << bits.to_i32()) - 1)
+            weights[i].apply(p.samples[at..at + plane.width], bits, mut out.samples[at..at + plane.width])
         }
     }
     out
 }
 
+/// Weighs samples of `bits` bits.
 @overflow(wrap)
-priv fn weigh_row(mut row: [i16], w: i32, o: i32, max: i32) {
-    for v in mut row { v = std.num.clamp((v.to_i32() * w + 32 >> 6) + o, 0, max).to_i16() }
+pub fn PlaneWeight.apply(w: PlaneWeight, from: [i16], bits: u32, mut to: [i16]) {
+    let offset = w.offset << (bits - 8).to_i32()
+    let max = (1i32 << bits.to_i32()) - 1
+    for i in 0..std.num.min(from.len(), to.len()) { to[i] = std.num.clamp((from[i].to_i32() * w.scale + 32 >> 6) + offset, 0, max).to_i16() }
 }

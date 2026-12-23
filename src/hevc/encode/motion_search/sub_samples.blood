@@ -45,6 +45,8 @@ fn Fine.halves(mut f: Fine, r: RefPlanes, mut seeds: SearchSeeds, mut work: Sear
         for i in 0..4u64 {
             let (nx, ny) = (x + 2 * NEAR_X[i], y + 2 * NEAR_Y[i])
             if i == back { near[i] = before; continue }
+            // Too low: the errors above and below count as the same.
+            if ny > f.goal.max_y { near[i] = near[i ^ 1]; continue }
             near[i] = single_luma(f.src, r, f.block, vector(nx, ny), mut seeds.luma, mut work)
             if f.offer_measured(nx, ny, near[i]) { to = i }
         }
@@ -126,7 +128,7 @@ fn Fine.offer_measured(mut f: Fine, x: i32, y: i32, error: u32) -> bool {
 /// The cost of a vector's bits, unless that alone rules it out.
 @inline(always) @overflow(wrap)
 fn Fine.bits(f: Fine, x: i32, y: i32) -> Option<u32> {
-    if x < -32768 || x > 32767 || y < -32768 || y > 32767 { return .None }
+    if x < -32768 || x > 32767 || y < -32768 || y > f.goal.max_y { return .None }
     let extra = f.goal.vector_cost(x, y)
     if extra >= f.cost { .None } else { .Some(extra) }
 }

@@ -106,11 +106,18 @@ fn defined_errors(src: CtuSource, b: SearchBlock, pred: [i16]) -> [u32; 2] {
 
 fn one_vector(mv: transfuse.hevc.Mv) -> transfuse.hevc.MotionUnit { transfuse.hevc.MotionUnit { mvs: [mv, mv], pocs: [0; 2], refs: [0, -1], long: 0 } }
 
-fn planes_from(p: transfuse.media.Picture) -> RefPlanes needs { std.tasks.Tasks } {
+fn planes_from(p: transfuse.media.Picture) -> RefPlanes {
     let out = RefPlanes.new(p.layout.format)
-    out.build(p)
+    out.extend(p, 0, p.layout.format.height)
     out
 }
+
+fn shared(move planes: Vec<RefPlanes>) -> Vec<std.sync.Shared<RefPlanes>> {
+    let out: Vec<std.sync.Shared<RefPlanes>> = Vec.new_linear()
+    for r in move planes { out.push_linear(std.sync.Shared.new(move r)) }
+    out
+}
+fn release(move planes: Vec<std.sync.Shared<RefPlanes>>) { planes.drain_with { move r => std.sync.Shared.release(move r) } }
 
 /// A block of the given size somewhere in a scene.
 fn block_anywhere(mut r: std.rand.Rng, w: u64, h: u64) -> SearchBlock {
@@ -122,7 +129,7 @@ fn block_anywhere(mut r: std.rand.Rng, w: u64, h: u64) -> SearchBlock {
 }
 
 /// The luma error of a block's motion without anything known about it.
-fn fresh_error(src: CtuSource, planes: [RefPlanes], b: SearchBlock, u: transfuse.hevc.MotionUnit) -> u32 {
+fn fresh_error(src: CtuSource, planes: [std.sync.Shared<RefPlanes>], b: SearchBlock, u: transfuse.hevc.MotionUnit) -> u32 {
     let seeds = [SearchSeeds.new(), SearchSeeds.new()]
     let pairs = PairErrors.new()
     let work = SearchWork.new()
@@ -149,7 +156,7 @@ test "errors are those of the decoder's prediction, inside and far outside" {
                 let c = transfuse.hevc.mc_scene(formats[seed], bits, .B, seed + 1)
                 src.sx = formats[seed].shift_x()
                 src.sy = formats[seed].shift_y()
-                let planes = [planes_from(c.frames[0]), planes_from(c.frames[1])]
+                let planes = shared([planes_from(c.frames[0]), planes_from(c.frames[1])])
                 // The scene's lists are pictures 0 and 1, and 1 and 0.
                 let slots = [[0u8; 16], [1u8; 16]]
                 slots[0][1] = 1
@@ -182,6 +189,7 @@ test "errors are those of the decoder's prediction, inside and far outside" {
                     if is_stored(u) { assert luma == want[0] }
                     assert motion_error(src, planes, slots, b, u, true, mut seeds, mut pairs, mut work) == luma + want[1]
                 }
+                release(move planes)
             }
         }
     }
@@ -193,7 +201,7 @@ test "a search reports its true cost and never loses to its candidates" (seed: u
     provide { std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed + 9)
         let c = transfuse.hevc.mc_scene(.C420, if r.below(3) == 0 { 10 } else { 8 }, .P, 2 * r.below(20))
-        let planes = [planes_from(c.frames[0])]
+        let planes = shared([planes_from(c.frames[0])])
         let cur = transfuse.media.Picture.new(c.layout.format, c.frames[0].crop)
         for i in 0..cur.samples.len() { cur.samples[i] = std.num.clamp(c.frames[0].samples[i].to_i32() + r.range_i32(-9, 9), 0, 255).to_i16() }
         let work = SearchWork.new()
@@ -207,7 +215,7 @@ test "a search reports its true cost and never loses to its candidates" (seed: u
                 b.y = b.y % 64 + src.y
                 let goal = SearchGoal { preds: [short_vector(mut r), short_vector(mut r)], lambda: r.below(4000).to_u32() }
                 let candidates = [short_vector(mut r), short_vector(mut r), vector(-32768, 32767)]
-                let f = search(src, planes[0], b, goal, effort, candidates, mut seeds, mut work)
+                let f = planes[0].with { r => search(src, r, b, goal, effort, candidates, mut seeds, mut work) }
                 let error = fresh_error(src, planes, b, one_vector(f.mv))
                 assert f.cost == error + goal.cost_of(f.mv)
                 let alone = SearchGoal { preds: [goal.preds[f.mvp.to_u64()]; 2], ..goal }
@@ -217,6 +225,7 @@ test "a search reports its true cost and never loses to its candidates" (seed: u
                 }
             }
         }
+        release(move planes)
     }
 }
 
@@ -224,7 +233,7 @@ test "a pair search reports the true cost of the mean and never loses to its sta
     provide { std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed + 31)
         let c = transfuse.hevc.mc_scene(.C420, if r.below(3) == 0 { 10 } else { 8 }, .B, 2 * r.below(20))
-        let planes = [planes_from(c.frames[0]), planes_from(c.frames[1])]
+        let planes = shared([planes_from(c.frames[0]), planes_from(c.frames[1])])
         let work = SearchWork.new()
         let src = CtuSource.new()
         for i in 0..24u64 {
@@ -250,6 +259,7 @@ test "a pair search reports the true cost of the mean and never loses to its sta
             }
             assert f.cost == cost[1] && f.cost <= cost[0]
         }
+        release(move planes)
     }
 }
 
@@ -287,4 +297,33 @@ test "searches of large blocks tell smaller ones where they moved" {
         let left = search(src, planes, SearchBlock { x: 64, y: 64, w: 32, h: 64 }, goal, effort, [], mut seeds, mut work)
         assert left.mv == moves[0]
     }
+}
+
+test "searches see nothing of a reference below the lowest place vectors may lead to" (seed: u64) {
+    let r = std.rand.seeded(seed + 77)
+    let p = transfuse.encode.textured_picture(192, 256)
+    let luma = p.layout.planes[0]
+    // The first 124 lines are final: what filters read of them ends at line 120.
+    let other = p.clone()
+    for at in luma.at + 124 * luma.stride..luma.at + 256 * luma.stride { other.samples[at] = r.below(256).to_i16() }
+    let part = RefPlanes.new(p.layout.format)
+    part.extend(other, 0, 60)
+    part.extend(other, 60, 124)
+    let whole = planes_from(p)
+    let cur = transfuse.media.Picture.new(p.layout.format, p.crop)
+    // It moves up, so that better places are lower.
+    for y in 0..200u64 { for x in 0..192u64 { cur.samples[luma.at + y * luma.stride + x] = p.samples[luma.at + (y + 50) * luma.stride + x] } }
+    let src = CtuSource.new()
+    src.load(cur, 64, 0)
+    let work = SearchWork.new()
+    for size in [[64u64, 64], [32, 32], [16, 16], [16, 8], [8, 8]] {
+        let b = SearchBlock { x: 64 + r.below(64 / size[0]) * size[0], y: 64 - size[1], w: size[0], h: size[1] }
+        let goal = SearchGoal { preds: [short_vector(mut r), vector(0, 180 + r.below(80).to_i32())], lambda: 64, max_y: 4 * (120 - 64) }
+        let a = search(src, part, b, goal, SearchEffort.of(3), [vector(0, 200)], mut SearchSeeds.new(), mut work)
+        let c = search(src, whole, b, goal, SearchEffort.of(3), [vector(0, 200)], mut SearchSeeds.new(), mut work)
+        assert a.mv == c.mv && a.cost == c.cost && a.mv.y.to_i32() <= goal.max_y
+    }
+    part.extend(p, 124, 256)
+    // Only what the filters read of the lines that differ stays different.
+    assert part.full[260 * part.stride..] == whole.full[260 * whole.stride..] && part.centre[260 * part.stride..] == whole.centre[260 * whole.stride..]
 }

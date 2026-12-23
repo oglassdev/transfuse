@@ -1,0 +1,216 @@
+namespace transfuse.hevc.encode
+
+/// Pictures as references, by shelf. Pictures are coded out of order, so the decoder's slots can't say where they are.
+struct Shelves {
+    canvases: Vec<transfuse.media.Canvas>
+    planes: Vec<RefPlanes>
+    /// Weighted copies for the picture that uses weights now.
+    copies: Vec<RefPlanes>
+}
+
+fn Shelves.new() -> Shelves { Shelves { canvases: [], planes: [], copies: [] } }
+
+/// A job while workers share it. Whoever has something locked is the only one who wants it.
+linear struct Flight {
+    sheet: Sheet
+    rows: Vec<std.sync.Mutex<RowWork>>
+    edges: Vec<std.sync.Mutex<RowEdge>>
+    tail: std.sync.Mutex<Tail>
+}
+
+/// Reference pictures while workers share them. One is taken out while it gets more rows.
+linear struct Lent { planes: Vec<Option<std.sync.Shared<RefPlanes>>>, copies: Vec<Option<std.sync.Shared<RefPlanes>>> }
+
+/// The board and what goes with it.
+linear struct Desk { board: Board, lent: Lent }
+
+/// What workers share. Those without work sleep at `gate`.
+struct Hall {
+    setup: view Setup
+    flights: [Flight]
+    canvases: [transfuse.media.Canvas]
+    desk: view std.sync.Mutex<Desk>
+    spare: view std.sync.Mutex<SpareRows>
+    gate: view std.sync.Semaphore
+    /// Planes that were changed, on their way back to the desk.
+    grown: view std.sync.Channel<Grown>
+}
+
+linear struct Grown { work: Work, planes: std.sync.Shared<RefPlanes> }
+
+/// Works on all jobs at once until the first `goal` are finished. The others stay as far as they are.
+fn run_jobs(mut jobs: Vec<PictureJob>, first: u64, goal: u64, s: Setup, mut shelves: Shelves, mut spare: SpareRows) needs { std.tasks.Tasks } {
+    let flights: Vec<Flight> = Vec.new_linear()
+    let states: Vec<Progress> = []
+    let own_jobs = std.mem.take(mut jobs)
+    for job in move own_jobs {
+        let PictureJob { sheet, rows, edges, tail, progress } = move job
+        states.push(move progress)
+        let row_locks: Vec<std.sync.Mutex<RowWork>> = Vec.new_linear()
+        for r in move rows { row_locks.push_linear(std.sync.Mutex.new(move r)) }
+        let edge_locks: Vec<std.sync.Mutex<RowEdge>> = Vec.new_linear()
+        for r in move edges { edge_locks.push_linear(std.sync.Mutex.new(move r)) }
+        flights.push_linear(Flight { sheet: move sheet, rows: move row_locks, edges: move edge_locks, tail: std.sync.Mutex.new(move tail) })
+    }
+    let lent = Lent { planes: lend(std.mem.take(mut shelves.planes)), copies: lend(std.mem.take(mut shelves.copies)) }
+    let desk = std.sync.Mutex.new(Desk { board: Board { jobs: move states, first, goal, idle: 0, quit: false }, lent: move lent })
+    let spare_lock = std.sync.Mutex.new(std.mem.replace(mut spare, SpareRows { benches: [], jobs: [] }))
+    let gate = std.sync.Semaphore.new(0)
+    let width = std.tasks.Tasks.width()
+    let grown: std.sync.Channel<Grown> = std.sync.Channel.new(width)
+    {
+        let hall = Hall { setup: s, flights, canvases: shelves.canvases, desk, spare: spare_lock, gate, grown }
+        let _ = std.tasks.run_workers(width) { _ => hall.work() }
+    }
+    std.sync.Channel.close_drain(move grown) { move c => drop_grown(move c) }
+    spare = std.sync.Mutex.into_inner(move spare_lock)
+    let Desk { board, lent: back } = std.sync.Mutex.into_inner(move desk)
+    let Lent { planes, copies } = move back
+    shelves.planes = take_back(move planes)
+    shelves.copies = take_back(move copies)
+    let progress = move board.jobs
+    progress.reverse()
+    flights.drain_with { move f =>
+        let Flight { sheet, rows, edges, tail } = move f
+        let own_rows: Vec<RowWork> = []
+        rows.drain_with { move r => own_rows.push(std.sync.Mutex.into_inner(move r)) }
+        let own_edges: Vec<RowEdge> = []
+        edges.drain_with { move r => own_edges.push(std.sync.Mutex.into_inner(move r)) }
+        jobs.push(PictureJob { sheet: move sheet, rows: move own_rows, edges: move own_edges, tail: std.sync.Mutex.into_inner(move tail), progress: progress.pop() ?? Progress.new(0, 0) })
+    }
+}
+
+priv fn lend(move planes: Vec<RefPlanes>) -> Vec<Option<std.sync.Shared<RefPlanes>>> {
+    let out: Vec<Option<std.sync.Shared<RefPlanes>>> = Vec.new_linear()
+    for r in move planes { out.push_linear(.Some(std.sync.Shared.new(move r))) }
+    out
+}
+
+/// Nobody else has a share any more.
+priv fn take_back(move lent: Vec<Option<std.sync.Shared<RefPlanes>>>) -> Vec<RefPlanes> {
+    let out: Vec<RefPlanes> = []
+    lent.drain_with { move x => if move x is .Some(r) { if sole(move r) is .Some(own) { out.push(own) } } }
+    out
+}
+
+priv fn sole(move r: std.sync.Shared<RefPlanes>) -> Option<RefPlanes> {
+    match std.sync.Shared.try_unwrap(move r) {
+        .Ok(x) => .Some(move x),
+        .Err(still) => { std.sync.Shared.release(move still); .None },
+    }
+}
+
+/// What a worker gets to do: the planes that a block refers to, or `own` to change and those to copy from.
+linear struct Task { work: Work, planes: Vec<std.sync.Shared<RefPlanes>>, own: Option<std.sync.Shared<RefPlanes>>, wake: u64 }
+
+/// Takes back planes that were changed.
+priv fn Desk.put_back(mut d: Desk, flights: [Flight], grown: std.sync.Channel<Grown>) {
+    loop {
+        match grown.try_recv() {
+            .Ok(c) => {
+                let Grown { work, planes } = move c
+                let own: Option<std.sync.Shared<RefPlanes>> = .Some(move planes)
+                match work {
+                    .Show { job, .. } => { if flights[job].sheet.shelf is .Some(at) { std.mem.swap(mut d.lent.planes[at], mut own) } },
+                    .Copy { k, .. } => { std.mem.swap(mut d.lent.copies[k], mut own) },
+                    _ => {},
+                }
+                if move own is .Some(r) { std.sync.Shared.release(move r) }
+            },
+            .Err(_) => { return },
+        }
+    }
+}
+
+priv fn drop_grown(move c: Grown) {
+    let Grown { planes, .. } = move c
+    std.sync.Shared.release(move planes)
+}
+
+/// Gives out work and the planes for it.
+priv fn Desk.turn(mut d: Desk, flights: [Flight], grown: std.sync.Channel<Grown>, done: Work) -> Task from {} {
+    if done is .Show { .. } | .Copy { .. } { d.put_back(flights, grown) }
+    let (work, wake) = d.board.turn(done)
+    let planes: Vec<std.sync.Shared<RefPlanes>> = Vec.new_linear()
+    let own: Option<std.sync.Shared<RefPlanes>> = .None
+    match work {
+        .Block { job, .. } => {
+            for at in flights[job].sheet.refs { if d.lent.planes[at] is .Some(r) { planes.push_linear(r.share()) } }
+            for k in 0..flights[job].sheet.weighed.len() { if d.lent.copies[k] is .Some(r) { planes.push_linear(r.share()) } }
+        },
+        .Show { job, .. } => { if flights[job].sheet.shelf is .Some(at) { std.mem.swap(mut d.lent.planes[at], mut own) } },
+        .Copy { job, k } => {
+            if d.lent.planes[flights[job].sheet.refs[flights[job].sheet.weighed[k].of]] is .Some(r) { planes.push_linear(r.share()) }
+            std.mem.swap(mut d.lent.copies[k], mut own)
+        },
+        _ => {},
+    }
+    Task { work, planes: move planes, own: move own, wake }
+}
+
+priv fn Hall.work(h: Hall) {
+    let done = Work.Idle
+    loop {
+        let next = h.desk.with { mut d => d.turn(h.flights, h.grown, done) }
+        let Task { work, planes, own, wake } = move next
+        if wake > 0 { std.sync.Semaphore.release(h.gate, wake) }
+        done = work
+        match work {
+            .Block { job, y, x } => h.block(h.flights[job], planes, x, y),
+            .Filter { job, y } => h.filter(h.flights[job], y),
+            .Show { job, from, to } => {
+                if open(mut own) is .Some(r) {
+                    h.flights[job].extend(h.setup, mut r, from, to)
+                    close(mut own, move r)
+                }
+            },
+            .Copy { job, k } => {
+                let weights = h.flights[job].sheet.weighed[k].weights
+                if open(mut own) is .Some(r) {
+                    planes[0].with { of => r.weigh(of, weights) }
+                    close(mut own, move r)
+                }
+            },
+            .Write { job } => h.flights[job].tail.with { mut t => t.write(h.setup, h.flights[job].sheet) },
+            .Idle | .Quit => {},
+        }
+        planes.drain_with { move r => std.sync.Shared.release(move r) }
+        if move own is .Some(r) {
+            match h.grown.try_send(Grown { work, planes: move r }) {
+                .Ok(_) => {},
+                .Err(.Full { item }) | .Err(.Closed { item }) => drop_grown(move item),
+            }
+        }
+        if work is .Quit { return }
+        if work is .Idle { std.sync.Semaphore.acquire(h.gate, 1) }
+    }
+}
+
+priv fn Flight.extend(f: Flight, s: Setup, mut r: RefPlanes, from: u64, to: u64) { f.tail.with { mut t => t.extend(s, mut r, from, to) } }
+
+priv fn Hall.block(h: Hall, f: Flight, planes: [std.sync.Shared<RefPlanes>], x: u64, y: u64) {
+    if f.sheet.col(h.setup) is .Some(at) { planes[at].with { r => h.code_block(f, f.sheet.context(h.setup, h.canvases, planes, r.motion), x, y) } }
+    else { h.code_block(f, f.sheet.context(h.setup, h.canvases, planes, []), x, y) }
+}
+priv fn Hall.code_block(h: Hall, f: Flight, c: PictureContext, x: u64, y: u64) { f.rows[y].with { mut r => r.code_block(c, x, y, f.edges, h.spare) } }
+
+priv fn Hall.filter(h: Hall, f: Flight, y: u64) {
+    let canvas = if f.sheet.shelf is .Some(at) { h.canvases[at..at + 1] } else { h.canvases[..0] }
+    let row = RowJob.new()
+    f.rows[y].with { mut r => std.mem.swap(mut r.job, mut row) }
+    f.tail.with { mut t => t.take_row(h.setup, f.sheet, row, y, canvas) }
+    h.spare.with { mut s => s.jobs.push(std.mem.replace(mut row, RowJob.new())) }
+}
+
+/// Takes planes that nobody shares now, to change them.
+priv fn open(mut own: Option<std.sync.Shared<RefPlanes>>) -> Option<RefPlanes> {
+    let taken = std.mem.replace(mut own, .None)
+    let .Some(shared) = move taken else { return .None }
+    sole(move shared)
+}
+
+/// Puts them back to be shared.
+priv fn close(mut own: Option<std.sync.Shared<RefPlanes>>, move r: RefPlanes) {
+    let old = std.mem.replace(mut own, .Some(std.sync.Shared.new(move r)))
+    if move old is .Some(o) { std.sync.Shared.release(move o) }
+}

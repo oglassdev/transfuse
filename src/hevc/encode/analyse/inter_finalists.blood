@@ -89,6 +89,7 @@ priv fn Finalists.estimate(mut f: Finalists, c: PictureContext, mut w: Workbench
         let count = w.merge_guesses(c, p, i, mut merges)
         let own = w.search_guess(c, p, i, merges[0..count]).best
         units[i] = if own.cost != NEVER && own.cost + p.bits(OWN_BITS) < merges[0].cost { own } else { merges[0] }
+        if units[i].cost == NEVER { total = NEVER; break }
         total += units[i].cost
         // The second unit's candidates depend on the first.
         if i == 0 {

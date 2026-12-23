@@ -7,6 +7,8 @@ struct SearchGoal {
     preds: [transfuse.hevc.Mv; 2]
     /// What a bit is worth in `block_satd`, times 256.
     lambda: u32
+    /// The lowest place that vectors may lead to, in quarter samples below the block's own.
+    max_y: i32 = 32767
 }
 
 /// Bits of a component of `mvd` with CABAC, in 1/256, by the length of its size in binary: two flags of

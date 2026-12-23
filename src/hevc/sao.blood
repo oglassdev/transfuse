@@ -53,7 +53,7 @@ enum SaoPart { Whole, Upper, Lower }
 
 /// How many lines of a plane belong to `HELD_ROWS`.
 @inline(always)
-priv fn held_lines(l: transfuse.media.Layout, plane: u64) -> u64 { if plane > 0 && l.format.chroma is .C420 { HELD_ROWS / 2 } else { HELD_ROWS } }
+fn held_lines(l: transfuse.media.Layout, plane: u64) -> u64 { if plane > 0 && l.format.chroma is .C420 { HELD_ROWS / 2 } else { HELD_ROWS } }
 
 /// Applies the offsets to a part of one CTB row, in place. `part` starts at buffer row `first_row`. The deblocked lines
 /// next to the row come from `above` and `below`, as `keep_edge_lines` made them. If `below` is empty, that line is in `part`.

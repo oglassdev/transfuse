@@ -18,7 +18,7 @@ fn Workbench.try_inter(mut w: Workbench, c: PictureContext, n: Quad, mut best: B
     if best.cost < CALM * (n.size * n.size).to_f32() { return }
     let f = Finalists.new(none)
     f.offer(.P2Nx2N, [merges[0], merges[0]], merges[0].cost)
-    if c.effort.merge_first {
+    if c.effort.merge_first && count > 0 {
         f.list[0].coded = true
         best.estimate = merges[0].cost
         w.code_guesses(c, whole, [merges[0], merges[0]], mut best)

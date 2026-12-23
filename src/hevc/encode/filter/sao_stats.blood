@@ -12,13 +12,14 @@ struct SaoStats {
 }
 const NO_STATS: SaoStats = SaoStats { edge_counts: [[0; 4]; 4], edge_sums: [[0; 4]; 4], band_counts: [0; 32], band_sums: [0; 32] }
 
-/// One plane of one block: `at` in the picture, which has the same layout as the source.
+/// One plane of one block: where it is in the part of the picture and in the source.
 @derive(Copy)
-priv struct StatsBlock { at: u64, stride: u64, w: u64, h: u64 }
+priv struct StatsBlock { at: u64, source: u64, stride: u64, w: u64, h: u64 }
 
-/// Compares the planes of the coding tree block in column `x` of row `row` with the source. `samples` are deblocked.
+/// Compares the planes of the coding tree block in column `x` of row `row` with the source, but for the lines that the
+/// row below still has to deblock. `part` starts at buffer row `first_row` and is deblocked.
 @overflow(wrap)
-fn gather_stats(ctx: transfuse.hevc.FilterContext, x: u64, row: u64, source: [i16], samples: [i16], mut out: [SaoStats; 3]) {
+fn gather_stats(ctx: transfuse.hevc.FilterContext, x: u64, row: u64, source: [i16], part: [i16], first_row: u64, mut out: [SaoStats; 3]) {
     let l = ctx.layout
     let usable = transfuse.hevc.usable_neighbours(ctx, x, row)
     for i in 0..3u64 {
@@ -27,11 +28,11 @@ fn gather_stats(ctx: transfuse.hevc.FilterContext, x: u64, row: u64, source: [i1
         let w = (1u64 << ctx.sps.log2_ctb) >> (if i == 0 { 0 } else { l.format.chroma.shift_x() })
         let h = (1u64 << ctx.sps.log2_ctb) >> (if i == 0 { 0 } else { l.format.chroma.shift_y() })
         let b = StatsBlock {
-            at: plane.at + row * h * plane.stride + x * w, stride: plane.stride,
-            w: std.num.min(w, plane.width - x * w), h: std.num.min(h, plane.height - row * h),
+            at: plane.at + row * h * plane.stride + x * w - first_row * l.row, source: plane.at + row * h * plane.stride + x * w, stride: plane.stride,
+            w: std.num.min(w, plane.width - x * w), h: if row + 1 < ctx.sps.ctbs_high { h - transfuse.hevc.held_lines(l, i) } else { plane.height - row * h },
         }
-        add_bands(source, samples, b, if i == 0 { l.format.luma_bits } else { l.format.chroma_bits }, mut out[i])
-        for class in 0..4u64 { add_edges(source, samples, b, class, usable, mut out[i]) }
+        add_bands(source, part, b, if i == 0 { l.format.luma_bits } else { l.format.chroma_bits }, mut out[i])
+        for class in 0..4u64 { add_edges(source, part, b, class, usable, mut out[i]) }
     }
 }
 
@@ -45,7 +46,7 @@ priv fn add_bands(source: [i16], samples: [i16], b: StatsBlock, bits: u32, mut o
     let y = 0u64
     while y < b.h {
         let r = samples[b.at + y * b.stride..b.at + y * b.stride + b.w]
-        let s = source[b.at + y * b.stride..b.at + y * b.stride + b.w]
+        let s = source[b.source + y * b.stride..b.source + y * b.stride + b.w]
         y += 1
         // Coding units are at least 8 wide, so widths are multiples of 4 even in chroma.
         let x = 0u64
@@ -87,7 +88,7 @@ priv fn add_edges(source: [i16], samples: [i16], b: StatsBlock, class: u64, usab
         let v = samples[at..at + wide]
         let a = samples[first..first + wide]
         let c = samples[second..second + wide]
-        let s = source[at..at + wide]
+        let s = source[b.source + y * b.stride - b.stride..b.source + y * b.stride - b.stride + wide]
         let x = 0u64
         while x + 16 <= wide {
             let r = std.simd.i16x16.load_slice(v, x)

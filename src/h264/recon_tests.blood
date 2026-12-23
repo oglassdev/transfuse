@@ -73,7 +73,7 @@ priv fn reconstruct(p: PictureSyntax, f: transfuse.media.Format, structure: Stru
     let blank = transfuse.media.Picture.new(f, transfuse.media.Crop { left: 0, top: 0, width: f.width, height: f.height })
     for v in mut blank.samples { v = fill }
     let canvas = transfuse.media.Canvas.new(f)
-    canvas.fill_from(blank)
+    canvas.fill_lines(blank, 0, f.height)
     let motion = Motion { fields: false, mvs: [[], []], refs: [[], []], pics: [[], []], field: [] }
     let lines = RowLines.new()
     lines.reset(p.mbs_wide, p.mbs_high, f.chroma)

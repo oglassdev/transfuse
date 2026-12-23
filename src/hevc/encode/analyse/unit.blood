@@ -55,6 +55,6 @@ fn Workbench.consider(mut w: Workbench, c: PictureContext, n: Quad, from: Marks,
         pus_at: from.pus.to_u32(), pus_len: (w.job.pus.len() - from.pus).to_u32(), tbs_at: from.tbs.to_u32(), tbs_len: (w.job.tbs.len() - from.tbs).to_u32(), ..cu
     })
     w.job.splice(best.base, from)
-    copy_square(w.s, mut w.job.saved[n.depth.to_u64()], c.shape, n.x, n.y, n.size)
+    copy_square(w.s, mut w.saved[n.depth.to_u64()], c.shape, n.x, n.y, n.size)
     best = Best { cost, skip: cu.skip, part: cu.part, motion, ..best }
 }

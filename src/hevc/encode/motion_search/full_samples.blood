@@ -32,7 +32,7 @@ fn Hunt.of(src: [i16; 4096], from: u64, r: RefPlanes, block: SearchBlock, goal: 
     Hunt {
         src, from, w: block.w, h: block.h, r, origin: r.at(px, py), x: 0, y: 0, cost: 2147483647,
         min_x: std.num.max(-(px + block.w.to_i32() + 4), -8192), max_x: std.num.min(r.width.to_i32() + 3 - px, 8191),
-        min_y: std.num.max(-(py + block.h.to_i32() + 4), -8192), max_y: std.num.min(r.height.to_i32() + 3 - py, 8191),
+        min_y: std.num.max(-(py + block.h.to_i32() + 4), -8192), max_y: std.num.min(r.height.to_i32() + 3 - py, std.num.min(goal.max_y >> 2, 8191)),
         goal, track, parts: PartBests.new(),
     }
 }

@@ -5,9 +5,10 @@ struct PictureContext {
     sps: view transfuse.hevc.Sps
     pps: view transfuse.hevc.Pps
     slice: view transfuse.hevc.Slice
-    /// Decoded pictures by slot, and planes for searching. `plane_of` says which are whose, by list and `ref_idx`.
+    /// Decoded pictures by the slots in `slice`, and what searching needs of the references. `plane_of` says which are whose,
+    /// by list and `ref_idx`.
     frames: [transfuse.media.Canvas]
-    planes: [RefPlanes]
+    planes: [std.sync.Shared<RefPlanes>]
     plane_of: [[u8; 16]; 2]
     motion: transfuse.hevc.SliceMotion
     /// Motion of `ColPic`, or empty.
@@ -23,6 +24,8 @@ struct PictureContext {
     hints: [[transfuse.encode.Shift]; 2]
     /// Contexts at the start of the slice.
     contexts: [u8; 256]
+    /// How many rows of coding tree blocks below its own a row can refer to.
+    ahead: u64
     /// List 1 has the same pictures as list 0.
     mirrored: bool
     effort: view Effort
@@ -45,6 +48,23 @@ fn PictureContext.qp_at(c: PictureContext, x: u64, y: u64, size: u64) -> i32 {
     if count == 0 { return c.qp }
     let mean = (2 * (sum + 64 * count) + count) / (2 * count) - 64
     std.num.clamp(c.qp + mean, -6 * (c.sps.luma_bits.to_i32() - 8), 51)
+}
+
+/// How far down vectors of a block may lead, in quarter samples. Only `ahead` rows of coding tree blocks of the reference
+/// below the block's are sure to be there, but for the lines that the next row still changes and those that filters read.
+@inline @overflow(wrap)
+fn PictureContext.lowest(c: PictureContext, b: SearchBlock) -> i32 {
+    let row = b.y >> c.sps.log2_ctb.to_u64()
+    let end = row + 1 + c.ahead
+    if end >= c.sps.ctbs_high { return 32767 }
+    4 * ((end << c.sps.log2_ctb.to_u64()) - b.y - b.h).to_i32() - 4 * (transfuse.hevc.HELD_ROWS.to_i32() + 4)
+}
+
+/// Whether the vectors of a block's unit keep to `lowest`.
+@inline @overflow(wrap)
+fn PictureContext.allows(c: PictureContext, b: SearchBlock, unit: transfuse.hevc.MotionUnit) -> bool {
+    let most = c.lowest(b)
+    (unit.refs[0] < 0 || unit.mvs[0].y.to_i32() <= most) && (unit.refs[1] < 0 || unit.mvs[1].y.to_i32() <= most)
 }
 
 /// Size of the blocks that can have a QP of their own.

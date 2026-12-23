@@ -1,11 +1,11 @@
 namespace transfuse.hevc.encode
 
 /// Gives units without coefficients the QP that decoders predict for them, and fills the picture's map of QPs. Rows
-/// can't do this while they are analysed: the first prediction in a row depends on the end of the row above.
+/// can't do this while they are analysed: the first prediction in a row depends on the end of the row above. `run` starts at
+/// the first of `cus` and ends after the last.
 @overflow(wrap)
-fn settle_qps(p: CodeParams, slice_qp: i32, wide: u64, mut cus: Vec<CodingUnit>, tbs: [transfuse.hevc.Tb], mut qps: Vec<i8>) {
+fn settle_qps(p: CodeParams, mut run: QpState, wide: u64, mut cus: [CodingUnit], tbs: [transfuse.hevc.Tb], mut qps: Vec<i8>) {
     let group = (1u16 << p.log2_qp_group.to_u16()) - 1
-    let run = QpState.start(slice_qp)
     for cu in mut cus {
         if ((cu.x | cu.y) & group) == 0 { run.start_group(p, cu.x.to_u64(), cu.y.to_u64()) }
         if p.qp_delta && !run.coded {

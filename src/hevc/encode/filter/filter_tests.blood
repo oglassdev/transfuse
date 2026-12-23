@@ -39,56 +39,45 @@ priv fn squared_error(l: transfuse.media.Layout, a: [i16], b: [i16]) -> i64 {
     e
 }
 
-priv fn encoder_filter(mut s: FilterScene, source: transfuse.media.Picture, lambda: Option<[f32; 2]>, mut picture: transfuse.media.Picture) needs { std.tasks.Tasks } {
-    transfuse.hevc.encode.filter_picture(s.sps, s.pps, mut s.slices, mut s.syntax, s.motion, source, lambda, mut picture)
+/// Filters a whole picture row by row, as while it is coded.
+priv fn encoder_filter(mut s: FilterScene, source: transfuse.media.Picture, lambda: Option<[f32; 2]>, mut picture: transfuse.media.Picture) {
+    for c in mut s.syntax.ctbs { c.sao = [.Off; 3] }
+    let f = transfuse.hevc.encode.RowFilter.new()
+    f.start(s.slices[0].header, lambda)
+    for y in 0..s.sps.ctbs_high { let _ = f.take_row(s.sps, s.pps, s.slices, mut s.syntax, s.motion, source, y, mut picture) }
+    transfuse.hevc.encode.allow_offsets(s.syntax, mut s.slices[0].header)
 }
 
-/// What the offsets of `s` do to the squared error by the statistics they are chosen by.
-priv fn counted_change(s: FilterScene, source: [i16], deblocked: [i16]) -> i64 {
-    let change = 0i64
-    let none = transfuse.hevc.encode.NO_STATS.clone()
-    for at in 0..s.syntax.ctbs.len() {
-        let stats = [none.clone(), none.clone(), none.clone()]
-        transfuse.hevc.encode.gather_stats(s.context(), at % s.sps.ctbs_wide, at / s.sps.ctbs_wide, source, deblocked, mut stats)
-        for i in 0..3u64 { change += transfuse.hevc.encode.error_change(stats[i], s.syntax.ctbs[at].sao[i]) }
-    }
-    change
-}
-
-test "the encoder's picture is what a decoder shows, and nearer to the source by the error it counted on" {
-    provide { std.tasks.PoolTasks } {
-        let d = FilterDice { state: 41 }
-        for bits in [[8u32, 8], [10, 10], [8, 10]] {
-            for f in filter_formats(bits[0], bits[1]) {
-                for log2_ctb in 4..7u32 {
-                    let (s, source, picture) = encoder_scene(mut d, f, log2_ctb)
-                    let deblocked = s.samples.clone()
-                    reference_deblock(s, true, mut deblocked)
-                    reference_deblock(s, false, mut deblocked)
-                    encoder_filter(mut s, source, .Some([8.0, 6.0]), mut picture)
-                    assert s.slices[0].header.sao_luma
-                    let want = [0i16 for _ in 0..s.layout.len]
-                    for i in 0..3u64 { reference_sao(s, i, deblocked, mut want) }
-                    assert first_filter_difference(s.layout, picture.samples, want) == .None
-                    let change = squared_error(s.layout, source.samples, want) - squared_error(s.layout, source.samples, deblocked)
-                    assert change < 0 && change == counted_change(s, source.samples, deblocked)
-                }
+test "the encoder's picture is what a decoder shows, and nearer to the source" {
+    let d = FilterDice { state: 41 }
+    for bits in [[8u32, 8], [10, 10], [8, 10]] {
+        for f in filter_formats(bits[0], bits[1]) {
+            for log2_ctb in 4..7u32 {
+                let (s, source, picture) = encoder_scene(mut d, f, log2_ctb)
+                let deblocked = s.samples.clone()
+                reference_deblock(s, true, mut deblocked)
+                reference_deblock(s, false, mut deblocked)
+                encoder_filter(mut s, source, .Some([8.0, 6.0]), mut picture)
+                assert s.slices[0].header.sao_luma
+                let want = [0i16 for _ in 0..s.layout.len]
+                for i in 0..3u64 { reference_sao(s, i, deblocked, mut want) }
+                assert first_filter_difference(s.layout, picture.samples, want) == .None
+                assert squared_error(s.layout, source.samples, want) < squared_error(s.layout, source.samples, deblocked)
             }
         }
     }
 }
 
 test "without offsets the encoder only deblocks" {
-    provide { std.tasks.PoolTasks } {
-        let d = FilterDice { state: 43 }
-        let (s, source, picture) = encoder_scene(mut d, filter_formats(8, 8)[0], 5)
-        let want = s.samples.clone()
-        deblock_picture(s.context(), mut want)
-        encoder_filter(mut s, source, .None, mut picture)
-        assert !needs_sao(s.context())
-        assert !s.slices[0].header.sao_luma && !s.slices[0].header.sao_chroma
-        assert picture.samples == want
-    }
+    let d = FilterDice { state: 43 }
+    let (s, source, picture) = encoder_scene(mut d, filter_formats(8, 8)[0], 5)
+    let want = s.samples.clone()
+    reference_deblock(s, true, mut want)
+    reference_deblock(s, false, mut want)
+    encoder_filter(mut s, source, .None, mut picture)
+    assert !needs_sao(s.context())
+    assert !s.slices[0].header.sao_luma && !s.slices[0].header.sao_chroma
+    assert first_filter_difference(s.layout, picture.samples, want) == .None
 }
 
 /// What `sao` on plane `i` of a picture of one block does to its squared error.
@@ -151,49 +140,37 @@ priv fn cheapest_offsets(mut s: FilterScene, source: [i16], deblocked: [i16], pl
 }
 
 test "no offsets of a block are cheaper than the chosen ones" {
-    provide { std.tasks.PoolTasks } {
-        let d = FilterDice { state: 47 }
-        let used = 0u64
-        for lambda in [2.0f64, 12.0, 40.0] {
-            for planes in [[0u64].to_vec(), [1u64, 2].to_vec()] {
-                let chroma = planes.len() == 2
-                let f = transfuse.media.Format { width: 16, height: 16, chroma: if chroma { .C444 } else { .Mono }, luma_bits: 8, chroma_bits: 8 }
-                let (s, source, picture) = encoder_scene(mut d, f, 4)
-                // Lambda is the rule's at the slice QP.
-                for q in mut s.syntax.qps { q = s.slices[0].header.qp.to_i8() }
-                let deblocked = s.samples.clone()
-                deblock_picture(s.context(), mut deblocked)
-                // Luma has nothing to gain, so chroma is judged alone.
-                if chroma {
-                    let p = s.layout.planes[0]
-                    for y in 0..p.height { for x in 0..p.width { source.samples[p.at + y * p.stride + x] = deblocked[p.at + y * p.stride + x] } }
-                }
-                let least = cheapest_offsets(mut s, source.samples, deblocked, planes, lambda)
-                let state = transfuse.hevc.encode.initial_states(s.slices[0].header)[CTX_SAO_TYPE].to_u64()
-                let first_bin = transfuse.bits.COST[state ^ 1].to_f64() / 256.0
-                least = std.num.min(least + first_bin, 0.0)
-                encoder_filter(mut s, source, .Some([lambda.to_f32(), lambda.to_f32()]), mut picture)
-                let chosen = s.syntax.ctbs[0].sao
-                let cost = 0.0f64
-                if !(chosen[planes[0]] is .Off) {
-                    cost = first_bin + offsets_length(if chroma { chosen[1..] } else { chosen[..1] })
-                    for i in planes { cost += sao_change(mut s, source.samples, deblocked, i, chosen[i]) / lambda }
-                    used += 1
-                }
-                assert (cost - least).abs() < 0.01
+    let d = FilterDice { state: 47 }
+    let used = 0u64
+    for lambda in [2.0f64, 12.0, 40.0] {
+        for planes in [[0u64].to_vec(), [1u64, 2].to_vec()] {
+            let chroma = planes.len() == 2
+            let f = transfuse.media.Format { width: 16, height: 16, chroma: if chroma { .C444 } else { .Mono }, luma_bits: 8, chroma_bits: 8 }
+            let (s, source, picture) = encoder_scene(mut d, f, 4)
+            // Lambda is the rule's at the slice QP.
+            for q in mut s.syntax.qps { q = s.slices[0].header.qp.to_i8() }
+            let deblocked = s.samples.clone()
+            reference_deblock(s, true, mut deblocked)
+            reference_deblock(s, false, mut deblocked)
+            // Luma has nothing to gain, so chroma is judged alone.
+            if chroma {
+                let p = s.layout.planes[0]
+                for y in 0..p.height { for x in 0..p.width { source.samples[p.at + y * p.stride + x] = deblocked[p.at + y * p.stride + x] } }
             }
+            let least = cheapest_offsets(mut s, source.samples, deblocked, planes, lambda)
+            let state = transfuse.hevc.encode.initial_states(s.slices[0].header)[CTX_SAO_TYPE].to_u64()
+            let first_bin = transfuse.bits.COST[state ^ 1].to_f64() / 256.0
+            least = std.num.min(least + first_bin, 0.0)
+            encoder_filter(mut s, source, .Some([lambda.to_f32(), lambda.to_f32()]), mut picture)
+            let chosen = s.syntax.ctbs[0].sao
+            let cost = 0.0f64
+            if !(chosen[planes[0]] is .Off) {
+                cost = first_bin + offsets_length(if chroma { chosen[1..] } else { chosen[..1] })
+                for i in planes { cost += sao_change(mut s, source.samples, deblocked, i, chosen[i]) / lambda }
+                used += 1
+            }
+            assert (cost - least).abs() < 0.01
         }
-        assert used >= 3
     }
-}
-
-test "the choice of offsets doesn't depend on the number of threads" {
-    let d = FilterDice { state: 53 }
-    let (s, source, many) = encoder_scene(mut d, transfuse.media.Format { width: 264, height: 264, chroma: .C420, luma_bits: 8, chroma_bits: 8 }, 4)
-    let one = transfuse.media.Picture { layout: many.layout.clone(), samples: many.samples.clone(), crop: many.crop }
-    provide { std.tasks.PoolTasks } { encoder_filter(mut s, source, .Some([8.0, 6.0]), mut many) }
-    let chosen = [c.sao for c in s.syntax.ctbs]
-    provide { std.tasks.Tasks.Deterministic } { encoder_filter(mut s, source, .Some([8.0, 6.0]), mut one) }
-    assert many.samples == one.samples
-    assert chosen == [c.sao for c in s.syntax.ctbs]
+    assert used >= 3
 }

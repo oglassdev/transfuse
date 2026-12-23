@@ -15,22 +15,39 @@ fn SliceOrder.new(max_refs: u64) -> SliceOrder { SliceOrder { max_refs: std.num.
 
 /// The plan's weights, with offsets in the range of the samples.
 @overflow(wrap)
-priv fn weights_of(p: transfuse.encode.Plan, sps: transfuse.hevc.Sps) -> Option<transfuse.hevc.WeightTable> {
+priv fn weights_of(p: transfuse.encode.Plan, refs: Vec<u64>, sps: transfuse.hevc.Sps) -> Option<transfuse.hevc.WeightTable> {
     let .Some(weights) = p.weights else { return .None }
     let shift = (sps.luma_bits - 8).to_i32()
-    let entries: Vec<transfuse.hevc.Weight> = [
-        transfuse.hevc.Weight { w: [w[0].scale, w[1].scale, w[2].scale], o: [w[0].offset << shift, w[1].offset << shift, w[2].offset << shift] } for w in weights
-    ]
+    let entries: Vec<transfuse.hevc.Weight> = []
+    for i in 0..weights.len() {
+        let w = weights[i]
+        if refs.contains(p.refs[0][i]) {
+            entries.push(transfuse.hevc.Weight { w: [w[0].scale, w[1].scale, w[2].scale], o: [w[0].offset << shift, w[1].offset << shift, w[2].offset << shift] })
+        }
+    }
     .Some(transfuse.hevc.WeightTable { luma_denom: 6, chroma_denom: 6, lists: [move entries, []] })
+}
+
+/// The references worth waiting for: a picture coded later than a nearer one on the same side adds little, but
+/// makes this one start later.
+priv fn SliceOrder.worthwhile(s: SliceOrder, refs: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let least = s.marked.len()
+    for r in refs {
+        let at = s.marked.find_index({ m => m.frame == r }) ?? continue
+        if at < least { out.push(r); least = at }
+    }
+    out
 }
 
 /// The header of the only slice of the next picture in coding order.
 fn SliceOrder.header(mut s: SliceOrder, sps: transfuse.hevc.Sps, p: transfuse.encode.Plan) -> transfuse.hevc.SliceHeader {
     let poc = p.order.to_i32()
     if p.idr { s.marked.clear() }
+    let refs = [s.worthwhile(p.refs[0]), s.worthwhile(p.refs[1])]
     let set = transfuse.hevc.ShortTermSet { before: [], after: [] }
     for m in s.marked {
-        let entry = transfuse.hevc.RpsEntry { delta: m.poc - poc, used: p.refs[0].contains(m.frame) || p.refs[1].contains(m.frame) }
+        let entry = transfuse.hevc.RpsEntry { delta: m.poc - poc, used: refs[0].contains(m.frame) || refs[1].contains(m.frame) }
         if entry.delta < 0 { set.before.push(entry) } else { set.after.push(entry) }
     }
     set.before.sort_by_key { e => -e.delta }
@@ -46,14 +63,14 @@ fn SliceOrder.header(mut s: SliceOrder, sps: transfuse.hevc.Sps, p: transfuse.en
     let kind: transfuse.hevc.SliceKind = if mirrored { .B } else { match p.kind { .Forward => .P, .Between => .B, .Intra => .I } }
     // Farther pictures hardly ever help between two near ones.
     let most = if p.kind is .Forward { 16u64 } else if p.reference { 2 } else { 1 }
-    let counts = [std.num.min(p.refs[0].len(), most).to_u32(), std.num.min(p.refs[if mirrored { 0u64 } else { 1 }].len(), most).to_u32()]
+    let counts = [std.num.min(refs[0].len(), most).to_u32(), std.num.min(refs[if mirrored { 0u64 } else { 1 }].len(), most).to_u32()]
     transfuse.hevc.SliceHeader {
         // IDR_N_LP, TRAIL_R and TRAIL_N.
         nal_type: if p.idr { 20 } else if p.reference { 1 } else { 0 },
         temporal_id: 0, first_in_picture: true, no_output_of_prior_pics: false, pps_id: if p.weights is .Some(_) { 1 } else { 0 }, dependent: false, segment_addr: 0, slice_addr: 0, kind,
         pic_output: true, poc_lsb: if p.idr { 0 } else { poc.to_u32() & ((1u32 << sps.poc_lsb_bits) - 1) }, short_term: move set, long_term: [],
         temporal_mvp: sps.temporal_mvp && !p.idr, sao_luma: false, sao_chroma: false, num_ref: counts,
-        list_entries: [[], []], mvd_l1_zero: false, cabac_init: false, collocated_from_l0: !(p.kind is .Between), collocated_ref: 0, weights: weights_of(p, sps), max_merge: 5,
+        list_entries: [[], []], mvd_l1_zero: false, cabac_init: false, collocated_from_l0: !(p.kind is .Between), collocated_ref: 0, weights: weights_of(p, refs[0], sps), max_merge: 5,
         qp: p.qp, cb_qp_offset: 0, cr_qp_offset: 0, cu_chroma_qp_offset: false, deblocking_disabled: false, beta_offset: 0, tc_offset: 0,
         loop_filter_across: true, entry_points: [], data_at: 0,
     }

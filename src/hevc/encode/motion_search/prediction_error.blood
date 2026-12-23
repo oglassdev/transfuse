@@ -53,7 +53,7 @@ priv fn measured_chroma(src: CtuSource, r: RefPlanes, b: SearchBlock, v: transfu
 
 /// Luma error of the mean of two predictions. The first side is drawn unless it is `kept` in `work`.
 @overflow(wrap)
-fn double_luma(src: CtuSource, planes: [RefPlanes], b: SearchBlock, sides: [Side; 2], mut kept: bool, mut tiles: TileErrors, mut work: SearchWork) -> u32 {
+fn double_luma(src: CtuSource, planes: [std.sync.Shared<RefPlanes>], b: SearchBlock, sides: [Side; 2], mut kept: bool, mut tiles: TileErrors, mut work: SearchWork) -> u32 {
     let spot = TileSpot { at: 0, known: false }
     if is_tiled(b) {
         spot = tiles.find(pair_key(sides), b)
@@ -61,9 +61,9 @@ fn double_luma(src: CtuSource, planes: [RefPlanes], b: SearchBlock, sides: [Side
     }
     if !kept {
         kept = true
-        keep_luma(planes[sides[0].slot], b, sides[0].mv, mut work)
+        planes[sides[0].slot].with { r => keep_luma(r, b, sides[0].mv, mut work) }
     }
-    draw_luma(planes[sides[1].slot], b, sides[1].mv, mut work)
+    planes[sides[1].slot].with { r => draw_luma(r, b, sides[1].mv, mut work) }
     if !is_tiled(b) { return block_satd(src.luma, src.from(b), WORK_ROW, work.pred, 0, WORK_ROW, b.w, b.h) }
     (tile_satds(src.luma, src.from(b), WORK_ROW, work.pred, 0, WORK_ROW, b.w, b.h, mut tiles.errors[spot.at..]) + 1) >> 1
 }
@@ -87,16 +87,18 @@ priv fn draw_luma(r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, mut work: 
 }
 
 @overflow(wrap)
-fn double_chroma(src: CtuSource, planes: [RefPlanes], b: SearchBlock, sides: [Side; 2], mut tiles: TileErrors, mut work: SearchWork) -> u32 {
+fn double_chroma(src: CtuSource, planes: [std.sync.Shared<RefPlanes>], b: SearchBlock, sides: [Side; 2], mut tiles: TileErrors, mut work: SearchWork) -> u32 {
     let spot = TileSpot { at: 0, known: false }
     if is_tiled(b) {
         spot = tiles.find(pair_key(sides), b)
         if spot.known { return tiles.sum(spot.at, b) }
         tiles.reset(spot.at, b)
     }
-    keep_chroma(src, planes[sides[0].slot], b, sides[0].mv, mut work)
-    if !is_tiled(b) { return drawn_chroma(src, planes[sides[1].slot], b, sides[1].mv, work.kept_cb, work.kept_cr, mut work.shares, mut work.mid, mut work.pred) }
-    drawn_chroma(src, planes[sides[1].slot], b, sides[1].mv, work.kept_cb, work.kept_cr, mut tiles.errors[spot.at..], mut work.mid, mut work.pred)
+    planes[sides[0].slot].with { r => keep_chroma(src, r, b, sides[0].mv, mut work) }
+    planes[sides[1].slot].with { r =>
+        if is_tiled(b) { drawn_chroma(src, r, b, sides[1].mv, work.kept_cb, work.kept_cr, mut tiles.errors[spot.at..], mut work.mid, mut work.pred) }
+        else { drawn_chroma(src, r, b, sides[1].mv, work.kept_cb, work.kept_cr, mut work.shares, mut work.mid, mut work.pred) }
+    }
 }
 
 @overflow(wrap)
@@ -135,7 +137,7 @@ priv fn chroma_satd(src: CtuSource, b: SearchBlock, plane: u64, mut pred: [i16],
 /// Luma error of a whole prediction unit's motion, one-sided or a pair, and unless `chroma` is off that of chroma.
 /// `slots[X][refIdxLX]` is the index in `planes` and `seeds` of each reference.
 fn motion_error(
-    src: CtuSource, planes: [RefPlanes], slots: [[u8; 16]; 2], b: SearchBlock, unit: transfuse.hevc.MotionUnit, chroma: bool,
+    src: CtuSource, planes: [std.sync.Shared<RefPlanes>], slots: [[u8; 16]; 2], b: SearchBlock, unit: transfuse.hevc.MotionUnit, chroma: bool,
     mut seeds: [SearchSeeds], mut pairs: PairErrors, mut work: SearchWork,
 ) -> u32 {
     let sides = sides_of(slots, unit)
@@ -144,20 +146,20 @@ fn motion_error(
         double_luma(src, planes, b, sides, mut kept, mut pairs.luma, mut work)
     } else {
         let s = if unit.refs[0] >= 0 { sides[0] } else { sides[1] }
-        single_luma(src, planes[s.slot], b, s.mv, mut seeds[s.slot].luma, mut work)
+        planes[s.slot].with { r => single_luma(src, r, b, s.mv, mut seeds[s.slot].luma, mut work) }
     }
     if chroma { error + chroma_error(src, planes, slots, b, unit, mut seeds, mut pairs, mut work) } else { error }
 }
 
 /// Error of both chroma planes, or 0 without any.
 fn chroma_error(
-    src: CtuSource, planes: [RefPlanes], slots: [[u8; 16]; 2], b: SearchBlock, unit: transfuse.hevc.MotionUnit, mut seeds: [SearchSeeds], mut pairs: PairErrors, mut work: SearchWork,
+    src: CtuSource, planes: [std.sync.Shared<RefPlanes>], slots: [[u8; 16]; 2], b: SearchBlock, unit: transfuse.hevc.MotionUnit, mut seeds: [SearchSeeds], mut pairs: PairErrors, mut work: SearchWork,
 ) -> u32 {
     let sides = sides_of(slots, unit)
     let s = if unit.refs[0] >= 0 { sides[0] } else { sides[1] }
-    if planes[s.slot].cb.len() == 0 { return 0 }
+    if planes[s.slot].with({ r => r.cb.is_empty() }) { return 0 }
     if unit.refs[0] >= 0 && unit.refs[1] >= 0 { return double_chroma(src, planes, b, sides, mut pairs.chroma, mut work) }
-    single_chroma(src, planes[s.slot], b, s.mv, mut seeds[s.slot].chroma, mut work)
+    planes[s.slot].with { r => single_chroma(src, r, b, s.mv, mut seeds[s.slot].chroma, mut work) }
 }
 
 priv fn sides_of(slots: [[u8; 16]; 2], unit: transfuse.hevc.MotionUnit) -> [Side; 2] {
