@@ -48,6 +48,15 @@ fn Quantizer.error_of(c: Quantizer, cost: f32) -> f32 { cost * std.num.max(c.rul
 @inline(always)
 fn Quantizer.rule_of(c: Quantizer, plane: u64) -> QuantRule { if plane == 0 { c.rule } else { QuantRule { lambda: c.chroma_lambda, ..c.rule } } }
 
+/// An error worth this many bits, in 1/256 bit, isn't worth coding levels for.
+priv const HOPELESS: f32 = 7.0 * 256.0
+
+/// The error of leaving the residual of a block out, in 1/256 bit.
+@inline(always)
+priv fn left_out(source: [i16], s: [i16], at: u64, w: u64, h: u64, lambda: f32) -> f32 {
+    block_ssd(source, s, at, w, h).to_f32() * 256.0 / std.num.max(lambda, 0.001)
+}
+
 /// Quantises one block that has a `coded_block_flag` and compares it with coding none of it. Returns bits
 /// with the flag.
 @inline(always) @overflow(wrap)

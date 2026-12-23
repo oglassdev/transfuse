@@ -59,22 +59,29 @@ priv fn Current.try_division(cur: Current, c: PictureContext, mut w: Workbench, 
     cur.finish(c, mut w, mut t)
 }
 
+/// Where 8x8 blocks aren't worth coding, 4x4 blocks are only tried on an error worth this many bits.
+priv const SMALL_BLOCK_BITS: f32 = 32.0
+
 /// Codes the residual of luma with the cheaper of both transforms.
 @inline(always) @overflow(wrap)
 priv fn Current.code_luma(cur: Current, q: Quantizer, ctx: [u8; 1024], mut scratch: QuantScratch, mut t: Trial) {
     let rate = cur.lambda.ssd.to_f32() / 65536.0
     let flag = 399 + transform8_inc(cur.left, cur.top)
-    let r4 = q.luma4(mut scratch, cur.source, t.s, mut t.levels)
-    let count = t.levels.len()
     let r8 = q.luma8(mut scratch, cur.source, t.s, mut t.levels)
-    let cost4 = r4.error + rate * (r4.bits + (if r4.cbp != 0 { bin_cost(ctx, flag, 0).to_f32() } else { 0.0 }))
     let cost8 = r8.error + rate * (r8.bits + (if r8.cbp != 0 { bin_cost(ctx, flag, 1).to_f32() } else { 0.0 }))
+    if r8.cbp == 0 && r8.error < 256.0 * rate * SMALL_BLOCK_BITS {
+        t.take(r8)
+        return
+    }
+    let count = t.levels.len()
+    let r4 = q.luma4(mut scratch, cur.source, t.s, mut t.levels)
+    let cost4 = r4.error + rate * (r4.bits + (if r4.cbp != 0 { bin_cost(ctx, flag, 0).to_f32() } else { 0.0 }))
     if cost8 < cost4 {
-        t.levels.drop_front(count)
+        t.levels.truncate(count)
         t.mb.transform8 = r8.cbp != 0
         t.take(r8)
     } else {
-        t.levels.truncate(count)
+        t.levels.drop_front(count)
         t.take(r4)
     }
 }
@@ -100,6 +107,13 @@ fn Current.try_divisions(cur: Current, c: PictureContext, mut w: Workbench, mut 
         k.judge()
     }
 }
+
+/// An error worth this many bits leaves other ways to code a macroblock hardly anything to gain.
+priv const SETTLED_BITS: u64 = 16
+
+/// Whether a skipped macroblock costs so little that nothing else needs a look.
+@inline @overflow(wrap)
+fn Current.is_cheap(cur: Current, skip: Trial) -> bool { skip.cost <= 256 * SETTLED_BITS * cur.lambda.ssd }
 
 /// Whether a skipped macroblock is good enough: `errors`, those of its prediction, are small and none of its
 /// residual is worth coding.

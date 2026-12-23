@@ -79,9 +79,10 @@ fn Current.try_b(cur: Current, c: PictureContext, mut w: Workbench, mut m: trans
     k.first.mb.skip = true
     k.first.motion = direct.motion.clone()
     cur.predict(c, mut m, mut k.first)
-    let errors = quad_errors(cur, k.first.s, c.shape, c.effort.search.chroma)
     cur.leave(c.shape, mut k.first)
     cur.finish(c, mut w, mut k.first)
+    if cur.is_cheap(k.first) { return }
+    let errors = quad_errors(cur, k.first.s, c.shape, c.effort.search.chroma)
     if cur.settles(c, mut w, k.first, errors) { return }
     let inc = direct_inc(cur.left, cur.top)
     direct.cost = errors[0] + errors[1] + errors[2] + errors[3] + cur.bins_cost(mut w) { mut b => put_mb_type_b(mut b, inc, 0) }

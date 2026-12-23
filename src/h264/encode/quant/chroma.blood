@@ -18,6 +18,13 @@ priv fn Quantizer.chroma_any(c: Quantizer, mut t: QuantScratch, source: [i16], s
 /// `tall` is for 4:2:2.
 @inline(always) @overflow(wrap)
 priv fn Quantizer.chroma_in(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], tall: bool, plain: bool, mut out: Vec<i32>) -> Residual {
+    if !plain {
+        let h = if tall { 16u64 } else { 8 }
+        let error = left_out(source, s, transfuse.h264.PLANE_AT[1], 8, h, c.chroma_lambda) + left_out(source, s, transfuse.h264.PLANE_AT[2], 8, h, c.chroma_lambda)
+        if error <= HOPELESS {
+            return Residual { coded: 0, cbp: 0, error: c.error_of(error), bits: c.costs.chroma_pattern(pattern_of(c.left), pattern_of(c.top))[0] }
+        }
+    }
     let ac_maps = [[0u64; 8]; 2]
     let ac = NOTHING
     for p in 0..2u64 { ac_maps[p] = c.pick_chroma_ac(mut t, source, s, p, tall, plain, mut ac) }

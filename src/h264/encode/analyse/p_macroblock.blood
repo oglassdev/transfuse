@@ -114,6 +114,7 @@ priv fn Current.try_skip(cur: Current, c: PictureContext, mut w: Workbench, mut 
 @overflow(wrap)
 fn Current.try_p(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, mut k: Contest) {
     cur.try_skip(c, mut w, mut m, mut k.first)
+    if cur.is_cheap(k.first) { return }
     if cur.settles(c, mut w, k.first, quad_errors(cur, k.first.s, c.shape, true)) { return }
     let before: [transfuse.h264.Mv] = c.before.mvs[0]
     let at = (cur.y * c.sps.mbs_wide + cur.x) * 16
