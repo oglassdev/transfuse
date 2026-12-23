@@ -29,6 +29,22 @@ priv fn Node.holds(n: Node, p: CodeParams, t: transfuse.hevc.Tb) -> bool {
 priv fn put_transform_node<S: transfuse.bits.BinSink>(
     mut s: S, p: CodeParams, mut qp: QpState, cu: CodingUnit, tbs: [transfuse.hevc.Tb], levels: [i32], mut at: u64, n: Node, parent: u32,
 ) {
+    let split = put_split_transform(mut s, p, cu, tbs, at, n)
+    let chroma = if (n.log2 > 2 || p.chroma is .C444) && p.has_chroma() { put_chroma_flags(mut s, p, tbs, at, n, parent, split) } else { parent }
+    if !split { return put_transform_unit(mut s, p, mut qp, cu, tbs, levels, mut at, n, chroma) }
+    let half = 1u64 << (n.log2 - 1).to_u64()
+    for i in 0..4u32 {
+        let child = Node {
+            x: n.x + (i & 1).to_u64() * half, y: n.y + (i >> 1).to_u64() * half, log2: n.log2 - 1, depth: n.depth + 1,
+            parent_x: n.x, parent_y: n.y, index: i,
+        }
+        put_transform_node(mut s, p, mut qp, cu, tbs, levels, mut at, child, chroma)
+    }
+}
+
+/// `split_transform_flag`, if it doesn't follow. Returns whether the node is split.
+@inline(always) @overflow(wrap)
+priv fn put_split_transform<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, cu: CodingUnit, tbs: [transfuse.hevc.Tb], at: u64, n: Node) -> bool {
     let quarters = cu.intra && cu.part is .PNxN && n.depth == 0
     let inter_split = p.depth_inter == 0 && !cu.intra && !(cu.part is .P2Nx2N) && n.depth == 0
     let max_depth = if cu.intra { p.depth_intra + bit(cu.part is .PNxN) } else { p.depth_inter }
@@ -36,39 +52,38 @@ priv fn put_transform_node<S: transfuse.bits.BinSink>(
     let split = at < tbs.len() && n.log2 > 2 && n.holds(p, tbs[at]) && tbs[at].log2.to_u32() + (if tbs[at].plane == 0 { 0u32 } else { p.chroma.shift_x().to_u32() }) < n.log2
     if n.log2 <= p.log2_max_tb && n.log2 > p.log2_min_tb && n.depth < max_depth && !quarters {
         s.bin(transfuse.hevc.CTX_SPLIT_TU.to_u32() + 5 - n.log2, bit(split))
-    } else {
-        let forced = n.log2 > p.log2_max_tb || quarters || inter_split
-        assert forced || !split
-        split = forced
+        return split
     }
-    let chroma = parent
-    if (n.log2 > 2 || p.chroma is .C444) && p.has_chroma() {
-        chroma = 0
-        // Flags for the upper and the lower block come only where the blocks are.
-        let two = p.chroma is .C422 && (!split || n.log2 == 3)
-        let i = at
-        while i < tbs.len() && n.holds(p, tbs[i]) {
-            let low = if two { (tbs[i].y.to_u64() >> (n.log2 - 1).to_u64()).to_u32() & 1 } else { 0 }
-            if tbs[i].plane > 0 && !(tbs[i].residual is .None) { chroma |= (1u32 << low) << (2 * tbs[i].plane.to_u32() - 2) }
-            i += 1
-        }
-        for c in 0..2u32 {
-            if ((parent >> (2 * c)) & 3) == 0 { continue }
-            s.bin(transfuse.hevc.CTX_CBF_CHROMA.to_u32() + n.depth, (chroma >> (2 * c)) & 1)
-            if two { s.bin(transfuse.hevc.CTX_CBF_CHROMA.to_u32() + n.depth, (chroma >> (2 * c + 1)) & 1) }
-        }
+    let forced = n.log2 > p.log2_max_tb || quarters || inter_split
+    assert forced || !split
+    forced
+}
+
+/// `cbf_cb` and `cbf_cr` where the parent has any. Returns them like `parent`.
+@inline(always) @overflow(wrap)
+priv fn put_chroma_flags<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, tbs: [transfuse.hevc.Tb], at: u64, n: Node, parent: u32, split: bool) -> u32 {
+    let flags = 0u32
+    // Flags for the upper and the lower block come only where the blocks are.
+    let two = p.chroma is .C422 && (!split || n.log2 == 3)
+    let i = at
+    while i < tbs.len() && n.holds(p, tbs[i]) {
+        let low = if two { (tbs[i].y.to_u64() >> (n.log2 - 1).to_u64()).to_u32() & 1 } else { 0 }
+        if tbs[i].plane > 0 && !(tbs[i].residual is .None) { flags |= (1u32 << low) << (2 * tbs[i].plane.to_u32() - 2) }
+        i += 1
     }
-    if split {
-        let half = 1u64 << (n.log2 - 1).to_u64()
-        for i in 0..4u32 {
-            let child = Node {
-                x: n.x + (i & 1).to_u64() * half, y: n.y + (i >> 1).to_u64() * half, log2: n.log2 - 1, depth: n.depth + 1,
-                parent_x: n.x, parent_y: n.y, index: i,
-            }
-            put_transform_node(mut s, p, mut qp, cu, tbs, levels, mut at, child, chroma)
-        }
-        return
+    for c in 0..2u32 {
+        if ((parent >> (2 * c)) & 3) == 0 { continue }
+        s.bin(transfuse.hevc.CTX_CBF_CHROMA.to_u32() + n.depth, (flags >> (2 * c)) & 1)
+        if two { s.bin(transfuse.hevc.CTX_CBF_CHROMA.to_u32() + n.depth, (flags >> (2 * c + 1)) & 1) }
     }
+    flags
+}
+
+/// `transform_unit()` (7.3.8.10) of a node that isn't split, after its `cbf_luma`. `chroma` has the node's flags.
+@inline(always) @overflow(wrap)
+priv fn put_transform_unit<S: transfuse.bits.BinSink>(
+    mut s: S, p: CodeParams, mut qp: QpState, cu: CodingUnit, tbs: [transfuse.hevc.Tb], levels: [i32], mut at: u64, n: Node, chroma: u32,
+) {
     let has_luma = at < tbs.len() && tbs[at].plane == 0 && tbs[at].x.to_u64() == n.x && tbs[at].y.to_u64() == n.y
     assert if has_luma { tbs[at].log2.to_u32() == n.log2 } else { !cu.intra }
     let luma = has_luma && !(tbs[at].residual is .None)
@@ -83,24 +98,27 @@ priv fn put_transform_node<S: transfuse.bits.BinSink>(
     // Except in 4:4:4, four 4x4 luma blocks share their chroma blocks, which follow the last one.
     let shared = n.log2 == 2 && !(p.chroma is .C444)
     if shared && n.index != 3 { return }
-    let cx = (if shared { n.parent_x } else { n.x }) >> p.chroma.shift_x()
-    let cy = (if shared { n.parent_y } else { n.y }) >> p.chroma.shift_y()
+    let x = (if shared { n.parent_x } else { n.x }) >> p.chroma.shift_x()
+    let y = (if shared { n.parent_y } else { n.y }) >> p.chroma.shift_y()
+    if p.cross_component { return put_crossed_blocks(mut s, p, cu, tbs, levels, mut at, n, luma) }
     // Any but the first blocks of a plane are further down.
-    let lower = if p.chroma is .C422 { cy + (if shared { 4 } else { 1u64 << (n.log2 - 1).to_u64() }) } else { cy }
-    if p.cross_component {
-        let half = 1u64 << (cu.log2 - 1).to_u64()
-        let quarter = (if n.x - cu.x.to_u64() >= half { 1u64 } else { 0 }) + (if n.y - cu.y.to_u64() >= half { 2 } else { 0 })
-        let crossed = luma && (!cu.intra || cu.chroma_modes[quarter] == 4)
-        for plane in 1..3u64 {
-            let own = at < tbs.len() && tbs[at].plane.to_u64() == plane && tbs[at].x.to_u64() == cx && tbs[at].y.to_u64() == cy
-            if crossed { put_res_scale(mut s, plane - 1, if own { tbs[at].cross } else { 0 }) }
-            if !own { continue }
-            if !(tbs[at].residual is .None) { put_transform_block(mut s, p, tbs[at], levels) }
-            at += 1
-        }
-        return
+    let lower = if p.chroma is .C422 { y + (if shared { 4 } else { 1u64 << (n.log2 - 1).to_u64() }) } else { y }
+    while at < tbs.len() && tbs[at].plane > 0 && tbs[at].x.to_u64() == x && (tbs[at].y.to_u64() == y || tbs[at].y.to_u64() == lower) {
+        if !(tbs[at].residual is .None) { put_transform_block(mut s, p, tbs[at], levels) }
+        at += 1
     }
-    while at < tbs.len() && tbs[at].plane > 0 && tbs[at].x.to_u64() == cx && (tbs[at].y.to_u64() == cy || tbs[at].y.to_u64() == lower) {
+}
+
+/// The chroma blocks of a node in 4:4:4 with cross-component prediction. `luma` is its `cbf_luma`.
+@overflow(wrap)
+priv fn put_crossed_blocks<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, cu: CodingUnit, tbs: [transfuse.hevc.Tb], levels: [i32], mut at: u64, n: Node, luma: bool) {
+    let half = 1u64 << (cu.log2 - 1).to_u64()
+    let quarter = (if n.x - cu.x.to_u64() >= half { 1u64 } else { 0 }) + (if n.y - cu.y.to_u64() >= half { 2 } else { 0 })
+    let crossed = luma && (!cu.intra || cu.chroma_modes[quarter] == 4)
+    for plane in 1..3u64 {
+        let own = at < tbs.len() && tbs[at].plane.to_u64() == plane && tbs[at].x.to_u64() == n.x && tbs[at].y.to_u64() == n.y
+        if crossed { put_res_scale(mut s, plane - 1, if own { tbs[at].cross } else { 0 }) }
+        if !own { continue }
         if !(tbs[at].residual is .None) { put_transform_block(mut s, p, tbs[at], levels) }
         at += 1
     }
@@ -108,7 +126,7 @@ priv fn put_transform_node<S: transfuse.bits.BinSink>(
 
 /// `residual_coding()` of one block (7.3.8.11).
 @overflow(wrap)
-pub fn put_transform_block<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, t: transfuse.hevc.Tb, levels: [i32]) {
+fn put_transform_block<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, t: transfuse.hevc.Tb, levels: [i32]) {
     let log2 = t.log2.to_u32()
     let chroma = t.plane > 0
     let skip = t.residual is .Skip
@@ -120,22 +138,24 @@ pub fn put_transform_block<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, t
         }
     } else if p.transform_skip && log2 == 2 { s.bin(transfuse.hevc.CTX_TRANSFORM_SKIP.to_u32() + bit(chroma), bit(skip)) } else { assert !skip }
     let at = t.levels_at.to_u64()
+    let direct = skip || p.lossless
     put_residual(mut s, levels[at..at + t.levels_len.to_u64()], transfuse.hevc.Block {
-        log2, chroma, scan: scan_index(t.intra, log2, chroma && !(p.chroma is .C444)), sign_hiding: p.sign_hiding && !p.lossless, flat_context: p.skip_context && (skip || p.lossless), rice_stat: if p.persistent_rice { .Some((if chroma { 0u64 } else { 2 }) + (if skip || p.lossless { 1 } else { 0 })) } else { .None }, align: false,
+        log2, chroma, scan: scan_index(t.intra, log2, chroma && !(p.chroma is .C444)), sign_hiding: p.sign_hiding && !p.lossless, align: false,
+        flat_context: p.skip_context && direct, rice_stat: if p.persistent_rice { .Some((if chroma { 0u64 } else { 2 }) + (if direct { 1 } else { 0 })) } else { .None },
     })
 }
 
 /// `scanIdx` (7.4.9.11) of a block with prediction mode `intra`, or `transfuse.hevc.INTER`. `small` is whether the
 /// plane is chroma with fewer samples than luma.
 @inline
-pub fn scan_index(intra: u8, log2: u32, small: bool) -> u64 {
+fn scan_index(intra: u8, log2: u32, small: bool) -> u64 {
     if log2 != 2 && (log2 != 3 || small) { return 0 }
     if intra >= 6 && intra <= 14 { 2 } else if intra >= 22 && intra <= 30 { 1 } else { 0 }
 }
 
 /// `cross_comp_pred()` (7.3.8.12) of plane `c + 1`: `ResScaleVal`, which is 0 or a power of 2 up to 8 with a sign.
 @overflow(wrap)
-pub fn put_res_scale<S: transfuse.bits.BinSink>(mut s: S, c: u64, scale: i8) {
+fn put_res_scale<S: transfuse.bits.BinSink>(mut s: S, c: u64, scale: i8) {
     let ctx = (transfuse.hevc.CTX_RES_SCALE + 4 * c).to_u32()
     let size = if scale == 0 { 0u32 } else { 1 + scale.abs().to_u32().trailing_zeros() }
     for i in 0..std.num.min(size + 1, 4) { s.bin(ctx + i, bit(i < size)) }

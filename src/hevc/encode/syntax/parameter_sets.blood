@@ -21,33 +21,39 @@ priv fn put_profile(mut w: transfuse.bits.BitWriter, sps: transfuse.hevc.Sps) {
 }
 
 /// The video parameter set (7.3.2.1) that goes with `sps`: number 0, one layer without temporal sub-layers.
-pub fn write_vps(sps: transfuse.hevc.Sps) -> Vec<u8> {
+fn write_vps(sps: transfuse.hevc.Sps) -> Vec<u8> {
     let w = transfuse.bits.BitWriter.new()
+    // The number, the base layer's two flags, and the layers and sub-layers past the first.
     w.u(4, 0)
-    w.u(2, 3)
+    w.u(2, 0b11)
     w.u(6, 0)
     w.u(3, 0)
+    // Temporal nesting, and 16 reserved bits.
     w.flag(true)
     w.u(16, 0xffff)
     put_profile(mut w, sps)
     put_buffering(mut w, sps)
+    // No further layer sets.
     w.u(6, 0)
     w.ue(0)
     w.flag(sps.frame_rate is .Some(_))
     if sps.frame_rate is .Some(rate) {
         w.u(32, rate[1])
         w.u(32, rate[0])
+        // Timing isn't proportional to order counts, and the SPS has any buffer model.
         w.flag(false)
         w.ue(0)
     }
+    // No extension.
     w.flag(false)
     parameter_nal(NAL_VPS, move w)
 }
 
 /// A sequence parameter set NAL unit (7.3.2.2) without scaling lists, raw samples or sets of references.
-pub fn write_sps(sps: transfuse.hevc.Sps) -> Vec<u8> {
+fn write_sps(sps: transfuse.hevc.Sps) -> Vec<u8> {
     assert !sps.separate_planes && !sps.scaling_enabled && sps.pcm is .None && sps.short_term_sets.is_empty() && !sps.long_term_refs
     let w = transfuse.bits.BitWriter.new()
+    // The VPS's number, sub-layers past the first, and temporal nesting.
     w.u(4, 0)
     w.u(3, 0)
     w.flag(true)
@@ -58,16 +64,7 @@ pub fn write_sps(sps: transfuse.hevc.Sps) -> Vec<u8> {
     if sps.chroma is .C444 { w.flag(false) }
     w.ue(sps.width.to_u32())
     w.ue(sps.height.to_u32())
-    let crop = sps.crop
-    let right = sps.width - crop.left - crop.width
-    let bottom = sps.height - crop.top - crop.height
-    let cropped = crop.left + right + crop.top + bottom > 0
-    w.flag(cropped)
-    if cropped {
-        // Counted in chroma samples (6-1).
-        let (sx, sy) = if sps.chroma is .Mono { (0u64, 0u64) } else { (sps.chroma.shift_x(), sps.chroma.shift_y()) }
-        for edge in [crop.left >> sx, right >> sx, crop.top >> sy, bottom >> sy] { w.ue(edge.to_u32()) }
-    }
+    put_conformance_window(mut w, sps)
     w.ue(sps.luma_bits - 8)
     w.ue(sps.chroma_bits - 8)
     w.ue(sps.poc_lsb_bits - 4)
@@ -78,9 +75,11 @@ pub fn write_sps(sps: transfuse.hevc.Sps) -> Vec<u8> {
     w.ue(sps.log2_max_tb - sps.log2_min_tb)
     w.ue(sps.max_transform_depth_inter)
     w.ue(sps.max_transform_depth_intra)
+    // No scaling lists.
     w.flag(false)
     w.flag(sps.amp)
     w.flag(sps.sao)
+    // Neither raw samples, short-term sets nor long-term references.
     w.flag(false)
     w.ue(0)
     w.flag(false)
@@ -89,22 +88,38 @@ pub fn write_sps(sps: transfuse.hevc.Sps) -> Vec<u8> {
     let vui = sps.signal != transfuse.media.Signal {} || sps.frame_rate is .Some(_)
     w.flag(vui)
     if vui { put_vui(mut w, sps) }
-    // sps_range_extension() (7.3.2.2.2).
+    put_range_extension(mut w, sps)
+    parameter_nal(NAL_SPS, move w)
+}
+
+/// `conformance_window_flag` and what follows from it.
+priv fn put_conformance_window(mut w: transfuse.bits.BitWriter, sps: transfuse.hevc.Sps) {
+    let crop = sps.crop
+    let right = sps.width - crop.left - crop.width
+    let bottom = sps.height - crop.top - crop.height
+    let cropped = crop.left + right + crop.top + bottom > 0
+    w.flag(cropped)
+    if !cropped { return }
+    // Counted in chroma samples (6-1).
+    let (sx, sy) = if sps.chroma is .Mono { (0u64, 0u64) } else { (sps.chroma.shift_x(), sps.chroma.shift_y()) }
+    for edge in [crop.left >> sx, right >> sx, crop.top >> sy, bottom >> sy] { w.ue(edge.to_u32()) }
+}
+
+/// `sps_range_extension()` (7.3.2.2.2), if any of it is in use.
+priv fn put_range_extension(mut w: transfuse.bits.BitWriter, sps: transfuse.hevc.Sps) {
     let range = [
         sps.transform_skip_rotation, sps.transform_skip_context, sps.implicit_rdpcm, sps.explicit_rdpcm, sps.extended_precision,
         sps.intra_smoothing_disabled, sps.high_precision_offsets, sps.persistent_rice, sps.bypass_alignment,
     ]
     let extended = range.any({ on => on })
     w.flag(extended)
-    if extended {
-        w.u(8, 0x80)
-        for on in range { w.flag(on) }
-    }
-    parameter_nal(NAL_SPS, move w)
+    if !extended { return }
+    w.u(8, 0x80)
+    for on in range { w.flag(on) }
 }
 
 /// A picture parameter set NAL unit (7.3.2.3) without tiles, scaling lists or `chroma_qp_offset_lists`.
-pub fn write_pps(pps: transfuse.hevc.Pps) -> Vec<u8> {
+fn write_pps(pps: transfuse.hevc.Pps) -> Vec<u8> {
     assert !pps.tiles && pps.scaling is .None && pps.chroma_qp_offsets.is_empty()
     let w = transfuse.bits.BitWriter.new()
     w.ue(pps.id)
@@ -127,6 +142,7 @@ pub fn write_pps(pps: transfuse.hevc.Pps) -> Vec<u8> {
     w.flag(pps.weighted_pred)
     w.flag(pps.weighted_bipred)
     w.flag(pps.transquant_bypass)
+    // No tiles.
     w.flag(false)
     w.flag(pps.wavefront)
     w.flag(pps.loop_filter_across_slices)
@@ -140,6 +156,7 @@ pub fn write_pps(pps: transfuse.hevc.Pps) -> Vec<u8> {
             w.se(pps.tc_offset / 2)
         }
     }
+    // No scaling lists.
     w.flag(false)
     w.flag(pps.lists_modification)
     w.ue(pps.log2_parallel_merge - 2)
@@ -151,6 +168,7 @@ pub fn write_pps(pps: transfuse.hevc.Pps) -> Vec<u8> {
         w.u(8, 0x80)
         if pps.transform_skip { w.ue(pps.log2_max_transform_skip - 2) }
         w.flag(pps.cross_component)
+        // No lists of chroma QP offsets.
         w.flag(false)
         w.ue(pps.log2_sao_scale_luma)
         w.ue(pps.log2_sao_scale_chroma)

@@ -2,7 +2,7 @@ namespace transfuse.hevc.encode
 
 /// `sao()` (7.3.8.3) of a coding tree block. `left` and `top` are the parameters of the blocks it can
 /// merge with, which it does when they are the same. Cb and Cr share their type and edge class.
-pub fn put_sao<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, sao: [transfuse.hevc.Sao; 3], left: Option<[transfuse.hevc.Sao; 3]>, top: Option<[transfuse.hevc.Sao; 3]>) {
+fn put_sao<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, sao: [transfuse.hevc.Sao; 3], left: Option<[transfuse.hevc.Sao; 3]>, top: Option<[transfuse.hevc.Sao; 3]>) {
     if !p.sao[0] && !p.sao[1] { return }
     for near in [left, top] {
         if near is .Some(other) {

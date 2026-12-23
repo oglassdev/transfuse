@@ -4,7 +4,7 @@ namespace transfuse.hevc.encode
 priv const WORK_ROW: u64 = 64
 
 /// The source samples of one coding tree block.
-pub struct CtuSource {
+struct CtuSource {
     /// Rows `WORK_ROW` apart.
     luma: [i16; 4096]
     /// Cb, and Cr from `CR_AT` on. Each has two more rows than samples, which `chroma_satd` may read.
@@ -13,18 +13,18 @@ pub struct CtuSource {
     sx: u64
     sy: u64
     /// Its luma position in the picture.
-    pub x: u64
-    pub y: u64
+    x: u64
+    y: u64
 }
 
 /// Where Cr starts in `CtuSource.chroma`.
 priv const CR_AT: u64 = 4224
 
-pub fn CtuSource.new() -> CtuSource { CtuSource { luma: [0; 4096], chroma: [0; 8448], sx: 1, sy: 1, x: 0, y: 0 } }
+fn CtuSource.new() -> CtuSource { CtuSource { luma: [0; 4096], chroma: [0; 8448], sx: 1, sy: 1, x: 0, y: 0 } }
 
 /// Copies the 64x64 block at `(x, y)`, or what the picture has of it.
 @overflow(wrap)
-pub fn CtuSource.load(mut s: CtuSource, p: transfuse.media.Picture, x: u64, y: u64) {
+fn CtuSource.load(mut s: CtuSource, p: transfuse.media.Picture, x: u64, y: u64) {
     s.x = x
     s.y = y
     let plane = p.layout.planes[0]
@@ -50,7 +50,7 @@ pub fn CtuSource.load(mut s: CtuSource, p: transfuse.media.Picture, x: u64, y: u
 
 /// A prediction block, in luma samples of the picture. It lies inside one coding tree block.
 @derive(Copy, Eq)
-pub struct SearchBlock { pub x: u64, pub y: u64, pub w: u64, pub h: u64 }
+struct SearchBlock { x: u64, y: u64, w: u64, h: u64 }
 
 @inline(always) @overflow(wrap)
 fn CtuSource.from(s: CtuSource, b: SearchBlock) -> u64 { (b.y - s.y) * WORK_ROW + b.x - s.x }

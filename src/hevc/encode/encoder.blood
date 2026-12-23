@@ -113,20 +113,9 @@ priv fn Encoder.begin(mut e: Encoder, move plan: transfuse.encode.Plan) {
     let refs = e.dpb.slice_refs(header) ?? transfuse.hevc.SliceRefs { lists: [[], []] }
     e.dpb.finish(mut after)
     if e.jobs.len() == e.begun { e.jobs.push(PictureJob.new(e.setup, move source, target)) } else { e.jobs[e.begun].source = move source }
-    let j = e.begun
-    e.jobs[j].slices.clear()
-    e.jobs[j].slices.push(transfuse.hevc.Slice { header: move header, refs: move refs })
-    for l in 0..2u64 {
-        let list = e.jobs[j].slices[0].refs.lists[l]
-        for r in 0..std.num.min(list.len(), 16) { e.jobs[j].plane_of[l][r] = e.weighted.to_u8() + list[r].slot.to_u8() }
-    }
-    e.jobs[j].target = target
-    e.jobs[j].frame = plan.frame
-    e.jobs[j].qp_offsets = move plan.qp_offsets
-    e.jobs[j].hints = move plan.hints
-    e.jobs[j].weights = move plan.weights
-    e.jobs[j].before = move before
-    e.jobs[j].after = move after
+    e.jobs[e.begun].begin(move plan, target, transfuse.hevc.Slice { header: move header, refs: move refs }, e.weighted)
+    e.jobs[e.begun].before = move before
+    e.jobs[e.begun].after = move after
     e.begun += 1
 }
 
@@ -138,28 +127,34 @@ priv fn Encoder.code_begun<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse
     e.code_together(count)
     for i in 0..count {
         let before = out.len()
-        if transfuse.hevc.is_idr(e.jobs[i].slices[0].header.nal_type) {
-            out.push_bytes(write_vps(e.setup.sps))
-            out.push_bytes(write_sps(e.setup.sps))
-            for pps in e.setup.pps { out.push_bytes(write_pps(pps)) }
-        }
-        let kind = e.jobs[i].slices[0].header.nal_type
-        // Pictures that no other refers to have type 0.
-        let times = e.clock.next(e.jobs[i].frame, if transfuse.hevc.is_idr(kind) { .Key } else if kind != 0 { .Reference } else { .Disposable })
-        if e.setup.sps.hrd is .Some(hrd) { out.push_bytes(write_timing(hrd, times, e.lookahead.initial_delay(hrd))) }
-        let sets = out.len() - before
+        e.put_leading(i, mut out)
+        let leading = out.len() - before
         loop {
-            let more = e.lookahead.raise(8 * (sets + e.jobs[i].stream.len()))
+            let more = e.lookahead.raise(8 * (leading + e.jobs[i].stream.len()))
             if more == 0 { break }
             transfuse.encode.raise_qps(mut e.jobs[i].slices[0].header.qp, mut e.jobs[i].qp_offsets, more)
             e.jobs[i].code(e.setup, e.canvases.view_of(), e.motions.view_of(), e.planes.view_of())
         }
         out.push_bytes(e.jobs[i].stream)
-        e.lookahead.report(8 * (sets + e.jobs[i].stream.len()))
+        e.lookahead.report(8 * (leading + e.jobs[i].stream.len()))
         e.act<E>(e.jobs[i].before, emit)?
         e.keep(i)
         e.act<E>(e.jobs[i].after, emit)?
     }
+}
+
+/// Appends what goes before the slice of job `i`: parameter sets if it is a key picture, and its times.
+priv fn Encoder.put_leading(mut e: Encoder, i: u64, mut out: Vec<u8>) {
+    let kind = e.jobs[i].slices[0].header.nal_type
+    let key = transfuse.hevc.is_idr(kind)
+    if key {
+        out.push_bytes(write_vps(e.setup.sps))
+        out.push_bytes(write_sps(e.setup.sps))
+        for pps in e.setup.pps { out.push_bytes(write_pps(pps)) }
+    }
+    // Pictures that no other refers to have type 0.
+    let times = e.clock.next(e.jobs[i].frame, if key { .Key } else if kind != 0 { .Reference } else { .Disposable })
+    if e.setup.sps.hrd is .Some(hrd) { out.push_bytes(write_timing(hrd, times, e.lookahead.initial_delay(hrd))) }
 }
 
 /// Codes the first `count` jobs at the same time.

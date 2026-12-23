@@ -5,8 +5,7 @@ namespace transfuse.hevc.encode
 // `FrozenCost`). Sinks take contexts at the decoder's `CTX_*` offsets.
 
 /// The parameters of SPS, PPS and slice header that slice data depends on.
-@derive(Copy)
-pub struct CodeParams {
+struct CodeParams {
     log2_ctb: u32
     log2_min_cb: u32
     log2_min_tb: u32

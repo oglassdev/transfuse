@@ -33,6 +33,21 @@ fn PictureJob.new(s: Setup, move source: transfuse.media.Picture, target: transf
     }
 }
 
+/// Takes on another picture. The planes of a reference are `first` places after its slot.
+fn PictureJob.begin(mut j: PictureJob, move plan: transfuse.encode.Plan, target: transfuse.hevc.Target, move slice: transfuse.hevc.Slice, first: u64) {
+    for l in 0..2u64 {
+        let list = slice.refs.lists[l]
+        for r in 0..std.num.min(list.len(), 16) { j.plane_of[l][r] = first.to_u8() + list[r].slot.to_u8() }
+    }
+    j.slices.clear()
+    j.slices.push(move slice)
+    j.target = target
+    j.frame = plan.frame
+    j.qp_offsets = move plan.qp_offsets
+    j.hints = move plan.hints
+    j.weights = move plan.weights
+}
+
 /// Analyses, reconstructs and filters the picture and writes its slice to `stream`. `pool` and `motions` hold the
 /// pictures it can refer to and their motion by slot, `planes` what the search needs of them by `plane_of`.
 fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.media.Canvas], motions: [transfuse.hevc.Motion], planes: [RefPlanes]) needs { std.tasks.Tasks } {
@@ -52,16 +67,7 @@ fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.media.Canvas], 
         mirrored: h.kind is .B && !j.slices[0].refs.lists[1].is_empty() && j.slices[0].refs.lists[1][0].slot == j.slices[0].refs.lists[0][0].slot,
         contexts, effort: s.effort,
     }
-    let wide = s.sps.ctbs_wide
-    let high = s.sps.ctbs_high
-    let edges = [std.sync.Mutex.new(NO_EDGE) for _ in 0..wide * high]
-    let progress = std.Vec.zeroed_atomic_u64(high * transfuse.h264.PROGRESS_STEP)
-    let starts = [std.sync.Mutex.new(contexts) for _ in 0..high]
-    let front = Wavefront { edges, contexts: starts, progress, wide }
-    std.tasks.par_for_chunks_mut(mut j.rows, 1) { y, mut one => for job in mut one { analyse_row(c, front, y, mut job) } }
-    for m in move starts { let _ = std.sync.Mutex.into_inner(move m) }
-    for m in move edges { let _ = std.sync.Mutex.into_inner(move m) }
-
+    analyse_rows(c, mut j.rows)
     let lambda = c.price(h.qp).lambda
     j.gather(s)
     // Offsets are counted dearer than they are: later pictures smooth out part of what they repair.
@@ -69,6 +75,17 @@ fn PictureJob.code(mut j: PictureJob, s: Setup, pool: [transfuse.media.Canvas], 
     let offsets: Option<[f32; 2]> = if s.sps.sao && h.nal_type != 0 { .Some([2.0 * lambda.ssd, 2.0 * lambda.ssd / lambda.chroma]) } else { .None }
     filter_picture(s.sps, pps, mut j.slices, mut j.syntax, j.motion, j.source, offsets, mut j.picture)
     j.stream = write_slice(j.syntax, j.cus, s.sps, pps, j.slices[0].header)
+}
+
+/// Each row is a task that waits for the one above.
+priv fn analyse_rows(c: PictureContext, mut rows: Vec<RowJob>) needs { std.tasks.Tasks } {
+    let (wide, high) = (c.sps.ctbs_wide, c.sps.ctbs_high)
+    let edges = [std.sync.Mutex.new(NO_EDGE.clone()) for _ in 0..wide * high]
+    let contexts = [std.sync.Mutex.new(c.contexts) for _ in 0..high]
+    let front = Wavefront { edges, contexts, progress: std.Vec.zeroed_atomic_u64(high * transfuse.h264.PROGRESS_STEP), wide }
+    std.tasks.par_for_chunks_mut(mut rows, 1) { y, mut one => for job in mut one { analyse_row(c, front, y, mut job) } }
+    for m in move contexts { let _ = std.sync.Mutex.into_inner(move m) }
+    for m in move edges { let _ = std.sync.Mutex.into_inner(move m) }
 }
 
 /// `Lambda.sad` for 8 bits without loss.

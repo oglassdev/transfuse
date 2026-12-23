@@ -2,7 +2,6 @@ namespace transfuse.hevc.encode
 
 /// One plane of one block. An offset `o` on a class of samples changes their squared error by
 /// `count * o * o - 2 * o * sum`, if no sample is clipped.
-@derive(Copy)
 struct SaoStats {
     /// By `SaoEoClass`, then `edgeIdx - 1`: samples, and the sum of `source - sample`.
     edge_counts: [[i32; 4]; 4]

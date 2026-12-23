@@ -72,6 +72,7 @@ priv fn leaning(before: u32, middle: u32, after: u32) -> i32 {
 priv const LEAN: i32 = 6
 
 /// Walks to the best neighbour a quarter sample away until none is better or the rounds are over.
+@derive(Copy)
 struct Walk {
     rounds: u32
     x: i32

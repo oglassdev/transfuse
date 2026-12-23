@@ -12,7 +12,7 @@ fn Workbench.try_inter(mut w: Workbench, c: PictureContext, n: Quad, mut best: B
         if !comes_close(merges[i].cost, merges[0].cost, c.effort.merge_margin) { break }
         w.try_skip(c, n, merges[i], mut best)
     }
-    let f = Finalists { limit: merges[0].cost, refs: whole.refs, list: [Finalist { part: .P2Nx2N, units: [none, none], cost: NEVER, coded: false }; 4] }
+    let f = Finalists.new(none, merges[0].cost, whole.refs)
     f.offer(.P2Nx2N, [merges[0], merges[0]], merges[0].cost)
     let (own, chosen) = w.search_guess(c, whole, 0, merges[0..count])
     let known = false

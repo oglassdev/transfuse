@@ -1,7 +1,6 @@
 namespace transfuse.hevc.encode
 
 /// The neighbours of one intra block, as gathered and smoothed. Smoothing them once serves every mode.
-@derive(Copy)
 struct IntraLines {
     /// Its mode does not matter.
     block: transfuse.hevc.IntraBlock

@@ -1,10 +1,10 @@
 namespace transfuse.hevc.encode
 
 /// Writes slice data. The running contexts and arithmetic encoder are 9.3's.
-pub struct SliceWriter {
-    pub c: transfuse.bits.CabacEncoder
+struct SliceWriter {
+    c: transfuse.bits.CabacEncoder
     /// Laid out as `transfuse.hevc.Contexts.states`.
-    pub ctx: [u8; 256]
+    ctx: [u8; 256]
 }
 
 impl transfuse.bits.BinSink for SliceWriter {

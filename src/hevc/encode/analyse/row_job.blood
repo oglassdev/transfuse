@@ -33,7 +33,7 @@ fn RowJob.reset(mut j: RowJob, sps: transfuse.hevc.Sps, y: u64, line: u64) {
     transfuse.h264.refill(mut j.motion, (size / 4 + 1) * wide, transfuse.hevc.NO_MOTION)
     transfuse.h264.refill(mut j.units, rows / 4 * wide, 0)
     if j.samples.len() != rows * line { j.samples = std.Vec.filled(rows * line, 0i16) }
-    while j.saved.len() < 5 { j.saved.push([0; 28128]) }
+    if j.saved.is_empty() { j.saved = [[0; 28128] for _ in 0..5] }
 }
 
 /// How much of a row's syntax there is.

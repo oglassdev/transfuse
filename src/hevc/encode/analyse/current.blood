@@ -1,7 +1,6 @@
 namespace transfuse.hevc.encode
 
 /// The coding tree block being analysed.
-@derive(Copy)
 struct Current {
     /// Luma position in the picture.
     x: u64

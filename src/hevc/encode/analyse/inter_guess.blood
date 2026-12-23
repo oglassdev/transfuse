@@ -5,7 +5,6 @@ namespace transfuse.hevc.encode
 struct Guess { pu: transfuse.hevc.Pu, unit: transfuse.hevc.MotionUnit, cost: u32 }
 
 /// What the prediction units of a node share.
-@derive(Copy)
 struct Prospect {
     n: Quad
     price: Price
@@ -71,7 +70,6 @@ fn Workbench.merge_guesses(mut w: Workbench, c: PictureContext, p: Prospect, i: 
 }
 
 /// The best vector of a unit by list, and what it was searched with.
-@derive(Copy)
 priv struct OneSided { sides: [Guess; 2], goals: [SearchGoal; 2] }
 
 /// Searches unit `i` in its references, then for a pair of them. Returns the best, and the best reference by list.

@@ -46,8 +46,9 @@ priv fn encoder_filter(mut s: FilterScene, source: transfuse.media.Picture, lamb
 /// What the offsets of `s` do to the squared error by the statistics they are chosen by.
 priv fn counted_change(s: FilterScene, source: [i16], deblocked: [i16]) -> i64 {
     let change = 0i64
+    let none = transfuse.hevc.encode.NO_STATS.clone()
     for at in 0..s.syntax.ctbs.len() {
-        let stats = [transfuse.hevc.encode.NO_STATS; 3]
+        let stats = [none.clone(), none.clone(), none.clone()]
         transfuse.hevc.encode.gather_stats(s.context(), at % s.sps.ctbs_wide, at / s.sps.ctbs_wide, source, deblocked, mut stats)
         for i in 0..3u64 { change += transfuse.hevc.encode.error_change(stats[i], s.syntax.ctbs[at].sao[i]) }
     }

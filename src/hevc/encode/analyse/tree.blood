@@ -12,7 +12,6 @@ fn Quad.child(n: Quad, i: u64, c: PictureContext, cur: Current) -> Quad {
 }
 
 /// The best way found so far to code a unit. Its syntax is in the row's vectors and its samples in `RowJob.saved`.
-@derive(Copy)
 struct Best {
     /// Where its syntax starts.
     base: Marks

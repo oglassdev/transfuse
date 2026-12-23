@@ -1,31 +1,20 @@
 namespace transfuse.hevc.encode
 
-struct Random { state: u64 }
-
-@overflow(wrap)
-fn Random.below(mut r: Random, n: u64) -> u64 {
-    r.state = r.state * 6364136223846793005 + 1442695040888963407
-    (r.state >> 33) % n
-}
-
-/// From `-size` to `size`.
-fn Random.around(mut r: Random, size: i32) -> i32 { r.below((2 * size + 1).to_u64()).to_i32() - size }
-
 /// A 32x32 source over mid-grey: a slope, an edge and noise, up to `size` off.
-fn a_source(mut r: Random, bits: u32, size: i32) -> Vec<i16> {
+fn a_source(mut r: std.rand.Rng, bits: u32, size: i32) -> Vec<i16> {
     let grey = 1i32 << (bits - 1).to_i32()
-    let (dx, dy, edge, step) = (r.around(size), r.around(size), r.below(32).to_i32(), r.around(size))
+    let (dx, dy, edge, step) = (r.range_i32(-size, size), r.range_i32(-size, size), r.below(32).to_i32(), r.range_i32(-size, size))
     let noise = 1 + r.below(1 + (size / 4).to_u64()).to_i32()
     let out: Vec<i16> = []
     for y in 0..32i32 { for x in 0..32i32 {
-        let v = grey + dx * (x - 8) / 32 + dy * (y - 8) / 32 + (if x + y / 2 > edge { step } else { 0 }) + r.around(noise)
+        let v = grey + dx * (x - 8) / 32 + dy * (y - 8) / 32 + (if x + y / 2 > edge { step } else { 0 }) + r.range_i32(-noise, noise)
         out.push(std.num.clamp(v, 0, 2 * grey - 1).to_i16())
     } }
     out
 }
 
 /// Every kind of block: luma of all sizes and chroma up to 16x16, inter and with each scan.
-fn a_block(mut r: Random, round: u64, qp: i32, bits: u32) -> TbSpec {
+fn a_block(mut r: std.rand.Rng, round: u64, qp: i32, bits: u32) -> TbSpec {
     let plane = (round / 4 % 3).to_u8()
     let modes: [u8; 4] = [transfuse.hevc.INTER, 1, 10, 26]
     let log2 = if plane == 0 { 2 + (round % 4).to_u32() } else { 2 + (round % 3).to_u32() }
@@ -52,7 +41,7 @@ fn a_record(b: TbSpec, c: Coded, levels_at: u32) -> transfuse.hevc.Tb {
 }
 
 test "searched levels reconstruct with the error and bits the quantiser says" {
-    let r = Random { state: 3 }
+    let r = std.rand.seeded(3)
     let plain = CodeParams.of(small_sps(8), plain_pps(), plain_header())
     let t = QuantScratch.new()
     let total = 0.0f32
@@ -100,7 +89,7 @@ test "searched levels reconstruct with the error and bits the quantiser says" {
 }
 
 test "exact levels restore the source with the bits the coder says" {
-    let r = Random { state: 5 }
+    let r = std.rand.seeded(5)
     let t = QuantScratch.new()
     let base = CodeParams.of(small_sps(8), plain_pps(), plain_header())
     for round in 0..600u64 {
@@ -178,7 +167,7 @@ fn least_cost(costs: ResidualCosts, mut t: QuantScratch, b: BlockKind, weight: f
 }
 
 test "the search finds the cheapest levels of a 4x4 block" {
-    let r = Random { state: 9 }
+    let r = std.rand.seeded(9)
     let plain = CodeParams.of(small_sps(8), plain_pps(), plain_header())
     let t = QuantScratch.new()
     for round in 0..600u64 {
@@ -192,7 +181,8 @@ test "the search finds the cheapest levels of a 4x4 block" {
             let n = r.below(16)
             let cell = cell_at(b, 0, n)
             // One block in eight has levels with long escape codes.
-            t.x[cell] = r.around(if round % 8 == 0 { 4000 } else { 300 }).to_f32() / 100.0
+            let size = if round % 8 == 0 { 4000i32 } else { 300 }
+            t.x[cell] = r.range_i32(-size, size).to_f32() / 100.0
             t.l[cell] = std.f32.round(std.f32.abs(t.x[cell]))
             if t.l[cell] > 0.0 { sig |= 1u32 << n.to_u32() } else { sig &= ~(1u32 << n.to_u32()) }
         }
@@ -210,7 +200,7 @@ test "the transform of a basis function is one coefficient" {
     let plain = CodeParams.of(small_sps(8), plain_pps(), plain_header())
     let t = QuantScratch.new()
     let costs = ResidualCosts.of(plain, transfuse.hevc.Contexts.new(1, 30).states)
-    let r = Random { state: 4 }
+    let r = std.rand.seeded(4)
     for round in 0..1200u64 {
         let bits = if round % 2 == 0 { 8u32 } else { 10 }
         let b = a_block(mut r, round, 34, bits)
@@ -222,7 +212,7 @@ test "the transform of a basis function is one coefficient" {
         t.reconstruct(a_record(b, Coded { residual: .Transform, levels_len: 1, error: 0.0, bits: 0.0 }, 0), bits, [transfuse.hevc.pack_level(level, at)], mut s, 0, 32)
         let out: Vec<i32> = []
         let q = Quantizer { costs, lambda: 0.0 }
-        let c = q.code(mut t, b, Samples { data: s, at: 0, stride: 32 }, Samples { data: grey, at: 0, stride: 32 }, mut out)
+        let _ = q.code(mut t, b, Samples { data: s, at: 0, stride: 32 }, Samples { data: grey, at: 0, stride: 32 }, mut out)
         assert out.len() == 1
         assert transfuse.hevc.position_of(out[0]) == at.to_u64()
         assert transfuse.hevc.level_of(out[0]) == level

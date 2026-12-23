@@ -18,7 +18,7 @@ priv fn put_intra_modes<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, near
 
 /// The luma prediction modes of an intra unit: one, or four if it is split, given each one's candidates.
 @overflow(wrap)
-pub fn put_luma_modes<S: transfuse.bits.BinSink>(mut s: S, modes: [u8], candidates: [[u8; 3]; 4]) {
+fn put_luma_modes<S: transfuse.bits.BinSink>(mut s: S, modes: [u8], candidates: [[u8; 3]; 4]) {
     for i in 0..modes.len() {
         let c = candidates[i]
         s.bin(transfuse.hevc.CTX_PREV_INTRA.to_u32(), bit(modes[i] == c[0] || modes[i] == c[1] || modes[i] == c[2]))
@@ -35,7 +35,7 @@ pub fn put_luma_modes<S: transfuse.bits.BinSink>(mut s: S, modes: [u8], candidat
 }
 
 /// `intra_chroma_pred_mode` (table 9-46).
-pub fn put_chroma_mode<S: transfuse.bits.BinSink>(mut s: S, coded: u8) {
+fn put_chroma_mode<S: transfuse.bits.BinSink>(mut s: S, coded: u8) {
     s.bin(transfuse.hevc.CTX_CHROMA_MODE.to_u32(), bit(coded != 4))
     if coded != 4 { s.bypass(coded.to_u32(), 2) }
 }

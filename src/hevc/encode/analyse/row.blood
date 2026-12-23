@@ -11,10 +11,9 @@ fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
     let corner = [0i16; 3]
     for x in 0..wide {
         let above_right = if y > 0 && x + 1 < wide { front.take(x + 1, y - 1) } else { NO_EDGE }
-        let cur = Current.of(c.sps, x, y)
-        w.enter(c, cur, above, above_right, mut corner)
+        w.enter(c, Current.of(c.sps, x, y), above, above_right, mut corner)
         let from = w.job.marks()
-        let _ = w.choose_tree(c, Quad { x: 0, y: 0, size: cur.size, log2: c.sps.log2_ctb, depth: 0, qp: c.qp_at(cur.x, cur.y, cur.size) })
+        let _ = w.choose_tree(c, Quad { x: 0, y: 0, size: w.cur.size, log2: c.sps.log2_ctb, depth: 0, qp: c.qp_at(w.cur.x, w.cur.y, w.cur.size) })
         w.job.ctbs.push(transfuse.hevc.Ctb {
             slice: 0, pus_at: from.pus.to_u32(), pus_len: (w.job.pus.len() - from.pus).to_u32(), tbs_at: from.tbs.to_u32(), tbs_len: (w.job.tbs.len() - from.tbs).to_u32(),
         })

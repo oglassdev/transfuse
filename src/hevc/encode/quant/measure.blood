@@ -24,7 +24,7 @@ fn ResidualCosts.measure(c: ResidualCosts, t: QuantScratch, b: BlockKind) -> f32
         if i < last && i > 0 { bits += c.bins[transfuse.hevc.CTX_CODED_SUB + 2 * b.chroma + bit_of(near != 0)][bit_of(sig != 0)] }
         if sig == 0 && i > 0 { i -= 1; continue }
         coded |= 1u64 << xy
-        let row = c.flags[b.chroma & 1][flag_row(b.log2, b.scan, i == 0, near)]
+        let row = c.flags[flag_row(b.chroma, b.log2, b.scan, i == 0, near)]
         let rest = sig
         if i == last {
             let top = 31 - sig.leading_zeros()

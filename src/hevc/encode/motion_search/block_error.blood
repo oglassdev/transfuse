@@ -1,14 +1,14 @@
 namespace transfuse.hevc.encode
 
 /// Sum of squared differences.
-pub fn block_ssd(a: [i16], a_at: u64, a_stride: u64, b: [i16], b_at: u64, b_stride: u64, w: u64, h: u64) -> u32 {
+fn block_ssd(a: [i16], a_at: u64, a_stride: u64, b: [i16], b_at: u64, b_stride: u64, w: u64, h: u64) -> u32 {
     measure(Blocks { a: a[a_at..], b: b[b_at..], a_step: a_stride & 65535, b_step: b_stride & 65535 }, w, h, .Ssd)
 }
 
 /// Sum of the absolute Hadamard coefficients of the difference, scaled to be near the sum of absolute
 /// differences for noise: a quarter of those of 8x8 blocks, or half of those of 4x4 blocks unless both sides
 /// are multiples of 8.
-pub fn block_satd(a: [i16], a_at: u64, a_stride: u64, b: [i16], b_at: u64, b_stride: u64, w: u64, h: u64) -> u32 {
+fn block_satd(a: [i16], a_at: u64, a_stride: u64, b: [i16], b_at: u64, b_stride: u64, w: u64, h: u64) -> u32 {
     let k = Blocks { a: a[a_at..], b: b[b_at..], a_step: a_stride & 65535, b_step: b_stride & 65535 }
     if (w | h) & 7 == 0 { (measure(k, w, h, .Satd8) + 1) >> 1 } else { measure(k, w, h, .Satd4) }
 }

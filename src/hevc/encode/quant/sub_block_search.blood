@@ -9,7 +9,6 @@ namespace transfuse.hevc.encode
 priv const STATES: u64 = 8
 
 /// The best ways to code part of a sub-block by `parity * STATES + state`.
-@derive(Copy)
 struct Paths {
     /// Which entries count, a bit each.
     live: u32
@@ -48,14 +47,13 @@ struct SubBlock {
 @inline(always) @overflow(wrap)
 priv fn highest(path: u32) -> u32 { (31 - path.leading_zeros()) >> 1 }
 
-
 /// Finds the best levels for a sub-block and returns their cost and path, relative to rounding every
 /// coefficient of `sig` to nearest without a cost. `enter` has the cost of a first level at each position, for blocks
 /// whose last coefficient would be here; otherwise `row` prices all flags.
 @inline(never) @overflow(wrap)
 fn ResidualCosts.search_sub(c: ResidualCosts, t: QuantScratch, s: SubBlock, row: FlagRow, enter: Option<[f32; 16]>, hiding: bool) -> (f32, u32) {
     // The paths before and after a coefficient, by turns.
-    let paths = [Paths { live: 0, cost: [0.0; 16], path: [0; 16] }; 2]
+    let paths = [Paths { live: 0, cost: [0.0; 16], path: [0; 16] }, Paths { live: 0, cost: [0.0; 16], path: [0; 16] }]
     paths[0].offer(0, if enter is .None { row.below[16] } else { 0.0 }, 0)
     let turn = 0u64
     // What it costs to make all coefficients below a position 0.

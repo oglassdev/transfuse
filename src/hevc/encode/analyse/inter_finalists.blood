@@ -1,7 +1,6 @@
 namespace transfuse.hevc.encode
 
 /// A way to predict a unit, with its estimated cost. An undivided one has the same guess twice.
-@derive(Copy)
 struct Finalist { part: transfuse.hevc.PartMode, units: [Guess; 2], cost: u32, coded: bool }
 
 /// The best ways so far, best first.
@@ -13,6 +12,12 @@ struct Finalists {
     refs: [u32; 2]
 }
 
+fn Finalists.new(none: Guess, limit: u32, refs: [u32; 2]) -> Finalists {
+    let nobody = Finalist { part: .P2Nx2N, units: [none, none], cost: NEVER, coded: false }
+    Finalists { list: [nobody.clone(), nobody.clone(), nobody.clone(), nobody], limit, refs }
+}
+
+/// Puts a way in its place among the best.
 fn Finalists.offer(mut f: Finalists, part: transfuse.hevc.PartMode, units: [Guess; 2], cost: u32) {
     if cost >= f.list[3].cost { return }
     let i = 3u64

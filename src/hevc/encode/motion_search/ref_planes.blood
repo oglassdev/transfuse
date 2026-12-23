@@ -12,9 +12,9 @@ priv const BAND: u64 = 32
 /// A reference picture made ready for motion search (8 to 10 bits). The three half
 /// sample positions are stored as rounded predictions. Quarter positions are interpolated when asked for, from
 /// planes that are already filtered across.
-pub struct RefPlanes {
-    pub width: u64
-    pub height: u64
+struct RefPlanes {
+    width: u64
+    height: u64
     bits: u32
     /// Samples from one row to the next, in all luma planes.
     stride: u64
@@ -37,7 +37,7 @@ pub struct RefPlanes {
     cr: Vec<i16>
 }
 
-pub fn RefPlanes.new(f: transfuse.media.Format) -> RefPlanes {
+fn RefPlanes.new(f: transfuse.media.Format) -> RefPlanes {
     let stride = (f.width + 15) / 16 * 16 + 2 * PAD
     // Rows a multiple of 4096 bytes apart would share cache sets.
     let apart = stride % 2048
@@ -55,7 +55,7 @@ pub fn RefPlanes.new(f: transfuse.media.Format) -> RefPlanes {
 }
 
 /// Fills all planes from a finished picture of the format given to `new`.
-pub fn RefPlanes.build(mut r: RefPlanes, p: transfuse.media.Picture) needs { std.tasks.Tasks } {
+fn RefPlanes.build(mut r: RefPlanes, p: transfuse.media.Picture) needs { std.tasks.Tasks } {
     let stride = r.stride
     pad_plane(p, 0, PAD, PAD, stride, mut r.full)
     if r.cb.len() > 0 {

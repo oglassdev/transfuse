@@ -24,7 +24,7 @@ fn ResidualCosts.search(c: ResidualCosts, mut t: QuantScratch, b: BlockKind, wei
         let near = coded_beside(coded, xy)
         let flags = [0.0f32; 2]
         if i > 0 { flags = c.bins[(transfuse.hevc.CTX_CODED_SUB + 2 * b.chroma + bit_of(near != 0)) & 255] }
-        let row = c.flags[b.chroma & 1][flag_row(b.log2, b.scan, i == 0, near)]
+        let row = c.flags[flag_row(b.chroma, b.log2, b.scan, i == 0, near)]
         if sig == 0 {
             best += if i == 0 { row.below[16] } else { flags[0] }
             continue
@@ -44,7 +44,7 @@ fn ResidualCosts.search(c: ResidualCosts, mut t: QuantScratch, b: BlockKind, wei
         }
         // Starting here instead. Costs only grow from `none`.
         if none < with {
-            let row = c.flags[b.chroma & 1][flag_row(b.log2, b.scan, i == 0, 0)]
+            let row = c.flags[flag_row(b.chroma, b.log2, b.scan, i == 0, 0)]
             let (cost, found) = c.search_sub(t, s, row, .Some(c.entry_bits(b, s, row)), b.sign_hiding)
             if none + cost < with {
                 with = none + cost

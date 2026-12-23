@@ -7,7 +7,7 @@ struct SaoBlockWork { stats: [SaoStats; 3], options: SaoOptions }
 /// Returns them with the slice flags for luma and chroma, all off when nothing pays for itself.
 fn choose_sao(ctx: transfuse.hevc.FilterContext, source: [i16], samples: [i16], lambda: [f32; 2]) -> (Vec<[transfuse.hevc.Sao; 3]>, [bool; 2]) needs { std.tasks.Tasks } {
     let wide = ctx.sps.ctbs_wide
-    let work = [SaoBlockWork { stats: [NO_STATS; 3], options: SaoOptions { luma: NO_OPTION, chroma: NO_OPTION, per_error: [0.0; 2] } } for _ in 0..wide * ctx.sps.ctbs_high]
+    let work = [SaoBlockWork { stats: [NO_STATS.clone(), NO_STATS.clone(), NO_STATS.clone()], options: SaoOptions { luma: NO_OPTION, chroma: NO_OPTION, per_error: [0.0; 2] } } for _ in 0..wide * ctx.sps.ctbs_high]
     std.tasks.par_for_chunks_mut(mut work, wide) { row, mut blocks =>
         for x in 0..blocks.len() {
             gather_stats(ctx, x, row, source, samples, mut blocks[x].stats)
@@ -43,19 +43,14 @@ priv fn settle(ctx: transfuse.hevc.FilterContext, work: [SaoBlockWork], on: [boo
         let top: Option<[transfuse.hevc.Sao; 3]> = if at >= wide { .Some(out[at - wide]) } else { .None }
         running.bits = 0
         let best_cost = std.f32.INFINITY
-        let next = running
         for i in 0..CHOICES {
             let .Some((sao, error)) = work[at].choice(i, on, left, top) else { continue }
-            let coded = running
+            let coded = running.clone()
             put_sao(mut coded, params, sao, left, top)
             let cost = error + coded.bits.to_f32() / 256.0
-            if cost < best_cost {
-                out[at] = sao
-                best_cost = cost
-                next = coded
-            }
+            if cost < best_cost { out[at] = sao; best_cost = cost }
         }
-        running = next
+        put_sao(mut running, params, out[at], left, top)
         total += best_cost
     }
     (move out, total)

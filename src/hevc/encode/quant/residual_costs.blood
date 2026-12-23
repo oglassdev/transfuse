@@ -1,7 +1,6 @@
 namespace transfuse.hevc.encode
 
 /// What the `sig_coeff_flag`s of a sub-block cost by scan position.
-@derive(Copy)
 struct FlagRow {
     /// Zeros at all positions below.
     below: [f32; 17]
@@ -10,11 +9,11 @@ struct FlagRow {
 }
 
 /// What the bins of residual blocks cost with contexts as they are, in 1/256 bit.
-pub struct ResidualCosts {
+struct ResidualCosts {
     /// By context, at the `CTX_*` offsets, and value.
     bins: [[f32; 2]; 256]
-    /// By plane kind (luma, chroma) and `flag_row`.
-    priv flags: [[FlagRow; 35]; 2]
+    /// By `flag_row`.
+    priv flags: Vec<FlagRow>
     /// The prefix and suffix of a last position by `(plane kind * 4 + log2 - 2) * 2 + axis` and prefix.
     priv last: [[f32; 10]; 16]
     /// `StatCoeff` of blocks without a transform by plane kind, or nothing if they aren't used.
@@ -25,16 +24,20 @@ pub struct ResidualCosts {
 @derive(Copy)
 struct BlockKind { log2: u32, chroma: u64, scan: u64, sign_hiding: bool }
 
-/// The row of a sub-block with `right + 2 * below` as the flags of its neighbours.
+/// The row of a sub-block. `near` is `right + 2 * below`, from the flags of its neighbours.
 @inline(always) @overflow(wrap)
-priv fn flag_row(log2: u32, scan: u64, first: bool, near: u64) -> u64 {
-    if log2 == 2 { return scan }
-    (if log2 == 3 { 3 + scan * 8 } else { 27 }) + (if first { 0 } else { 4 }) + near
+priv fn flag_row(chroma: u64, log2: u32, scan: u64, first: bool, near: u64) -> u64 {
+    let from = chroma * FLAG_ROWS
+    if log2 == 2 { return from + scan }
+    from + (if log2 == 3 { 3 + scan * 8 } else { 27 }) + (if first { 0 } else { 4 }) + near
 }
+
+/// Rows of a plane kind.
+priv const FLAG_ROWS: u64 = 35
 
 /// For contexts laid out like the decoder's `Contexts.states`.
 fn ResidualCosts.of(p: CodeParams, states: [u8; 256]) -> ResidualCosts {
-    let c = ResidualCosts { bins: [[0.0; 2]; 256], flags: [[FlagRow { below: [0.0; 17], more: [0.0; 16] }; 35]; 2], last: [[0.0; 10]; 16] }
+    let c = ResidualCosts { bins: [[0.0; 2]; 256], flags: [FlagRow { below: [0.0; 17], more: [0.0; 16] } for _ in 0..2 * FLAG_ROWS], last: [[0.0; 10]; 16] }
     c.rebuild(p, states)
     c
 }
@@ -55,7 +58,7 @@ fn ResidualCosts.rebuild(mut c: ResidualCosts, p: CodeParams, states: [u8; 256])
     if p.lossless && p.skip_context {
         for plane in 0..2u64 {
             let ctx = transfuse.hevc.CTX_SIG + 42 + plane
-            c.flags[plane] = [c.row(240, ctx, ctx); 35]
+            for i in 0..FLAG_ROWS { c.flags[plane * FLAG_ROWS + i].price(c.bins, 240, ctx, ctx) }
         }
     }
 }
@@ -64,20 +67,20 @@ fn ResidualCosts.rebuild(mut c: ResidualCosts, p: CodeParams, states: [u8; 256])
 @overflow(wrap)
 priv fn ResidualCosts.price_flags(mut c: ResidualCosts, plane: u64) {
     let base = transfuse.hevc.CTX_SIG + 27 * plane
-    for scan in 0..3u64 { c.flags[plane][scan] = c.row((12 + scan) * 16, base, base) }
+    for scan in 0..3u64 { c.flags[flag_row(plane, 2, scan, true, 0)].price(c.bins, (12 + scan) * 16, base, base) }
     for near in 0..4u64 {
         for scan in 0..3u64 {
             let from = base + (if plane == 1 || scan == 0 { 9 } else { 15 })
             let at = (near * 3 + scan) * 16
-            c.flags[plane][flag_row(3, scan, true, near)] = c.row(at, from, base)
+            c.flags[flag_row(plane, 3, scan, true, near)].price(c.bins, at, from, base)
             let from = if plane == 1 { from } else { from + 3 }
-            c.flags[plane][flag_row(3, scan, false, near)] = c.row(at, from, from + transfuse.hevc.SIG_ROWS[at].to_u64())
+            c.flags[flag_row(plane, 3, scan, false, near)].price(c.bins, at, from, from + transfuse.hevc.SIG_ROWS[at].to_u64())
         }
         let from = base + (if plane == 1 { 12 } else { 21 })
         let at = near * 48
-        c.flags[plane][flag_row(4, 0, true, near)] = c.row(at, from, base)
+        c.flags[flag_row(plane, 4, 0, true, near)].price(c.bins, at, from, base)
         let from = if plane == 1 { from } else { from + 3 }
-        c.flags[plane][flag_row(4, 0, false, near)] = c.row(at, from, from + transfuse.hevc.SIG_ROWS[at].to_u64())
+        c.flags[flag_row(plane, 4, 0, false, near)].price(c.bins, at, from, from + transfuse.hevc.SIG_ROWS[at].to_u64())
     }
 }
 
@@ -100,16 +103,14 @@ priv fn ResidualCosts.price_last(mut c: ResidualCosts, plane: u64) {
     }
 }
 
-/// A row of `SIG_ROWS` with its contexts from `from`, except that position 0 has context `dc`.
+/// Prices a row of `SIG_ROWS` with its contexts from `from`, except that position 0 has context `dc`.
 @inline @overflow(wrap)
-fn ResidualCosts.row(c: ResidualCosts, at: u64, from: u64, dc: u64) -> FlagRow {
-    let r = FlagRow { below: [0.0; 17], more: [0.0; 16] }
+priv fn FlagRow.price(mut r: FlagRow, bins: [[f32; 2]; 256], at: u64, from: u64, dc: u64) {
     for n in 0..16u64 {
-        let bin = c.bins[(if n == 0 { dc } else { from + transfuse.hevc.SIG_ROWS[at + n].to_u64() }) & 255]
+        let bin = bins[(if n == 0 { dc } else { from + transfuse.hevc.SIG_ROWS[at + n].to_u64() }) & 255]
         r.below[n + 1] = r.below[n] + bin[0]
         r.more[n] = bin[1] - bin[0]
     }
-    r
 }
 
 /// Bits of a last coefficient in column `x` and row `y`.
@@ -117,15 +118,7 @@ fn ResidualCosts.row(c: ResidualCosts, at: u64, from: u64, dc: u64) -> FlagRow {
 fn ResidualCosts.last_bits(c: ResidualCosts, b: BlockKind, x: u64, y: u64) -> f32 {
     let at = (b.chroma * 4 + b.log2.to_u64() - 2) * 2
     let (first, second) = if b.scan == 2 { (y, x) } else { (x, y) }
-    c.last[at & 15][prefix_of(first)] + c.last[(at + 1) & 15][prefix_of(second)]
-}
-
-/// The prefix of a last position (7-74 to 7-77).
-@inline(always) @overflow(wrap)
-priv fn prefix_of(v: u64) -> u64 {
-    if v < 4 { return v }
-    let b = 63 - v.leading_zeros()
-    2 * b + ((v >> (b - 1)) & 1)
+    c.last[at & 15][last_prefix(first.to_u32()).to_u64()] + c.last[(at + 1) & 15][last_prefix(second.to_u32()).to_u64()]
 }
 
 /// Bits of `coeff_abs_level_remaining` (9.3.3.11).

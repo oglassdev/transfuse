@@ -1,7 +1,7 @@
 namespace transfuse.hevc.encode
 
 /// Buffers for quantising. What they hold between calls has no meaning, so reuse one per thread.
-pub struct QuantScratch {
+struct QuantScratch {
     residual: [i16; 1024]
     priv mid: [i16; 1024]
     /// Coefficients by cell, then in units of quantiser steps.
@@ -16,7 +16,7 @@ pub struct QuantScratch {
 }
 
 @overflow(wrap)
-pub fn QuantScratch.new() -> QuantScratch {
+fn QuantScratch.new() -> QuantScratch {
     let t = QuantScratch {
         residual: [0; 1024], mid: [0; 1024], x: [0.0; 1024], l: [0.0; 1024], sig: [0; 64], norms: [[0.0; 1024]; 5],
         t: transfuse.hevc.TransformScratch.new(),
@@ -81,20 +81,24 @@ fn QuantScratch.quantise(mut t: QuantScratch, b: BlockKind, norm: u64, per: f32,
             masks[(at + 8) & 63] |= ((found >> 4) << up).to_u16()
         }
     }
-    if all != 0 {
-        let order = (b.log2 - 2).to_u64() * 192 + b.scan * 64
-        for i in 0..1u64 << (2 * (b.log2 - 2)) {
-            let left = masks[transfuse.hevc.SCAN_BLOCKS[(order + i) & 1023].to_u64() & 63].to_u32()
-            let sig = 0u32
-            while left != 0 {
-                let c = left.trailing_zeros().to_u64()
-                left &= left - 1
-                sig |= 1u32 << transfuse.hevc.ORDER4[(b.scan * 16 + ((c & 3) << 2) + (c >> 2)) & 63].to_u32()
-            }
-            t.sig[i & 63] = sig.to_u16()
-        }
-    }
+    if all != 0 { t.mark(b, masks) }
     Picked { any: all != 0, error: std.simd.f32x8.reduce_add(error), energy: std.simd.f32x8.reduce_add(energy), bits: 0.0 }
+}
+
+/// Fills `sig` from the masks of nonzero levels that `quantise` makes.
+@inline(always) @overflow(wrap)
+priv fn QuantScratch.mark(mut t: QuantScratch, b: BlockKind, masks: [u16; 64]) {
+    let order = (b.log2 - 2).to_u64() * 192 + b.scan * 64
+    for i in 0..1u64 << (2 * (b.log2 - 2)) {
+        let left = masks[transfuse.hevc.SCAN_BLOCKS[(order + i) & 1023].to_u64() & 63].to_u32()
+        let sig = 0u32
+        while left != 0 {
+            let c = left.trailing_zeros().to_u64()
+            left &= left - 1
+            sig |= 1u32 << transfuse.hevc.ORDER4[(b.scan * 16 + ((c & 3) << 2) + (c >> 2)) & 63].to_u32()
+        }
+        t.sig[i & 63] = sig.to_u16()
+    }
 }
 
 /// The squared error of the levels in squared steps.
@@ -109,7 +113,6 @@ fn QuantScratch.error(t: QuantScratch, size: u64) -> f32 {
 }
 
 /// The levels of a 4x4 block.
-@derive(Copy)
 struct SmallLevels { x: [f32; 16], l: [f32; 16], sig: u16 }
 
 @inline

@@ -17,19 +17,6 @@ priv fn entry(i: u64, j: u64) -> i16 {
     if (i & 1) == 0 { transfuse.hevc.EVEN32[at & 255] } else { transfuse.hevc.ODD32[at & 255] }
 }
 
-@inline(always)
-priv fn interleave(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 16> {
-    let p = a.to_array(); let q = b.to_array()
-    std.simd.i16x16.from_array([
-        p[0], q[0], p[1], q[1], p[2], q[2], p[3], q[3], p[4], q[4], p[5], q[5], p[6], q[6], p[7], q[7],
-    ])
-}
-
-@inline(always)
-priv fn splat_pair(a: i16, b: i16) -> simd<i16, 16> {
-    std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b])
-}
-
 /// Splits the first `2 * half` rows into sums and differences with their mirror images.
 @inline(always) @overflow(wrap)
 priv fn fold(mut r: [simd<i16, 8>; 32], half: u64) -> [simd<i16, 16>; 8] {
@@ -39,7 +26,7 @@ priv fn fold(mut r: [simd<i16, 8>; 32], half: u64) -> [simd<i16, 16>; 8] {
         d[k] = std.simd.i16x8.wrapping_sub(r[k], r[2 * half - 1 - k])
         r[k] = std.simd.i16x8.wrapping_add(r[k], r[2 * half - 1 - k])
     }
-    for p in 0..half / 2 { odd[p] = interleave(d[2 * p], d[2 * p + 1]) }
+    for p in 0..half / 2 { odd[p] = transfuse.hevc.interleave(d[2 * p], d[2 * p + 1]) }
     odd
 }
 
@@ -47,7 +34,7 @@ priv fn fold(mut r: [simd<i16, 8>; 32], half: u64) -> [simd<i16, 16>; 8] {
 @inline(always) @overflow(wrap)
 priv fn dot(v: [simd<i16, 16>; 8], pairs: u64, i: u64) -> simd<i32, 8> {
     let sum = std.simd.i32x8.splat(0)
-    for p in 0..pairs { sum = sum + std.simd.i16x16.madd(v[p], splat_pair(entry(i, 2 * p), entry(i, 2 * p + 1))) }
+    for p in 0..pairs { sum = sum + std.simd.i16x16.madd(v[p], transfuse.mc.pairs(entry(i, 2 * p), entry(i, 2 * p + 1))) }
     sum
 }
 
@@ -57,7 +44,6 @@ priv fn dot(v: [simd<i16, 16>; 8], pairs: u64, i: u64) -> simd<i32, 8> {
 priv fn forward_pass(rows: [simd<i16, 8>; 32], n: u64, folds: u64) -> [simd<i32, 8>; 32] {
     let r = rows
     let out = [std.simd.i32x8.splat(0); 32]
-    let step = 32 / n
     let size = n
     for f in 0..folds {
         let odd = fold(mut r, size / 2)
@@ -66,7 +52,7 @@ priv fn forward_pass(rows: [simd<i16, 8>; 32], n: u64, folds: u64) -> [simd<i32,
         size = size / 2
     }
     let v = [std.simd.i16x16.splat(0); 8]
-    for p in 0..size / 2 { v[p] = interleave(r[2 * p], r[2 * p + 1]) }
+    for p in 0..size / 2 { v[p] = transfuse.hevc.interleave(r[2 * p], r[2 * p + 1]) }
     for i in 0..size { out[i * (n / size)] = dot(v, size / 2, i * (32 / size)) }
     out
 }

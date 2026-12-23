@@ -2,7 +2,7 @@ namespace transfuse.hevc.encode
 
 /// `merge_idx`, less than `max`.
 @overflow(wrap)
-pub fn put_merge_idx<S: transfuse.bits.BinSink>(mut s: S, max: u32, v: u32) {
+fn put_merge_idx<S: transfuse.bits.BinSink>(mut s: S, max: u32, v: u32) {
     if max <= 1 { return }
     s.bin(transfuse.hevc.CTX_MERGE_IDX.to_u32(), bit(v > 0))
     if v > 0 && max > 2 { put_unary(mut s, v - 1, max - 2) }
@@ -10,7 +10,7 @@ pub fn put_merge_idx<S: transfuse.bits.BinSink>(mut s: S, max: u32, v: u32) {
 
 /// `ref_idx_lX`, less than `count`.
 @overflow(wrap)
-pub fn put_ref_idx<S: transfuse.bits.BinSink>(mut s: S, count: u32, v: u32) {
+fn put_ref_idx<S: transfuse.bits.BinSink>(mut s: S, count: u32, v: u32) {
     let ctx = transfuse.hevc.CTX_REF_IDX.to_u32()
     if count <= 1 { return }
     s.bin(ctx, bit(v > 0))
@@ -21,7 +21,7 @@ pub fn put_ref_idx<S: transfuse.bits.BinSink>(mut s: S, count: u32, v: u32) {
 
 /// `inter_pred_idc` (table 9-47) of a `w`x`h` unit, given as a bit per list used.
 @overflow(wrap)
-pub fn put_inter_pred<S: transfuse.bits.BinSink>(mut s: S, size: u32, depth: u32, lists: u32) {
+fn put_inter_pred<S: transfuse.bits.BinSink>(mut s: S, size: u32, depth: u32, lists: u32) {
     let ctx = transfuse.hevc.CTX_INTER_PRED.to_u32()
     // 8x4 and 4x8 units can't be bidirectional.
     assert size != 12 || lists != 3
@@ -31,7 +31,7 @@ pub fn put_inter_pred<S: transfuse.bits.BinSink>(mut s: S, size: u32, depth: u32
 
 /// `mvd_coding()` (7.3.8.9).
 @overflow(wrap)
-pub fn put_mvd<S: transfuse.bits.BinSink>(mut s: S, d: transfuse.hevc.Mv) {
+fn put_mvd<S: transfuse.bits.BinSink>(mut s: S, d: transfuse.hevc.Mv) {
     let x = d.x.to_i32().abs().to_u32()
     let y = d.y.to_i32().abs().to_u32()
     s.bin(transfuse.hevc.CTX_MVD_GREATER0.to_u32(), bit(x > 0))
@@ -49,7 +49,7 @@ priv fn put_mvd_rest<S: transfuse.bits.BinSink>(mut s: S, abs: u32, negative: bo
 
 /// `prediction_unit()` (7.3.8.6) of a unit that isn't skipped, at `CtDepth` `depth`.
 @overflow(wrap)
-pub fn put_prediction_unit<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, depth: u32, pu: transfuse.hevc.Pu) {
+fn put_prediction_unit<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, depth: u32, pu: transfuse.hevc.Pu) {
     s.bin(transfuse.hevc.CTX_MERGE_FLAG.to_u32(), bit(pu.merge))
     if pu.merge { return put_merge_idx(mut s, p.max_merge, pu.merge_idx.to_u32()) }
     let lists = bit(pu.refs[0] >= 0) + 2 * bit(pu.refs[1] >= 0)

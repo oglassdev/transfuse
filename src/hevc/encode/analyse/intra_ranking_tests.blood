@@ -2,13 +2,13 @@ namespace transfuse.hevc.encode
 
 /// Neighbours that follow a slope with some noise, or steps where `strong` smoothing doesn't apply.
 @overflow(wrap)
-priv fn some_line(mut r: Random, bits: u32, flat: bool) -> [i16; 160] {
+priv fn some_line(mut r: std.rand.Rng, bits: u32, flat: bool) -> [i16; 160] {
     let line = [0i16; 160]
     let high = (1i32 << bits.to_i32()) - 1
     let base = r.below(high.to_u64()).to_i32()
-    let slope = r.around(3)
+    let slope = r.range_i32(-3, 3)
     let noise = if flat { 1 } else { high / 4 }
-    for i in 0..160u64 { line[i] = std.num.clamp(base + slope * (i.to_i32() - 80) / 4 + r.around(noise), 0, high).to_i16() }
+    for i in 0..160u64 { line[i] = std.num.clamp(base + slope * (i.to_i32() - 80) / 4 + r.range_i32(-noise, noise), 0, high).to_i16() }
     line
 }
 
@@ -17,7 +17,7 @@ priv fn a_luma_block(log2: u32, bits: u32) -> transfuse.hevc.IntraBlock {
 }
 
 test "lines smoothed once predict what the decoder does in every mode" {
-    let r = Random { state: 11 }
+    let r = std.rand.seeded(11)
     for round in 0..64u64 {
         let bits = if round % 2 == 0 { 8u32 } else { 10 }
         let line = some_line(mut r, bits, round % 3 == 0)
@@ -48,7 +48,7 @@ priv fn least_of_all(l: IntraLines, source: Samples, candidates: [u8; 3], lambda
 }
 
 test "ranking finds the mode a noisy block was made with" {
-    let r = Random { state: 5 }
+    let r = std.rand.seeded(5)
     let found = 0u64
     for round in 0..700u64 {
         let bits = if round % 2 == 0 { 8u32 } else { 10 }
@@ -56,7 +56,7 @@ test "ranking finds the mode a noisy block was made with" {
         let mode = (round % 35).to_u8()
         let block = [0i16; 1024]
         l.predict(mode, mut block, 0, 32)
-        for v in mut block { v += r.around(4).to_i16() }
+        for v in mut block { v += r.range_i32(-4, 4).to_i16() }
         let source = Samples { data: block, at: 0, stride: 32 }
         let work = [0i16; 4096]
         let candidates = [0u8, 1, 26]
@@ -69,7 +69,7 @@ test "ranking finds the mode a noisy block was made with" {
 }
 
 test "intra blocks are given up only beside better inter prediction" {
-    let r = Random { state: 9 }
+    let r = std.rand.seeded(9)
     let l = IntraLines.of(a_luma_block(4, 8), some_line(mut r, 8, false))
     let block = [0i16; 1024]
     for v in mut block { v = r.below(256).to_i16() }

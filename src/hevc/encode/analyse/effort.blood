@@ -1,7 +1,6 @@
 namespace transfuse.hevc.encode
 
 /// How hard to look for the best way to code a block. Margins are in 16ths of the best estimate.
-@derive(Copy)
 struct Effort {
     search: SearchEffort
     part_search: SearchEffort

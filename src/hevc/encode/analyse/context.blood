@@ -25,7 +25,7 @@ struct PictureContext {
     contexts: [u8; 256]
     /// List 1 has the same pictures as list 0.
     mirrored: bool
-    effort: Effort
+    effort: view Effort
 }
 
 /// The QP of a block of luma samples: the mean of its 16x16 blocks', or the slice's outside the picture.
@@ -56,18 +56,18 @@ fn PictureContext.price(c: PictureContext, qp: i32) -> Price { c.prices[((qp + 6
 
 /// What a bit is worth at some luma QP.
 @derive(Copy)
-pub struct Lambda {
+struct Lambda {
     /// In squared error.
-    pub ssd: f32
+    ssd: f32
     /// In absolute error, times 256.
-    pub sad: u32
+    sad: u32
     /// What squared error of chroma counts for against that of luma, which makes up for chroma's own QP.
-    pub chroma: f32
+    chroma: f32
 }
 
 /// For `QpY` at `bits` per sample. `chroma_qp` is `QpC` without a bit depth offset. One more bit per sample
 /// makes the same QP mean twice the step.
-pub fn Lambda.of(qp: i32, chroma_qp: i32, bits: u32) -> Lambda {
+fn Lambda.of(qp: i32, chroma_qp: i32, bits: u32) -> Lambda {
     let deeper = std.f64.exp2(2.0 * (bits - 8).to_f64())
     let l = 0.85 * std.f64.exp2((qp.to_f64() - 12.0) / 3.0) * deeper
     Lambda { ssd: l.to_f32(), sad: (std.f64.sqrt(l) * 256.0 + 0.5).to_u32(), chroma: std.f64.exp2((qp - chroma_qp).to_f64() / 3.0).to_f32() }

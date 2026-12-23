@@ -1,7 +1,6 @@
 namespace transfuse.hevc.encode
 
 /// What the row below needs to know of a coding tree block: everything along its bottom.
-@derive(Copy)
 struct CtbEdge {
     /// Samples before the in-loop filters, 64 by plane.
     samples: [i16; 192]
@@ -39,7 +38,7 @@ fn Wavefront.take(w: Wavefront, x: u64, y: u64) -> CtbEdge {
     w.edges[y * w.wide + x].with { mut e => e }
 }
 
-fn Wavefront.put(w: Wavefront, x: u64, y: u64, edge: CtbEdge) {
-    w.edges[y * w.wide + x].with { mut e => e = edge }
+fn Wavefront.put(w: Wavefront, x: u64, y: u64, move edge: CtbEdge) {
+    w.edges[y * w.wide + x].with { mut e => e = move edge }
     w.progress[y * transfuse.h264.PROGRESS_STEP].store(x + 1, .Release)
 }

@@ -5,7 +5,7 @@ namespace transfuse.hevc.encode
 /// the slice count as depth 0, not skipped and DC; so do modes above the coding tree block and of blocks
 /// that aren't intra.
 @derive(Copy)
-pub struct Neighbours {
+struct Neighbours {
     left: NearEdge
     top: NearEdge
     left_mode: [u8; 16]
@@ -14,26 +14,26 @@ pub struct Neighbours {
 
 /// The side of a coding tree block that its neighbours see.
 @derive(Copy)
-pub struct NearEdge { depth: [u8; 8], skip: [u8; 8] }
+struct NearEdge { depth: [u8; 8], skip: [u8; 8] }
 const NO_NEIGHBOUR: NearEdge = NearEdge { depth: [0; 8], skip: [0; 8] }
 
 /// For the first coding tree block of a slice or row that has none above it. Otherwise `next_ctb` comes next.
-pub fn Neighbours.start() -> Neighbours {
+fn Neighbours.start() -> Neighbours {
     Neighbours { left: NO_NEIGHBOUR, top: NO_NEIGHBOUR, left_mode: [1; 16], top_mode: [1; 16] }
 }
 
 /// Moves on to a coding tree block: what is on the right becomes the left side. `above` is `bottom()` of the
 /// block above, if that is in the slice.
-pub fn Neighbours.next_ctb(mut n: Neighbours, above: Option<NearEdge>) {
+fn Neighbours.next_ctb(mut n: Neighbours, above: Option<NearEdge>) {
     n.top = above ?? NO_NEIGHBOUR
     n.top_mode = [1; 16]
 }
 
 /// The bottom side of the coding tree block that was just coded.
-pub fn Neighbours.bottom(n: Neighbours) -> NearEdge { n.top }
+fn Neighbours.bottom(n: Neighbours) -> NearEdge { n.top }
 
 /// `candModeList` (8.4.2) of a prediction block at a luma position in the picture.
-pub fn Neighbours.luma_candidates(n: Neighbours, x: u64, y: u64) -> [u8; 3] {
+fn Neighbours.luma_candidates(n: Neighbours, x: u64, y: u64) -> [u8; 3] {
     candidates(n.left_mode[(y >> 2) & 15], n.top_mode[(x >> 2) & 15])
 }
 
@@ -45,7 +45,7 @@ priv fn candidates(a: u8, b: u8) -> [u8; 3] {
 
 /// Takes note of a unit, as `put_coding_unit` does.
 @overflow(wrap)
-pub fn Neighbours.mark(mut n: Neighbours, p: CodeParams, cu: CodingUnit) {
+fn Neighbours.mark(mut n: Neighbours, p: CodeParams, cu: CodingUnit) {
     let depth = (p.log2_ctb - cu.log2.to_u32()).to_u8()
     let skip: u8 = if cu.skip { 1 } else { 0 }
     let x = (cu.x >> 2).to_u64() & 15

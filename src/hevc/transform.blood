@@ -235,16 +235,11 @@ pub fn TransformScratch.accumulate(mut t: TransformScratch, log2: u32, dir: Rdpc
 }
 
 @inline(always)
-priv fn interleave(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 16> {
+fn interleave(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 16> {
     let p = a.to_array(); let q = b.to_array()
     std.simd.i16x16.from_array([
         p[0], q[0], p[1], q[1], p[2], q[2], p[3], q[3], p[4], q[4], p[5], q[5], p[6], q[6], p[7], q[7],
     ])
-}
-
-@inline(always)
-priv fn splat_pair(a: i16, b: i16) -> simd<i16, 16> {
-    std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b])
 }
 
 /// `(v + 2^(shift - 1)) >> shift`, saturated to 16 bits.
@@ -378,7 +373,7 @@ priv fn dot(c: [simd<i16, 16>; 8], m: [i16], outs: u64, k: u64, pairs: u64) -> s
     let v = std.simd.i32x8.splat(0)
     for p in 0..pairs {
         let at = 2 * (p * outs + k)
-        v = v + std.simd.i16x16.madd(c[p], splat_pair(m[at], m[at + 1]))
+        v = v + std.simd.i16x16.madd(c[p], transfuse.mc.pairs(m[at], m[at + 1]))
     }
     v
 }
@@ -388,7 +383,7 @@ priv fn dot(c: [simd<i16, 16>; 8], m: [i16], outs: u64, k: u64, pairs: u64) -> s
 priv fn row_dot(c: [i16], m: [i16], from: u64, step: u64, pairs: u64) -> simd<i32, 8> {
     let v = std.simd.i32x8.splat(0)
     for p in 0..pairs {
-        v = v + std.simd.i16x16.madd(splat_pair(c[2 * p], c[2 * p + 1]), std.simd.i16x16.load_slice(m, from + p * step))
+        v = v + std.simd.i16x16.madd(transfuse.mc.pairs(c[2 * p], c[2 * p + 1]), std.simd.i16x16.load_slice(m, from + p * step))
     }
     v
 }

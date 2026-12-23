@@ -6,7 +6,6 @@ struct SaoOption { sao: [transfuse.hevc.Sao; 2], change: [i64; 2], cost: f32 }
 
 /// The best offsets of one block that don't depend on its neighbours: for luma, and for both chroma planes together.
 /// `per_error` is what squared error is worth in bits in luma and chroma.
-@derive(Copy)
 struct SaoOptions { luma: SaoOption, chroma: SaoOption, per_error: [f32; 2] }
 
 const NO_OPTION: SaoOption = SaoOption { sao: [.Off; 2], change: [0; 2], cost: 0.0 }

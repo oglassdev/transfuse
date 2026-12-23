@@ -54,10 +54,10 @@ fn TileErrors.sum(t: TileErrors, at: u64, b: SearchBlock) -> u32 {
 fn TileErrors.reset(mut t: TileErrors, at: u64, b: SearchBlock) { for y in 0..b.h / 8 { for x in 0..b.w / 8 { t.errors[at + y * 8 + x] = 0 } } }
 
 /// Errors of pairs of vectors in one coding tree block. Start each with a new or cleared one.
-pub struct PairErrors { luma: TileErrors, chroma: TileErrors }
+struct PairErrors { luma: TileErrors, chroma: TileErrors }
 
-pub fn PairErrors.new() -> PairErrors { PairErrors { luma: TileErrors.new(), chroma: TileErrors.new() } }
-pub fn PairErrors.clear(mut p: PairErrors) {
+fn PairErrors.new() -> PairErrors { PairErrors { luma: TileErrors.new(), chroma: TileErrors.new() } }
+fn PairErrors.clear(mut p: PairErrors) {
     p.luma.clear()
     p.chroma.clear()
 }

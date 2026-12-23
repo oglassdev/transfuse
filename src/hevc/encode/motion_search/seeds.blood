@@ -2,7 +2,6 @@ namespace transfuse.hevc.encode
 
 /// The best full-sample vectors for parts of a square block. The first 12 are the halves of each
 /// partitioning (`PART_AT`), the next 4 its quarters, and the last 16 its 4x4 equal cells.
-@derive(Copy)
 struct PartBests {
     cost: [simd<i32, 8>; 4]
     /// Full samples, `x` in the low half.
@@ -51,7 +50,7 @@ fn PartBests.better(mut p: PartBests, i: u64, cost: simd<i32, 8>, x: i32, y: i32
 /// What searches of one coding tree block in one reference tell each other: vectors that larger blocks
 /// leave for smaller ones, and the errors measured. Start each block and reference with a new or
 /// cleared one.
-pub struct SearchSeeds {
+struct SearchSeeds {
     /// Places as in `PartBests` for the square of 64, the 4 of 32 and the 16 of 16, in raster order.
     parts: [[i32; 32]; 21]
     /// The vectors found for squares of 64, 32, 16 and 8.
@@ -61,7 +60,7 @@ pub struct SearchSeeds {
     chroma: TileErrors
 }
 
-pub fn SearchSeeds.new() -> SearchSeeds {
+fn SearchSeeds.new() -> SearchSeeds {
     SearchSeeds {
         parts: [[0; 32]; 21], whole: [vector(0, 0); 85],
         luma: TileErrors.new(),
@@ -69,7 +68,7 @@ pub fn SearchSeeds.new() -> SearchSeeds {
     }
 }
 
-pub fn SearchSeeds.clear(mut s: SearchSeeds) {
+fn SearchSeeds.clear(mut s: SearchSeeds) {
     for i in 0..21u64 { s.parts[i] = [0; 32] }
     s.whole = [vector(0, 0); 85]
     s.luma.clear()

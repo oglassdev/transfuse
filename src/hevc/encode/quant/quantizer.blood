@@ -2,23 +2,23 @@ namespace transfuse.hevc.encode
 
 /// A transform block of one plane.
 @derive(Copy)
-pub struct TbSpec {
-    pub log2: u32
-    pub plane: u8
+struct TbSpec {
+    log2: u32
+    plane: u8
     /// As in `Tb`.
-    pub intra: u8
+    intra: u8
     /// As in `Tb`: with the bit depth offset.
-    pub qp: i32
+    qp: i32
     /// Bits per sample of the plane.
-    pub bits: u32
+    bits: u32
     /// Context of its coded block flag.
-    pub cbf_ctx: u64
+    cbf_ctx: u64
     /// `sign_data_hiding_enabled_flag`.
-    pub sign_hiding: bool
+    sign_hiding: bool
     /// `transform_skip_enabled_flag`.
-    pub skip_allowed: bool
+    skip_allowed: bool
     /// 4:4:4.
-    pub full_chroma: bool = false
+    full_chroma: bool = false
 }
 
 @inline(always)
@@ -42,16 +42,16 @@ priv fn TbSpec.scale(b: TbSpec) -> f32 {
 
 /// How a block was coded and what it costs.
 @derive(Copy)
-pub struct Coded {
+struct Coded {
     /// `.None`, `.Transform` or `.Skip`, or `.Bypass` without loss.
-    pub residual: transfuse.hevc.Residual
-    pub levels_len: u32
+    residual: transfuse.hevc.Residual
+    levels_len: u32
     /// Squared error, measured on coefficients: without the rounding and clipping of samples, and within
     /// about 1% because the transform's matrix is only nearly orthogonal.
-    pub error: f32
+    error: f32
     /// In 1/256 bit: the coded block flag, `transform_skip_flag` and `residual_coding()`.
-    pub bits: f32
-    pub rdpcm: transfuse.hevc.Rdpcm = .None
+    bits: f32
+    rdpcm: transfuse.hevc.Rdpcm = .None
 }
 
 /// Quantises the residuals of transform blocks.

@@ -2,7 +2,7 @@ namespace transfuse.hevc.encode
 
 /// `split_cu_flag` of the node at `(x, y)`, for nodes above the smallest size that are inside the picture.
 @overflow(wrap)
-pub fn put_split<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, near: Neighbours, x: u64, y: u64, log2: u32, split: bool) {
+fn put_split<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, near: Neighbours, x: u64, y: u64, log2: u32, split: bool) {
     let depth = (p.log2_ctb - log2).to_u8()
     let inc = bit(near.left.depth[(y >> 3) & 7] > depth) + bit(near.top.depth[(x >> 3) & 7] > depth)
     s.bin(transfuse.hevc.CTX_SPLIT_CU.to_u32() + inc, bit(split))
@@ -12,7 +12,7 @@ pub fn put_split<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, near: Neigh
 /// unit has one merged prediction unit; another merged one that isn't partitioned must have coefficients, unless
 /// it is larger than any transform block. The unit changes `qp.qp` only if it has coefficients.
 @overflow(wrap)
-pub fn put_coding_unit<S: transfuse.bits.BinSink>(
+fn put_coding_unit<S: transfuse.bits.BinSink>(
     mut s: S, p: CodeParams, mut near: Neighbours, mut qp: QpState, cu: CodingUnit, pus: [transfuse.hevc.Pu], tbs: [transfuse.hevc.Tb], levels: [i32],
 ) {
     let log2 = cu.log2.to_u32()

@@ -2,25 +2,25 @@ namespace transfuse.hevc.encode
 
 /// Luma QPs around the next coding unit (8.6.1).
 @derive(Copy)
-pub struct QpState {
+struct QpState {
     /// Of a unit that codes no `cu_qp_delta_abs`: predicted, or that of the unit before in the same
     /// quantization group.
-    pub qp: i32
+    qp: i32
     /// Whether the quantization group has its `cu_qp_delta_abs`.
-    pub coded: bool
+    coded: bool
     /// Of the last unit in coding order, and per 8 samples left of and above the next one.
     last: i32
     left: [i8; 8]
     top: [i8; 8]
 }
 
-/// At the start of a slice, or of a row in wavefront coding.
-pub fn QpState.start(slice_qp: i32) -> QpState { QpState { qp: slice_qp, coded: false, last: slice_qp, left: [0; 8], top: [0; 8] } }
+/// At the start of a slice. Rows are analysed as if they started one, as the unit before isn't known yet.
+fn QpState.start(slice_qp: i32) -> QpState { QpState { qp: slice_qp, coded: false, last: slice_qp, left: [0; 8], top: [0; 8] } }
 
 /// Predicts the QP of the quantization group at `(x, y)`: every coding quadtree node of at least
 /// `CodeParams.log2_qp_group` starts one.
 @overflow(wrap)
-pub fn QpState.start_group(mut q: QpState, p: CodeParams, x: u64, y: u64) {
+fn QpState.start_group(mut q: QpState, p: CodeParams, x: u64, y: u64) {
     if !p.qp_delta { return }
     let mask = (1u64 << p.log2_ctb.to_u64()) - 1
     let a = if (x & mask) != 0 { q.left[(y >> 3) & 7].to_i32() } else { q.last }
@@ -31,7 +31,7 @@ pub fn QpState.start_group(mut q: QpState, p: CodeParams, x: u64, y: u64) {
 
 /// Takes note of a unit that has QP `qp`, as `put_coding_unit` does.
 @overflow(wrap)
-pub fn QpState.mark(mut q: QpState, cu: CodingUnit) {
+fn QpState.mark(mut q: QpState, cu: CodingUnit) {
     q.last = q.qp
     for i in 0..1u64 << (cu.log2 - 3).to_u64() {
         q.left[((cu.y >> 3).to_u64() + i) & 7] = q.qp.to_i8()
@@ -49,7 +49,7 @@ priv fn qp_delta(p: CodeParams, predicted: i32, qp: i32) -> i32 {
 
 /// `cu_qp_delta_abs` and `cu_qp_delta_sign_flag`.
 @overflow(wrap)
-pub fn put_qp_delta<S: transfuse.bits.BinSink>(mut s: S, delta: i32) {
+fn put_qp_delta<S: transfuse.bits.BinSink>(mut s: S, delta: i32) {
     let ctx = transfuse.hevc.CTX_QP_DELTA.to_u32()
     let abs = delta.abs().to_u32()
     s.bin(ctx, bit(abs > 0))

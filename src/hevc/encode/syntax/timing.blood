@@ -40,7 +40,7 @@ priv fn put_vui(mut w: transfuse.bits.BitWriter, sps: transfuse.hevc.Sps) {
 
 /// The supplemental enhancement information with a picture's times: a buffering period message (D.2.2) if
 /// one starts, with `delay` from `initial_delay`, and a picture timing message (D.2.3).
-pub fn write_timing(h: transfuse.media.Hrd, t: transfuse.encode.PictureTimes, delay: u64) -> Vec<u8> {
+fn write_timing(h: transfuse.media.Hrd, t: transfuse.encode.PictureTimes, delay: u64) -> Vec<u8> {
     let rbsp: Vec<u8> = []
     if t.starts_period {
         let w = transfuse.bits.BitWriter.new()

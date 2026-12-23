@@ -92,19 +92,18 @@ priv fn draw_luma(r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, mut work: 
 
 @overflow(wrap)
 fn double_chroma(src: CtuSource, planes: [RefPlanes], b: SearchBlock, sides: [Side; 2], mut kept: Kept, mut tiles: TileErrors, mut work: SearchWork) -> u32 {
-    let at = 4096u64
+    let spot = TileSpot { at: 0, known: false }
     if is_tiled(b) {
-        let spot = tiles.find(pair_key(sides), b)
+        spot = tiles.find(pair_key(sides), b)
         if spot.known { return tiles.sum(spot.at, b) }
         tiles.reset(spot.at, b)
-        at = spot.at
     }
     if !kept.chroma {
         kept.chroma = true
         keep_chroma(src, planes[sides[0].slot], b, sides[0].mv, mut work)
     }
-    if at == 4096 { return drawn_chroma(src, planes[sides[1].slot], b, sides[1].mv, work.kept_cb, work.kept_cr, mut work.shares, mut work.mid, mut work.pred) }
-    drawn_chroma(src, planes[sides[1].slot], b, sides[1].mv, work.kept_cb, work.kept_cr, mut tiles.errors[at..], mut work.mid, mut work.pred)
+    if !is_tiled(b) { return drawn_chroma(src, planes[sides[1].slot], b, sides[1].mv, work.kept_cb, work.kept_cr, mut work.shares, mut work.mid, mut work.pred) }
+    drawn_chroma(src, planes[sides[1].slot], b, sides[1].mv, work.kept_cb, work.kept_cr, mut tiles.errors[spot.at..], mut work.mid, mut work.pred)
 }
 
 @overflow(wrap)
@@ -143,7 +142,7 @@ priv fn chroma_satd(src: CtuSource, b: SearchBlock, plane: u64, mut pred: [i16],
 /// Error of a whole prediction unit's motion, one-sided or a pair, for judging merge candidates.
 /// `slots[X][refIdxLX]` is the index in `planes` and `seeds` of each reference.
 @overflow(wrap)
-pub fn motion_error(
+fn motion_error(
     src: CtuSource, planes: [RefPlanes], slots: [[u8; 16]; 2], b: SearchBlock, unit: transfuse.hevc.MotionUnit, chroma: bool,
     mut seeds: [SearchSeeds], mut pairs: PairErrors, mut work: SearchWork,
 ) -> u32 {

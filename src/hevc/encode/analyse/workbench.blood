@@ -46,13 +46,13 @@ fn Workbench.new(c: PictureContext, ctx: [u8; 256]) -> Workbench {
 
 /// Moves on to a coding tree block, given those above it. `corner` holds the samples above to the left.
 @overflow(wrap)
-fn Workbench.enter(mut w: Workbench, c: PictureContext, cur: Current, above: CtbEdge, above_right: CtbEdge, mut corner: [i16; 3]) {
-    w.cur = cur
+fn Workbench.enter(mut w: Workbench, c: PictureContext, move cur: Current, above: CtbEdge, above_right: CtbEdge, mut corner: [i16; 3]) {
+    w.cur = move cur
     w.load_samples(c, above, above_right, mut corner)
-    let wide = cur.scope.wide.to_u64()
-    put_motion(mut w.job.motion, cur.x / 4, wide, above)
-    put_motion(mut w.job.motion, (cur.x + cur.size) / 4, wide, above_right)
-    w.near.next_ctb(if cur.sides.up { .Some(above.near) } else { .None })
+    let wide = w.cur.scope.wide.to_u64()
+    put_motion(mut w.job.motion, w.cur.x / 4, wide, above)
+    put_motion(mut w.job.motion, (w.cur.x + w.cur.size) / 4, wide, above_right)
+    w.near.next_ctb(if w.cur.sides.up { .Some(above.near) } else { .None })
     if c.slice.header.kind is .I { return }
     w.search.load(c.source, w.cur.x, w.cur.y)
     while w.seeds.len() < c.planes.len() { w.seeds.push(SearchSeeds.new()) }

@@ -2,11 +2,10 @@ namespace transfuse.hevc.encode
 
 /// Adds up what syntax elements cost without coding them, in 1/256 bit. Contexts adapt as in the slice itself,
 /// so a copy of the running contexts goes from element to element.
-@derive(Copy)
-pub struct AdaptiveCost {
+struct AdaptiveCost {
     /// Laid out as `transfuse.hevc.Contexts.states`.
-    pub ctx: [u8; 256]
-    pub bits: u64 = 0
+    ctx: [u8; 256]
+    bits: u64 = 0
 }
 
 /// Contexts at the start of a slice.
@@ -41,11 +40,10 @@ impl transfuse.bits.BinSink for AdaptiveCost {
 
 /// The same with contexts that stay as they are, so one value serves any number of estimates: `bits`
 /// can be set back to 0 between them. Good enough to compare ways to code one block or coding unit.
-@derive(Copy)
-pub struct FrozenCost {
+struct FrozenCost {
     /// Laid out as `transfuse.hevc.Contexts.states`.
-    pub ctx: [u8; 256]
-    pub bits: u64 = 0
+    ctx: [u8; 256]
+    bits: u64 = 0
 }
 
 impl transfuse.bits.BinSink for FrozenCost {
