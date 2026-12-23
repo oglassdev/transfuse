@@ -1,5 +1,16 @@
 namespace transfuse.hevc.encode
 
+// Pictures are coded while the ones they refer to are still being finished. A block waits for the one above to the right, for
+// the rows of its references that vectors can lead to, and for weighted copies. A row is filtered after those above it, and
+// shown to other pictures once no block is reading from the picture.
+//
+// Work is only handed out once all that is there, so nobody waits with work in hand. Workers without any sleep. Whoever
+// finishes something takes something new and wakes one of them if there is more, who does the same.
+//
+// This can't get stuck: pictures only wait for ones before them in coding order, and rows for ones above, so the first
+// unfinished picture always has work left. New rows are always shown at some point, as no block starts to read from a picture
+// that has some to show.
+
 /// How far a picture is. Rows are counted from the top.
 struct Progress {
     wide: u64
@@ -30,22 +41,15 @@ struct RowProgress { done: u64, busy: bool }
 @derive(Copy)
 struct RefNeed { shelf: u64, writer: u64 }
 
-fn Progress.new(wide: u64, high: u64) -> Progress {
+/// For a picture whose references are complete once the jobs in `writers`, by shelf, are.
+fn Progress.of(j: Sheet, sps: transfuse.hevc.Sps, writers: [u64]) -> Progress {
     Progress {
-        wide, refs: [], ahead: 1, rows: Vec.filled(high, RowProgress { done: 0, busy: false }), coded: 0, filtered: 0, shown: 0, readers: 0, shared: false, copies: 0, copied: 0,
-        busy: false, written: false,
+        wide: sps.ctbs_wide, refs: [RefNeed { shelf, writer: writers[shelf] } for shelf in j.refs], ahead: j.ahead, rows: Vec.filled(sps.ctbs_high, RowProgress { done: 0, busy: false }),
+        coded: 0, filtered: 0, shown: 0, readers: 0, shared: j.place.shelf is .Some(_), copies: j.weighed.len(), copied: 0, busy: false, written: false,
     }
 }
 
-fn Progress.begin(mut p: Progress, move refs: Vec<RefNeed>, ahead: u64, copies: u64, shared: bool) {
-    p.refs = move refs
-    p.ahead = ahead
-    p.copies = copies
-    p.shared = shared
-    p.again()
-}
-
-/// Forgets what is done.
+/// Forgets what is done, to code the picture once more.
 fn Progress.again(mut p: Progress) {
     for r in mut p.rows { r = RowProgress { done: 0, busy: false } }
     p.coded = 0
@@ -62,8 +66,7 @@ priv fn Progress.is_open(p: Progress, y: u64) -> bool {
     !r.busy && r.done < p.wide && (y == 0 || p.rows[y - 1].done >= std.num.min(p.wide, r.done + 2))
 }
 
-/// Filtered rows that others can't see yet. Nobody may start to look at the picture then, or there would always be
-/// somebody who does.
+/// Whether there are filtered rows that others can't see yet.
 @inline
 priv fn Progress.has_news(p: Progress) -> bool { p.shared && p.filtered > p.shown }
 
@@ -83,8 +86,7 @@ enum Work {
     Quit,
 }
 
-/// What is left to do for the pictures on their way. Nothing on the board waits: work is only handed out once all it reads
-/// is final. References come earlier in coding order, so the first picture always has something left to do.
+/// What is left to do for the pictures on their way.
 struct Board {
     jobs: Vec<Progress>
     /// The number of the first job.

@@ -32,7 +32,7 @@ priv fn Tail.start(mut t: Tail, s: Setup, j: Sheet) {
     let h = j.slices[0].header
     t.motion.reset(s.sps)
     // Names the references as the rows did.
-    let _ = transfuse.hevc.slice_motion(j.slices[0], s.pps_of(h), j.target.poc, mut t.motion.pocs)
+    let _ = transfuse.hevc.slice_motion(j.slices[0], s.pps_of(h), j.place.target.poc, mut t.motion.pocs)
     t.syntax.reset(s.sps, s.geometry)
     t.syntax.levels.clear()
     t.cus.clear()

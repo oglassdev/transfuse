@@ -67,8 +67,8 @@ test "pictures that nobody needs any more make room for others" {
         let out: Vec<u8> = []
         for p in moving_scenes(FORMAT, 90) { e.push<std.tasks.NoError>(p.clone(), mut out) { _ => } }
         e.finish<std.tasks.NoError>(mut out) { _ => }
-        assert e.shelf_of.len() < 9
-        assert e.writers.len() < 9 + AHEAD
+        assert e.shelves.of_slot.len() < 9
+        assert e.shelves.writers.len() < 9 + AHEAD
     }
 }
 

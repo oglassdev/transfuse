@@ -15,16 +15,11 @@ pub struct Encoder {
     /// Reconstructed pictures by slot, as after the last one written.
     pool: Vec<transfuse.media.Picture>
     shelves: Shelves
-    /// By slot, the shelf of the picture that the last one planned finds there.
-    shelf_of: Vec<Option<u64>>
-    free: Vec<u64>
-    /// By shelf, 1 plus the number of the job that fills it.
-    writers: Vec<u64>
     /// Planned pictures that aren't written yet, in coding order. The first is number `written`.
     jobs: Vec<PictureJob>
     written: u64
     /// Buffers to use again.
-    spare: Vec<PictureJob>
+    spare: Vec<JobBuffers>
     spare_rows: SpareRows
     pace: Pace
     clock: transfuse.encode.PictureClock
@@ -71,7 +66,7 @@ pub fn Encoder.new(options: transfuse.encode.EncodeOptions) -> Encoder {
     Encoder {
         lookahead: transfuse.encode.Lookahead.new(planning(options)), order: SliceOrder.new(ref_frames(options), !effort.late_refs),
         setup: Setup { sps: move sps, pps: [move pps, move weighted], geometry: move geometry, effort: move effort, prices: table },
-        dpb: transfuse.hevc.Dpb.new(), sources: [], pushed: 0, seen: 0, pool: [], shelves: Shelves.new(), shelf_of: [], free: [], writers: [], jobs: [], written: 0, spare: [], spare_rows: SpareRows { benches: [], jobs: [] },
+        dpb: transfuse.hevc.Dpb.new(), sources: [], pushed: 0, seen: 0, pool: [], shelves: Shelves.new(), jobs: [], written: 0, spare: [], spare_rows: SpareRows { benches: [], jobs: [] },
         pace: if options.kept_limit() is .Some(_) { .Limited } else if options.rate is .Bitrate { .. } { .Steered } else { .Free }, clock: move clock,
     }
 }
@@ -154,10 +149,10 @@ priv fn no_lookahead() -> transfuse.encode.Lookahead {
     transfuse.encode.Lookahead.new(transfuse.encode.LookaheadOptions { mbs_wide: 0, mbs_high: 0, frame_rate: 1.0, rate: .Lossless })
 }
 
-/// The plans that these pictures allow, the `last` ones or not.
 priv fn look(la: std.sync.Mutex<transfuse.encode.Lookahead>, sources: [Source], last: bool) -> Vec<transfuse.encode.Plan> needs { std.tasks.Tasks } {
     la.with { mut l => plan_ahead(mut l, sources, last) }
 }
+/// The plans that these pictures allow, the `last` ones or not.
 priv fn plan_ahead(mut la: transfuse.encode.Lookahead, sources: [Source], last: bool) -> Vec<transfuse.encode.Plan> needs { std.tasks.Tasks } {
     let plans: Vec<transfuse.encode.Plan> = []
     for s in sources { la.push(s.picture) }
@@ -187,6 +182,15 @@ priv fn Encoder.begin(mut e: Encoder, move plan: transfuse.encode.Plan) {
     let Source { picture: source, .. } = e.sources.try_remove(at) ?? return
     let header = e.order.header(e.setup.sps, plan)
     header.deblocking_disabled = e.setup.pps[0].deblocking_disabled
+    let (place, refs) = e.place(header)
+    let sheet = Sheet.of(move plan, move source, transfuse.hevc.Slice { header: move header, refs: move refs }, move place)
+    for _ in e.shelves.copies.len()..sheet.weighed.len() { e.shelves.copies.push(RefPlanes.new(e.setup.sps.format())) }
+    let progress = Progress.of(sheet, e.setup.sps, e.shelves.writers)
+    e.jobs.push(PictureJob { sheet: move sheet, buffers: e.spare.try_pop() ?? JobBuffers.new(e.setup), progress: move progress })
+}
+
+/// Finds a place for the next picture, and its references, named by shelf.
+priv fn Encoder.place(mut e: Encoder, header: transfuse.hevc.SliceHeader) -> (Placement, transfuse.hevc.SliceRefs) {
     let before: Vec<transfuse.hevc.Action> = []
     let after: Vec<transfuse.hevc.Action> = []
     // Pictures are written in order, so each can take a slot that the one before has left.
@@ -194,33 +198,14 @@ priv fn Encoder.begin(mut e: Encoder, move plan: transfuse.encode.Plan) {
     let target = e.dpb.begin(e.setup.sps, header, mut before)
     let refs = e.dpb.slice_refs(header) ?? transfuse.hevc.SliceRefs { lists: [[], []] }
     e.dpb.finish(mut after)
-    for list in mut refs.lists { for r in mut list { r.slot = (e.shelf_of[r.slot.to_u64()] ?? 0).to_u16() } }
+    for list in mut refs.lists { for r in mut list { r.slot = (e.shelves.of_slot[r.slot.to_u64()] ?? 0).to_u16() } }
 
     let slot = target.slot.to_u64()
-    for _ in e.shelf_of.len()..slot + 1 { e.shelf_of.push(.None) }
-    let left = e.shelf_of[slot]
-    let shelf: Option<u64> = if header.nal_type == 0 { .None } else { .Some(e.free_shelf()) }
-    e.shelf_of[slot] = shelf
-    if shelf is .Some(s) { e.writers[s] = e.written + e.jobs.len() + 1 }
-    let copies = if plan.weights is .Some(w) { w.len() } else { 0 }
-    while e.shelves.copies.len() < copies { e.shelves.copies.push(RefPlanes.new(e.setup.sps.format())) }
-
-    let j = e.spare.try_pop() ?? PictureJob.new(e.setup, target)
-    j.sheet.source = move source
-    j.sheet.shelf = shelf
-    j.sheet.left = left
-    j.sheet.before = move before
-    j.sheet.after = move after
-    j.begin(move plan, target, transfuse.hevc.Slice { header: move header, refs: move refs }, e.writers)
-    e.jobs.push(move j)
-}
-
-priv fn Encoder.free_shelf(mut e: Encoder) -> u64 {
-    if e.free.try_pop() is .Some(at) { return at }
-    let format = e.setup.sps.format()
-    e.shelves.planes.push(RefPlanes.new(format))
-    e.writers.push(0)
-    e.writers.len() - 1
+    for _ in e.shelves.of_slot.len()..slot + 1 { e.shelves.of_slot.push(.None) }
+    let left = e.shelves.of_slot[slot]
+    let shelf: Option<u64> = if header.nal_type == 0 { .None } else { .Some(e.shelves.take(e.setup.sps.format(), e.written + e.jobs.len())) }
+    e.shelves.of_slot[slot] = shelf
+    (Placement { target, shelf, left, before: move before, after: move after }, move refs)
 }
 
 /// Finishes at least the first `count` jobs and adds them to the stream, and so all that are finished then unless plans
@@ -228,30 +213,31 @@ priv fn Encoder.free_shelf(mut e: Encoder) -> u64 {
 priv fn Encoder.finish_jobs<E>(mut e: Encoder, count: u64, mut out: Vec<u8>, emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails E {
     if count == 0 { return }
     e.run(count)
-    let left = count
-    while !e.jobs.is_empty() && (left > 0 || (e.pace is .Free && e.jobs[0].progress.written)) {
-        left = left.saturating_sub(1)
-        let before = out.len()
+    let wanted = count
+    while !e.jobs.is_empty() && (wanted > 0 || (e.pace is .Free && e.jobs[0].progress.written)) {
+        wanted = wanted.saturating_sub(1)
+        let start = out.len()
         e.put_leading(mut out)
-        let leading = out.len() - before
+        let leading = out.len() - start
         loop {
-            let more = e.lookahead.raise(8 * (leading + e.jobs[0].tail.stream.len()))
+            let more = e.lookahead.raise(8 * (leading + e.jobs[0].buffers.tail.stream.len()))
             if more == 0 { break }
             transfuse.encode.raise_qps(mut e.jobs[0].sheet.slices[0].header.qp, mut e.jobs[0].sheet.qp_offsets, more)
             e.jobs[0].progress.again()
             e.run(1)
         }
-        let j = e.jobs.try_remove(0) ?? return
-        out.push_bytes(j.tail.stream)
-        e.lookahead.report(8 * (leading + j.tail.stream.len()))
-        e.act<E>(j.sheet.before, emit)?
-        let slot = j.sheet.target.slot.to_u64()
+        let PictureJob { sheet, buffers, .. } = e.jobs.try_remove(0) ?? return
+        let Placement { target, left, before, after, .. } = move sheet.place
+        out.push_bytes(buffers.tail.stream)
+        e.lookahead.report(8 * (leading + buffers.tail.stream.len()))
+        e.act<E>(before, emit)?
+        let slot = target.slot.to_u64()
         while e.pool.len() <= slot { e.pool.push(transfuse.media.Picture.new(e.setup.sps.format(), e.setup.sps.crop)) }
-        std.mem.swap(mut e.pool[slot], mut j.tail.picture)
-        e.act<E>(j.sheet.after, emit)?
-        if j.sheet.left is .Some(s) { e.free.push(s) }
+        std.mem.swap(mut e.pool[slot], mut buffers.tail.picture)
+        e.act<E>(after, emit)?
+        if left is .Some(s) { e.shelves.free.push(s) }
         e.written += 1
-        e.spare.push(move j)
+        e.spare.push(move buffers)
     }
 }
 

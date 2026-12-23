@@ -54,7 +54,7 @@ const NO_OPTIONS: LevelOptions = LevelOptions { best: NO_LEVELS, odds: 0, other_
 /// Chooses the levels of a sub-block that is coded, with flags priced by `row`.
 @inline(never) @overflow(wrap)
 fn ResidualCosts.choose(c: ResidualCosts, s: SubBlock, set: LevelContexts, row: FlagRow, mut k: LevelOptions) {
-    let (codes, kept, evens, large, other_large) = (0u32, 0u32, 0u32, 0u32, 0u32)
+    let (codes, kept, odds, large, other_large) = (0u32, 0u32, 0u32, 0u32, 0u32)
     let state = 0u64
     let count = 0u32
     let left = s.sig
@@ -67,28 +67,8 @@ fn ResidualCosts.choose(c: ResidualCosts, s: SubBlock, set: LevelContexts, row: 
         let zero = s.zero[n]
         let own = row.more[n] + 256.0
         let near = u - top.to_f32()
-        if top == 1 && count < 8 {
-            // Nearly always a level of 1 or 0.
-            let flag = c.bins[(set.greater1 + ((0x321u64 >> (4 * state)) & 3)) & 255]
-            let one = own + flag[0]
-            let keep = (if one <= zero { 1u32 } else { 0 })
-            let swap = std.f32.abs(zero - one)
-            let other = keep ^ 1
-            if near > 0.1 && keep != 0 {
-                let (bits, _) = c.level_bits(set, state, count, 2)
-                let more = own + bits - s.weight * (near + near - 1.0) - one
-                if more < swap { swap = more; other = 3; other_large |= 1u32 << at }
-            }
-            k.cost[n] = std.num.min(one, zero)
-            k.swap[n] = swap
-            k.other[n] = other.to_u8()
-            codes |= keep << (2 * at)
-            kept |= keep << at
-            count += keep
-            if state < 2 { state += keep.to_u64() }
-            continue
-        }
         let base = near * near
+        // The rounded magnitude, then one less.
         let (bits, after) = c.level_bits(set, state, count, top)
         let whole = own + bits
         let less = zero
@@ -105,6 +85,7 @@ fn ResidualCosts.choose(c: ResidualCosts, s: SubBlock, set: LevelContexts, row: 
         let other = if top > 1 { 2u32 } else { 0 }
         let swap = less - whole
         if swap < 0.0 { swap = -swap; code = other; other = 1; cost = less; to = less_after }
+        // A level of 0 instead of 2 keeps the parity.
         if top == 2 && zero < cost {
             swap = less - zero
             other = 2
@@ -126,13 +107,13 @@ fn ResidualCosts.choose(c: ResidualCosts, s: SubBlock, set: LevelContexts, row: 
         let m = magnitude(top, code)
         codes |= code << (2 * at)
         kept |= 1u32 << at
-        evens |= ((m & 1) ^ 1) << at
+        odds |= (m & 1) << at
         if m > 1 { large |= 1u32 << at }
         state = to
         count += 1
     }
     k.best = LevelPath { codes, kept, large }
-    k.odds = kept & ~evens
+    k.odds = odds
     k.other_large = other_large
 }
 
@@ -163,7 +144,6 @@ fn LevelOptions.take_last(k: LevelOptions, c: ResidualCosts, b: BlockKind, s: Su
     let above = s.lost
     let best = std.f32.INFINITY
     let first = 0u32
-    let lowest = p.kept.trailing_zeros()
     let left = s.sig
     while left != 0 {
         let at = left.trailing_zeros()
@@ -174,14 +154,11 @@ fn LevelOptions.take_last(k: LevelOptions, c: ResidualCosts, b: BlockKind, s: Su
             let cell = s.cells[n].to_u64()
             let enter = c.last_bits(b, cell >> b.log2, cell & ((1u64 << b.log2) - 1)) + row.below[n]
             let cost = above + below + enter + k.cost[n] - row.more[n]
-            // Hiding a sign saves a bit, but half the time a level has to change for it.
-            if b.sign_hiding && at - lowest > 3 { cost -= 128.0 }
             if cost < best { best = cost; first = at }
         }
         below += k.cost[n]
     }
     let keep = (2u32 << first) - 1
-    if b.sign_hiding && first - lowest > 3 { best += 128.0 }
     p.kept &= keep
     p.codes &= (((1u64 << (2 * first + 2)) - 1) & 0xffff_ffff).to_u32()
     if b.sign_hiding { best += k.hide_sign(s, s.sig & keep, mut p) }

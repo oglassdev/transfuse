@@ -116,14 +116,11 @@ priv fn forward_wide(residual: [i16; 1024], n: u64, folds: u64, shift: i32, fain
         for y in 0..n { narrow(v[y], shift).store_slice(mut mid, y * n + 8 * g) }
     }
     for g in 0..n / 8 {
-        {
-            let (sum, most) = energies(mid, 8 * g * n, n)
-            if most < (if g == 0 { 0.5 * faint } else { faint }) {
-                let zero = std.simd.f32x8.splat(0.0)
-                for x in 0..n { zero.store_slice(mut out, x * n + 8 * g) }
-                dropped += sum
-                continue
-            }
+        let (sum, most) = energies(mid, 8 * g * n, n)
+        if most < faint {
+            for x in 0..n { std.simd.f32x8.splat(0.0).store_slice(mut out, x * n + 8 * g) }
+            dropped += sum
+            continue
         }
         let rows = [std.simd.i16x8.splat(0); 32]
         for h in 0..n / 8 {

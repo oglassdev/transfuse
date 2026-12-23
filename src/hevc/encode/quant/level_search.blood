@@ -46,15 +46,13 @@ fn ResidualCosts.search(c: ResidualCosts, mut t: QuantScratch, b: BlockKind, wei
         if coded != 0 {
             // Going on with what is coded already, with nothing here or with levels.
             cost = best + s.lost + without
-            if s.lost > LEAST_BITS {
-                c.choose(s, LevelContexts { greater1: first.greater1 + 4 * after_greater1, greater2: first.greater2 + after_greater1 }, row, mut k)
-                let levels = NO_LEVELS
-                let whole = best + flags[1] + k.take_all(s, row, b.sign_hiding, i > 0, mut levels)
-                if whole < cost { cost = whole; path = levels }
-            }
+            c.choose(s, LevelContexts { greater1: first.greater1 + 4 * after_greater1, greater2: first.greater2 + after_greater1 }, row, mut k)
+            let levels = NO_LEVELS
+            let whole = best + flags[1] + k.take_all(s, row, b.sign_hiding, i > 0, mut levels)
+            if whole < cost { cost = whole; path = levels }
         }
         // Starting here instead. Costs only grow from `none`.
-        if s.lost > LEAST_BITS && none + LEAST_BITS < cost {
+        if none + LEAST_BITS < cost {
             let row = c.flags[flag_row(b.chroma, b.log2, b.scan, i == 0, 0)]
             // The options are the same as above if the contexts are.
             if near != 0 || after_greater1 != 0 || coded == 0 { c.choose(s, first, row, mut k) }
