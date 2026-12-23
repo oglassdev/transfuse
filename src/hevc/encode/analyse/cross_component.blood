@@ -16,25 +16,24 @@ fn Workbench.code_crossed(mut w: Workbench, c: PictureContext, price: Price, b: 
         put_res_scale(mut cost, b.plane - 1, if i == 0 { 0 } else { scale })
         flags[i] = cost.bits.to_f32()
     }
-    let lambda = price.lambda.ssd / price.lambda.chroma
     copy_rows(w.s, at, CANVAS_ROW, mut w.plain, 0, n, n)
     let base = w.job.marks()
     let plain = w.code_levels(c, price, b, intra)
     let single = w.job.marks()
     w.add_crossed(at, n, scale)
     let crossed = w.code_levels(c, price, b, intra)
-    if crossed.error / lambda + (crossed.bits + flags[1]) / 256.0 < plain.error / lambda + (plain.bits + flags[0]) / 256.0 {
+    if crossed.cost + flags[1] < plain.cost + flags[0] {
         w.job.splice(base, single)
         // An inter block without levels has no record yet.
         if w.job.tbs.len() == base.tbs { w.job.tbs.push(c.record_of(w.cur, price, b, intra)) }
         w.job.tbs[w.job.tbs.len() - 1].cross = scale
         if crossed.residual is .None { w.clip(at, n, (1i16 << c.sps.chroma_bits.to_i16()) - 1) } else { w.reconstruct(c, w.job.tbs.len() - 1) }
-        return Coded { bits: crossed.bits + flags[1], ..crossed }
+        return Coded { cost: crossed.cost + flags[1], ..crossed }
     }
     w.job.cut(single)
     copy_rows(w.plain, 0, n, mut w.s, at, CANVAS_ROW, n)
     if !(plain.residual is .None) { w.reconstruct(c, w.job.tbs.len() - 1) }
-    Coded { bits: plain.bits + flags[0], ..plain }
+    Coded { cost: plain.cost + flags[0], ..plain }
 }
 
 /// The `ResScaleVal` nearest to what makes the luma residual most like the chroma residual, or 0.

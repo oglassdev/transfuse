@@ -46,13 +46,15 @@ struct Coded {
     /// `.None`, `.Transform` or `.Skip`, or `.Bypass` without loss.
     residual: transfuse.hevc.Residual
     levels_len: u32
-    /// Squared error, measured on coefficients: without the rounding and clipping of samples, and within
-    /// about 1% because the transform's matrix is only nearly orthogonal.
-    error: f32
-    /// In 1/256 bit: the coded block flag, `transform_skip_flag` and `residual_coding()`.
-    bits: f32
+    /// In 1/256 bit: the squared error, measured on coefficients without the rounding and clipping of samples, and the bits of the
+    /// coded block flag, `transform_skip_flag` and `residual_coding()`. Both are within about 1%.
+    cost: f32
     rdpcm: transfuse.hevc.Rdpcm = .None
 }
+
+/// About the least that a level and the position of the last one cost, in 1/256 bit.
+priv const LEVEL_BITS: f32 = 330.0
+priv const LAST_BITS: f32 = 256.0
 
 /// Quantises the residuals of transform blocks.
 @derive(Copy)
@@ -71,52 +73,55 @@ fn Quantizer.code(q: Quantizer, mut t: QuantScratch, b: TbSpec, source: Samples,
     let cbf = q.costs.bins[b.cbf_ctx & 255]
     let may_skip = b.skip_allowed && b.log2 == 2
     let flag = if may_skip { q.costs.bins[(transfuse.hevc.CTX_TRANSFORM_SKIP + kind.chroma) & 255] } else { [0.0f32; 2] }
-    let lambda = q.lambda / 256.0
-    let p = q.pick(mut t, b, kind, false)
-    let best = Coded { residual: .None, levels_len: 0, error: p.energy, bits: cbf[0] }
-    let transformed = cbf[1] + flag[0] + p.bits
-    if p.any && p.error + transformed * lambda < best.error + best.bits * lambda {
-        best = Coded { residual: .Transform, levels_len: 0, error: p.error, bits: transformed }
+    let p = q.pick(mut t, b, kind, false, cbf[1] + flag[0] - cbf[0], std.f32.INFINITY)
+    let best = Coded { residual: .None, levels_len: 0, cost: p.energy + cbf[0] }
+    let from = out.len()
+    if p.cost + cbf[1] + flag[0] < best.cost {
+        best = Coded { residual: .Transform, levels_len: 0, cost: p.cost + cbf[1] + flag[0] }
+        t.put(kind, mut out)
     }
     if may_skip {
-        let kept = t.first_levels()
-        let p = q.pick(mut t, b, kind, true)
-        let skipped = cbf[1] + flag[1] + p.bits
-        if p.any && p.error + skipped * lambda < best.error + best.bits * lambda {
-            best = Coded { residual: .Skip, levels_len: 0, error: p.error, bits: skipped }
-        } else { t.restore(kept) }
+        let p = q.pick(mut t, b, kind, true, cbf[1] + flag[1] - cbf[0], best.cost - cbf[0])
+        if p.cost + cbf[1] + flag[1] < best.cost {
+            best = Coded { residual: .Skip, levels_len: 0, cost: p.cost + cbf[1] + flag[1] }
+            out.truncate(from)
+            t.put(kind, mut out)
+        }
     }
-    if best.residual is .None { return best }
-    let from = out.len()
-    t.put(kind, mut out)
     best.levels_len = (out.len() - from).to_u32()
     best
 }
 
-/// Chooses the levels with the least `squared error + lambda * bits` for the residual, transformed or skipping that.
+/// What coding a block costs, in 1/256 bit.
+@derive(Copy)
+priv struct Picked {
+    /// Of coding nothing.
+    energy: f32
+    /// With the levels in the scratch, or infinite if none were found.
+    cost: f32
+}
+
+/// Chooses the levels with the least `squared error + lambda * bits` for the residual, transformed or skipping that. Finds none
+/// where they surely cost more, with `flags` bits besides `residual_coding()`, than nothing or `limit`.
 @overflow(wrap)
-priv fn Quantizer.pick(q: Quantizer, mut t: QuantScratch, b: TbSpec, kind: BlockKind, skip: bool) -> Picked {
+priv fn Quantizer.pick(q: Quantizer, mut t: QuantScratch, b: TbSpec, kind: BlockKind, skip: bool, flags: f32, limit: f32) -> Picked {
     // The squared size of a step in samples, and coefficients in steps before the norms.
     let step = b.scale() * (1u32 << b.bits).to_f32() / 8192.0
     let per = 1.0 / step
     let norm = 5u64
+    let dropped = 0.0f32
     if skip {
         for i in 0..16u64 { t.x[i] = t.residual[(i & 3) * 4 + (i >> 2)].to_f32() }
     } else {
-        forward(t.residual, b.log2, b.is_dst(), b.bits, mut t.mid, mut t.x)
         norm = if b.is_dst() { 4 } else { (b.log2 - 2).to_u64() }
         // The inverse divides by `2^(27 - bits)`.
         per = (1u32 << (27 - b.bits + first_shift(b.log2, b.bits).to_u32())).to_f32() / b.scale()
+        dropped = forward(t.residual, b.log2, b.is_dst(), b.bits, per, mut t.mid, mut t.x)
         step = b.scale() * (1u32 << (12 + b.log2)).to_f32() / (1u32 << (27 - b.bits)).to_f32()
     }
-    // The search only lowers levels. Starting a little higher lets it fix a parity upwards too.
-    let p = t.quantise(kind, norm, per, if b.sign_hiding { 0.6 } else { 0.5 })
-    if p.any {
-        p.any = q.costs.search(mut t, kind, step * step * 256.0 / std.num.max(q.lambda, 0.001))
-        p.error = t.error(1u64 << (2 * b.log2))
-    }
-    if p.any { p.bits = q.costs.measure(t, kind) }
-    p.error *= step * step
-    p.energy *= step * step
-    p
+    let weight = step * step * 256.0 / std.num.max(q.lambda, 0.001)
+    let r = t.quantise(kind, norm, per, if b.sign_hiding { 0.6 } else { 0.5 }, LEVEL_BITS / weight)
+    let energy = (r.energy + dropped) * weight
+    if !r.any || (r.least + dropped) * weight + flags + LAST_BITS >= std.num.min(energy, limit) { return Picked { energy, cost: std.f32.INFINITY } }
+    Picked { energy, cost: q.costs.search(mut t, kind, weight) + (r.error + dropped) * weight }
 }

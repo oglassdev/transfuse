@@ -15,16 +15,16 @@ fn Quantizer.code_exact(q: Quantizer, mut t: QuantScratch, b: TbSpec, source: Sa
         let way = q.costs.bins[(transfuse.hevc.CTX_RDPCM_DIR + kind.chroma) & 255]
         flags = [on[0], on[1] + way[0], on[1] + way[1]]
     }
-    let best = Coded { residual: .None, levels_len: 0, error: 0.0, bits: cbf[0] }
+    let best = Coded { residual: .None, levels_len: 0, cost: cbf[0] }
     let last = 0u64
     let choice = 0u64
     for i in 0..(if chosen { 3u64 } else { 1 }) {
         if !t.take_exact(kind, ways[i]) { return best }
         last = i
         let bits = cbf[1] + flags[i] + q.costs.measure(t, kind)
-        if i > 0 && bits >= best.bits { continue }
+        if i > 0 && bits >= best.cost { continue }
         choice = i
-        best = Coded { residual: .Bypass, bits, rdpcm: ways[i], ..best }
+        best = Coded { residual: .Bypass, cost: bits, rdpcm: ways[i], ..best }
     }
     if last != choice { let _ = t.take_exact(kind, ways[choice]) }
     let from = out.len()
@@ -45,5 +45,16 @@ priv fn QuantScratch.take_exact(mut t: QuantScratch, b: BlockKind, way: transfus
             t.x[(x * n + y) & 1023] = (t.residual[at & 1023] - (if start { 0 } else { t.residual[(at - step) & 1023] })).to_f32()
         }
     }
-    t.quantise(b, 5, 1.0, 0.5).any
+    if !t.quantise(b, 5, 1.0, 0.5, 0.0).any { return false }
+    for i in 0..1u64 << (2 * (b.log2 - 2)) { t.paths[i & 63] = keep_all(t.sig[i & 63].to_u32()) }
+    true
+}
+
+/// The path that has the rounded magnitude at every position of `sig`.
+@inline(always) @overflow(wrap)
+fn keep_all(sig: u32) -> u32 {
+    let v = (sig | (sig << 8)) & 0x00ff_00ff
+    v = (v | (v << 4)) & 0x0f0f_0f0f
+    v = (v | (v << 2)) & 0x3333_3333
+    (v | (v << 1)) & 0x5555_5555
 }

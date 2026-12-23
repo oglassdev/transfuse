@@ -94,9 +94,11 @@ priv fn transpose8(v: [simd<i16, 8>; 8]) -> [simd<i16, 8>; 8] {
 @inline(always) @overflow(wrap)
 fn first_shift(log2: u32, bits: u32) -> i32 { (log2 + bits).to_i32() - (if log2 == 2 { 9 } else { 8 }) }
 
-/// Both passes for 8 points and more.
+/// Both passes for 8 points and more. Rows of coefficients whose squares add up to less than `faint`, before the
+/// norms, come out as 0 if all eight that go together do. Returns the sum of theirs.
 @inline(always) @overflow(wrap)
-priv fn forward_wide(residual: [i16; 1024], n: u64, folds: u64, shift: i32, mut mid: [i16; 1024], mut out: [f32; 1024]) {
+priv fn forward_wide(residual: [i16; 1024], n: u64, folds: u64, shift: i32, faint: f32, mut mid: [i16; 1024], mut out: [f32; 1024]) -> f32 {
+    let dropped = 0.0f32
     for g in 0..n / 8 {
         let rows = [std.simd.i16x8.splat(0); 32]
         for y in 0..n { rows[y] = std.simd.i16x8.load_slice(residual, y * n + 8 * g) }
@@ -104,6 +106,15 @@ priv fn forward_wide(residual: [i16; 1024], n: u64, folds: u64, shift: i32, mut 
         for y in 0..n { narrow(v[y], shift).store_slice(mut mid, y * n + 8 * g) }
     }
     for g in 0..n / 8 {
+        {
+            let (sum, most) = energies(mid, 8 * g * n, n)
+            if most < (if g == 0 { 0.5 * faint } else { faint }) {
+                let zero = std.simd.f32x8.splat(0.0)
+                for x in 0..n { zero.store_slice(mut out, x * n + 8 * g) }
+                dropped += sum
+                continue
+            }
+        }
         let rows = [std.simd.i16x8.splat(0); 32]
         for h in 0..n / 8 {
             let b = [std.simd.i16x8.splat(0); 8]
@@ -114,14 +125,34 @@ priv fn forward_wide(residual: [i16; 1024], n: u64, folds: u64, shift: i32, mut 
         let v = forward_pass(rows, n, 1)
         for x in 0..n { std.simd.i32x8.to_f32(v[x]).store_slice(mut out, x * n + 8 * g) }
     }
+    dropped
+}
+
+/// The sum of the squares of eight rows of `n` from `at` on, and that of the largest row, or pair of rows of 8.
+@inline(always) @overflow(wrap)
+priv fn energies(mid: [i16; 1024], at: u64, n: u64) -> (f32, f32) {
+    let sum = 0.0f32
+    let most = 0.0f32
+    let width = std.num.max(n, 16)
+    for y in 0..8 * n / width {
+        let row = std.simd.f32x8.splat(0.0)
+        for h in 0..width / 16 {
+            let v = std.simd.i16x16.load_slice(mid, at + y * width + 16 * h)
+            row = row + std.simd.i32x8.to_f32(std.simd.i16x16.madd(v, v))
+        }
+        let own = std.simd.f32x8.reduce_add(row)
+        sum += own
+        most = std.num.max(most, own)
+    }
+    (sum, most)
 }
 
 @inline(never)
-priv fn forward8(r: [i16; 1024], shift: i32, mut mid: [i16; 1024], mut out: [f32; 1024]) { forward_wide(r, 8, 1, shift, mut mid, mut out) }
+priv fn forward8(r: [i16; 1024], shift: i32, faint: f32, mut mid: [i16; 1024], mut out: [f32; 1024]) -> f32 { forward_wide(r, 8, 1, shift, faint, mut mid, mut out) }
 @inline(never)
-priv fn forward16(r: [i16; 1024], shift: i32, mut mid: [i16; 1024], mut out: [f32; 1024]) { forward_wide(r, 16, 2, shift, mut mid, mut out) }
+priv fn forward16(r: [i16; 1024], shift: i32, faint: f32, mut mid: [i16; 1024], mut out: [f32; 1024]) -> f32 { forward_wide(r, 16, 2, shift, faint, mut mid, mut out) }
 @inline(never)
-priv fn forward32(r: [i16; 1024], shift: i32, mut mid: [i16; 1024], mut out: [f32; 1024]) { forward_wide(r, 32, 3, shift, mut mid, mut out) }
+priv fn forward32(r: [i16; 1024], shift: i32, faint: f32, mut mid: [i16; 1024], mut out: [f32; 1024]) -> f32 { forward_wide(r, 32, 3, shift, faint, mut mid, mut out) }
 
 @inline(always)
 priv fn two_pairs(a: i16, b: i16, c: i16, d: i16) -> simd<i16, 16> {
@@ -172,14 +203,24 @@ fn subtract(a: Samples, b: Samples, log2: u32, mut out: [i16; 1024]) {
     }
 }
 
-/// Transforms a residual of `bits`-bit samples.
+/// Transforms a residual of `bits`-bit samples. `per` is what `quantise` gets to divide by the step. May leave out coefficients
+/// that are too small to matter, and returns the sum of their squares in steps.
 @overflow(wrap)
-fn forward(residual: [i16; 1024], log2: u32, dst: bool, bits: u32, mut mid: [i16; 1024], mut out: [f32; 1024]) {
+fn forward(residual: [i16; 1024], log2: u32, dst: bool, bits: u32, per: f32, mut mid: [i16; 1024], mut out: [f32; 1024]) -> f32 {
     let shift = first_shift(log2, bits)
+    // All rows of the matrix have about this norm squared.
+    let norm = (4096u32 << log2).to_f32()
+    let scale = per * per / (norm * norm * norm)
     match log2 {
-        2 => forward4(residual, dst, shift, mut out)
-        3 => forward8(residual, shift, mut mid, mut out)
-        4 => forward16(residual, shift, mut mid, mut out)
-        _ => forward32(residual, shift, mut mid, mut out)
+        2 => {
+            forward4(residual, dst, shift, mut out)
+            0.0
+        },
+        3 => forward8(residual, shift, FAINT / scale, mut mid, mut out) * scale,
+        4 => forward16(residual, shift, FAINT / scale, mut mid, mut out) * scale,
+        _ => forward32(residual, shift, FAINT / scale, mut mid, mut out) * scale,
     }
 }
+
+/// The energy of a row of coefficients, in squared steps, that hardly ever leaves a level worth its bits.
+priv const FAINT: f32 = 1.0

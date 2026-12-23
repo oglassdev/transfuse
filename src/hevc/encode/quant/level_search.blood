@@ -3,10 +3,14 @@ namespace transfuse.hevc.encode
 // Rate-distortion optimised quantisation. From sub-block to sub-block two candidates go on: nothing coded yet, and
 // the best way with something coded. Contexts that depend on earlier sub-blocks follow the choices of the latter.
 
+/// About the least that a sub-block with a level costs, in 1/256 bit: the flags and sign of the level.
+priv const LEAST_BITS: f32 = 400.0
+
 /// Chooses levels for the coefficients in `t.x`, where `t.l` and `t.sig` have them rounded to nearest, and leaves
-/// them there. `weight` is the squared error of one step in 1/256 bit. Returns whether any are left.
+/// them in `t.paths`. `weight` is the squared error of one step in 1/256 bit. Returns what they cost more than rounding all to
+/// nearest would without its bits, or infinity if no level is worth it.
 @overflow(wrap)
-fn ResidualCosts.search(c: ResidualCosts, mut t: QuantScratch, b: BlockKind, weight: f32) -> bool {
+fn ResidualCosts.search(c: ResidualCosts, mut t: QuantScratch, b: BlockKind, weight: f32) -> f32 {
     let order = (b.log2 - 2).to_u64() * 192 + b.scan * 64
     // Costs count from rounding everything to nearest. `none` is that of coding nothing so far.
     let none = 0.0f32
@@ -14,11 +18,12 @@ fn ResidualCosts.search(c: ResidualCosts, mut t: QuantScratch, b: BlockKind, wei
     let start = 0u64
     let coded = 0u64
     let after_greater1 = 0u64
-    let paths = [0u32; 64]
+    let k = Choice.new()
     let i = 1u64 << (2 * (b.log2 - 2))
     while i > 0 {
         i -= 1
         let sig = t.sig[i & 63].to_u32()
+        t.paths[i & 63] = 0
         if sig == 0 && coded == 0 { continue }
         let xy = transfuse.hevc.SCAN_BLOCKS[(order + i) & 1023].to_u64()
         let near = coded_beside(coded, xy)
@@ -30,38 +35,52 @@ fn ResidualCosts.search(c: ResidualCosts, mut t: QuantScratch, b: BlockKind, wei
             continue
         }
         let (s, lost) = t.sub_block(b, i, xy, weight)
-        // Going on with what is coded already.
         let with = std.f32.INFINITY
         let path = 0u32
+        let greater1 = false
         if coded != 0 {
-            let own = s
-            own.greater1 += 4 * after_greater1
-            own.greater2 += after_greater1
-            let (cost, found) = c.search_sub(t, own, row, .None, b.sign_hiding)
-            with = best + flags[1] + cost
-            path = found
-            if i > 0 && best + flags[0] + lost <= with { with = best + flags[0] + lost; path = 0 }
+            // Going on with what is coded already.
+            with = best + lost + (if i == 0 { row.below[16] } else { flags[0] })
+            if lost > LEAST_BITS {
+                let own = s
+                own.greater1 += 4 * after_greater1
+                own.greater2 += after_greater1
+                c.choose(t, own, row, mut k)
+                let (chosen, kept, large) = (k.path, k.kept, k.large)
+                let cost = best + flags[1] + k.whole(own, row, b.sign_hiding)
+                if cost < with {
+                    with = cost
+                    path = k.path
+                    greater1 = k.has_greater1()
+                }
+                k.path = chosen
+                k.kept = kept
+                k.large = large
+            }
         }
         // Starting here instead. Costs only grow from `none`.
-        if none < with {
+        if lost > LEAST_BITS && none + LEAST_BITS < with {
             let row = c.flags[flag_row(b.chroma, b.log2, b.scan, i == 0, 0)]
-            let (cost, found) = c.search_sub(t, s, row, .Some(c.entry_bits(b, s, row)), b.sign_hiding)
-            if none + cost < with {
-                with = none + cost
-                path = found
+            if near != 0 || after_greater1 != 0 || coded == 0 { c.choose(t, s, row, mut k) }
+            let cost = none + k.start(c, b, s, row, b.sign_hiding)
+            if cost < with {
+                with = cost
+                path = k.path
+                greater1 = k.has_greater1()
                 start = i
                 coded = 0
             }
         }
-        best = with
-        paths[i & 63] = path
-        if path != 0 || i == 0 { coded |= 1u64 << xy }
-        if path != 0 { after_greater1 = bit_of(t.has_greater1(s, path)) }
         none += lost
+        best = with
+        t.paths[i & 63] = path
+        if path == 0 { continue }
+        coded |= 1u64 << xy
+        after_greater1 = bit_of(greater1)
     }
-    if coded == 0 { return false }
-    t.keep_paths(b, paths, start)
-    true
+    // Those before the first one.
+    for j in start + 1..1u64 << (2 * (b.log2 - 2)) { t.paths[j & 63] = 0 }
+    best
 }
 
 /// Sub-block `i` in coding order, at `xy`, and what it costs in squared error to leave out all its levels.
@@ -84,41 +103,4 @@ priv fn QuantScratch.sub_block(t: QuantScratch, b: BlockKind, i: u64, xy: u64, w
         lost += weight * (u * u - d * d)
     }
     (s, lost)
-}
-
-/// What it costs to have the last coefficient of the block at each position of a sub-block.
-@inline(always) @overflow(wrap)
-priv fn ResidualCosts.entry_bits(c: ResidualCosts, b: BlockKind, s: SubBlock, row: FlagRow) -> [f32; 16] {
-    let enter = [0.0f32; 16]
-    let left = s.sig
-    while left != 0 {
-        let n = left.trailing_zeros().to_u64() & 15
-        left &= left - 1
-        let cell = s.cells[n].to_u64()
-        enter[n] = c.last_bits(b, cell >> b.log2, cell & ((1u64 << b.log2) - 1)) + row.below[n]
-    }
-    enter
-}
-
-/// Lowers the levels as the paths of the sub-blocks up to `start` say, and drops those of the others.
-@inline(always) @overflow(wrap)
-priv fn QuantScratch.keep_paths(mut t: QuantScratch, b: BlockKind, paths: [u32; 64], start: u64) {
-    let order = (b.log2 - 2).to_u64() * 192 + b.scan * 64
-    for i in 0..1u64 << (2 * (b.log2 - 2)) {
-        let sig = t.sig[i & 63].to_u32()
-        let path = if i <= start { paths[i & 63] } else { 0 }
-        let xy = transfuse.hevc.SCAN_BLOCKS[(order + i) & 1023].to_u64()
-        let kept = 0u32
-        while sig != 0 {
-            let n = sig.trailing_zeros()
-            sig &= sig - 1
-            let cell = cell_at(b, xy, n.to_u64()) & 1023
-            let code = (path >> (2 * n)) & 3
-            if code == 0 { t.l[cell] = 0.0 } else {
-                kept |= 1u32 << n
-                if code == 2 { t.l[cell] -= 1.0 }
-            }
-        }
-        t.sig[i & 63] = kept.to_u16()
-    }
 }

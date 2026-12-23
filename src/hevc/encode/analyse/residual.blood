@@ -69,4 +69,4 @@ fn Workbench.reconstruct(mut w: Workbench, c: PictureContext, i: u64) {
 
 /// What `code_block` made of a luma block, in bits.
 @inline
-fn Price.of(price: Price, coded: Coded) -> f32 { coded.error / price.lambda.ssd + coded.bits / 256.0 }
+fn Price.of(price: Price, coded: Coded) -> f32 { coded.cost / 256.0 }

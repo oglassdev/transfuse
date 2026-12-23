@@ -62,27 +62,24 @@ test "searched levels reconstruct with the error and bits the quantiser says" {
         let c = q.code(mut t, b, from, Samples { data: s, at: 0, stride: 32 }, mut levels)
         assert levels.len() == 1 + c.levels_len.to_u64()
         let energy = squared_error(source, s, n)
-        if c.residual is .None {
-            // The integer matrices are only nearly orthogonal, and the first pass rounds.
-            assert std.f32.abs(c.error - energy) <= 4.0 + 0.04 * (n * n).to_f32() + 0.012 * energy
-        } else {
-            let cost = FrozenCost { ctx: states }
+        let cost = FrozenCost { ctx: states }
+        transfuse.bits.BinSink.bin(mut cost, b.cbf_ctx.to_u32(), if c.residual is .None { 0 } else { 1 })
+        if !(c.residual is .None) {
             let skip = c.residual is .Skip
             let chroma = b.plane > 0
-            transfuse.bits.BinSink.bin(mut cost, b.cbf_ctx.to_u32(), 1)
             if b.log2 == 2 { transfuse.bits.BinSink.bin(mut cost, (transfuse.hevc.CTX_TRANSFORM_SKIP + (if chroma { 1 } else { 0 })).to_u32(), if skip { 1 } else { 0 }) }
             put_residual(mut cost, levels[1..], transfuse.hevc.Block { log2: b.log2, chroma, scan: b.scan(), sign_hiding, flat_context: false, rice_stat: .None, align: false })
-            assert std.f32.abs(c.bits - cost.bits.to_f32()) <= 0.5
             t.reconstruct(a_record(b, c, 1), bits, levels, mut s, 0, 32)
         }
         if sign_hiding { assert signs_hide(levels[1..], b) }
         // Each sample rounds by up to a half, in the worst case all in step with the error.
         let real = squared_error(source, s, n)
         let rounding = (n * n).to_f32() / 4.0
-        assert std.f32.abs(real - c.error) <= 4.0 + rounding + 2.0 * std.f32.sqrt(rounding * c.error) + 0.0001 * energy
+        let error = std.num.max(c.cost - cost.bits.to_f32(), 0.0) * q.lambda / 256.0
+        assert std.f32.abs(real - error) <= 4.0 + rounding + 2.0 * std.f32.sqrt(rounding * error) + 0.012 * energy + 0.05 * cost.bits.to_f32() * q.lambda / 256.0
         if real > 4.0 * rounding {
-            total += real
-            told += c.error
+            total += real + cost.bits.to_f32() * q.lambda / 256.0
+            told += c.cost * q.lambda / 256.0
         }
     }
     assert std.f32.abs(total / told - 1.0) < 0.01
@@ -110,7 +107,7 @@ test "exact levels restore the source with the bits the coder says" {
             transfuse.bits.BinSink.bin(mut cost, b.cbf_ctx.to_u32(), 1)
             let tb = a_record(b, c, 1)
             put_transform_block(mut cost, CodeParams { lossless: true, skip_context: tools, persistent_rice: tools, explicit_rdpcm: tools, chroma: .C420, ..base }, tb, levels)
-            assert std.f32.abs(c.bits - cost.bits.to_f32()) <= 0.5
+            assert std.f32.abs(c.cost - cost.bits.to_f32()) <= 0.5
             t.reconstruct(tb, bits, levels, mut s, 0, 32)
         }
         assert squared_error(source, s, 1 << b.log2.to_u64()) == 0.0
@@ -141,6 +138,13 @@ fn signs_hide(levels: [i32], b: TbSpec) -> bool {
     true
 }
 
+/// The squared error of the levels of a 4x4 block in squared steps.
+fn level_error(t: QuantScratch) -> f32 {
+    let sum = 0.0f32
+    for i in 0..16u64 { let d = std.f32.abs(t.x[i]) - t.l[i]; sum += d * d }
+    sum
+}
+
 /// The least cost of any choice among the candidates of the search for the coefficients left in `rest`.
 fn least_cost(costs: ResidualCosts, mut t: QuantScratch, b: BlockKind, weight: f32, rest: u32) -> f32 {
     if rest == 0 {
@@ -151,7 +155,7 @@ fn least_cost(costs: ResidualCosts, mut t: QuantScratch, b: BlockKind, weight: f
             for i in 0..16u64 { sum += t.l[i].to_i32() }
             if ((sum & 1) != 0) != (t.x[cell_at(b, 0, sig.trailing_zeros().to_u64())] < 0.0) { return std.f32.INFINITY }
         }
-        return t.error(16) * weight + costs.measure(t, b)
+        return level_error(t) * weight + costs.measure(t, b)
     }
     let n = rest.trailing_zeros()
     let cell = cell_at(b, 0, n.to_u64())
@@ -166,7 +170,8 @@ fn least_cost(costs: ResidualCosts, mut t: QuantScratch, b: BlockKind, weight: f
     least
 }
 
-test "the search finds the cheapest levels of a 4x4 block" {
+test "the search finds nearly the cheapest levels of a 4x4 block" {
+    let (all_found, all_least, all_told) = (0.0f32, 0.0f32, 0.0f32)
     let r = std.rand.seeded(9)
     let plain = CodeParams.of(small_sps(8), plain_pps(), plain_header())
     let t = QuantScratch.new()
@@ -188,12 +193,28 @@ test "the search finds the cheapest levels of a 4x4 block" {
         }
         if sig == 0 { continue }
         t.sig[0] = sig.to_u16()
-        assert costs.search(mut t, b, weight)
-        let found = t.error(16) * weight + costs.measure(t, b)
+        let rounded = level_error(t) * weight
+        let told = rounded + costs.search(mut t, b, weight)
+        // Then nothing is worth more than a few bits.
+        if told == std.f32.INFINITY { continue }
+        let kept = t.l
+        for i in 0..16u64 {
+            let cell = cell_at(b, 0, i)
+            let code = (t.paths[0] >> (2 * i.to_u32())) & 3
+            t.l[cell] = if code == 0 { 0.0 } else { magnitude(t.l[cell].to_u32(), code).to_f32() }
+            if code == 0 { t.sig[0] &= ~(1u16 << i.to_u16()) }
+        }
+        let found = level_error(t) * weight + costs.measure(t, b)
+        t.l = kept
         t.sig[0] = 0
         let least = least_cost(costs, mut t, b, weight, sig)
-        assert std.f32.abs(found - least) <= 0.1 + 0.0001 * least
+        assert found >= least - 0.1 - 0.0001 * least || b.sign_hiding
+        all_found += found
+        all_least += least
+        all_told += told
     }
+    assert all_found < 1.02 * all_least
+    assert std.f32.abs(all_told / all_found - 1.0) < 0.01
 }
 
 test "the transform of a basis function is one coefficient" {
@@ -209,7 +230,7 @@ test "the transform of a basis function is one coefficient" {
         let at = r.below(n * n).to_u32()
         let grey: Vec<i16> = [(1i16 << (bits - 1).to_i16()) for _ in 0..1024]
         let s = grey.clone()
-        t.reconstruct(a_record(b, Coded { residual: .Transform, levels_len: 1, error: 0.0, bits: 0.0 }, 0), bits, [transfuse.hevc.pack_level(level, at)], mut s, 0, 32)
+        t.reconstruct(a_record(b, Coded { residual: .Transform, levels_len: 1, cost: 0.0 }, 0), bits, [transfuse.hevc.pack_level(level, at)], mut s, 0, 32)
         let out: Vec<i32> = []
         let q = Quantizer { costs, lambda: 0.0 }
         let _ = q.code(mut t, b, Samples { data: s, at: 0, stride: 32 }, Samples { data: grey, at: 0, stride: 32 }, mut out)

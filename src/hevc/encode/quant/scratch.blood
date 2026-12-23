@@ -10,6 +10,8 @@ struct QuantScratch {
     l: [f32; 1024]
     /// Nonzero levels of each sub-block in scan order, a bit per scan position.
     sig: [u16; 64]
+    /// The levels chosen for each sub-block, as in `Choice`.
+    paths: [u32; 64]
     /// By `log2 - 2` and cell: what undoes the norms of the transform's rows. The DST's come last.
     priv norms: [[f32; 1024]; 5]
     t: transfuse.hevc.TransformScratch
@@ -18,7 +20,7 @@ struct QuantScratch {
 @overflow(wrap)
 fn QuantScratch.new() -> QuantScratch {
     let t = QuantScratch {
-        residual: [0; 1024], mid: [0; 1024], x: [0.0; 1024], l: [0.0; 1024], sig: [0; 64], norms: [[0.0; 1024]; 5],
+        residual: [0; 1024], mid: [0; 1024], x: [0.0; 1024], l: [0.0; 1024], sig: [0; 64], paths: [0; 64], norms: [[0.0; 1024]; 5],
         t: transfuse.hevc.TransformScratch.new(),
     }
     for k in 0..5u64 {
@@ -35,20 +37,20 @@ fn QuantScratch.new() -> QuantScratch {
     t
 }
 
-/// The levels found for one block, whose magnitudes and places are in the scratch.
+/// What rounding to the nearest levels makes of a block, in squared steps.
 @derive(Copy)
-struct Picked {
+struct Rounded {
     any: bool
     error: f32
     energy: f32
-    /// Of `residual_coding()`.
-    bits: f32
+    /// The sum of the squared error of each coefficient, or its energy if that is less than what it costs with a level.
+    least: f32
 }
 
 /// Divides the first `n * n` cells of `x` by the quantiser step, rounds, and marks the nonzero levels in `sig`.
-/// Errors are in squared steps.
+/// Errors are in squared steps, and so is `level`, what a level costs at least.
 @inline(always) @overflow(wrap)
-fn QuantScratch.quantise(mut t: QuantScratch, b: BlockKind, norm: u64, per: f32, keep: f32) -> Picked {
+fn QuantScratch.quantise(mut t: QuantScratch, b: BlockKind, norm: u64, per: f32, keep: f32, level: f32) -> Rounded {
     // Adding and subtracting this rounds to nearest, which with half a step less rounds down.
     let whole = std.simd.f32x8.splat(12582912.0)
     let offset = std.simd.f32x8.splat(keep - 0.5)
@@ -56,6 +58,8 @@ fn QuantScratch.quantise(mut t: QuantScratch, b: BlockKind, norm: u64, per: f32,
     let none = std.simd.f32x8.splat(0.0)
     let error = none
     let energy = none
+    let least = none
+    let floor = std.simd.f32x8.splat(level)
     // By `y << 3 | x` of the sub-block, a bit per `x << 2 | y` in it.
     let masks = [0u16; 64]
     let all = 0u32
@@ -68,8 +72,11 @@ fn QuantScratch.quantise(mut t: QuantScratch, b: BlockKind, norm: u64, per: f32,
         std.simd.f32x8.store_slice(x, mut t.x, 8 * i)
         std.simd.f32x8.store_slice(l, mut t.l, 8 * i)
         let d = u - l
-        error = std.simd.f32x8.fma(d, d, error)
-        energy = std.simd.f32x8.fma(u, u, energy)
+        let own = d * d
+        let all_of = u * u
+        error = error + own
+        energy = energy + all_of
+        least = least + std.simd.f32x8.min(all_of, own + floor)
         let found = std.simd.boolx8.bitmask(l == none) ^ 255
         if found == 0 { continue }
         all |= found
@@ -82,7 +89,7 @@ fn QuantScratch.quantise(mut t: QuantScratch, b: BlockKind, norm: u64, per: f32,
         }
     }
     if all != 0 { t.mark(b, masks) }
-    Picked { any: all != 0, error: std.simd.f32x8.reduce_add(error), energy: std.simd.f32x8.reduce_add(energy), bits: 0.0 }
+    Rounded { any: all != 0, error: std.simd.f32x8.reduce_add(error), energy: std.simd.f32x8.reduce_add(energy), least: std.simd.f32x8.reduce_add(least) }
 }
 
 /// Fills `sig` from the masks of nonzero levels that `quantise` makes.
@@ -101,47 +108,21 @@ priv fn QuantScratch.mark(mut t: QuantScratch, b: BlockKind, masks: [u16; 64]) {
     }
 }
 
-/// The squared error of the levels in squared steps.
-@overflow(wrap)
-fn QuantScratch.error(t: QuantScratch, size: u64) -> f32 {
-    let sum = std.simd.f32x8.splat(0.0)
-    for i in 0..size / 8 {
-        let d = std.simd.f32x8.abs(std.simd.f32x8.load_slice(t.x, 8 * i)) - std.simd.f32x8.load_slice(t.l, 8 * i)
-        sum = std.simd.f32x8.fma(d, d, sum)
-    }
-    std.simd.f32x8.reduce_add(sum)
-}
-
-/// The levels of a 4x4 block.
-struct SmallLevels { x: [f32; 16], l: [f32; 16], sig: u16 }
-
-@inline
-fn QuantScratch.first_levels(t: QuantScratch) -> SmallLevels {
-    let k = SmallLevels { x: [0.0; 16], l: [0.0; 16], sig: t.sig[0] }
-    for i in 0..16u64 { k.x[i] = t.x[i]; k.l[i] = t.l[i] }
-    k
-}
-
-@inline
-fn QuantScratch.restore(mut t: QuantScratch, k: SmallLevels) {
-    for i in 0..16u64 { t.x[i] = k.x[i]; t.l[i] = k.l[i] }
-    t.sig[0] = k.sig
-}
-
-/// Appends the levels in coding order.
+/// Appends the levels that `paths` chooses in coding order.
 @overflow(wrap)
 fn QuantScratch.put(t: QuantScratch, b: BlockKind, mut out: Vec<i32>) {
     let order = (b.log2 - 2).to_u64() * 192 + b.scan * 64
     let i = 1u64 << (2 * (b.log2 - 2))
     while i > 0 {
         i -= 1
-        let left = t.sig[i & 63].to_u32()
+        let left = t.paths[i & 63]
         let xy = transfuse.hevc.SCAN_BLOCKS[(order + i) & 1023].to_u64()
         while left != 0 {
-            let n = 31 - left.leading_zeros()
-            left ^= 1u32 << n
+            let n = (31 - left.leading_zeros()) >> 1
+            let code = (left >> (2 * n)) & 3
+            left ^= code << (2 * n)
             let cell = cell_at(b, xy, n.to_u64()) & 1023
-            let m = t.l[cell].to_i32()
+            let m = magnitude(t.l[cell].to_u32(), code).to_i32()
             let raster = ((cell & ((1u64 << b.log2) - 1)) << b.log2) | (cell >> b.log2)
             out.push(transfuse.hevc.pack_level(if t.x[cell] < 0.0 { -m } else { m }, raster.to_u32()))
         }

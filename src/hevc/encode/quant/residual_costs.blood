@@ -18,6 +18,8 @@ struct ResidualCosts {
     priv last: [[f32; 10]; 16]
     /// `StatCoeff` of blocks without a transform by plane kind, or nothing if they aren't used.
     priv stats: Option<[u8; 2]> = .None
+    /// The contexts that all this is for.
+    priv states: [u8; 256] = [255; 256]
 }
 
 /// What decides the contexts and order of a residual block.
@@ -42,17 +44,26 @@ fn ResidualCosts.of(p: CodeParams, states: [u8; 256]) -> ResidualCosts {
     c
 }
 
-/// Makes `c` what `of` would return. Takes about a microsecond.
+/// Makes `c` what `of` would return, from what has changed.
 @overflow(wrap)
 fn ResidualCosts.rebuild(mut c: ResidualCosts, p: CodeParams, states: [u8; 256]) {
-    for i in 0..256u64 {
-        let s = (states[i] & 127).to_u64()
-        c.bins[i] = [transfuse.bits.COST[s].to_f32(), transfuse.bits.COST[s ^ 1].to_f32()]
+    let changed = Changed { bits: [0; 4] }
+    for i in 0..4u64 {
+        changed.bits[i] = std.simd.boolx64.bitmask(std.simd.u8x64.load_slice(states, 64 * i) != std.simd.u8x64.load_slice(c.states, 64 * i))
+        let left = changed.bits[i]
+        while left != 0 {
+            let at = (64 * i + left.trailing_zeros()) & 255
+            left &= left - 1
+            let s = (states[at] & 127).to_u64()
+            c.bins[at] = [transfuse.bits.COST[s].to_f32(), transfuse.bits.COST[s ^ 1].to_f32()]
+        }
     }
     for plane in 0..2u64 {
-        c.price_flags(plane)
-        c.price_last(plane)
+        c.price_flags(plane, changed)
+        let (last, count) = if plane == 0 { (0u64, 15u64) } else { (15u64, 3u64) }
+        if changed.any(transfuse.hevc.CTX_LAST_X + last, count) || changed.any(transfuse.hevc.CTX_LAST_Y + last, count) { c.price_last(plane) }
     }
+    c.states = states
     let at = RICE_STATS.to_u64()
     c.stats = if p.lossless && p.persistent_rice { .Some([states[at + 3], states[at + 1]]) } else { .None }
     if p.lossless && p.skip_context {
@@ -63,24 +74,44 @@ fn ResidualCosts.rebuild(mut c: ResidualCosts, p: CodeParams, states: [u8; 256])
     }
 }
 
-/// Fills `flags` of a plane kind.
+/// The contexts that have changed, a bit each.
+@derive(Copy)
+priv struct Changed { bits: [u64; 4] }
+
+/// Whether any of `count` contexts from `at` on has.
+@inline(always) @overflow(wrap)
+priv fn Changed.any(c: Changed, at: u64, count: u64) -> bool {
+    for i in at..at + count { if ((c.bits[(i >> 6) & 3] >> (i & 63)) & 1) != 0 { return true } }
+    false
+}
+
+/// Fills `flags` of a plane kind where contexts have changed.
 @overflow(wrap)
-priv fn ResidualCosts.price_flags(mut c: ResidualCosts, plane: u64) {
+priv fn ResidualCosts.price_flags(mut c: ResidualCosts, plane: u64, changed: Changed) {
     let base = transfuse.hevc.CTX_SIG + 27 * plane
-    for scan in 0..3u64 { c.flags[flag_row(plane, 2, scan, true, 0)].price(c.bins, (12 + scan) * 16, base, base) }
-    for near in 0..4u64 {
-        for scan in 0..3u64 {
-            let from = base + (if plane == 1 || scan == 0 { 9 } else { 15 })
-            let at = (near * 3 + scan) * 16
-            c.flags[flag_row(plane, 3, scan, true, near)].price(c.bins, at, from, base)
-            let from = if plane == 1 { from } else { from + 3 }
-            c.flags[flag_row(plane, 3, scan, false, near)].price(c.bins, at, from, from + transfuse.hevc.SIG_ROWS[at].to_u64())
+    let first = changed.any(base, 1)
+    if first || changed.any(base + 1, 8) {
+        for scan in 0..3u64 { c.flags[flag_row(plane, 2, scan, true, 0)].price(c.bins, (12 + scan) * 16, base, base) }
+    }
+    if first || changed.any(base + 9, if plane == 1 { 3 } else { 12 }) {
+        for near in 0..4u64 {
+            for scan in 0..3u64 {
+                let from = base + (if plane == 1 || scan == 0 { 9 } else { 15 })
+                let at = (near * 3 + scan) * 16
+                c.flags[flag_row(plane, 3, scan, true, near)].price(c.bins, at, from, base)
+                let from = if plane == 1 { from } else { from + 3 }
+                c.flags[flag_row(plane, 3, scan, false, near)].price(c.bins, at, from, from + transfuse.hevc.SIG_ROWS[at].to_u64())
+            }
         }
-        let from = base + (if plane == 1 { 12 } else { 21 })
-        let at = near * 48
-        c.flags[flag_row(plane, 4, 0, true, near)].price(c.bins, at, from, base)
-        let from = if plane == 1 { from } else { from + 3 }
-        c.flags[flag_row(plane, 4, 0, false, near)].price(c.bins, at, from, from + transfuse.hevc.SIG_ROWS[at].to_u64())
+    }
+    if first || changed.any(base + (if plane == 1 { 12 } else { 21 }), if plane == 1 { 3 } else { 6 }) {
+        for near in 0..4u64 {
+            let from = base + (if plane == 1 { 12 } else { 21 })
+            let at = near * 48
+            c.flags[flag_row(plane, 4, 0, true, near)].price(c.bins, at, from, base)
+            let from = if plane == 1 { from } else { from + 3 }
+            c.flags[flag_row(plane, 4, 0, false, near)].price(c.bins, at, from, from + transfuse.hevc.SIG_ROWS[at].to_u64())
+        }
     }
 }
 
