@@ -1,0 +1,23 @@
+namespace transfuse
+
+priv fn decode_file(file: str, output: Option<str>, format: OutputFormat, verify: bool, strict: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error, OptionError } {
+    if output is .None && !verify && format != OutputFormat.Null { fail OptionError { message: "-o OUT is needed without --verify or -f null" } }
+    let data = std.sys.Fs.read(file)?
+    let codec = expect_codec(data, transfuse.bits.split_annexb(data))?
+    if verify && codec is .H264 { fail OptionError { message: "--verify needs an H.265 stream: H.264 has no picture hashes" } }
+    let path = output ?? "/dev/null"
+    let fd = if path == "-" { std.os.from_raw(1) } else { std.sys.Fs.open(path, .Truncate)? }
+    defer std.sys.Fs.close_quiet(move fd)
+    let sink = Sink { codec, format, raw: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), frames: 0, name: if path == "-" { "standard output" } else { path.clone() } }
+    if verify {
+        let quiet = output is .None
+        let n = transfuse.hevc.decode_verified<std.tasks.NoError>(data) { p => if !quiet { sink.put_or_exit(p, fd) } }?
+        complain("${n.hashed} of ${n.pictures} pictures carry a hash, and all of those match")
+        return
+    }
+    let damage = match codec {
+        .H264 => transfuse.h264.decode_with<std.tasks.NoError>(data, !strict) { p => sink.put_or_exit(p, fd) }?,
+        .Hevc => transfuse.hevc.decode_with<std.tasks.NoError>(data, !strict) { p => sink.put_or_exit(p, fd) }?,
+    }
+    if damage.message() is .Some(m) { complain(m) }
+}

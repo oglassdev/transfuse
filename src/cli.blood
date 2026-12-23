@@ -1,9 +1,6 @@
 namespace transfuse
 
 @derive(cli.Value, Copy, Eq)
-pub enum OutputFormat { Yuv, Framemd5, Null }
-
-@derive(cli.Value, Copy, Eq)
 pub enum VideoCodec { H264, Hevc }
 
 @derive(cli.Command)
@@ -28,12 +25,16 @@ pub enum Cli {
     Encode { request: EncodeRequest },
     @cli.Command(help: "Describe a raw H.264 or H.265 stream")
     Probe {
-        @cli.Command(positional: true, value_name: "FILE")
+        @cli.Command(positional: true, value_name: "FILE", help: "Annex B stream; the codec is detected from its content")
         file: str,
     },
 }
 
-/// Runs one command and returns the exit status: 1 after an error, which goes to standard error.
+/// A mistake in the options that `cli` can't find by itself.
+pub struct OptionError { pub message: str }
+
+/// Runs one command and returns the exit status. Errors go to standard error, and give 2 when the options
+/// are wrong, as `cli` does for the mistakes it finds, and 1 otherwise.
 pub fn run(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     try {
         match c {
@@ -50,9 +51,8 @@ pub fn run(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys
         0
     } catch {
         std.sys.IoError { kind, path } => { complain(if path.is_empty() { kind.message() } else { "$path: ${kind.message()}" }); 1 },
-        transfuse.media.Error.Malformed { what } => { complain("malformed stream: $what"); 1 },
-        transfuse.media.Error.Truncated { what } => { complain("truncated stream: $what"); 1 },
-        transfuse.media.Error.Unsupported { what } => { complain("unsupported stream: $what"); 1 },
+        OptionError { message } => { complain(message); 2 },
+        e => { complain(e.message()); 1 },
     }
 }
 
@@ -74,83 +74,4 @@ priv fn rerun_with_threads(n: u64) -> Option<u8> needs { std.sys.Env, std.sys.Pr
         .Signal { number } => .Some(128 | number),
         .Unknown => .Some(1),
     }
-}
-
-/// Turns decoded pictures into output bytes, in buffers it reuses.
-struct Sink {
-    codec: Codec
-    format: OutputFormat
-    raw: std.bytes.Bytes
-    text: std.bytes.Bytes
-    frames: u64
-    /// Names the output in error messages.
-    name: str
-}
-
-fn Sink.put(mut s: Sink, p: transfuse.media.Picture, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if s.format == OutputFormat.Null { return }
-    s.raw.clear()
-    p.write_raw(mut s.raw)
-    if s.codec is .H264 { pad_mono(p, mut s.raw) }
-    match s.format {
-        .Null => (),
-        .Yuv => std.sys.Fs.write_all(fd, s.raw)?,
-        .Framemd5 => {
-            s.text.clear()
-            if s.frames == 0 { transfuse.media.push_framemd5_header(mut s.text, p.crop.width, p.crop.height) }
-            transfuse.media.push_framemd5_line(mut s.text, s.frames, s.raw)
-            std.sys.Fs.write_all(fd, s.text)?
-        },
-    }
-    s.frames += 1
-}
-
-/// Ends the program when the output can't be written: Blood 0.0.19 rejects a callback that fails
-/// inside a function that needs `Tasks`.
-fn Sink.put_or_exit(mut s: Sink, p: transfuse.media.Picture, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
-    try { s.put(p, fd)? } catch {
-        std.sys.IoError { kind, .. } => {
-            if !(kind is .BrokenPipe) { complain("${s.name}: ${kind.message()}") }
-            std.sys.Process.exit(1)
-        },
-    }
-}
-
-/// FFmpeg shows monochrome H.264 as 4:2:0 with mid-grey chroma, unlike H.265, which stays grey.
-priv fn pad_mono(p: transfuse.media.Picture, mut raw: std.bytes.Bytes) {
-    let f = p.layout.format
-    if !(f.chroma is .Mono) { return }
-    let samples = 2 * (p.crop.width / 2) * (p.crop.height / 2)
-    let grey = 1u32 << (f.luma_bits - 1)
-    if f.luma_bits == 8 && f.chroma_bits == 8 {
-        raw.resize(raw.len() + samples, grey.to_u8())
-    } else {
-        for _ in 0..samples { raw.push_u16_le(grey.to_u16()) }
-    }
-}
-
-priv fn detect(data: [u8]) -> Codec fails { transfuse.media.Error } {
-    detect_codec(data, transfuse.bits.split_annexb(data)) ?? fail .Malformed { what: "no H.264 or H.265 parameter sets" }
-}
-
-priv fn decode_file(file: str, output: Option<str>, format: OutputFormat, verify: bool, strict: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
-    if output is .None && !verify && format != OutputFormat.Null { fail std.sys.io(.Invalid, "no output, give -o OUT") }
-    let data = std.sys.Fs.read(file)?
-    let codec = detect(data)?
-    if verify && codec is .H264 { fail .Unsupported { what: "--verify: H.264 streams carry no picture hashes" } }
-    let path = output ?? "/dev/null"
-    let fd = if path == "-" { std.os.from_raw(1) } else { std.sys.Fs.open(path, .Truncate)? }
-    defer std.sys.Fs.close_quiet(move fd)
-    let sink = Sink { codec, format, raw: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), frames: 0, name: if path == "-" { "standard output" } else { path.clone() } }
-    if verify {
-        let quiet = output is .None
-        let n = transfuse.hevc.decode_verified<std.tasks.NoError>(data) { p => if !quiet { sink.put_or_exit(p, fd) } }?
-        complain("${n.hashed} of ${n.pictures} pictures carry a hash, and all of those match")
-        return
-    }
-    let damage = match codec {
-        .H264 => transfuse.h264.decode_with<std.tasks.NoError>(data, !strict) { p => sink.put_or_exit(p, fd) }?,
-        .Hevc => transfuse.hevc.decode_with<std.tasks.NoError>(data, !strict) { p => sink.put_or_exit(p, fd) }?,
-    }
-    if damage.message() is .Some(m) { complain(m) }
 }

@@ -1,0 +1,106 @@
+namespace transfuse
+
+priv fn encode_file(r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error, OptionError } {
+    let file = std.sys.Fs.open(r.file, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let input = Input.open(file, r.raw_format()?, r.frame_rate()?)?
+    let options = r.options_for(input.format)?
+    let twice = r.passes == 2
+    if twice && !(std.sys.Fs.stat_fd(file)?.kind is .File) { fail OptionError { message: "--passes 2 needs a file, which it can read twice" } }
+
+    let fd = if r.output == "-" { std.os.from_raw(1) } else { std.sys.Fs.open(r.output, .Truncate)? }
+    defer std.sys.Fs.close_quiet(move fd)
+    let shown = std.sys.Fs.open(r.recon ?? "/dev/null", .Truncate)?
+    defer std.sys.Fs.close_quiet(move shown)
+    let codec: Codec = match r.codec { .H264 => .H264, .Hevc => .Hevc }
+    let sink = Sink { codec, format: if r.recon is .None { .Null } else { .Yuv }, raw: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), frames: 0, name: (r.recon ?? "").clone() }
+
+    let draft = transfuse.h264.encode.EncodeOptions { draft: true, ..options }
+    let late = match r.codec {
+        .H264 => {
+            let encoder = transfuse.h264.encode.Encoder.new(options)
+            if twice {
+                let first = transfuse.h264.encode.Encoder.new(draft)
+                first_pass(r) { move picture, mut out => code_h264(mut first, move picture, mut out) { _ => {} } }?
+                encoder.follow(first.learned())
+            }
+            last_pass(r, mut input, file, fd) { move picture, mut out => code_h264(mut encoder, move picture, mut out) { p => sink.put_or_exit(p, shown) } }?
+            encoder.missed()
+        },
+        .Hevc => {
+            let encoder = transfuse.hevc.encode.Encoder.new(options)
+            if twice {
+                let first = transfuse.hevc.encode.Encoder.new(draft)
+                first_pass(r) { move picture, mut out => code_hevc(mut first, move picture, mut out) { _ => {} } }?
+                encoder.follow(first.learned())
+            }
+            last_pass(r, mut input, file, fd) { move picture, mut out => code_hevc(mut encoder, move picture, mut out) { p => sink.put_or_exit(p, shown) } }?
+            encoder.missed()
+        },
+    }
+    if late > 0 { complain("$late pictures are too large for --maxrate and --bufsize even at the lowest quality") }
+}
+
+/// Codes the next picture, or with `None` everything that is left. `show` gets the pictures that a decoder will show.
+priv fn code_h264(
+    mut e: transfuse.h264.encode.Encoder, move picture: Option<transfuse.media.Picture>, mut out: Vec<u8>, show: |transfuse.media.Picture| -> () from {}
+) needs { std.tasks.Tasks } {
+    if move picture is .Some(p) { e.push<std.tasks.NoError>(move p, mut out, show) } else { e.finish<std.tasks.NoError>(mut out, show) }
+}
+/// See `code_h264`.
+priv fn code_hevc(
+    mut e: transfuse.hevc.encode.Encoder, move picture: Option<transfuse.media.Picture>, mut out: Vec<u8>, show: |transfuse.media.Picture| -> () from {}
+) needs { std.tasks.Tasks } {
+    if move picture is .Some(p) { e.push<std.tasks.NoError>(move p, mut out, show) } else { e.finish<std.tasks.NoError>(mut out, show) }
+}
+
+/// Hands every picture of the file to `code`, then `None`. What is wrong with the file shows again in the last pass.
+priv fn first_pass(
+    r: EncodeRequest, code: |move Option<transfuse.media.Picture>, mut Vec<u8>| -> () from {}
+) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error, OptionError } {
+    let file = std.sys.Fs.open(r.file, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let input = Input.open(file, r.raw_format()?, r.frame_rate()?)?
+    let out: Vec<u8> = []
+    every_picture(mut input, file) { move picture =>
+        code(.Some(move picture), mut out)
+        out.clear()
+    }
+    code(.None, mut out)
+}
+
+/// The same, writing what `code` appends.
+priv fn last_pass(
+    r: EncodeRequest, mut input: Input, file: std.os.Fd, fd: std.os.Fd, code: |move Option<transfuse.media.Picture>, mut Vec<u8>| -> () from {}
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
+    let out: Vec<u8> = []
+    let interruption = every_picture(mut input, file) { move picture =>
+        code(.Some(move picture), mut out)
+        write_or_exit(fd, out, r.output)
+        out.clear()
+    }
+    // What came before an error in the input still makes a good stream.
+    code(.None, mut out)
+    std.sys.Fs.write_all(fd, out)?
+    interruption.check()?
+}
+
+/// Why the input ended before its last picture, if it did.
+priv enum Interruption { None, Read { error: std.sys.IoError }, Stream { error: transfuse.media.Error } }
+
+priv fn Interruption.check(i: Interruption) fails { std.sys.IoError, transfuse.media.Error } {
+    match i {
+        .None => {},
+        .Read { error } => fail error.clone(),
+        .Stream { error } => fail error.clone(),
+    }
+}
+
+/// `Input.pictures`, for callers that first have something to finish.
+priv fn every_picture(mut input: Input, file: std.os.Fd, each: |move transfuse.media.Picture| -> () from {}) -> Interruption needs { std.sys.Fs, std.tasks.Tasks } {
+    try { input.pictures(file, each)? } catch {
+        std.sys.IoError { kind, path } => return .Read { error: std.sys.IoError { kind, path: path.clone() } },
+        e => return .Stream { error: move e },
+    }
+    .None
+}

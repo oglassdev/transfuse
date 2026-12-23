@@ -8,8 +8,7 @@ priv fn probe_file(file: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
 /// Describes the stream as `name: value` lines, from its first valid sequence parameter set.
 pub fn describe(data: [u8]) -> str fails { transfuse.media.Error } {
     let nals = transfuse.bits.split_annexb(data)
-    let codec = detect_codec(data, nals) ?? fail .Malformed { what: "no H.264 or H.265 parameter sets" }
-    match codec { .H264 => describe_h264(data, nals)?, .Hevc => describe_hevc(data, nals)? }
+    match expect_codec(data, nals)? { .H264 => describe_h264(data, nals)?, .Hevc => describe_hevc(data, nals)? }
 }
 
 /// The first sequence parameter set, which must be valid.

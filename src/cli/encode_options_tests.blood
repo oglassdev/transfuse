@@ -1,0 +1,37 @@
+namespace transfuse
+
+/// What is wrong with the options, or nothing.
+priv fn mistake(line: str) -> str fails { cli.Usage } {
+    let argv = ["in.y4m", "-o", "out.264"].to_vec()
+    for word in line.split(" ") { argv.push(word.clone()) }
+    let request = cli.parse<EncodeRequest>(argv)?
+    try {
+        let raw = request.raw_format()?
+        let rate = request.frame_rate()?
+        let _ = request.options_for(raw ?? transfuse.h264.encode.VideoFormat { width: 16, height: 16, rate: rate ?? DEFAULT_RATE })?
+        ""
+    } catch { OptionError { message } => message.clone() }
+}
+
+test "options that don't fit together or don't parse are named" {
+    for (line, message) in [
+        ("--passes 3", "--passes must be 1 or 2"),
+        ("--passes 2", "--passes 2 needs --bitrate"),
+        ("--crf 20 --bitrate 500", "only one of --qp, --crf and --bitrate can be given"),
+        ("--qp 20 --maxrate 500", "--qp can't be used with --maxrate or --bufsize"),
+        ("--bufsize 500", "--bufsize needs --maxrate or --bitrate"),
+        ("--maxrate 0", "--maxrate and --bufsize must be from 1 to 1000000"),
+        ("--codec hevc --maxrate 900000", "--maxrate and --bufsize must be from 1 to 800000"),
+        ("--hrd", "--hrd needs --maxrate, or --bufsize with --bitrate"),
+        ("--hrd --maxrate 900000 --bufsize 1", "--bufsize is too small for --hrd: it fills in under 1/90000 s"),
+        ("--size 16", "--size must be WxH, such as 1280x720"),
+        ("--size 16x16 --samples 411", "--samples must be 420, 422, 444, mono, 420p10, 422p10, 444p10 or mono10"),
+        ("--rate 29.97", "--rate must be a whole number or a fraction, such as 25 or 30000/1001"),
+        ("--sar 4/3", "--sar must be W:H, such as 4:3"),
+        ("--colorprim bt710", "--colorprim must be a name such as bt709 or a number up to 255, not bt710"),
+        ("--chromaloc 6", "--chromaloc must be from 0 to 5"),
+        ("--size 16x16 --samples mono10 --rate 30000/1001 --bitrate 500 --bufsize 500 --hrd --passes 2 --sar 4:3 --transfer 16 --chromaloc 5", ""),
+    ] {
+        assert mistake(line)? == message
+    }
+}

@@ -18,7 +18,7 @@ pub fn Input.open(fd: std.os.Fd, raw: Option<transfuse.h264.encode.VideoFormat>,
     if reader.kind is .Unknown {
         stream = reader.rest(fd)?
         let nals = transfuse.bits.split_annexb(stream)
-        let found = detect_codec(stream, nals) ?? fail .Unsupported { what: "input that is neither YUV4MPEG2, H.264 nor H.265, without a --size" }
+        let found = detect_codec(stream, nals) ?? fail .Unsupported { what: "neither YUV4MPEG2, H.264 nor H.265; raw video needs --size" }
         format = stream_format(stream, nals, found)?
         codec = .Some(found)
     }

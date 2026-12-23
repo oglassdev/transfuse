@@ -18,6 +18,10 @@ pub fn detect_codec(data: [u8], nals: [transfuse.bits.NalSpan]) -> Option<Codec>
     .None
 }
 
+priv fn expect_codec(data: [u8], nals: [transfuse.bits.NalSpan]) -> Codec fails { transfuse.media.Error } {
+    detect_codec(data, nals) ?? fail .Malformed { what: "no H.264 or H.265 parameter sets" }
+}
+
 /// `profile_idc` values of annexes A, G, H and I.
 priv fn is_h264_profile(p: u8) -> bool {
     p is 66 | 77 | 88 | 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 134 | 135 | 138 | 139

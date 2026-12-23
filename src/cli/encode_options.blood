@@ -1,0 +1,146 @@
+namespace transfuse
+
+@derive(cli.Value, Copy, Eq)
+pub enum SampleRange { Tv, Pc }
+
+/// The options of the `encode` command.
+@derive(cli.Command)
+pub struct EncodeRequest {
+    @cli.Command(positional: true, value_name: "FILE", help: "H.264 or H.265 stream, YUV4MPEG2 file, or raw planar video with --size")
+    file: str,
+    @cli.Command(short: "o", value_name: "OUT", help: "Output file, or - for standard output")
+    output: str,
+    @cli.Command(short: "c", default: "h264", help: "What to encode to")
+    codec: VideoCodec,
+    @cli.Command(short: "s", value_name: "WxH", help: "Picture size of raw video")
+    size: Option<str>,
+    @cli.Command(short: "r", value_name: "FPS", help: "Frame rate, such as 25 or 30000/1001, instead of the input's; without either, 25")
+    rate: Option<str>,
+    @cli.Command(default: "420", value_name: "NAME", help: "Sample format of raw video: 420, 422, 444 or mono, or with 10 bits 420p10, 422p10, 444p10 or mono10. Samples of 10 bits take two bytes, the lower one first")
+    samples: str,
+    @cli.Command(value_name: "CRF", help: "Constant quality, 0 (best) to 51, on libx264's scale (default: 23)")
+    crf: Option<f64>,
+    @cli.Command(short: "b", value_name: "KBIT/S", help: "Average bitrate, instead of constant quality")
+    bitrate: Option<u64>,
+    @cli.Command(default: "1", value_name: "1|2", help: "2 reads the file twice, to spread the bits of --bitrate over all of it")
+    passes: u64,
+    @cli.Command(value_name: "KBIT/S", help: "The most a decoder has to receive at any time, given a buffer of --bufsize")
+    maxrate: Option<u64>,
+    @cli.Command(value_name: "KBIT", help: "The decoder's buffer for --maxrate (default: one second)")
+    bufsize: Option<u64>,
+    @cli.Command(help: "Describe the buffer and every picture's times in the stream, for hardware and broadcast. Costs about 10 bytes per picture")
+    hrd: bool,
+    @cli.Command(short: "q", value_name: "QP", help: "The same quantiser for all P pictures, 0 to 51, instead of constant quality. For H.264, 0 is lossless")
+    qp: Option<u64>,
+    @cli.Command(default: "ssim", help: "The measure of quality to optimise for")
+    tune: transfuse.h264.encode.Tune,
+    @cli.Command(value_name: "OUT", help: "Also write the pictures a decoder will show, as raw video")
+    recon: Option<str>,
+    @cli.Command(value_name: "FRAMES", help: "Reference frames, 1 to 16 (default: up to the effort and the level the picture size needs)")
+    refs: Option<u64>,
+    @cli.Command(value_name: "N", help: "Longest run of B pictures, up to 16 (default: up to the effort)")
+    b_frames: Option<u64>,
+    @cli.Command(short: "g", default: "250", value_name: "N", help: "The most pictures from one IDR picture to the next. 1 codes every picture by itself")
+    keyint: u64,
+    @cli.Command(value_name: "N", help: "The fewest pictures from one IDR picture to the next. Scenes that start sooner get an I picture that isn't IDR (default: a tenth of --keyint)")
+    min_keyint: Option<u64>,
+    @cli.Command(help: "Don't start scenes with an I picture")
+    no_scenecut: bool,
+    @cli.Command(short: "e", default: "3", value_name: "LEVEL", help: "0 (fastest) to 5 (smallest files)")
+    effort: u64,
+    @cli.Command(short: "t", value_name: "THREADS", help: "Threads to encode with (default: one per CPU)")
+    threads: Option<u64>,
+    @cli.Command(value_name: "W:H", help: "Sample aspect ratio, instead of the input's")
+    sar: Option<str>,
+    @cli.Command(help: "Whether samples use only 16 to 235 (tv) or all values (pc), instead of what the input says")
+    range: Option<SampleRange>,
+    @cli.Command(value_name: "NAME", help: "Colour primaries, such as bt709 or bt2020, by FFmpeg's name or H.273's number")
+    colorprim: Option<str>,
+    @cli.Command(value_name: "NAME", help: "Transfer characteristics, such as bt709, smpte2084 or arib-std-b67")
+    transfer: Option<str>,
+    @cli.Command(value_name: "NAME", help: "Matrix coefficients, such as bt709, smpte170m or bt2020nc")
+    colormatrix: Option<str>,
+    @cli.Command(value_name: "0-5", help: "Where chroma samples sit: 0 left, 1 centre, 2 top left, 3 top, 4 bottom left, 5 bottom")
+    chromaloc: Option<u64>,
+}
+
+/// What the encoder is told, for video of `format`. The options go over what the video says of itself.
+fn EncodeRequest.options_for(r: EncodeRequest, format: transfuse.h264.encode.VideoFormat) -> transfuse.h264.encode.EncodeOptions fails { OptionError } {
+    let signal = format.signal
+    r.override_signal(mut signal)?
+    let options = transfuse.h264.encode.EncodeOptions {
+        format: transfuse.h264.encode.VideoFormat { signal, ..format }, rate: r.rate_mode()?, limit: r.buffer_limit()?, hrd: r.hrd, tune: r.tune, refs: r.refs.map({ move n => std.num.clamp(n, 1, 16).to_u32() }), max_b: r.b_frames,
+        effort: std.num.min(r.effort, 5).to_u32(), max_key: std.num.max(r.keyint, 1), min_key: r.min_keyint, scene_cuts: !r.no_scenecut,
+    }
+    if r.passes != 1 && r.passes != 2 { fail OptionError { message: "--passes must be 1 or 2" } }
+    if r.passes == 2 && r.bitrate is .None { fail OptionError { message: "--passes 2 needs --bitrate" } }
+    if r.hrd && options.limit is .None { fail OptionError { message: "--hrd needs --maxrate, or --bufsize with --bitrate" } }
+    if r.hrd && options.hrd_of(1, 0, 0) is .None { fail OptionError { message: "--bufsize is too small for --hrd: it fills in under 1/90000 s" } }
+    options
+}
+
+priv fn EncodeRequest.override_signal(r: EncodeRequest, mut s: transfuse.media.Signal) fails { OptionError } {
+    if r.sar is .Some(ratio) {
+        let .Some((w, h)) = pair_of(ratio, ":") else { fail OptionError { message: "--sar must be W:H, such as 4:3" } }
+        s.aspect = transfuse.media.aspect_of(w, h)
+    }
+    if r.range is .Some(range) { s.full_range = .Some(range == SampleRange.Pc) }
+    if r.colorprim is .Some(name) { s.primaries = colour_code("--colorprim", transfuse.media.PRIMARIES, name)? }
+    if r.transfer is .Some(name) { s.transfer = colour_code("--transfer", transfuse.media.TRANSFERS, name)? }
+    if r.colormatrix is .Some(name) { s.matrix = colour_code("--colormatrix", transfuse.media.MATRICES, name)? }
+    if r.chromaloc is .Some(at) {
+        if at > 5 { fail OptionError { message: "--chromaloc must be from 0 to 5" } }
+        s.chroma_location = .Some(at.to_u32())
+    }
+}
+
+priv fn colour_code(option: str, names: [(str, u32)], name: str) -> u32 fails { OptionError } {
+    transfuse.media.code_of(names, name) ?? fail OptionError { message: "$option must be a name such as bt709 or a number up to 255, not $name" }
+}
+
+priv fn EncodeRequest.rate_mode(r: EncodeRequest) -> transfuse.h264.encode.RateMode fails { OptionError } {
+    if [given for given in [r.qp is .Some(_), r.crf is .Some(_), r.bitrate is .Some(_)] if given].len() > 1 { fail OptionError { message: "only one of --qp, --crf and --bitrate can be given" } }
+    if r.qp is .Some(0) && r.codec is .H264 { return .Lossless }
+    if r.qp is .Some(qp) { return .Constant { qp: std.num.min(qp, 51).to_i32() } }
+    if r.bitrate is .Some(kilobits) { return .Bitrate { bits_per_second: std.num.max(kilobits, 1).to_f64() * 1000.0 } }
+    .Crf { crf: std.f64.clamp(r.crf ?? 23.0, 0.0, 51.0) }
+}
+
+/// The limit on rate and buffer, if any. A buffer for an average bitrate makes that the highest one too.
+priv fn EncodeRequest.buffer_limit(r: EncodeRequest) -> Option<transfuse.h264.encode.BufferLimit> fails { OptionError } {
+    if r.maxrate is .None && r.bufsize is .None { return .None }
+    if r.qp is .Some(_) { fail OptionError { message: "--qp can't be used with --maxrate or --bufsize" } }
+    let rate = r.maxrate ?? r.bitrate ?? fail OptionError { message: "--bufsize needs --maxrate or --bitrate" }
+    let size = r.bufsize ?? rate
+    // What the highest levels allow.
+    let most = match r.codec { .H264 => 1_000_000u64, .Hevc => 800_000 }
+    if rate == 0 || size == 0 || std.num.max(rate, size) > most { fail OptionError { message: "--maxrate and --bufsize must be from 1 to $most" } }
+    .Some(transfuse.h264.encode.BufferLimit { bits_per_second: 1000.0 * rate.to_f64(), bits: 1000.0 * size.to_f64() })
+}
+
+/// The format given for raw video, if any.
+fn EncodeRequest.raw_format(r: EncodeRequest) -> Option<transfuse.h264.encode.VideoFormat> fails { OptionError } {
+    let .Some(size) = r.size else { return .None }
+    let .Some((width, height)) = pair_of(size, "x") else { fail OptionError { message: "--size must be WxH, such as 1280x720" } }
+    let .Some((chroma, bits)) = transfuse.h264.encode.sample_format(r.samples) else {
+        fail OptionError { message: "--samples must be 420, 422, 444, mono, 420p10, 422p10, 444p10 or mono10" }
+    }
+    .Some(transfuse.h264.encode.VideoFormat { width, height, chroma, bits, rate: DEFAULT_RATE })
+}
+
+fn EncodeRequest.frame_rate(r: EncodeRequest) -> Option<[u32; 2]> fails { OptionError } {
+    let .Some(given) = r.rate else { return .None }
+    let .Some((num, den)) = pair_of(if given.contains("/") { given.clone() } else { "$given/1" }, "/") else {
+        fail OptionError { message: "--rate must be a whole number or a fraction, such as 25 or 30000/1001" }
+    }
+    .Some([num.to_u32(), den.to_u32()])
+}
+
+priv fn pair_of(s: str, mark: str) -> Option<(u64, u64)> {
+    let parts = s.split(mark)
+    if parts.len() != 2 { return .None }
+    let a = try { std.num.parse_u64(parts[0])? } catch { std.Malformed { .. } | std.Overflow => return .None }
+    let b = try { std.num.parse_u64(parts[1])? } catch { std.Malformed { .. } | std.Overflow => return .None }
+    if a > 0xffff_ffff || b > 0xffff_ffff { return .None }
+    .Some((a, b))
+}

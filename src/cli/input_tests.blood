@@ -77,7 +77,7 @@ test "sample formats that can't be encoded are refused" {
             std.sys.Fs.write("in.264", stream)?
             let fd = std.sys.Fs.open("in.264", .Read)?
             defer std.sys.Fs.close_quiet(move fd)
-            let refused = try { let _ = Input.open(fd, .None, .None)?; false } catch { transfuse.media.Error.Unsupported { .. } => true, _ => false }
+            let refused = try { let _ = Input.open(fd, .None, .None)?; false } catch { transfuse.media.Error.Unsupported { .. } => true, _ => ? }
             assert refused
         }
     }
