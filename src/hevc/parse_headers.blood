@@ -205,15 +205,9 @@ priv fn skip_hrd(mut r: transfuse.bits.Reader, sub_layers: u32) fails { transfus
     }
 }
 
-/// `vui_parameters()` (E.2.1): read for the frame rate and to reach the extensions after it.
-priv fn skip_vui(mut r: transfuse.bits.Reader, sub_layers: u32, mut frame_rate: Option<[u32; 2]>) fails { transfuse.media.Error } {
-    if r.flag()? && r.u(8)? == 255 { let _ = r.u(32)? }
-    if r.flag()? { let _ = r.u(1)? }
-    if r.flag()? {
-        let _ = r.u(4)?
-        if r.flag()? { let _ = r.u(24)? }
-    }
-    if r.flag()? { for _ in 0..2u32 { let _ = r.ue()? } }
+/// `vui_parameters()` (E.2.1): read for what the picture's users need and to reach the extensions after it.
+priv fn parse_vui(mut r: transfuse.bits.Reader, sub_layers: u32, mut frame_rate: Option<[u32; 2]>, mut signal: transfuse.media.Signal) fails { transfuse.media.Error } {
+    signal = transfuse.media.Signal.parse(mut r)?
     let _ = r.u(3)?
     if r.flag()? { for _ in 0..4u32 { let _ = r.ue()? } }
     if r.flag()? {
@@ -328,7 +322,8 @@ pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
     let temporal_mvp = r.flag()?
     let strong_intra_smoothing = r.flag()?
     let frame_rate: Option<[u32; 2]> = .None
-    if r.flag()? { skip_vui(mut r, sub_layers, mut frame_rate)? }
+    let signal = transfuse.media.Signal {}
+    if r.flag()? { parse_vui(mut r, sub_layers, mut frame_rate, mut signal)? }
 
     // Flags of sps_extension_present_flag: range, multilayer, 3D, screen content, 4 reserved.
     let extensions = if r.flag()? && (ptl[0] == 0 || ptl[0] > 3) { r.u(8)? } else { 0 }
@@ -357,7 +352,7 @@ pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
         bypass_alignment: range & 1 != 0,
         ctbs_wide: (width + (1u64 << log2_ctb) - 1) >> log2_ctb,
         ctbs_high: (height + (1u64 << log2_ctb) - 1) >> log2_ctb,
-        frame_rate,
+        frame_rate, signal,
     }
 }
 

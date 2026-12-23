@@ -23,36 +23,7 @@ pub enum Cli {
         verify: bool,
     },
     @cli.Command(help: "Encode a video to a raw H.264 or H.265 stream")
-    Encode {
-        @cli.Command(positional: true, value_name: "FILE", help: "YUV4MPEG2 file, or raw 8-bit 4:2:0 video with --size and --rate")
-        file: str,
-        @cli.Command(short: "o", value_name: "OUT", help: "Output file, or - for standard output")
-        output: str,
-        @cli.Command(short: "c", default: "h264", help: "What to encode to")
-        codec: VideoCodec,
-        @cli.Command(short: "s", value_name: "WxH", help: "Picture size of raw video")
-        size: Option<str>,
-        @cli.Command(short: "r", value_name: "FPS", help: "Frame rate of raw video, such as 25 or 30000/1001")
-        rate: Option<str>,
-        @cli.Command(value_name: "CRF", help: "Constant quality, 0 (best) to 51, on libx264's scale (default: 23)")
-        crf: Option<f64>,
-        @cli.Command(short: "b", value_name: "KBIT/S", help: "Average bitrate, instead of constant quality")
-        bitrate: Option<u64>,
-        @cli.Command(short: "q", value_name: "QP", help: "The same quantiser for all P pictures, 0 to 51, instead of constant quality")
-        qp: Option<u64>,
-        @cli.Command(default: "ssim", help: "The measure of quality to optimise for")
-        tune: transfuse.h264.encode.Tune,
-        @cli.Command(value_name: "OUT", help: "Also write the pictures a decoder will show, as raw video")
-        recon: Option<str>,
-        @cli.Command(value_name: "FRAMES", help: "Reference frames, 1 to 16 (default: up to the effort and the level the picture size needs)")
-        refs: Option<u64>,
-        @cli.Command(value_name: "N", help: "Longest run of B pictures, up to 16 (default: up to the effort)")
-        b_frames: Option<u64>,
-        @cli.Command(short: "e", default: "3", value_name: "LEVEL", help: "0 (fastest) to 5 (smallest files)")
-        effort: u64,
-        @cli.Command(short: "t", value_name: "THREADS", help: "Threads to encode with (default: one per CPU)")
-        threads: Option<u64>,
-    },
+    Encode { request: EncodeRequest },
     @cli.Command(help: "Describe a raw H.264 or H.265 stream")
     Probe {
         @cli.Command(positional: true, value_name: "FILE")
@@ -68,9 +39,9 @@ pub fn run(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys
                 if threads is .Some(n) && rerun_with_threads(n)? is .Some(status) { return status }
                 decode_file(file, output, format, verify)?
             },
-            .Encode { file, output, codec, size, rate, crf, bitrate, qp, tune, recon, refs, b_frames, effort, threads } => {
-                if threads is .Some(n) && rerun_with_threads(n)? is .Some(status) { return status }
-                encode_file(file, output, EncodeRequest { codec, size: size.clone(), rate: rate.clone(), qp, crf, bitrate, tune, refs, b_frames, effort, recon: recon.clone() })?
+            .Encode { request } => {
+                if request.threads is .Some(n) && rerun_with_threads(n)? is .Some(status) { return status }
+                encode_file(request)?
             },
             .Probe { file } => probe_file(file)?,
         }

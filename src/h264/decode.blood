@@ -18,12 +18,24 @@ priv struct Job {
     /// What is still to be output if the stream ends after this picture.
     rest: Vec<Action>
     slices: Vec<Slice>
-    /// The payload of each slice in the stream, still with its emulation prevention bytes.
-    payloads: Vec<transfuse.bits.NalSpan>
+    /// Where each slice is in the stream.
+    payloads: Vec<SliceUnits>
     syntax: PictureSyntax
     state: ParseState
     /// Why the picture has no complete syntax. Before parsing: why no more slices came.
     failure: Option<transfuse.media.Error>
+}
+
+/// The NAL units of a slice, without their headers but still with emulation prevention bytes.
+@derive(Copy)
+priv struct SliceUnits {
+    /// The slice, or its data partition A.
+    main: transfuse.bits.NalSpan
+    /// `slice_id` of a slice in data partitions.
+    id: Option<u32>
+    /// Partitions B and C that came, and where their slice data starts, in bits.
+    parts: [Option<transfuse.bits.NalSpan>; 2]
+    parts_pos: [u64; 2]
 }
 
 /// Pictures on their way through the decoder together. Jobs past `count` only keep their buffers.
@@ -116,8 +128,8 @@ priv fn Decoder.plan_nal(mut d: Decoder, data: [u8], span: transfuse.bits.NalSpa
     let ref_idc = ((nal[0] >> 5) & 3).to_u32()
     let kind = (nal[0] & 31).to_u32()
     match kind {
-        1 | 5 => d.plan_slice(data, transfuse.bits.NalSpan { from: span.from + 1, to: span.to }, kind, ref_idc)?,
-        2 | 3 | 4 => { fail .Unsupported { what: "data partitioning" } },
+        1 | 2 | 5 => d.plan_slice(data, transfuse.bits.NalSpan { from: span.from + 1, to: span.to }, kind, ref_idc)?,
+        3 | 4 => { d.plan_partition(data, transfuse.bits.NalSpan { from: span.from + 1, to: span.to }, (kind - 3).to_u64())?; .Done },
         7 | 8 => d.plan_parameter_set(nal[1..], kind == 7)?,
         9 | 10 | 11 => { d.close_picture(); .Done },
         // Supplemental information, filler and auxiliary pictures don't affect the primary pictures,
@@ -156,7 +168,14 @@ priv fn Decoder.plan_slice(mut d: Decoder, data: [u8], span: transfuse.bits.NalS
     let start = transfuse.bits.unescape(data[span.from..std.num.min(span.to, span.from + HEADER_BYTES)]).bytes
     let h = parse_slice_header(start, nal_type, ref_idc, d.sps, d.pps)?
     if h.redundant_pic_cnt > 0 { return .Done }
+    let id: Option<u32> = .None
+    if nal_type == 2 {
+        let r = transfuse.bits.Reader { data: start, pos: h.data_pos }
+        id = .Some(r.ue()?)
+        h.data_pos = r.pos
+    }
     let .Some(pps) = d.pps[h.pps_id.to_u64()] else { fail .Malformed { what: "missing picture parameter set" } }
+    if nal_type == 2 && pps.cabac { fail .Unsupported { what: "CABAC in slice data partitions" } }
     let sps_id = pps.sps_id.to_u64()
     let .Some(sps) = d.sps[sps_id] else { fail .Malformed { what: "missing sequence parameter set" } }
 
@@ -182,8 +201,28 @@ priv fn Decoder.plan_slice(mut d: Decoder, data: [u8], span: transfuse.bits.NalS
     let refs = d.dpb.slice_refs(sps, h, mut d.planned.jobs[at].before)
     d.planned.bytes += span.to - span.from
     d.planned.jobs[at].slices.push(Slice { header: h, refs })
-    d.planned.jobs[at].payloads.push(span)
+    d.planned.jobs[at].payloads.push(SliceUnits { main: span, id, parts: [.None; 2], parts_pos: [0; 2] })
     .Done
+}
+
+/// Adds slice data partition B or C (`part` 0 or 1) to its slice. One without a partition A is useless.
+priv fn Decoder.plan_partition(mut d: Decoder, data: [u8], span: transfuse.bits.NalSpan, part: u64) fails { transfuse.media.Error } {
+    if !d.open { return }
+    let start = transfuse.bits.unescape(data[span.from..std.num.min(span.to, span.from + 32)]).bytes
+    let r = transfuse.bits.Reader.new(start)
+    let id = r.ue()?
+    let job = d.planned.count - 1
+    let i = d.planned.jobs[job].payloads.len()
+    while i > 0 {
+        i -= 1
+        if d.planned.jobs[job].payloads[i].id != Option.Some(id) { continue }
+        let .Some(pps) = d.pps[d.planned.jobs[job].slices[i].header.pps_id.to_u64()] else { return }
+        if (pps.redundant_pic_cnt && r.ue()? > 0) || d.planned.jobs[job].payloads[i].parts[part] is .Some(_) { return }
+        d.planned.jobs[job].payloads[i].parts[part] = .Some(span)
+        d.planned.jobs[job].payloads[i].parts_pos[part] = r.pos
+        d.planned.bytes += span.to - span.from
+        return
+    }
 }
 
 priv fn Decoder.batch_is_full(d: Decoder, sps: Sps) -> bool {
@@ -304,14 +343,26 @@ priv fn Batch.parse(mut b: Batch, data: [u8], sets: ParameterSets) needs { std.t
     }
 }
 
+/// The payload of a slice data partition, or nothing if it didn't come.
+priv fn unescape_part(data: [u8], unit: Option<transfuse.bits.NalSpan>) -> Vec<u8> {
+    if unit is .Some(u) { transfuse.bits.unescape(data[u.from..u.to]).bytes } else { [] }
+}
+
 priv fn parse_job(mut job: Job, data: [u8], sets: ParameterSets) fails { transfuse.media.Error } {
     let .Some(s) = sets.sps[job.sps] else { return }
     job.syntax.reset(s, job.target.pic.structure)
     job.state.reset(s)
     for i in 0..job.slices.len() {
         let .Some(p) = sets.pps[job.slices[i].header.pps_id.to_u64()] else { continue }
-        let payload = transfuse.bits.unescape(data[job.payloads[i].from..job.payloads[i].to]).bytes
-        parse_slice(mut job.syntax, mut job.state, payload, s, p, job.slices[i].header, i.to_u16())?
+        let units = job.payloads[i]
+        let payload = transfuse.bits.unescape(data[units.main.from..units.main.to]).bytes
+        if units.id is .None {
+            parse_slice(mut job.syntax, mut job.state, payload, s, p, job.slices[i].header, i.to_u16())?
+            continue
+        }
+        let parts = Partitions.join(mut payload, unescape_part(data, units.parts[0]), unescape_part(data, units.parts[1]), units.parts_pos)
+        parse_slice(mut job.syntax, mut job.state, payload, s, p, job.slices[i].header, i.to_u16(), .Some(parts))?
     }
+    if job.state.lost > 0 { fail .Malformed { what: "missing slice data partition" } }
     for mb in job.syntax.mbs { if mb.kind is .Missing { fail job.failure.clone() ?? .Malformed { what: "missing macroblocks" } } }
 }

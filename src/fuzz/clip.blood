@@ -17,6 +17,8 @@ pub struct Recipe {
     pub raw: Option<transfuse.h264.encode.VideoFormat>
     /// The format is filled in once the file is open.
     pub options: transfuse.h264.encode.EncodeOptions
+    /// Used instead of what the file says.
+    pub signal: Option<transfuse.media.Signal>
     pub expected: Expected
 }
 
@@ -45,7 +47,7 @@ pub fn make_clip(mut rng: std.rand.Rng) -> (Recipe, Vec<Vec<u8>>) {
         parts.push(move part)
     }
     if rng.below(5) == 0 { expected = harm(mut parts, raw, mut rng) }
-    (Recipe { raw: if raw { .Some(format) } else { .None }, options, expected }, move parts)
+    (Recipe { raw: if raw { .Some(format) } else { .None }, options, signal: random_signal(width, height, mut rng), expected }, move parts)
 }
 
 priv fn even(most: u64, mut rng: std.rand.Rng) -> u64 { 2 + 2 * rng.below(most / 2) }
@@ -80,9 +82,25 @@ priv fn random_options(mut rng: std.rand.Rng) -> transfuse.h264.encode.EncodeOpt
         format: NO_FORMAT, rate, tune: if rng.below(2) == 0 { .Psnr } else { .Ssim },
         refs: if rng.below(3) == 0 { .None } else { .Some(1 + rng.below(16).to_u32()) },
         max_b: if rng.below(3) == 0 { .None } else { .Some(rng.below(17)) }, effort: rng.below(6).to_u32(),
-        // Not an option of the program, but long videos get here with its 250.
-        max_key: if rng.below(4) == 0 { 1 + rng.below(30) } else { 250 },
+        max_key: if rng.below(4) == 0 { 1 + rng.below(30) } else { 250 }, min_key: if rng.below(4) == 0 { .Some(rng.below(40)) } else { .None },
+        scene_cuts: rng.below(4) > 0,
     }
+}
+
+priv fn random_signal(width: u64, height: u64, mut rng: std.rand.Rng) -> Option<transfuse.media.Signal> {
+    if rng.below(3) > 0 { return .None }
+    .Some(transfuse.media.Signal {
+        // FFmpeg shows nothing when the picture would become less than a sample wide or high.
+        aspect: if std.num.min(width, height) < 4 { [0, 0] } else if rng.below(2) == 0 { transfuse.media.aspect_of(rng.below(5), rng.below(5)) } else { transfuse.media.aspect_of(100 + rng.below(100), 100 + rng.below(100)) },
+        full_range: .Some(rng.below(2) == 0), primaries: rng.below(256).to_u32(), transfer: rng.below(20).to_u32(), matrix: rng.below(16).to_u32(),
+        chroma_location: .Some(rng.below(6).to_u32()),
+    })
+}
+
+priv fn signal_arguments(s: transfuse.media.Signal) -> str {
+    let range = if s.full_range is .Some(full) { if full { " --range pc" } else { " --range tv" } } else { "" }
+    let location = if s.chroma_location is .Some(at) { " --chromaloc $at" } else { "" }
+    " --sar ${s.aspect[0]}:${s.aspect[1]}$range --colorprim ${s.primaries} --transfer ${s.transfer} --colormatrix ${s.matrix}$location"
 }
 
 /// The arguments of `transfuse encode` for a recipe.
@@ -96,7 +114,9 @@ pub fn Recipe.arguments(r: Recipe) -> str {
     let size = if r.raw is .Some(f) { "--size ${f.width}x${f.height} --rate ${f.rate[0]}/${f.rate[1]} " } else { "" }
     let run = if o.max_b is .Some(n) { " --b-frames $n" } else { "" }
     let refs = if o.refs is .Some(n) { " --refs $n" } else { "" }
-    "$size$rate --tune ${if o.tune is .Psnr { "psnr" } else { "ssim" }}$refs$run --effort ${o.effort}"
+    let keys = " --keyint ${o.max_key}${if o.min_key is .Some(n) { " --min-keyint $n" } else { "" }}${if o.scene_cuts { "" } else { " --no-scenecut" }}"
+    let signal = if r.signal is .Some(s) { signal_arguments(s) } else { "" }
+    "$size$rate --tune ${if o.tune is .Psnr { "psnr" } else { "ssim" }}$refs$run$keys$signal --effort ${o.effort}"
 }
 
 priv fn y4m_header(f: transfuse.h264.encode.VideoFormat, mut rng: std.rand.Rng) -> Vec<u8> {

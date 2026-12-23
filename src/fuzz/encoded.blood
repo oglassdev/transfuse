@@ -61,13 +61,17 @@ priv fn Encoded.encode(mut e: Encoded, r: Recipe, parts: [Vec<u8>]) -> (u64, Opt
     let read = 0u64
     let stream: Vec<u8> = []
     let shown: Vec<std.bytes.Bytes> = []
+    let signal = transfuse.media.Signal {}
     let error: Option<str> = provide { std.sys.MemFs } {
         try {
             std.sys.Fs.write("clip", file)?
             let fd = std.sys.Fs.open("clip", .Read)?
             defer std.sys.Fs.close_quiet(move fd)
             let reader = transfuse.h264.encode.VideoReader.open(fd, r.raw)?
-            let encoder = transfuse.h264.encode.Encoder.new(transfuse.h264.encode.EncodeOptions { format: reader.format, ..r.options })
+            let format = reader.format
+            if r.signal is .Some(s) { format.signal = s }
+            signal = format.signal
+            let encoder = transfuse.h264.encode.Encoder.new(transfuse.h264.encode.EncodeOptions { format, ..r.options })
             let failure: Option<str> = loop {
                 let next = try { reader.next(fd)? } catch {
                     std.sys.IoError { kind, .. } => break .Some("file: ${kind.message()}"),
@@ -93,9 +97,24 @@ priv fn Encoded.encode(mut e: Encoded, r: Recipe, parts: [Vec<u8>]) -> (u64, Opt
             transfuse.media.Error.Unsupported { what } => .Some("unsupported $what"),
         }
     }
+    e.check_signal(signal, stream)
     e.stream = move stream
     e.shown = move shown
     (read, error)
+}
+
+/// The stream must describe its samples as asked.
+priv fn Encoded.check_signal(mut e: Encoded, wanted: transfuse.media.Signal, stream: [u8]) {
+    for n in transfuse.bits.split_annexb(stream) {
+        if stream[n.from] & 31 != 7 { continue }
+        let have = try transfuse.h264.parse_sps(transfuse.bits.unescape(stream[n.from + 1..n.to]).bytes)
+        // RGB is only allowed at 4:4:4.
+        let written = wanted
+        if wanted.matrix == 0 { written.matrix = transfuse.media.UNSPECIFIED }
+        if have is .Ok(sps) && sps.signal == written { return }
+        e.wrong("the signal is described wrongly", "${wanted.aspect[0]}:${wanted.aspect[1]}, colour ${wanted.primaries} ${wanted.transfer} ${wanted.matrix}")
+        return
+    }
 }
 
 priv fn raw_bytes(p: transfuse.media.Picture) -> std.bytes.Bytes {

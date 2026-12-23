@@ -1,26 +1,65 @@
 namespace transfuse
 
-/// The options of the `encode` command as given.
-priv struct EncodeRequest {
-    codec: VideoCodec
-    size: Option<str>
-    rate: Option<str>
-    qp: Option<u64>
-    crf: Option<f64>
-    bitrate: Option<u64>
-    tune: transfuse.h264.encode.Tune
-    refs: Option<u64>
-    b_frames: Option<u64>
-    effort: u64
-    recon: Option<str>
+@derive(cli.Value, Copy, Eq)
+pub enum SampleRange { Tv, Pc }
+
+/// The options of the `encode` command.
+@derive(cli.Command)
+pub struct EncodeRequest {
+    @cli.Command(positional: true, value_name: "FILE", help: "YUV4MPEG2 file, or raw 8-bit 4:2:0 video with --size and --rate")
+    file: str,
+    @cli.Command(short: "o", value_name: "OUT", help: "Output file, or - for standard output")
+    output: str,
+    @cli.Command(short: "c", default: "h264", help: "What to encode to")
+    codec: VideoCodec,
+    @cli.Command(short: "s", value_name: "WxH", help: "Picture size of raw video")
+    size: Option<str>,
+    @cli.Command(short: "r", value_name: "FPS", help: "Frame rate of raw video, such as 25 or 30000/1001")
+    rate: Option<str>,
+    @cli.Command(value_name: "CRF", help: "Constant quality, 0 (best) to 51, on libx264's scale (default: 23)")
+    crf: Option<f64>,
+    @cli.Command(short: "b", value_name: "KBIT/S", help: "Average bitrate, instead of constant quality")
+    bitrate: Option<u64>,
+    @cli.Command(short: "q", value_name: "QP", help: "The same quantiser for all P pictures, 0 to 51, instead of constant quality")
+    qp: Option<u64>,
+    @cli.Command(default: "ssim", help: "The measure of quality to optimise for")
+    tune: transfuse.h264.encode.Tune,
+    @cli.Command(value_name: "OUT", help: "Also write the pictures a decoder will show, as raw video")
+    recon: Option<str>,
+    @cli.Command(value_name: "FRAMES", help: "Reference frames, 1 to 16 (default: up to the effort and the level the picture size needs)")
+    refs: Option<u64>,
+    @cli.Command(value_name: "N", help: "Longest run of B pictures, up to 16 (default: up to the effort)")
+    b_frames: Option<u64>,
+    @cli.Command(short: "g", default: "250", value_name: "N", help: "Pictures from one IDR picture to the next, at most. 1 codes every picture by itself")
+    keyint: u64,
+    @cli.Command(value_name: "N", help: "The least; scenes that start sooner get an I picture that isn't IDR (default: a tenth of --keyint)")
+    min_keyint: Option<u64>,
+    @cli.Command(help: "Don't start scenes with an I picture")
+    no_scenecut: bool,
+    @cli.Command(short: "e", default: "3", value_name: "LEVEL", help: "0 (fastest) to 5 (smallest files)")
+    effort: u64,
+    @cli.Command(short: "t", value_name: "THREADS", help: "Threads to encode with (default: one per CPU)")
+    threads: Option<u64>,
+    @cli.Command(value_name: "W:H", help: "Sample aspect ratio, instead of the input's")
+    sar: Option<str>,
+    @cli.Command(help: "Whether samples use only 16 to 235 (tv) or all values (pc), instead of what the input says")
+    range: Option<SampleRange>,
+    @cli.Command(value_name: "NAME", help: "Colour primaries, such as bt709 or bt2020, by FFmpeg's name or H.273's number")
+    colorprim: Option<str>,
+    @cli.Command(value_name: "NAME", help: "Transfer characteristics, such as bt709, smpte2084 or arib-std-b67")
+    transfer: Option<str>,
+    @cli.Command(value_name: "NAME", help: "Matrix coefficients, such as bt709, smpte170m or bt2020nc")
+    colormatrix: Option<str>,
+    @cli.Command(value_name: "0-5", help: "Where chroma samples sit: 0 left, 1 centre, 2 top left, 3 top, 4 bottom left, 5 bottom")
+    chromaloc: Option<u64>,
 }
 
-priv fn encode_file(file: str, output: str, r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
+priv fn encode_file(r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
     if r.codec is .Hevc { fail .Unsupported { what: "encoding H.265" } }
-    let input = std.sys.Fs.open(file, .Read)?
+    let input = std.sys.Fs.open(r.file, .Read)?
     defer std.sys.Fs.close_quiet(move input)
     let reader = transfuse.h264.encode.VideoReader.open(input, raw_format(r)?)?
-    let fd = if output == "-" { std.os.from_raw(1) } else { std.sys.Fs.open(output, .Truncate)? }
+    let fd = if r.output == "-" { std.os.from_raw(1) } else { std.sys.Fs.open(r.output, .Truncate)? }
     defer std.sys.Fs.close_quiet(move fd)
     let shown = std.sys.Fs.open(r.recon ?? "/dev/null", .Truncate)?
     defer std.sys.Fs.close_quiet(move shown)
@@ -29,9 +68,11 @@ priv fn encode_file(file: str, output: str, r: EncodeRequest) needs { std.sys.Fs
     }
     let keep = !r.recon.is_none()
 
+    let format = reader.format
+    r.override_signal(mut format.signal)?
     let encoder = transfuse.h264.encode.Encoder.new(transfuse.h264.encode.EncodeOptions {
-        format: reader.format, rate: rate_mode(r)?, tune: r.tune, refs: r.refs.map({ move n => std.num.clamp(n, 1, 16).to_u32() }), max_b: r.b_frames,
-        effort: std.num.min(r.effort, 5).to_u32(),
+        format, rate: rate_mode(r)?, tune: r.tune, refs: r.refs.map({ move n => std.num.clamp(n, 1, 16).to_u32() }), max_b: r.b_frames,
+        effort: std.num.min(r.effort, 5).to_u32(), max_key: std.num.max(r.keyint, 1), min_key: r.min_keyint, scene_cuts: !r.no_scenecut,
     })
     let out: Vec<u8> = []
     loop {
@@ -42,6 +83,22 @@ priv fn encode_file(file: str, output: str, r: EncodeRequest) needs { std.sys.Fs
     }
     encoder.finish<std.tasks.NoError>(mut out) { p => if keep { sink.put_or_exit(p, shown) } }
     std.sys.Fs.write_all(fd, out)?
+}
+
+/// Puts what the options say over what the input says.
+priv fn EncodeRequest.override_signal(r: EncodeRequest, mut s: transfuse.media.Signal) fails { transfuse.media.Error } {
+    if r.sar is .Some(ratio) {
+        let .Some((w, h)) = pair_of(ratio, ":") else { fail .Unsupported { what: "--sar that isn't W:H" } }
+        s.aspect = transfuse.media.aspect_of(w, h)
+    }
+    if r.range is .Some(range) { s.full_range = .Some(range == SampleRange.Pc) }
+    if r.colorprim is .Some(name) { s.primaries = transfuse.media.code_of(transfuse.media.PRIMARIES, name) ?? fail .Unsupported { what: "--colorprim $name" } }
+    if r.transfer is .Some(name) { s.transfer = transfuse.media.code_of(transfuse.media.TRANSFERS, name) ?? fail .Unsupported { what: "--transfer $name" } }
+    if r.colormatrix is .Some(name) { s.matrix = transfuse.media.code_of(transfuse.media.MATRICES, name) ?? fail .Unsupported { what: "--colormatrix $name" } }
+    if r.chromaloc is .Some(at) {
+        if at > 5 { fail .Unsupported { what: "--chromaloc above 5" } }
+        s.chroma_location = .Some(at.to_u32())
+    }
 }
 
 priv fn rate_mode(r: EncodeRequest) -> transfuse.h264.encode.RateMode fails { transfuse.media.Error } {

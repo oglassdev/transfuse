@@ -1,0 +1,134 @@
+namespace transfuse.media
+
+/// How to show the samples of a video, as both codecs and their `vui_parameters()` describe it. The
+/// numbers are those of H.273 and mean the same in H.264 and H.265.
+@derive(Copy, Eq)
+pub struct Signal {
+    /// Width and height of a sample in lowest terms, or 0:0 when unknown.
+    pub aspect: [u32; 2] = [0, 0]
+    /// Whether samples use all values instead of 16 to 235 or 240 (at 8 bits).
+    pub full_range: Option<bool> = .None
+    pub primaries: u32 = UNSPECIFIED
+    pub transfer: u32 = UNSPECIFIED
+    pub matrix: u32 = UNSPECIFIED
+    /// Where 4:2:0 chroma samples sit, 0 to 5: 0 beside the left luma samples, 1 in the middle of four, 2 on
+    /// the top left ones.
+    pub chroma_location: Option<u32> = .None
+}
+
+pub const UNSPECIFIED: u32 = 2
+
+/// Sample aspect ratios by `aspect_ratio_idc` (table E-1), from 1.
+priv const ASPECTS: [[u32; 2]; 16] = [
+    [1, 1], [12, 11], [10, 11], [16, 11], [40, 33], [24, 11], [20, 11], [32, 11], [80, 33], [18, 11], [15, 11], [64, 33], [160, 99],
+    [4, 3], [3, 2], [2, 1],
+]
+/// `Extended_SAR`: the ratio itself follows.
+priv const EXTENDED: u32 = 255
+
+/// A ratio in lowest terms that fits the 16 bits it has in a stream. 0:0 when either number is 0.
+pub fn aspect_of(width: u64, height: u64) -> [u32; 2] {
+    if width == 0 || height == 0 { return [0, 0] }
+    let (a, b) = (width, height)
+    while b != 0 {
+        let rest = a % b
+        a = b
+        b = rest
+    }
+    let w = width / a
+    let h = height / a
+    while w > 65535 || h > 65535 {
+        w = std.num.max(w / 2, 1)
+        h = std.num.max(h / 2, 1)
+    }
+    [w.to_u32(), h.to_u32()]
+}
+
+/// The first fields of `vui_parameters()`, up to the chroma sample location, which are the same in
+/// H.264 (E.1.1) and H.265 (E.2.1).
+pub fn Signal.parse(mut r: transfuse.bits.Reader) -> Signal fails { Error } {
+    let s = Signal {}
+    if r.flag()? {
+        let idc = r.u(8)?
+        if idc == EXTENDED {
+            let width = r.u(16)?
+            s.aspect = aspect_of(width.to_u64(), r.u(16)?.to_u64())
+        } else if idc > 0 && idc.to_u64() <= ASPECTS.len() {
+            s.aspect = ASPECTS[idc.to_u64() - 1]
+        }
+    }
+    // Overscan.
+    if r.flag()? { let _ = r.flag()? }
+    if r.flag()? {
+        let _ = r.u(3)?
+        s.full_range = .Some(r.flag()?)
+        if r.flag()? {
+            s.primaries = r.u(8)?
+            s.transfer = r.u(8)?
+            s.matrix = r.u(8)?
+        }
+    }
+    if r.flag()? {
+        // Of the top field, then of the bottom field.
+        let at = r.ue()?
+        let _ = r.ue()?
+        if at <= 5 { s.chroma_location = .Some(at) }
+    }
+    s
+}
+
+/// Writes what `parse` reads.
+pub fn Signal.write(s: Signal, mut w: transfuse.h264.encode.BitWriter) {
+    let known = s.aspect[0] != 0 && s.aspect[1] != 0
+    w.flag(known)
+    if known {
+        if ASPECTS.find_index({ a => a == s.aspect }) is .Some(i) {
+            w.u(8, i.to_u32() + 1)
+        } else {
+            w.u(8, EXTENDED)
+            for v in s.aspect { w.u(16, v) }
+        }
+    }
+    w.flag(false)
+    let coloured = s.primaries != UNSPECIFIED || s.transfer != UNSPECIFIED || s.matrix != UNSPECIFIED
+    let described = coloured || !s.full_range.is_none()
+    w.flag(described)
+    if described {
+        // The video format, such as PAL, is unspecified.
+        w.u(3, 5)
+        w.flag(s.full_range ?? false)
+        w.flag(coloured)
+        if coloured { for v in [s.primaries, s.transfer, s.matrix] { w.u(8, v) } }
+    }
+    w.flag(!s.chroma_location.is_none())
+    if s.chroma_location is .Some(at) { for _ in 0..2u32 { w.ue(at) } }
+}
+
+/// What `Signal.primaries`, `transfer` and `matrix` can be, under the names FFmpeg and x264 use.
+pub const PRIMARIES: [(str, u32); 11] = [
+    ("bt709", 1), ("bt470m", 4), ("bt470bg", 5), ("smpte170m", 6), ("smpte240m", 7), ("film", 8), ("bt2020", 9), ("smpte428", 10),
+    ("smpte431", 11), ("smpte432", 12), ("undef", 2),
+]
+pub const TRANSFERS: [(str, u32); 17] = [
+    ("bt709", 1), ("bt470m", 4), ("bt470bg", 5), ("smpte170m", 6), ("smpte240m", 7), ("linear", 8), ("log100", 9), ("log316", 10),
+    ("iec61966-2-4", 11), ("bt1361e", 12), ("iec61966-2-1", 13), ("bt2020-10", 14), ("bt2020-12", 15), ("smpte2084", 16),
+    ("smpte428", 17), ("arib-std-b67", 18), ("undef", 2),
+]
+pub const MATRICES: [(str, u32); 14] = [
+    ("GBR", 0), ("bt709", 1), ("fcc", 4), ("bt470bg", 5), ("smpte170m", 6), ("smpte240m", 7), ("YCgCo", 8), ("bt2020nc", 9), ("bt2020c", 10),
+    ("smpte2085", 11), ("chroma-derived-nc", 12), ("chroma-derived-c", 13), ("ICtCp", 14), ("undef", 2),
+]
+
+/// The number of a name in one of these lists, ignoring case, or of a number.
+pub fn code_of(names: [(str, u32)], name: str) -> Option<u32> {
+    let wanted = std.text.lower(name)
+    for n in names { if std.text.lower(n.0) == wanted { return .Some(n.1) } }
+    let v = name.parse_u64() ?? return .None
+    if v > 255 { return .None }
+    .Some(v.to_u32())
+}
+
+pub fn name_of(names: [(str, u32)], code: u32) -> str {
+    for n in names { if n.1 == code { return n.0.clone() } }
+    "$code"
+}

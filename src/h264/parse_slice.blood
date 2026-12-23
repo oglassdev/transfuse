@@ -42,17 +42,46 @@ pub struct ParseState {
     priv pair: [BorderSyntax; 2]
     /// `next_in_group` of the picture, or empty with a single slice group.
     priv next: Vec<u32>
+    /// Macroblocks of the picture whose levels were in a missing slice data partition.
+    lost: u64
 }
 
 pub fn ParseState.new() -> ParseState {
     let none = BorderSyntax {}
-    ParseState { top: [], left: none, above_pairs: [], left_pair: [none; 2], pair: [none; 2], next: [] }
+    ParseState { top: [], left: none, above_pairs: [], left_pair: [none; 2], pair: [none; 2], next: [], lost: 0 }
 }
 
 pub fn ParseState.reset(mut st: ParseState, sps: Sps) {
     st.next = []
+    st.lost = 0
     st.top = [BorderSyntax {} for _ in 0..sps.mbs_wide]
     st.above_pairs = [BorderSyntax {} for _ in 0..(if sps.mbaff { 2 * sps.mbs_wide } else { 0 })]
+}
+
+/// Where to read on, up to the stop bit at `end`, in bits.
+@derive(Copy)
+priv struct Span { pos: u64, end: u64 }
+
+/// How slice data partitions share a payload (7.3.2.9): A, then the levels of intra macroblocks (B)
+/// and of inter macroblocks (C).
+@derive(Copy)
+pub struct Partitions {
+    /// Bytes of A.
+    len: u64
+    /// B and C. `end` is 0 for one that is missing.
+    levels: [Span; 2]
+}
+
+/// Puts B and C, which are empty if missing and whose slice data starts at bits `pos`, after A.
+pub fn Partitions.join(mut a: Vec<u8>, b: Vec<u8>, c: Vec<u8>, pos: [u64; 2]) -> Partitions {
+    let out = Partitions { len: a.len(), levels: [Span { pos: 0, end: 0 }; 2] }
+    for i in 0..2u64 {
+        let part: Vec<u8> = if i == 0 { b } else { c }
+        let end = stop_bit(part) ?? continue
+        out.levels[i] = Span { pos: 8 * a.len() + pos[i], end: 8 * a.len() + end }
+        a.append_copy(part)
+    }
+    out
 }
 
 /// The state of one slice. Values of neighbouring 4x4 blocks sit on grids eight wide where block
@@ -68,6 +97,9 @@ priv struct SliceWalk {
     kind: SliceKind
     /// It is an SP or SI slice.
     switching: bool
+    /// The levels are in slice data partitions B and C, not in `r`.
+    partitioned: bool
+    parts: [Span; 2]
     mbaff: bool
     /// The current macroblock is a field macroblock or in a field picture.
     field: bool
@@ -131,14 +163,16 @@ priv fn stop_bit(data: [u8]) -> u64 fails { transfuse.media.Error } {
 
 /// Parses `slice_data()` (7.3.4) into `p`. `slice` is the index later phases know the slice by.
 /// After a failure `p` holds the macroblocks before the damage.
-pub fn parse_slice(mut p: PictureSyntax, mut st: ParseState, payload: [u8], sps: Sps, pps: Pps, h: SliceHeader, slice: u16) fails { transfuse.media.Error } {
+pub fn parse_slice(mut p: PictureSyntax, mut st: ParseState, payload: [u8], sps: Sps, pps: Pps, h: SliceHeader, slice: u16, partitions: Option<Partitions> = .None) fails { transfuse.media.Error } {
     // The map is the same for all slices of a picture.
     if pps.slice_groups > 1 && st.next.is_empty() { st.next = next_in_group(sps, pps, h) }
-    let end = stop_bit(payload)?
+    let whole = Partitions { len: payload.len(), levels: [Span { pos: 0, end: 0 }; 2] }
+    let parts = partitions ?? whole
+    let end = stop_bit(payload[0..parts.len])?
     let w = SliceWalk {
         r: transfuse.bits.Reader { data: payload, pos: h.data_pos },
         s: SliceCabac.start(payload, (h.data_pos + 7) / 8, h.kind, h.cabac_init_idc, h.qp),
-        end, cabac: pps.cabac, kind: h.kind, switching: h.switching is .Some(_), mbaff: h.mbaff, field: !(h.structure is .Frame), slice,
+        end, cabac: pps.cabac, kind: h.kind, switching: h.switching is .Some(_), partitioned: partitions is .Some(_), parts: parts.levels, mbaff: h.mbaff, field: !(h.structure is .Frame), slice,
         chroma: sps.chroma,
         chroma_rows: match sps.chroma { .C420 => 2, .C422 => 4, .Mono | .C444 => 0 },
         luma_bits: sps.luma_bits, chroma_bits: sps.chroma_bits, lossless: sps.lossless,
@@ -507,6 +541,8 @@ priv fn SliceWalk.macroblock(mut w: SliceWalk, mut p: PictureSyntax, mut st: Par
         w.load_counts(st, mb)
         if w.cabac {
             w.residual_cabac(mut p.levels, mut mb, st, mut right, mut bottom)
+        } else if w.partitioned {
+            w.residual_part(mut p, mut st, mut mb)?
         } else {
             w.residual_cavlc(mut p.levels, mut mb)?
         }
@@ -1043,6 +1079,55 @@ priv fn SliceWalk.residual_cavlc(mut w: SliceWalk, mut levels: Vec<i32>, mut mb:
     }
 }
 
+/// `residual()` of a macroblock whose levels are in partition B or C.
+@cold @overflow(wrap)
+priv fn SliceWalk.residual_part(mut w: SliceWalk, mut p: PictureSyntax, mut st: ParseState, mut mb: Mb) fails { transfuse.media.Error } {
+    let intra = mb.kind.is_intra()
+    if intra && w.constrained_intra {
+        // The levels of inter macroblocks may be lost, so they don't count here (9.2.1).
+        if w.top && p.mbs[w.top_at].kind is .Inter {
+            for i in 0..12u64 { w.counts[i / 4 * 64 + 1 + i % 4] = COUNT_ABSENT }
+        }
+        for plane in 0..3u64 {
+            let (_, rows) = w.blocks(plane)
+            for k in 0..rows {
+                let at = if w.mbaff { w.left_mbs[k * 4 / rows] } else { w.left_at }
+                if w.left && p.mbs[at].kind is .Inter { w.counts[plane * 64 + 8 + 8 * k] = COUNT_ABSENT }
+            }
+        }
+    }
+    if !w.enter_part(intra) {
+        st.lost += 1
+        return
+    }
+    w.residual_cavlc(mut p.levels, mut mb)?
+    w.leave_part(intra)?
+}
+
+/// Makes `r` and `end` those of partition B or C. False if it's missing: coefficient counts then stay
+/// unknown, and the other partition is unreadable from here on if those can depend on them.
+priv fn SliceWalk.enter_part(mut w: SliceWalk, intra: bool) -> bool {
+    let i: u64 = if intra { 0 } else { 1 }
+    if w.parts[i].end == 0 {
+        if intra || !w.constrained_intra { w.parts[1 - i].end = 0 }
+        return false
+    }
+    w.swap_part(i)
+    true
+}
+
+priv fn SliceWalk.leave_part(mut w: SliceWalk, intra: bool) fails { transfuse.media.Error } {
+    if w.r.pos > w.end { fail .Truncated { what: "slice data partition" } }
+    w.swap_part(if intra { 0 } else { 1 })
+}
+
+priv fn SliceWalk.swap_part(mut w: SliceWalk, i: u64) {
+    let part = w.parts[i]
+    w.parts[i] = Span { pos: w.r.pos, end: w.end }
+    w.r.pos = part.pos
+    w.end = part.end
+}
+
 /// Parses the block at `cell` with nC from its neighbours, and records its coefficient count.
 @inline(always) @overflow(wrap)
 priv fn SliceWalk.count_block(mut w: SliceWalk, mut levels: Vec<i32>, cell: u64, block: i32, scan: [u8]) -> u32 fails { transfuse.media.Error } {
@@ -1195,10 +1280,16 @@ priv fn SliceWalk.luma_cabac(mut w: SliceWalk, mut levels: Vec<i32>, mut mb: Mb,
 /// I_PCM: aligned samples, then the arithmetic decoder restarts.
 @overflow(wrap)
 priv fn SliceWalk.pcm(mut w: SliceWalk, mut p: PictureSyntax, mut st: ParseState, head: Mb) fails { transfuse.media.Error } {
-    let r = transfuse.bits.Reader { data: w.r.data, pos: if w.cabac { w.s.c.bit_pos() } else { w.r.pos } }
-    r.pos = (r.pos + 7) & ~7u64
     let (cols, rows) = w.blocks(1)
     let chroma = 2 * 16 * cols * rows
+    if w.partitioned && !w.enter_part(true) {
+        st.lost += 1
+        for i in 0..256 + chroma { p.levels.push(1i32 << ((if i < 256 { w.luma_bits } else { w.chroma_bits }) - 1).to_i32()) }
+        w.finish_pcm(mut p, mut st, head, 256 + chroma)
+        return
+    }
+    let r = transfuse.bits.Reader { data: w.r.data, pos: if w.cabac { w.s.c.bit_pos() } else { w.r.pos } }
+    r.pos = (r.pos + 7) & ~7u64
     if r.pos + 256 * w.luma_bits.to_u64() + chroma * w.chroma_bits.to_u64() > w.end { fail .Truncated { what: "PCM samples" } }
     p.levels.reserve(256 + chroma)
     for _ in 0..256u64 {
@@ -1210,7 +1301,13 @@ priv fn SliceWalk.pcm(mut w: SliceWalk, mut p: PictureSyntax, mut st: ParseState
         r.skip(w.chroma_bits)
     }
     if w.cabac { w.s.resume(r.pos / 8) } else { w.r.pos = r.pos }
-    let mb = Mb { kind: .Pcm, coded: 0xffff, cbp: 0x2f, levels_len: (256 + chroma).to_u32(), ..head }
+    if w.partitioned { w.leave_part(true)? }
+    w.finish_pcm(mut p, mut st, head, 256 + chroma)
+}
+
+@overflow(wrap)
+priv fn SliceWalk.finish_pcm(mut w: SliceWalk, mut p: PictureSyntax, mut st: ParseState, head: Mb, samples: u64) {
+    let mb = Mb { kind: .Pcm, coded: 0xffff, cbp: 0x2f, levels_len: samples.to_u32(), ..head }
     let count = if w.cabac { 1u8 } else { 16u8 }
     let border = BorderSyntax { counts: [count; 12], dc: 7 }
     w.qp_changed = false

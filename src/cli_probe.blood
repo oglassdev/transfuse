@@ -26,7 +26,7 @@ priv fn describe_h264(data: [u8], nals: [transfuse.bits.NalSpan]) -> str fails {
     let level = if is_1b { "1b" } else { "${s.level / 10}.${s.level % 10}" }
     let scan = if s.frame_mbs_only { "progressive" } else if s.mbaff { "interlaced, MBAFF" } else { "interlaced" }
     let format = transfuse.media.Format { width: 16 * s.mbs_wide, height: 16 * s.mbs_high, chroma: s.chroma, luma_bits: s.luma_bits, chroma_bits: s.chroma_bits }
-    "codec: H.264\nprofile: ${h264_profile(s.profile, s.constraints)}\nlevel: $level\nscan: $scan\n${format_lines(format, s.crop, s.frame_rate)}${count_line(counts, .H264)}"
+    "codec: H.264\nprofile: ${h264_profile(s.profile, s.constraints)}\nlevel: $level\nscan: $scan\n${format_lines(format, s.crop, s.frame_rate)}${signal_lines(s.signal)}${count_line(counts, .H264)}"
 }
 
 priv fn describe_hevc(data: [u8], nals: [transfuse.bits.NalSpan]) -> str fails { transfuse.media.Error } {
@@ -43,7 +43,7 @@ priv fn describe_hevc(data: [u8], nals: [transfuse.bits.NalSpan]) -> str fails {
     }
     let .Some(s) = sps else { fail .Malformed { what: "missing sequence parameter set" } }
     let format = transfuse.media.Format { width: s.width, height: s.height, chroma: s.chroma, luma_bits: s.luma_bits, chroma_bits: s.chroma_bits }
-    "codec: H.265\nprofile: ${hevc_profile(s.profile)}\nlevel: ${s.level / 30}.${s.level % 30 / 3}\nlayers: $layers\n${format_lines(format, s.crop, s.frame_rate)}${count_line(counts, .Hevc)}"
+    "codec: H.265\nprofile: ${hevc_profile(s.profile)}\nlevel: ${s.level / 30}.${s.level % 30 / 3}\nlayers: $layers\n${format_lines(format, s.crop, s.frame_rate)}${signal_lines(s.signal)}${count_line(counts, .Hevc)}"
 }
 
 priv fn format_lines(f: transfuse.media.Format, crop: transfuse.media.Crop, rate: Option<[u32; 2]>) -> str {
@@ -54,6 +54,20 @@ priv fn format_lines(f: transfuse.media.Format, crop: transfuse.media.Crop, rate
         if milli % 1000 == 0 { "${milli / 1000}" } else { "${milli / 1000}.${milli / 100 % 10}${milli / 10 % 10}${milli % 10}" }
     } else { "unknown" }
     "coded size: ${f.width}x${f.height}\nshown size: ${crop.width}x${crop.height}\nchroma: $chroma\nbit depth: $bits\nframe rate: $fps\n"
+}
+
+/// What the stream says about showing its samples, if anything.
+priv fn signal_lines(s: transfuse.media.Signal) -> str {
+    let out = ""
+    if s.aspect[0] != 0 { out.push("sample aspect ratio: ${s.aspect[0]}:${s.aspect[1]}\n") }
+    if s.full_range is .Some(full) { out.push("sample range: ${if full { "full" } else { "limited" }}\n") }
+    let names = [
+        transfuse.media.name_of(transfuse.media.PRIMARIES, s.primaries), transfuse.media.name_of(transfuse.media.TRANSFERS, s.transfer),
+        transfuse.media.name_of(transfuse.media.MATRICES, s.matrix),
+    ]
+    if names.any({ n => n != "undef" }) { out.push("colour: primaries ${names[0]}, transfer ${names[1]}, matrix ${names[2]}\n") }
+    if s.chroma_location is .Some(at) { out.push("chroma location: ${["left", "centre", "top left", "top", "bottom left", "bottom"][at.to_u64()]}\n") }
+    out
 }
 
 /// `NAL units: 303 (SPS 1, PPS 2, IDR slice 1, slice 299)`

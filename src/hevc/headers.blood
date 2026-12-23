@@ -70,6 +70,8 @@ pub struct Sps {
     pub ctbs_high: u64
     /// Frames per second from the VUI timing, as a fraction, if present.
     pub frame_rate: Option<[u32; 2]> = .None
+    /// From the VUI.
+    pub signal: transfuse.media.Signal = transfuse.media.Signal {}
 }
 
 pub fn Sps.format(s: Sps) -> transfuse.media.Format {

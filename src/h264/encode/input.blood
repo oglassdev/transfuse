@@ -1,12 +1,13 @@
 namespace transfuse.h264.encode
 
-/// The size and speed of 8-bit 4:2:0 progressive input video.
+/// The size, speed and look of 8-bit 4:2:0 progressive input video.
 @derive(Copy, Eq)
 pub struct VideoFormat {
     pub width: u64
     pub height: u64
     /// Frames per second, as a fraction.
     pub rate: [u32; 2]
+    pub signal: transfuse.media.Signal = transfuse.media.Signal {}
 }
 
 /// Reads YUV4MPEG2, or raw planar video, one frame at a time.
@@ -89,9 +90,19 @@ priv fn parse_y4m(line: str) -> VideoFormat fails { transfuse.media.Error } {
                 if f.rate[0] == 0 || f.rate[1] == 0 { f.rate = [25, 1] }
             },
             73 => if value != "p" && value != "?" { fail .Unsupported { what: "interlaced input" } },
-            67 => if !(value == "420" || value == "420jpeg" || value == "420mpeg2" || value == "420paldv") {
-                fail .Unsupported { what: "input that isn't 8-bit 4:2:0" }
+            67 => f.signal.chroma_location = match value {
+                "420" => .None,
+                "420mpeg2" => .Some(0),
+                "420jpeg" => .Some(1),
+                "420paldv" => .Some(2),
+                _ => fail .Unsupported { what: "input that isn't 8-bit 4:2:0" },
             },
+            65 => {
+                let parts = value.split(":")
+                if parts.len() != 2 { fail .Malformed { what: "YUV4MPEG2 aspect ratio" } }
+                f.signal.aspect = transfuse.media.aspect_of(number(parts[0])?, number(parts[1])?)
+            },
+            88 => if value == "COLORRANGE=FULL" { f.signal.full_range = .Some(true) } else if value == "COLORRANGE=LIMITED" { f.signal.full_range = .Some(false) },
             _ => {},
         }
     }

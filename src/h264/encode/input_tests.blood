@@ -2,14 +2,16 @@ namespace transfuse.h264.encode
 
 test "input frames are read from a pipe-like file and padded to whole macroblocks" {
     provide { std.sys.MemFs } {
-        let file = std.bytes.of_str("YUV4MPEG2 W18 H2 F30000:1001 Ip A1:1 C420jpeg\nFRAME\n")
+        let file = std.bytes.of_str("YUV4MPEG2 W18 H2 F30000:1001 Ip A128:117 C420mpeg2 XYSCSS=420MPEG2 XCOLORRANGE=FULL\nFRAME\n")
         for i in 0..36u64 { file.push(i.to_u8()) }
         for i in 0..18u64 { file.push((100 + i).to_u8()) }
         std.sys.Fs.write("in.y4m", file)?
         let fd = std.sys.Fs.open("in.y4m", .Read)?
         defer std.sys.Fs.close_quiet(move fd)
         let r = VideoReader.open(fd, .None)?
-        assert r.format == VideoFormat { width: 18, height: 2, rate: [30000, 1001] }
+        assert r.format == VideoFormat {
+            width: 18, height: 2, rate: [30000, 1001], signal: transfuse.media.Signal { aspect: [128, 117], full_range: .Some(true), chroma_location: .Some(0) },
+        }
         let .Some(p) = r.next(fd)? else { assert false; return }
         assert r.next(fd)?.is_none()
         let l = p.layout

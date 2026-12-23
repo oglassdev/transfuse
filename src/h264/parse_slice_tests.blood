@@ -174,3 +174,50 @@ test "a skipped top macroblock takes its pair's field flag" {
     // Slices hold whole pairs.
     assert error_of(u, pack_bits("010"), h) == "truncated"
 }
+
+/// Parses a slice in data partitions and returns how many macroblocks lost their levels as well.
+fn parse_parts(u: Parsed, h: SliceHeader, a: str, b: Vec<u8>, c: Vec<u8>) -> (PictureSyntax, u64) fails { transfuse.media.Error } {
+    let p = PictureSyntax.new()
+    let st = ParseState.new()
+    p.reset(u.sps, h.structure)
+    st.reset(u.sps)
+    let payload = pack_bits(a)
+    let parts = Partitions.join(mut payload, b, c, [0; 2])
+    parse_slice(mut p, mut st, payload, u.sps, u.pps, h, 0, .Some(parts))?
+    (p, st.lost)
+}
+
+test "slice data partitions hold the same macroblocks as a whole slice" {
+    let u = parse_units(CAVLC_STREAM)?
+    let h = hand_made(u, .P)
+    // P_L0_16x16 with three ones in block 5, I_16x16 beside it, and two skipped macroblocks.
+    let head = "1 1 1 1 1 00100 1 "
+    let inter = "1 00011 000 0101 1 11 "
+    let intra = "1 0001001 1 1 "
+    let whole = parse_one(u, 0, pack_bits("$head$inter${intra}11 011"), h)?
+    assert missing(whole) == 0 && whole.levels.len() == 4
+    let none: Vec<u8> = []
+    let (p, lost) = parse_parts(u, h, "$head${intra}011", pack_bits("11"), pack_bits(inter))?
+    assert p.mbs == whole.mbs && p.levels == whole.levels && lost == 0
+
+    // Without C, B can't be read either: its codes depend on the coefficient counts in C.
+    let (q, both) = parse_parts(u, h, "$head${intra}011", pack_bits("11"), none)?
+    assert missing(q) == 0 && q.levels.is_empty() && both == 2 && q.mbs[0].coded == 0
+
+    // With constrained intra prediction they don't, so the intra macroblock survives.
+    u.pps.constrained_intra = true
+    let (r, one) = parse_parts(u, h, "$head${intra}011", pack_bits("1"), none)?
+    assert missing(r) == 0 && one == 1
+    let (_, zero) = parse_parts(u, h, "$head${intra}011", pack_bits("1"), pack_bits(inter))?
+    assert zero == 0
+}
+
+test "a lost partition B leaves PCM macroblocks grey" {
+    let u = parse_units(CAVLC_STREAM)?
+    let h = hand_made(u, .I)
+    let none: Vec<u8> = []
+    // Four times mb_type 25.
+    let (p, lost) = parse_parts(u, h, "000011010 000011010 000011010 000011010", none, none)?
+    assert lost == 4 && missing(p) == 0 && p.levels.len() == 4 * 384
+    for v in p.levels { assert v == 128 }
+}

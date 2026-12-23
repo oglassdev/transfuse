@@ -135,7 +135,8 @@ pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
     let reorder_frames: Option<u32> = .None
     let max_dec_buffering: Option<u32> = .None
     let frame_rate: Option<[u32; 2]> = .None
-    if r.flag()? && skip_vui(mut r, mut frame_rate)? {
+    let signal = transfuse.media.Signal {}
+    if r.flag()? && parse_vui(mut r, mut frame_rate, mut signal)? {
         reorder_frames = .Some(r.ue()?)
         max_dec_buffering = .Some(r.ue()?)
     }
@@ -144,7 +145,7 @@ pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
         id, profile, constraints, level, chroma, separate_planes, luma_bits, chroma_bits, lossless, scaling, frame_num_bits,
         poc_type, poc_lsb_bits, delta_poc_always_zero, offset_non_ref, offset_top_to_bottom, poc_cycle, max_ref_frames,
         gaps_allowed, mbs_wide: wide.to_u64(), mbs_high: high.to_u64(), frame_mbs_only, mbaff, direct_8x8_inference, crop,
-        reorder_frames, max_dec_buffering, frame_rate,
+        reorder_frames, max_dec_buffering, frame_rate, signal,
     }
 }
 
@@ -154,16 +155,10 @@ fn has_chroma_format(profile: u32) -> bool {
     high || profile == 83 || profile == 86 || profile == 118 || profile == 128 || profile == 134 || profile == 135 || profile == 138 || profile == 139
 }
 
-/// Skips `vui_parameters` (E.1.1) up to `max_num_reorder_frames`, except for the frame rate. Returns
+/// Reads `vui_parameters` (E.1.1) up to `max_num_reorder_frames`. Returns
 /// whether that element is present.
-priv fn skip_vui(mut r: transfuse.bits.Reader, mut frame_rate: Option<[u32; 2]>) -> bool fails { transfuse.media.Error } {
-    if r.flag()? && r.u(8)? == 255 { r.u(32)? }
-    if r.flag()? { r.flag()? }
-    if r.flag()? {
-        r.u(4)?
-        if r.flag()? { r.u(24)? }
-    }
-    if r.flag()? { r.ue()?; r.ue()? }
+priv fn parse_vui(mut r: transfuse.bits.Reader, mut frame_rate: Option<[u32; 2]>, mut signal: transfuse.media.Signal) -> bool fails { transfuse.media.Error } {
+    signal = transfuse.media.Signal.parse(mut r)?
     if r.flag()? {
         // A tick is one field.
         let field_ticks = r.u(32)?
@@ -278,7 +273,6 @@ priv fn fall_back(lists: [ListSyntax], start: ScalingLists, defaults: ScalingLis
 
 /// Parses `slice_header` (7.3.3) of a NAL unit of type 1 or 5.
 pub fn parse_slice_header(payload: [u8], nal_type: u32, nal_ref_idc: u32, sps: [Option<Sps>], pps: [Option<Pps>]) -> SliceHeader fails { transfuse.media.Error } {
-    if nal_type >= 2 && nal_type <= 4 { fail .Unsupported { what: "data partitioning" } }
     let r = transfuse.bits.Reader.new(payload)
     let idr = nal_type == 5
     if idr && nal_ref_idc == 0 { fail .Malformed { what: "nal_ref_idc of an IDR picture" } }

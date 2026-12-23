@@ -61,6 +61,16 @@ fn check_header(h: transfuse.h264.SliceHeader, sps: transfuse.h264.Sps, pps: tra
     assert back == h
 }
 
+test "the signal survives a parameter set, known ratios and others" {
+    let signals = [
+        transfuse.media.Signal { aspect: [16, 11], chroma_location: .Some(1) }, transfuse.media.Signal { aspect: [128, 117], full_range: .Some(true) },
+        transfuse.media.Signal { full_range: .Some(false), primaries: 9, transfer: 16, matrix: 9, chroma_location: .Some(2) },
+        transfuse.media.Signal { aspect: transfuse.media.aspect_of(1_000_000, 3) },
+    ]
+    for signal in signals { check_sps(transfuse.h264.Sps { signal, ..plain_sps() })? }
+    assert transfuse.media.aspect_of(1920, 1080) == [16, 9] && transfuse.media.aspect_of(0, 5) == [0, 0]
+}
+
 test "nal escapes start codes" {
     let cases: [Vec<u8>] = [
         [1, 2, 3, 128], [0, 0, 1, 128], [0, 0, 0, 0, 0, 0, 1, 7], [5, 0, 0, 4, 0, 0, 3], [0, 0, 2, 0, 0, 0, 128], [9, 0, 0], [0], [],

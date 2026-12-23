@@ -127,16 +127,15 @@ pub fn write_sps(sps: transfuse.h264.Sps) -> Vec<u8> {
     }
 
     let restricted = !sps.reorder_frames.is_none() || !sps.max_dec_buffering.is_none()
-    let vui = restricted || !sps.frame_rate.is_none()
+    let vui = restricted || !sps.frame_rate.is_none() || sps.signal != transfuse.media.Signal {}
     w.flag(vui)
     if vui { put_vui(mut w, sps, restricted) }
     nal(7, 3, w.finish())
 }
 
-/// `vui_parameters()` (E.1.1): timing and the bitstream restriction.
+/// `vui_parameters()` (E.1.1): the signal, timing and the bitstream restriction.
 priv fn put_vui(mut w: BitWriter, sps: transfuse.h264.Sps, restricted: bool) {
-    // Aspect ratio, overscan, video signal type and chroma location are left unspecified.
-    w.u(4, 0)
+    sps.signal.write(mut w)
     if sps.frame_rate is .Some(rate) {
         w.flag(true)
         // A tick is one field.

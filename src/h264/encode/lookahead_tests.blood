@@ -82,6 +82,15 @@ test "a cut soon after an IDR picture is only an I picture" {
     }
 }
 
+test "without scene cuts only the longest distance starts sequences" {
+    provide { std.tasks.PoolTasks } {
+        let plans = plan_all(LookaheadOptions { scene_cuts: false, max_key: 10, ..standard() }, two_scenes())
+        assert [p.frame for p in plans if p.kind is .I] == [0, 10, 20]
+        let all = plan_all(LookaheadOptions { max_key: 1, min_key: 1, ..standard() }, two_scenes())
+        assert count(all, .I) == 25 && all.all { p => p.idr }
+    }
+}
+
 test "a flash is not a cut" {
     provide { std.tasks.PoolTasks } {
         let pictures = [flat_picture(8) { x, y => texture(x, y, 1) + (if t == 9 { 140 } else { 0 }) } for t in 0..20i32]
