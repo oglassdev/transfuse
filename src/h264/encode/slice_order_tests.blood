@@ -5,7 +5,7 @@ namespace transfuse.h264.encode
 priv fn follow(o: LookaheadOptions, count: u64) -> (u64, u64) needs { std.tasks.Tasks } {
     let pictures = [flat_picture(8) { x, y => texture(x + 2 * t, y, if t < 29 { 1 } else { 2 }) } for t in 0..count.to_i32()]
     let format = VideoFormat { width: WIDE * 16, height: HIGH * 16, rate: [25, 1] }
-    let (sps, _) = EncodeOptions { format, refs: o.refs.to_u32(), max_b: o.max_b }.sets()
+    let (sps, _) = EncodeOptions { format, refs: o.refs.to_u32(), max_b: .Some(o.max_b) }.sets()
     let order = SliceOrder.new(sps.max_ref_frames)
     let dpb = transfuse.h264.Dpb.new()
     let actions: Vec<transfuse.h264.Action> = []

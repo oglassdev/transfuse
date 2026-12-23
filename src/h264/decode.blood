@@ -27,7 +27,7 @@ priv struct Job {
 }
 
 /// Pictures on their way through the decoder together. Jobs past `count` only keep their buffers.
-priv struct Batch { jobs: Vec<Job>, count: u64, bytes: u64 }
+priv struct Batch { jobs: Vec<Job>, count: u64, samples: u64, bytes: u64 }
 
 /// What planning a NAL unit led to.
 @derive(Copy, Eq)
@@ -58,6 +58,9 @@ priv struct Decoder {
     parsed: Batch
     /// The last planned job still takes slices.
     open: bool
+    /// The slot of the last closed picture.
+    last: Option<u16>
+    chain: transfuse.media.Chain
     /// Threads at work.
     width: u64
     renderer: Renderer
@@ -68,11 +71,18 @@ priv fn Decoder.new(width: u64) -> Decoder {
         sps: [.None for _ in 0..32], pps: [.None for _ in 0..256],
         sps_bytes: [[] for _ in 0..32], pps_bytes: [[] for _ in 0..256],
         scales: [.None for _ in 0..256], stale_scales: false,
-        dpb: Dpb.new(), format: .None, planned: Batch.new(), parsed: Batch.new(), open: false, width, renderer: Renderer.new(),
+        dpb: Dpb.new(), format: .None, planned: Batch.new(), parsed: Batch.new(), open: false, last: .None, chain: transfuse.media.Chain.new(), width, renderer: Renderer.new(),
     }
 }
 
-priv fn Batch.new() -> Batch { Batch { jobs: [], count: 0, bytes: 0 } }
+/// Keeps the jobs' buffers.
+priv fn Batch.empty(mut b: Batch) {
+    b.count = 0
+    b.samples = 0
+    b.bytes = 0
+}
+
+priv fn Batch.new() -> Batch { Batch { jobs: [], count: 0, samples: 0, bytes: 0 } }
 
 /// Decodes an Annex B stream and hands every picture to `emit` in output order. If the stream fails,
 /// the pictures decoded until then are handed over first.
@@ -152,7 +162,7 @@ priv fn Decoder.plan_slice(mut d: Decoder, data: [u8], span: transfuse.bits.NalS
 
     if d.open && !same_picture(d.planned.jobs[d.planned.count - 1].slices[0].header, h, sps) { d.close_picture() }
     if !d.open {
-        if d.planned.count >= d.most_pictures(sps) || d.planned.bytes >= BATCH_BYTES { return .Full }
+        if d.batch_is_full(sps) { return .Full }
         let format = format_of(sps)
         if !h.idr && (d.format ?? format) != format { fail .Malformed { what: "picture format change without an IDR picture" } }
         d.format = .Some(format)
@@ -164,6 +174,7 @@ priv fn Decoder.plan_slice(mut d: Decoder, data: [u8], span: transfuse.bits.NalS
         job.target = d.dpb.begin(sps, h, mut job.before)
         d.planned.jobs[at] = move job
         d.planned.count += 1
+        d.planned.samples += sps.mbs_wide * sps.mbs_high * (if d.planned.jobs[at].target.pic.structure is .Frame { 256 } else { 128 })
         d.open = true
     }
     let at = d.planned.count - 1
@@ -173,6 +184,12 @@ priv fn Decoder.plan_slice(mut d: Decoder, data: [u8], span: transfuse.bits.NalS
     d.planned.jobs[at].slices.push(Slice { header: h, refs })
     d.planned.jobs[at].payloads.push(span)
     .Done
+}
+
+priv fn Decoder.batch_is_full(d: Decoder, sps: Sps) -> bool {
+    let b = d.planned
+    b.count >= d.most_pictures(sps) || b.bytes >= BATCH_BYTES
+        || (b.count > 0 && d.chain.fills_batch(b.count, b.samples, b.bytes))
 }
 
 /// Pictures in a batch: enough to keep every thread busy, but no more than fit in the caches when
@@ -188,6 +205,12 @@ priv fn Job.new() -> Job {
         sps: 0, target: Target { slot: 0, second_field: false, pic }, before: [], after: [], rest: [], slices: [], payloads: [],
         syntax: PictureSyntax.new(), state: ParseState.new(), failure: .None,
     }
+}
+
+/// Whether the picture can predict from the one in `slot`, or completes its frame.
+priv fn Job.refers_to(j: Job, slot: u16) -> bool {
+    if j.target.second_field && j.target.slot == slot { return true }
+    j.slices.any { s => s.refs.lists[0].any({ r => r.slot == slot }) || s.refs.lists[1].any({ r => r.slot == slot }) }
 }
 
 /// Empties the job but keeps its larger buffers.
@@ -211,6 +234,9 @@ priv fn Decoder.close_picture(mut d: Decoder) {
     if !d.open { return }
     d.open = false
     let at = d.planned.count - 1
+    let job = d.planned.jobs[at]
+    if d.last is .Some(slot) { d.chain.add(job.refers_to(slot)) }
+    d.last = .Some(job.target.slot)
     if d.sps[d.planned.jobs[at].sps] is .Some(sps) {
         d.dpb.finish(sps, d.planned.jobs[at].slices[0].header, mut d.planned.jobs[at].after)
         let end = d.dpb.clone()
@@ -232,8 +258,7 @@ priv fn Decoder.advance<E>(mut d: Decoder, data: [u8], emit: |transfuse.media.Pi
     if d.width < 2 {
         next.parse(data, sets)
         Renderer.render<E>(mut d.renderer, mut next.jobs.slice_mut(0, next.count), sets, emit)?
-        next.count = 0
-        next.bytes = 0
+        next.empty()
         d.planned = move next
         return
     }
@@ -251,8 +276,7 @@ priv fn Decoder.advance<E>(mut d: Decoder, data: [u8], emit: |transfuse.media.Pi
         Renderer.render<E>(mut d.renderer, mut ready.jobs.slice_mut(0, ready.count), sets, emit)?
         d.parsed = std.tasks.Task.join_ok(move parsing)
     }
-    ready.count = 0
-    ready.bytes = 0
+    ready.empty()
     d.planned = move ready
 }
 

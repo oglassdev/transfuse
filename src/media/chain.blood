@@ -1,0 +1,28 @@
+namespace transfuse.media
+
+/// Tells whether pictures mostly refer to the one decoded right before them, as in low-delay streams.
+/// Those have to wait for each other, so many of them in a batch only take memory and cache.
+@derive(Copy)
+pub struct Chain {
+    /// Goes up with every picture that refers to the one before and down twice as fast with others, so
+    /// a single intra picture doesn't end a chain, and hierarchies of B pictures never look like one.
+    priv score: u64
+}
+
+/// The highest score, which means a chain.
+priv const LONG: u64 = 6
+
+/// A stream starts out as nearly a chain, so that its first batch stays small if it is one.
+pub fn Chain.new() -> Chain { Chain { score: LONG - 2 } }
+
+/// Takes note of the next picture in decoding order.
+pub fn Chain.add(mut c: Chain, refers_to_last: bool) {
+    c.score = if refers_to_last { std.num.min(c.score + 1, LONG) } else { std.num.max(c.score, 2) - 2 }
+}
+
+/// Whether a batch that ends with the last picture has enough. One thread parses a picture of a chain
+/// while all others reconstruct the picture before, so the more bits per sample, the more pictures it
+/// takes to keep up: one for every tenth of a bit.
+pub fn Chain.fills_batch(c: Chain, pictures: u64, samples: u64, bytes: u64) -> bool {
+    c.score == LONG && 80 * bytes < pictures * samples
+}

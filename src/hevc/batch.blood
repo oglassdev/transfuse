@@ -24,6 +24,8 @@ pub struct Batch {
     /// The first `len` jobs are in use.
     pub len: u64
     pub levels: u64
+    /// Up to the last picture.
+    priv chain: transfuse.media.Chain
     /// By slot: one more than the level of the picture in this batch that takes it, or 0.
     priv made: Vec<u64>
     /// Motion being derived, with its job.
@@ -32,7 +34,7 @@ pub struct Batch {
 
 priv struct MotionWork { job: u64, motion: Motion }
 
-pub fn Batch.new() -> Batch { Batch { jobs: [], len: 0, levels: 0, made: [], work: [] } }
+pub fn Batch.new() -> Batch { Batch { jobs: [], len: 0, levels: 0, chain: transfuse.media.Chain.new(), made: [], work: [] } }
 
 pub fn Batch.clear(mut b: Batch) {
     b.len = 0
@@ -40,9 +42,11 @@ pub fn Batch.clear(mut b: Batch) {
     b.made.clear()
 }
 
-/// Gathers the next pictures, up to the first failure. Returns whether the stream ended.
-pub fn Batch.plan(mut b: Batch, mut planner: Planner, threads: u64) -> bool fails { transfuse.media.Error } {
+/// Gathers the pictures after those of `earlier`, up to the first failure. Returns whether the stream ended.
+pub fn Batch.plan(mut b: Batch, mut planner: Planner, earlier: Batch, threads: u64) -> bool fails { transfuse.media.Error } {
     b.clear()
+    b.chain = earlier.chain
+    let before: Option<u16> = if earlier.len == 0 { .None } else { .Some(earlier.jobs[earlier.len - 1].plan.target.slot) }
     planner.start_batch()
     let most = std.num.clamp(threads / 2, 1, MOST_SLOTS)
     let slots = 0u64
@@ -65,8 +69,11 @@ pub fn Batch.plan(mut b: Batch, mut planner: Planner, threads: u64) -> bool fail
         samples += taken * planner.parameters[plan.parameters].sps.width * planner.parameters[plan.parameters].sps.height
         for s in plan.segments { bytes += s.payload.len() }
         let ended = failure is .Some(_)
+        if before is .Some(slot) { b.chain.add(plan.refers_to(slot)) }
+        before = .Some(plan.target.slot)
         b.add(move plan, move failure)
         if ended { return true }
+        if b.chain.fills_batch(b.len, samples, bytes) { break }
     }
     false
 }

@@ -39,9 +39,8 @@ priv fn run<E>(data: [u8], verify: bool, emit: |transfuse.media.Picture| -> () f
     let ended = false
     while !ended || parsed.len > 0 {
         lanes[0].batch.clear()
-        if parsed.len == 0 && planner.is_crowded() { planner.trim() }
-        if !ended && !planner.is_crowded() {
-            ended = try { lanes[0].batch.plan(mut planner, threads)? } catch { e => { unplanned = .Some(move e); true } }
+        if !ended {
+            ended = try { lanes[0].batch.plan(mut planner, parsed, threads)? } catch { e => { unplanned = .Some(move e); true } }
         }
         std.tasks.par_for_chunks_mut(mut lanes, 1) { i, mut lane =>
             if i == 0 { lane[0].batch.parse(planner.parameters, parsed, store) }

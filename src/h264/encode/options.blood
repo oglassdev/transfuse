@@ -16,13 +16,15 @@ pub struct EncodeOptions {
     pub tune: Tune = .Ssim
     /// Reference frames.
     pub refs: u32 = 5
-    /// Longest run of B pictures.
-    pub max_b: u64 = 7
+    /// Longest run of B pictures. `None` leaves it to the effort.
+    pub max_b: Option<u64> = .None
     /// Pictures between IDR pictures, at most.
     pub max_key: u64 = 250
     /// From 0, the fastest, to 5, the smallest files.
     pub effort: u32 = 3
 }
+
+priv fn EncodeOptions.longest_run(o: EncodeOptions) -> u64 { o.max_b ?? (if o.effort == 0 { 3 } else { 7 }) }
 
 /// Levels of B pictures that others refer to, if there are references enough.
 priv const PYRAMID: u64 = 3
@@ -32,7 +34,7 @@ fn EncodeOptions.planning(o: EncodeOptions) -> LookaheadOptions {
     let coded = coded_format(f.width, f.height)
     LookaheadOptions {
         mbs_wide: coded.width / 16, mbs_high: coded.height / 16, frame_rate: f.rate[0].to_f64() / f.rate[1].to_f64(), rate: o.rate,
-        max_b: o.max_b, pyramid: PYRAMID, refs: o.refs.to_u64(), max_key: o.max_key, min_key: std.num.max(o.max_key / 10, 1),
+        max_b: o.longest_run(), pyramid: PYRAMID, refs: o.refs.to_u64(), max_key: o.max_key, min_key: std.num.max(o.max_key / 10, 1),
         texture: match o.tune { .Psnr => 0.0, .Ssim => 1.7 },
     }
 }
@@ -43,7 +45,7 @@ fn EncodeOptions.sets(o: EncodeOptions) -> (transfuse.h264.Sps, transfuse.h264.P
     let coded = coded_format(f.width, f.height)
     let wide = coded.width / 16
     let high = coded.height / 16
-    let reordered = if o.max_b == 0 || o.refs < 2 { 0 } else { std.num.min(o.refs - 1, (PYRAMID + 1).to_u32()) }
+    let reordered = if o.longest_run() == 0 || o.refs < 2 { 0 } else { std.num.min(o.refs - 1, (PYRAMID + 1).to_u32()) }
     let sps = transfuse.h264.Sps {
         id: 0, profile: 100, constraints: 0, level: level_of(wide, high, f.rate, o.refs), chroma: .C420, separate_planes: false,
         luma_bits: 8, chroma_bits: 8, lossless: false, scaling: [], frame_num_bits: 8, poc_type: 0, poc_lsb_bits: 8,

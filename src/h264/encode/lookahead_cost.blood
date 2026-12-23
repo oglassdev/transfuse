@@ -77,11 +77,15 @@ priv fn half_row(s: [i16], at: u64, stride: u64, fx: i32, fy: i32) -> simd<i16, 
     (load8(a, 0) + load8(a, 1) + load8(b, 0) + load8(b, 1) + splat8(2)) >> splat8(2)
 }
 
+/// `std.num.clamp`, which isn't inlined.
+@inline(always)
+priv fn within(v: i32, least: i32, most: i32) -> i32 { std.num.min(std.num.max(v, least), most) }
+
 /// The sample a block shifted by `s` starts at, kept inside the padding.
 @inline(always) @overflow(wrap)
 priv fn place(size: LowSize, x: u64, y: u64, s: Shift) -> u64 {
-    let px = std.num.clamp(x.to_i32() + (s.x >> 1), -16, size.wide.to_i32() * 8 + 8)
-    let py = std.num.clamp(y.to_i32() + (s.y >> 1), -16, size.high.to_i32() * 8 + 8)
+    let px = within(x.to_i32() + (s.x >> 1), -16, size.wide.to_i32() * 8 + 8)
+    let py = within(y.to_i32() + (s.y >> 1), -16, size.high.to_i32() * 8 + 8)
     (size.at.to_i32() + py * size.stride.to_i32() + px).to_u64()
 }
 
@@ -97,15 +101,61 @@ priv fn copy_block(cur: [i16], size: LowSize, x: u64, y: u64) -> [i16; 64] {
     out
 }
 
-@overflow(wrap)
-priv fn sad_at(cur: [i16; 64], ref: [i16], size: LowSize, x: u64, y: u64, s: Shift) -> i32 {
+/// Two rows of eight samples.
+@inline(always)
+priv fn rows16(s: [i16], at: u64, stride: u64) -> simd<i16, 16> {
+    let a = load8(s, at).to_array()
+    let b = load8(s, at + stride).to_array()
+    std.simd.i16x16.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+@inline(always)
+priv fn splat16(v: i16) -> simd<i16, 16> { std.simd.i16x16.splat(v) }
+
+/// Sum of absolute differences at a shift by whole samples.
+@inline(always) @overflow(wrap)
+priv fn sad_whole(cur: [i16; 64], ref: [i16], size: LowSize, x: u64, y: u64, s: Shift) -> i32 {
+    // Tells the compiler that nothing below overflows.
+    let w = size.stride & 0xffff
     let at = place(size, x, y, s)
+    let r = ref[at..at + 7 * w + 8]
     let c = cur[0..64]
-    let sum = splat8(0)
-    for i in 0..8u64 {
-        sum = sum + abs8(load8(c, 8 * i) - half_row(ref, at + i * size.stride, size.stride, s.x & 1, s.y & 1))
+    let sum = splat16(0)
+    for i in 0..4u64 {
+        let d = std.simd.i16x16.load_slice(c, 16 * i) - rows16(r, 2 * i * w, w)
+        sum = sum + std.simd.i16x16.max(d, splat16(0) - d)
     }
-    total8(sum)
+    std.simd.i32x8.reduce_add(std.simd.i16x16.madd(sum, splat16(1)))
+}
+
+/// The same at a shift by half a sample across, down or both.
+@overflow(wrap)
+priv fn sad_half(cur: [i16; 64], ref: [i16], size: LowSize, x: u64, y: u64, s: Shift) -> i32 {
+    let w = size.stride & 0xffff
+    let at = place(size, x, y, s)
+    let r = ref[at..at + 8 * w + 9]
+    let c = cur[0..64]
+    // From the first sample to the other one or two pairs of a prediction.
+    let right = (s.x & 1).to_u64()
+    let down = (s.y & 1).to_u64() * w
+    let sum = splat16(0)
+    for i in 0..4u64 {
+        let k = 2 * i * w
+        let p = if right != 0 && down != 0 {
+            (rows16(r, k, w) + rows16(r, k + 1, w) + rows16(r, k + w, w) + rows16(r, k + w + 1, w) + splat16(2)) >> splat16(2)
+        } else {
+            (rows16(r, k, w) + rows16(r, k + right + down, w) + splat16(1)) >> splat16(1)
+        }
+        let d = std.simd.i16x16.load_slice(c, 16 * i) - p
+        sum = sum + std.simd.i16x16.max(d, splat16(0) - d)
+    }
+    std.simd.i32x8.reduce_add(std.simd.i16x16.madd(sum, splat16(1)))
+}
+
+@inline(always)
+priv fn is_whole(s: Shift) -> bool { ((s.x | s.y) & 1) == 0 }
+@inline(always)
+priv fn sad_at(cur: [i16; 64], ref: [i16], size: LowSize, x: u64, y: u64, s: Shift) -> i32 {
+    if is_whole(s) { sad_whole(cur, ref, size, x, y, s) } else { sad_half(cur, ref, size, x, y, s) }
 }
 
 @overflow(wrap)
@@ -308,14 +358,14 @@ priv fn inter_costs(cur: [i16], ref: [i16], intra: [u16], size: LowSize, closer:
 @inline(always) @overflow(wrap)
 priv fn extend(s: Shift, from: i32, to: i32) -> Shift { limit(Shift { x: s.x * to / from, y: s.y * to / from }) }
 @inline(always)
-priv fn limit(s: Shift) -> Shift { Shift { x: std.num.clamp(s.x, -MAX_SHIFT, MAX_SHIFT), y: std.num.clamp(s.y, -MAX_SHIFT, MAX_SHIFT) } }
+priv fn limit(s: Shift) -> Shift { Shift { x: within(s.x, -MAX_SHIFT, MAX_SHIFT), y: within(s.y, -MAX_SHIFT, MAX_SHIFT) } }
 
 @overflow(wrap)
 priv fn search_block(source: [i16], ref: [i16], size: LowSize, x: u64, y: u64, near: [Shift; 5]) -> (Shift, i32) {
     let cur = copy_block(source, size, x, y)
     let p = Shift { x: median(near[0].x, near[1].x, near[2].x), y: median(near[0].y, near[1].y, near[2].y) }
     let best = Shift { x: 0, y: 0 }
-    let cost = sad_at(cur, ref, size, x, y, best) + shift_cost(best, p)
+    let cost = sad_whole(cur, ref, size, x, y, best) + shift_cost(best, p)
     let starts = [p, near[0], near[1], near[2], near[3], near[4]]
     for i in 0..6u64 {
         let s = starts[i]
@@ -327,9 +377,9 @@ priv fn search_block(source: [i16], ref: [i16], size: LowSize, x: u64, y: u64, n
     }
     // An average error below one needs no search.
     if cost > 64 {
-        if (best.x | best.y) & 1 != 0 {
+        if !is_whole(best) {
             best = Shift { x: best.x & -2, y: best.y & -2 }
-            cost = sad_at(cur, ref, size, x, y, best) + shift_cost(best, p)
+            cost = sad_whole(cur, ref, size, x, y, best) + shift_cost(best, p)
         }
         // Hexagons of radius 2. Each step only has the three corners the last one didn't see.
         let from = 0u64
@@ -340,23 +390,27 @@ priv fn search_block(source: [i16], ref: [i16], size: LowSize, x: u64, y: u64, n
             for k in from..from + count {
                 let corner = HEXAGON[k % 6]
                 let s = limit(Shift { x: centre.x + 2 * corner[0], y: centre.y + 2 * corner[1] })
-                let c = sad_at(cur, ref, size, x, y, s) + shift_cost(s, p)
+                let c = sad_whole(cur, ref, size, x, y, s) + shift_cost(s, p)
                 if c < cost { cost = c; best = s; towards = k % 6 }
             }
             if towards == 6 { break }
             from = towards + 5
             count = 3
         }
-        // The four nearest samples, then half samples.
-        for i in 0..3i32 {
-            let step = if i == 0 { 2 } else { 1 }
+        let centre = best
+        for k in 0..4u64 {
+            let s = limit(Shift { x: centre.x + 2 * CROSS[k][0], y: centre.y + 2 * CROSS[k][1] })
+            let c = sad_whole(cur, ref, size, x, y, s) + shift_cost(s, p)
+            if c < cost { cost = c; best = s }
+        }
+        for _ in 0..2 {
             let centre = best
             for k in 0..4u64 {
-                let s = limit(Shift { x: centre.x + step * CROSS[k][0], y: centre.y + step * CROSS[k][1] })
+                let s = limit(Shift { x: centre.x + CROSS[k][0], y: centre.y + CROSS[k][1] })
                 let c = sad_at(cur, ref, size, x, y, s) + shift_cost(s, p)
                 if c < cost { cost = c; best = s }
             }
-            if i > 0 && best == centre { break }
+            if best == centre { break }
         }
     }
     (best, satd_at(cur, ref, size, x, y, best) + shift_cost(best, p))

@@ -9,7 +9,7 @@ pub struct LookaheadOptions {
     /// Pictures to look at beyond the last coded P or I picture.
     pub window: u64 = 40
     /// Longest run of B pictures.
-    pub max_b: u64 = 15
+    pub max_b: u64 = 7
     /// Choose run lengths by cost. Otherwise every run is as long as it can be.
     pub adaptive_b: bool = true
     /// Levels of B pictures that others refer to. Capped at `refs - 2`.
@@ -24,10 +24,10 @@ pub struct LookaheadOptions {
     /// Strength of QP offsets by texture: 3 follows SSIM fully, 0 is best for PSNR.
     pub texture: f64 = 1.7
     /// QP decrease per doubling of a macroblock's value to later pictures.
-    pub tree: f64 = 1.5
+    pub tree: f64 = 1.4
     /// Quantiser step ratios of P to I and of the last level of B to P pictures.
-    pub ip_ratio: f64 = 1.5
-    pub pb_ratio: f64 = 1.4
+    pub ip_ratio: f64 = 1.4
+    pub pb_ratio: f64 = 1.3
     /// Without `tree`, 1 keeps QP constant and 0 the bits per picture.
     pub complexity_share: f64 = 0.6
 }

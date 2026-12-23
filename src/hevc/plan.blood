@@ -1,5 +1,8 @@
 namespace transfuse.hevc
 
+/// Parameter set pairs to keep before replacing any.
+priv const KEPT_PARAMETERS: u64 = 8
+
 /// A parameter set pair in use, with what later phases derive from it.
 pub struct Parameters {
     pub sps: Sps
@@ -8,6 +11,8 @@ pub struct Parameters {
     pub geometry: Geometry
     /// Which stored parameter sets these came from.
     priv versions: [u64; 2]
+    /// The last batch that used them.
+    priv batch: u64
 }
 
 /// One slice segment NAL unit, ready for entropy decoding.
@@ -31,6 +36,11 @@ pub struct PicturePlan {
     /// What is still to be output if decoding ends after this picture.
     pub rest: Vec<Action>
     pub hash: Option<PictureHash>
+}
+
+/// Whether a slice of the picture can predict from the picture in `slot`.
+pub fn PicturePlan.refers_to(p: PicturePlan, slot: u16) -> bool {
+    p.slices.any { s => s.refs.lists[0].any({ r => r.slot == slot }) || s.refs.lists[1].any({ r => r.slot == slot }) }
 }
 
 /// `nal_unit_header()` (7.3.1.2), and `first_slice_segment_in_pic_flag` if this is a slice segment.
@@ -59,7 +69,10 @@ pub struct Planner {
     priv stored_sps: Vec<Stored>
     priv stored_pps: Vec<Stored>
     priv versions: u64
+    /// Those in use, and some that later pictures may use again.
     pub parameters: Vec<Parameters>
+    /// Batches started.
+    priv batch: u64
     priv dpb: Dpb
     /// The picture being gathered, if any.
     priv open: Vec<PicturePlan>
@@ -73,18 +86,16 @@ pub fn Planner.new(data: [u8]) -> Planner from { data } {
         sps: [.None for _ in 0..16u64], pps: [.None for _ in 0..64u64],
         stored_sps: [Stored { payload: [], version: 0 } for _ in 0..16u64],
         stored_pps: [Stored { payload: [], version: 0 } for _ in 0..64u64],
-        versions: 0, parameters: [], dpb: Dpb.new(), open: [], skipping: false,
+        versions: 0, parameters: [], batch: 0, dpb: Dpb.new(), open: [], skipping: false,
     }
 }
 
-/// Whether so many parameter sets have piled up that planned pictures should finish and `trim` run.
-pub fn Planner.is_crowded(p: Planner) -> bool { p.parameters.len() > 8 }
-
-/// Forgets all parameter sets in use. Call when every planned picture is decoded.
-pub fn Planner.trim(mut p: Planner) { if p.open.is_empty() { p.parameters.clear() } }
-
-/// Starts a batch of pictures for `Dpb.start_batch`.
-pub fn Planner.start_batch(mut p: Planner) { p.dpb.start_batch() }
+/// Starts a batch of pictures for `Dpb.start_batch`. From now on, the parameter sets that only batches
+/// before the last one used may be replaced.
+pub fn Planner.start_batch(mut p: Planner) {
+    p.batch += 1
+    p.dpb.start_batch()
+}
 
 /// The next picture in decoding order, or `None` at the end of the stream.
 pub fn Planner.next_picture(mut p: Planner) -> Option<PicturePlan> fails { transfuse.media.Error } {
@@ -153,11 +164,25 @@ priv fn Planner.activate(mut p: Planner, pps_id: u64) -> u64 fails { transfuse.m
     let .Some(raw) = p.pps[pps_id] else { fail .Malformed { what: "a slice names a missing PPS" } }
     let .Some(sps) = p.sps[raw.sps_id.to_u64()] else { fail .Malformed { what: "a PPS names a missing SPS" } }
     let versions = [p.stored_sps[raw.sps_id.to_u64()].version, p.stored_pps[pps_id].version]
-    for i in 0..p.parameters.len() { if p.parameters[i].versions == versions { return i } }
+    for i in 0..p.parameters.len() {
+        if p.parameters[i].versions == versions {
+            p.parameters[i].batch = p.batch
+            return i
+        }
+    }
     let pps = raw.clone()
     resolve_tiles(mut pps, sps)?
     let geometry = Geometry.of(sps, pps)
-    let made = Parameters { sps: sps.clone(), pps: move pps, geometry: move geometry, versions }
+    let made = Parameters { sps: sps.clone(), pps: move pps, geometry: move geometry, versions, batch: p.batch }
+    if p.parameters.len() >= KEPT_PARAMETERS {
+        let oldest = 0u64
+        for i in 0..p.parameters.len() { if p.parameters[i].batch < p.parameters[oldest].batch { oldest = i } }
+        // The batch before may still be on its way.
+        if p.parameters[oldest].batch + 1 < p.batch {
+            p.parameters[oldest] = move made
+            return oldest
+        }
+    }
     p.parameters.push(move made)
     p.parameters.len() - 1
 }

@@ -160,7 +160,7 @@ test "busy macroblocks give up quality to flat ones" {
 
 test "constant QP keeps the usual distance between picture types" {
     provide { std.tasks.PoolTasks } {
-        let plans = plan_all(LookaheadOptions { ip_ratio: 1.4, pb_ratio: 1.3, ..planning(.Constant { qp: 30 }) }, [flat_picture(8) { x, y => texture(x, y, 1) } for _ in 0..9])
+        let plans = plan_all(planning(.Constant { qp: 30 }), [flat_picture(8) { x, y => texture(x, y, 1) } for _ in 0..9])
         for p in plans {
             assert p.qp_offsets.is_empty()
             assert p.qp == (match p.kind { .I => 27, .P => 30, .B => if p.reference { 31 } else { 32 } })
