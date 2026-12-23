@@ -12,8 +12,6 @@ struct Prospect {
     blocks: [SearchBlock; 2]
     /// The references to search, as bits by list.
     refs: [u32; 2]
-    /// Search for pairs of vectors too.
-    pairs: bool
 }
 
 const ALL_REFS: [u32; 2] = [0xffff_ffff; 2]
@@ -102,7 +100,7 @@ fn Workbench.search_guess(mut w: Workbench, c: PictureContext, p: Prospect, i: u
     let (a, b) = (one.sides[0].cost, one.sides[1].cost)
     let best = if b < a { one.sides[1] } else { one.sides[0] }
     let refs = [one.sides[0].unit.refs[0], one.sides[1].unit.refs[1]]
-    let near = p.pairs && a != NEVER && b != NEVER && std.num.max(a, b) / 2 <= best.cost
+    let near = a != NEVER && b != NEVER && std.num.max(a, b) / 2 <= best.cost
     // 8x4 and 4x8 units can't have two vectors.
     if near && p.blocks[i].w + p.blocks[i].h != 12 { w.search_both(c, p, i, one, mut best) }
     if c.effort.chroma && best.cost != NEVER { best.cost += chroma_error(w.search, c.planes, c.plane_of, p.blocks[i], best.unit, mut w.seeds, mut w.pairs, mut w.work) }

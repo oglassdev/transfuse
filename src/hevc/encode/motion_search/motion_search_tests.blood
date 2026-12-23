@@ -133,7 +133,7 @@ fn fresh_error(src: CtuSource, planes: [RefPlanes], b: SearchBlock, u: transfuse
 fn is_stored(u: transfuse.hevc.MotionUnit) -> bool {
     let bits = 0i16
     for l in 0..2u64 { if u.refs[l] >= 0 { bits |= u.mvs[l].x | u.mvs[l].y } }
-    bits & (if is_pair(u) { 3 } else { 1 }) == 0
+    bits & (if u.refs[0] >= 0 && u.refs[1] >= 0 { 3 } else { 1 }) == 0
 }
 
 test "errors are those of the decoder's prediction, inside and far outside" {
