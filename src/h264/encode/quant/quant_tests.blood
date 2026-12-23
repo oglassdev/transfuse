@@ -164,14 +164,19 @@ test "a fine quantiser keeps every sample, and a plain one keeps it exactly" {
         let grids = [FlagGrid.of(c.left, c.top, 0, 0, false); 3]
         let levels: Vec<i32> = []
         for n in 0..16u64 {
-            let b = c.block4(mut t, scales, source, mut s, n, [grids[0].inc(n), grids[1].inc(n), grids[2].inc(n)], 255, mut levels)
-            for p in 0..3u64 { grids[p].set(n, ((b.planes >> p.to_u8()) & 1) != 0) }
+            let b = c.choose_block4(mut t, source, s, n, [grids[0].inc(n), grids[1].inc(n), grids[2].inc(n)], n % BLOCK_SLOTS)
+            c.keep_block4(t, scales, source, mut s, n, b, 255, mut levels)
+            for p in 0..3u64 { grids[p].set(n, ((b.residual.planes >> p.to_u8()) & 1) != 0) }
         }
         for p in 0..planes_like_luma(format) { assert squared_error(source, s, p, shape) <= most }
         s = [128; 1632]
         levels.clear()
         let cbp = 0u8
-        for i in 0..4u64 { cbp |= c.block8(mut t, scales, source, mut s, i, [0; 3], cbp, 255, mut levels).cbp }
+        for i in 0..4u64 {
+            let b = c.choose_block8(mut t, source, s, i, [0; 3], cbp, i)
+            c.keep_block8(t, scales, source, mut s, i, b, 255, mut levels)
+            cbp |= b.residual.cbp
+        }
         for p in 0..planes_like_luma(format) { assert squared_error(source, s, p, shape) <= most }
     }
 }

@@ -9,12 +9,13 @@ struct Trial {
     motion: transfuse.h264.Direct
     /// Residual blocks as the decoder has them.
     levels: Vec<i32>
-    /// Prediction, then reconstruction, with the neighbouring samples around it.
+    /// Prediction, then for the best trial its reconstruction, with the neighbouring samples around it.
     s: [i16; 1632]
-    right: MbBorder
-    bottom: MbBorder
-    run: QpRun
-    /// Squared error plus bits by `Lambda.ssd`, times 65536. Not less than any other if lossless coding has an error.
+    /// Squared error, that of chroma counting as much as luma's that is worth as many bits, and the bits of the
+    /// residual, which include the choice of `cbp`. Both are the quantiser's estimates.
+    error: f32
+    bits: f32
+    /// Squared error plus all bits by `Lambda.ssd`, times 65536. Not less than any other if lossless coding has an error.
     cost: u64
 }
 
@@ -25,8 +26,7 @@ const NO_MOTION: transfuse.h264.Direct = transfuse.h264.Direct { refs: [[-1; 4];
 
 priv fn Trial.new() -> Trial {
     Trial {
-        mb: transfuse.h264.Mb {}, mvds: [STILL; 32], mvd_count: 0, motion: NO_MOTION, levels: Vec.with_capacity(MOST_LEVELS), s: [0; 1632],
-        right: MbBorder {}, bottom: MbBorder {}, run: QpRun { qp: 0 }, cost: NO_COST,
+        mb: transfuse.h264.Mb {}, mvds: [STILL; 32], mvd_count: 0, motion: NO_MOTION, levels: Vec.with_capacity(MOST_LEVELS), s: [0; 1632], error: 0.0, bits: 0.0, cost: NO_COST,
     }
 }
 priv const NO_COST: u64 = 0xffff_ffff_ffff_ffff
@@ -65,6 +65,8 @@ fn Current.restart(cur: Current, shape: transfuse.h264.Shape, kind: transfuse.h2
     t.motion = NO_MOTION
     t.levels.clear()
     cur.surround(shape, mut t.s)
+    t.error = 0.0
+    t.bits = 0.0
     t.cost = NO_COST
 }
 
@@ -99,6 +101,8 @@ fn Current.quantizer(cur: Current, c: PictureContext, costs: ResidualCosts, inte
 fn Trial.take(mut t: Trial, r: Residual) {
     t.mb.coded |= r.coded
     t.mb.cbp |= r.cbp
+    t.error += r.error
+    t.bits += r.bits
 }
 
 /// Codes the residual of chroma that isn't coded like luma. Its prediction is in place.
@@ -112,18 +116,47 @@ priv fn Current.error_of(cur: Current, s: [i16], shape: transfuse.h264.Shape, p:
     block_ssd(cur.source, s, transfuse.h264.PLANE_AT[p], shape.width[p], shape.height[p]).to_u64()
 }
 
-/// Reconstructs a trial from its prediction and levels, and works out its cost.
+/// What the residual costs so far.
+@inline @overflow(wrap)
+fn Current.residual_cost(cur: Current, t: Trial) -> u64 { (t.error * 65536.0 + t.bits * cur.lambda.ssd.to_f32()).to_u64() }
+
+/// Works out the cost of a trial whose residual is chosen.
 @overflow(wrap)
 fn Current.finish(cur: Current, c: PictureContext, mut w: Workbench, mut t: Trial) {
+    let run = cur.run
+    let right = MbBorder { available: true }
+    let bottom = MbBorder { available: true }
+    w.frozen.bits = 0
+    put_head(mut w.frozen, c.params, cur.left, cur.top, t.mb, t.mvds, mut run, mut right, mut bottom)
+    // The head has `cbp` as well.
+    let bits = w.frozen.bits.to_f32() + t.bits - cur.pattern_bits(c, w.costs, t.mb)
+    t.cost = if cur.lossless && t.error > 0.0 { NO_COST } else { ((t.error + bits * (cur.lambda.ssd.to_f32() / 65536.0)) * 65536.0).to_u64() }
+}
+
+/// What the quantiser counts for `coded_block_pattern`, or its part of `mb_type`.
+@inline(always) @overflow(wrap)
+priv fn Current.pattern_bits(cur: Current, c: PictureContext, costs: ResidualCosts, mb: transfuse.h264.Mb) -> f32 {
+    if mb.skip || mb.kind is .Pcm { return 0.0 }
+    let (left, top) = (pattern_of(cur.left), pattern_of(cur.top))
+    let cbp = mb.cbp.to_u32()
+    let luma = match mb.kind {
+        .I16x16 => costs.luma16[one_if((cbp & 15) != 0).to_u64()],
+        .I4x4 => 0.0,
+        _ => costs.luma_pattern(left, top, cbp & 15),
+    }
+    luma + (if has_own_chroma(c.sps.chroma) { costs.chroma_pattern(left, top)[(cbp >> 4).to_u64()] } else { 0.0 })
+}
+
+/// Counts the whole error of a prediction, as nothing gets coded.
+@overflow(wrap)
+fn Current.leave(cur: Current, shape: transfuse.h264.Shape, mut t: Trial) {
+    let error = 0u64
+    for p in 1..shape.planes { error += cur.error_of(t.s, shape, p) }
+    t.error = (cur.error_of(t.s, shape, 0) + ((error * cur.lambda.chroma) >> 8)).to_f32()
+}
+
+/// Reconstructs a trial from its prediction and levels.
+fn Current.rebuild(cur: Current, c: PictureContext, mut t: Trial) {
     t.mb.levels_len = t.levels.len().to_u32()
     transfuse.h264.recon_mb(mut t.s, t.mb, t.levels.view_of(), c.scales, c.pps, c.shape, cur.sides)
-    let error = 0u64
-    for p in 1..c.shape.planes { error += cur.error_of(t.s, c.shape, p) }
-    error = cur.error_of(t.s, c.shape, 0) + ((error * cur.lambda.chroma) >> 8)
-    w.frozen.bits = 0
-    t.run = cur.run
-    let (right, bottom) = put_macroblock(mut w.frozen, c.params, cur.left, cur.top, t.mb, t.levels.view_of(), t.mvds, mut t.run)
-    t.right = right
-    t.bottom = bottom
-    t.cost = if cur.lossless && error > 0 { 0xffff_ffff_ffff_ffff } else { (error << 16) + cur.lambda.ssd * w.frozen.bits }
 }

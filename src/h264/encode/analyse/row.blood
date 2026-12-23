@@ -64,12 +64,14 @@ fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob) {
         choose(c, cur, mut job.motion, mut w, mut k)
         let best: view Trial = k.best()
         let run = cur.run
-        let _ = put_macroblock(mut w.running, c.params, cur.left, cur.top, best.mb, best.levels.view_of(), best.mvds, mut run)
+        let (right, bottom) = put_macroblock(mut w.running, c.params, cur.left, cur.top, best.mb, best.levels.view_of(), best.mvds, mut run)
         w.frozen.ctx = w.running.ctx
         if best.levels.len() > 0 { w.costs.rebuild(w.running.ctx, kind, c.params.chroma) }
         if x == std.num.min(1, wide - 1) { front.leave_contexts(y, w.running.ctx) }
         cur.commit(c.shape, best, mut job, rows)
-        front.put(x, y, edge_of(c.shape, best, job.motion, x))
+        cur.left = right
+        cur.run = run
+        front.put(x, y, edge_of(c.shape, best, bottom, job.motion, x))
         above_left = move above
         above = move above_right
     }

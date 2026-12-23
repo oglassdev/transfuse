@@ -106,6 +106,7 @@ priv fn Current.try_skip(cur: Current, c: PictureContext, mut w: Workbench, mut 
     t.motion.mvs[0] = [mv; 16]
     t.motion.refs[0] = [0; 4]
     cur.predict(c, mut m, mut t)
+    cur.leave(c.shape, mut t)
     cur.finish(c, mut w, mut t)
 }
 

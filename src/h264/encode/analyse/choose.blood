@@ -8,6 +8,7 @@ priv fn choose(c: PictureContext, cur: Current, mut m: transfuse.h264.Motion, mu
     if inter { cur.try_inter(c, mut w, mut m, mut k) }
     if !inter || c.effort.doubt_inter || k.best().mb.cbp != 0 { cur.try_intra(c, mut w, inter, mut k) }
     cur.try_samples(c, mut w, mut k)
+    if k.leader == 0 { cur.rebuild(c, mut k.first) } else { cur.rebuild(c, mut k.others[(k.leader - 1) & 1]) }
     transfuse.h264.store_direct(mut m, cur.x, k.best().motion, c.motion)
 }
 
@@ -18,11 +19,17 @@ priv fn Current.try_inter(cur: Current, c: PictureContext, mut w: Workbench, mut
 /// Stores the samples themselves if the best costs more than they do.
 @overflow(wrap)
 priv fn Current.try_samples(cur: Current, c: PictureContext, mut w: Workbench, mut k: Contest) {
-    let bits = 0u64
-    for p in 0..c.shape.planes { bits += c.shape.width[p] * c.shape.height[p] * c.shape.bits[p].to_u64() }
-    if k.best().cost <= cur.lambda.ssd * 256 * bits { return }
+    if k.best().cost <= cur.lambda.ssd * 256 * samples_bits(c.shape) { return }
     cur.fill_samples(c, mut w, mut k.others[k.next()])
     k.judge()
+}
+
+/// The size of a macroblock's samples.
+@overflow(wrap)
+priv fn samples_bits(shape: transfuse.h264.Shape) -> u64 {
+    let bits = 0u64
+    for p in 0..shape.planes { bits += shape.width[p] * shape.height[p] * shape.bits[p].to_u64() }
+    bits
 }
 
 @overflow(wrap)
@@ -35,6 +42,7 @@ priv fn Current.fill_samples(cur: Current, c: PictureContext, mut w: Workbench, 
             for v in cur.source[at + y * transfuse.h264.STRIDE..at + y * transfuse.h264.STRIDE + c.shape.width[p]] { t.levels.push(v.to_i32()) }
         }
     }
+    t.bits = (256 * samples_bits(c.shape)).to_f32()
     cur.finish(c, mut w, mut t)
 }
 
@@ -51,7 +59,8 @@ priv fn Current.try_intra(cur: Current, c: PictureContext, mut w: Workbench, int
     let error = cur.predict_whole(c.shape, mut k.others[i])
     let gap = if c.params.kind is .B { INTRA_GAP_B } else { INTRA_GAP_P }
     if inter && error.to_u64() * 16 > w.inter_cost.to_u64() * gap { return }
-    cur.finish_whole(c, mut w, mut k.others[i])
+    let limit = k.best().cost
+    cur.finish_whole(c, mut w, limit, mut k.others[i])
     k.judge()
     let tries = if inter { c.effort.intra_tries } else { c.effort.still_tries }
     if tries == 0 { return }

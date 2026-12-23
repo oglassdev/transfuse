@@ -86,7 +86,7 @@ priv fn Current.load_samples(mut cur: Current, c: PictureContext, above_left: Mb
     }
 }
 
-/// Stores the chosen macroblock and moves on.
+/// Stores the chosen macroblock.
 @overflow(wrap)
 fn Current.commit(mut cur: Current, shape: transfuse.h264.Shape, best: Trial, mut job: RowJob, rows: transfuse.h264.RowGeometry) {
     let mb = best.mb
@@ -104,15 +104,13 @@ fn Current.commit(mut cur: Current, shape: transfuse.h264.Shape, best: Trial, mu
             cur.around[from + r * transfuse.h264.STRIDE - 1] = best.s[from + r * transfuse.h264.STRIDE + w - 1]
         }
     }
-    cur.left = best.right
-    cur.run = best.run
 }
 
-/// What the row below needs of `best`, whose motion is in place `at` of `m`.
+/// What the row below needs of `best`, whose border is `bottom` and whose motion is in place `at` of `m`.
 @overflow(wrap)
-priv fn edge_of(shape: transfuse.h264.Shape, best: Trial, m: transfuse.h264.Motion, at: u64) -> MbEdge {
+priv fn edge_of(shape: transfuse.h264.Shape, best: Trial, bottom: MbBorder, m: transfuse.h264.Motion, at: u64) -> MbEdge {
     let e = MbEdge.none()
-    e.border = best.bottom
+    e.border = bottom
     let to = 0u64
     for p in 0..shape.planes {
         let w = shape.width[p]

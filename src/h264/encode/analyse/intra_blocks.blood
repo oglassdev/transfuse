@@ -80,66 +80,33 @@ priv fn Current.rank_modes(cur: Current, shape: transfuse.h264.Shape, ctx: [u8; 
     r
 }
 
-/// The cheapest way so far to code a block, while others are tried in its place.
-struct KeptBlock {
-    levels: [i32; 200]
-    count: u64
-    /// 16 samples to a row, with one 8x8 block of each plane from `KEPT_AT`.
-    samples: [i16; 256]
-}
-
-priv const KEPT_AT: [u64; 3] = [0, 8, 128]
-
-/// Copies the block and its levels, which start at `from`.
-@inline(always) @overflow(wrap)
-priv fn KeptBlock.save(mut k: KeptBlock, t: Trial, planes: u64, b: IntraBlock, from: u64) {
-    k.count = t.levels.len() - from
-    for v in 0..k.count { k.levels[v] = t.levels[from + v] }
-    for p in 0..planes {
-        let at = block_at(p, b.n)
-        for y in 0..b.size() { for x in 0..b.size() { k.samples[KEPT_AT[p] + y * 16 + x] = t.s[at + y * transfuse.h264.STRIDE + x] } }
-    }
-}
-
-@inline(always) @overflow(wrap)
-priv fn KeptBlock.restore(k: KeptBlock, mut t: Trial, planes: u64, b: IntraBlock, from: u64) {
-    t.levels.truncate(from)
-    for v in 0..k.count { t.levels.push(k.levels[v]) }
-    for p in 0..planes {
-        let at = block_at(p, b.n)
-        for y in 0..b.size() { for x in 0..b.size() { t.s[at + y * transfuse.h264.STRIDE + x] = k.samples[KEPT_AT[p] + y * 16 + x] } }
-    }
-}
-
 /// `cost` is in squared error.
 @derive(Copy)
 struct CodedBlock { mode: u8, residual: Residual, cost: f32 }
 
-/// Codes a block in each of the ranked modes and leaves the cheapest in `t`. `incs` are those of `FlagGrid` by plane.
+/// Codes a block in the cheapest of the ranked modes. `incs` are those of `FlagGrid` by plane.
 @inline(always) @overflow(wrap)
-priv fn Current.code_block(cur: Current, c: PictureContext, mut w: Workbench, mut t: Trial, mut kept: KeptBlock, b: IntraBlock, ranked: RankedModes, incs: [u64; 3]) -> CodedBlock {
+priv fn Current.code_block(cur: Current, c: PictureContext, mut w: Workbench, mut t: Trial, b: IntraBlock, ranked: RankedModes, incs: [u64; 3]) -> CodedBlock {
     let q = cur.quantizer(c, w.costs, false)
-    let planes = planes_like_luma(c.shape.chroma)
     let rate = cur.lambda.ssd.to_f32() / 65536.0
-    let from = t.levels.len()
-    let best = CodedBlock { mode: ranked.modes[0], residual: Residual { coded: 0, cbp: 0, error: 0.0, bits: 0.0 }, cost: 1.0e30 }
-    let last = best.mode
-    for k in 0..ranked.count {
+    let least = 1.0e30f32
+    let best = 0u64
+    let last = 0u64
+    let choices = [BlockChoice { residual: Residual { coded: 0, cbp: 0, error: 0.0, bits: 0.0 }, maps: [0; 3], slot: 0 }; 4]
+    for k in 0..std.num.min(ranked.count, BLOCK_SLOTS) {
         // Modes far behind don't catch up.
         if ranked.costs[k] == 0xffff_ffff || (k > 0 && ranked.costs[k] > ranked.costs[0] + ranked.costs[0] / 4 + 8) { break }
-        last = ranked.modes[k]
-        t.levels.truncate(from)
-        cur.predict_block(c.shape, mut t.s, b, last)
-        let r = if b.eight { q.block8(mut w.scratch, c.scales, cur.source, mut t.s, b.n >> 2, incs, t.mb.cbp, c.shape.max[0], mut t.levels) }
-            else { q.block4(mut w.scratch, c.scales, cur.source, mut t.s, b.n, incs, c.shape.max[0], mut t.levels) }
-        let cost = r.error + rate * (r.bits + mode_bits(w.frozen.ctx, last.to_u32(), b.predicted).to_f32())
-        if cost < best.cost {
-            best = CodedBlock { mode: last, residual: r, cost }
-            if ranked.count > 1 { kept.save(t, planes, b, from) }
-        }
+        last = k
+        cur.predict_block(c.shape, mut t.s, b, ranked.modes[k])
+        choices[k] = if b.eight { q.choose_block8(mut w.scratch, cur.source, t.s, b.n >> 2, incs, t.mb.cbp, k) } else { q.choose_block4(mut w.scratch, cur.source, t.s, b.n, incs, k) }
+        let r = choices[k].residual
+        let cost = r.error + rate * (r.bits + mode_bits(w.frozen.ctx, ranked.modes[k].to_u32(), b.predicted).to_f32())
+        if cost < least { least = cost; best = k }
     }
-    if last != best.mode { kept.restore(mut t, planes, b, from) }
-    best
+    if last != best { cur.predict_block(c.shape, mut t.s, b, ranked.modes[best]) }
+    if b.eight { q.keep_block8(w.scratch, c.scales, cur.source, mut t.s, b.n >> 2, choices[best], c.shape.max[0], mut t.levels) }
+    else { q.keep_block4(w.scratch, c.scales, cur.source, mut t.s, b.n, choices[best], c.shape.max[0], mut t.levels) }
+    CodedBlock { mode: ranked.modes[best], residual: choices[best].residual, cost: least }
 }
 
 /// Intra 4x4 or, if `eight`, 8x8, with `tries` modes of each block tried in full. Gives up once it costs more than
@@ -152,14 +119,13 @@ fn Current.try_blocks(cur: Current, c: PictureContext, mut w: Workbench, eight: 
     let flags = [FlagGrid.of(cur.left, cur.top, 0, 1, eight); 3]
     for p in 1..planes { flags[p] = FlagGrid.of(cur.left, cur.top, p, 1, eight) }
     let modes = ModeGrid.of(cur.left, cur.top)
-    let kept = KeptBlock { levels: [0; 200], count: 0, samples: [0; 256] }
     let spent = 0.0f32
     let budget = limit.to_f32() / 65536.0
     for i in 0..(if eight { 4u64 } else { 16 }) {
         let n = if eight { 4 * i } else { i }
         let b = cur.intra_block(n, eight, modes)
         let ranked = cur.rank_modes(c.shape, w.frozen.ctx, mut t.s, b, tries)
-        let done = cur.code_block(c, mut w, mut t, mut kept, b, ranked, [flags[0].inc(n), flags[1].inc(n), flags[2].inc(n)])
+        let done = cur.code_block(c, mut w, mut t, b, ranked, [flags[0].inc(n), flags[1].inc(n), flags[2].inc(n)])
         t.take(done.residual)
         for p in 0..planes {
             let coded = ((done.residual.planes >> p.to_u8()) & 1) != 0
