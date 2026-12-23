@@ -110,9 +110,9 @@ priv fn Current.code_block(cur: Current, c: PictureContext, mut w: Workbench, mu
 }
 
 /// Intra 4x4 or, if `eight`, 8x8, with `tries` modes of each block tried in full. Gives up once it costs more than
-/// `limit`, or after a quadrant more than `lead` 16ths of its share of it.
+/// `limit` with `chroma`, or after a quadrant more than `lead` 16ths of its share of it.
 @overflow(wrap)
-fn Current.try_blocks(cur: Current, c: PictureContext, mut w: Workbench, eight: bool, limit: u64, lead: u64, tries: u64, mut t: Trial) {
+fn Current.try_blocks(cur: Current, c: PictureContext, mut w: Workbench, eight: bool, limit: u64, chroma: u64, lead: u64, tries: u64, mut t: Trial) {
     cur.restart(c.shape, if eight { .I8x8 } else { .I4x4 }, mut t)
     t.mb.transform8 = eight
     let planes = planes_like_luma(c.shape.chroma)
@@ -121,6 +121,7 @@ fn Current.try_blocks(cur: Current, c: PictureContext, mut w: Workbench, eight: 
     let modes = ModeGrid.of(cur.left, cur.top)
     let spent = 0.0f32
     let budget = limit.to_f32() / 65536.0
+    let left = limit.saturating_sub(chroma).to_f32() / 65536.0
     for i in 0..(if eight { 4u64 } else { 16 }) {
         let n = if eight { 4 * i } else { i }
         let b = cur.intra_block(n, eight, modes)
@@ -135,7 +136,7 @@ fn Current.try_blocks(cur: Current, c: PictureContext, mut w: Workbench, eight: 
         let raster = transfuse.h264.Z_TO_RASTER[n & 15].to_u64()
         for k in (if eight { [0u64, 1, 4, 5] } else { [0u64, 0, 0, 0] }) { t.mb.modes[raster + k] = done.mode }
         spent += done.cost
-        if spent > budget { return }
+        if spent > left { return }
         if (eight || (n & 3) == 3) && spent * 64.0 > budget * (lead * ((n >> 2) + 1)).to_f32() { return }
     }
     if planes > 1 { group_planes(mut t.levels) }

@@ -49,14 +49,17 @@ priv fn Current.predict_in(cur: Current, shape: transfuse.h264.Shape, mut s: [i1
     }
 }
 
-/// Finishes an Intra 16x16 trial that `predict_whole` started, unless luma alone costs more than `limit`.
-fn Current.finish_whole(cur: Current, c: PictureContext, mut w: Workbench, limit: u64, mut t: Trial) {
+/// Finishes an Intra 16x16 trial that `predict_whole` started, unless luma alone costs more than `limit`. Returns what
+/// the residual of chroma costs, which other intra macroblocks have too, or 0.
+fn Current.finish_whole(cur: Current, c: PictureContext, mut w: Workbench, limit: u64, mut t: Trial) -> u64 {
     let q = cur.quantizer(c, w.costs, false)
     t.take(q.luma16(mut w.scratch, cur.source, t.s, mut t.levels))
-    if cur.residual_cost(t) >= limit { return }
+    let luma = cur.residual_cost(t)
+    if luma >= limit { return 0 }
     t.mb.chroma_mode = cur.predict_chroma(c.shape, mut t.s)
     cur.code_chroma(c, q, mut w.scratch, mut t)
     cur.finish(c, mut w, mut t)
+    cur.residual_cost(t) - luma
 }
 
 /// Predicts chroma that has a mode of its own in the one that fits best, and returns it.

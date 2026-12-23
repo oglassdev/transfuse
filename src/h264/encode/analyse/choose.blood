@@ -60,14 +60,14 @@ priv fn Current.try_intra(cur: Current, c: PictureContext, mut w: Workbench, int
     let gap = if c.params.kind is .B { INTRA_GAP_B } else { INTRA_GAP_P }
     if inter && error.to_u64() * 16 > w.inter_cost.to_u64() * gap { return }
     let limit = k.best().cost
-    cur.finish_whole(c, mut w, limit, mut k.others[i])
+    let chroma = cur.finish_whole(c, mut w, limit, mut k.others[i])
     k.judge()
     let tries = if inter { c.effort.intra_tries } else { c.effort.still_tries }
     if tries == 0 { return }
     let lead = if inter { c.effort.intra_lead } else { ANY }
     for eight in [true, false] {
         let limit = k.best().cost
-        cur.try_blocks(c, mut w, eight, limit, lead, tries, mut k.others[k.next()])
+        cur.try_blocks(c, mut w, eight, limit, chroma, lead, tries, mut k.others[k.next()])
         k.judge()
     }
 }

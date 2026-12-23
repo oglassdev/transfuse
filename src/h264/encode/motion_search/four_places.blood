@@ -62,16 +62,22 @@ priv fn FourPlaces.add_row(p: FourPlaces, y: u64, w: u64, mut sum: [simd<i16, 16
     sum[3] = sum[3] + transfuse.encode.size16(v - transfuse.encode.narrow_rows(p.r3, k, p.stride, w, true))
 }
 
-/// For four places of a 16x16 block, the sums of its 8x8 quadrants, in raster order.
-fn quadrant_sads(src: [i16], from: u64, ref: [i16], at: [u64; 4], stride: u64) -> [simd<i32, 4>; 4] {
+/// For four places of a 16x16 block, the sums of its 8x8 quadrants, in raster order. Stops when half the rows
+/// already say that each place reaches its `limit`.
+@inline(always) @overflow(wrap)
+fn quadrant_sads(src: [i16], from: u64, ref: [i16], at: [u64; 4], stride: u64, limit: Option<simd<i32, 4>>) -> Option<[simd<i32, 4>; 4]> {
     let p = FourPlaces.at(src, from, ref, at, stride, 16, 16)
     let up = [transfuse.mc.splat16(0); 4]
     p.add_rows(0, 16, mut up)
-    p.add_rows(4, 16, mut up)
     let low = [transfuse.mc.splat16(0); 4]
     p.add_rows(8, 16, mut low)
+    if limit is .Some(most) {
+        let half = transfuse.encode.totals4([up[0] + low[0], up[1] + low[1], up[2] + low[2], up[3] + low[3]])
+        if !std.simd.boolx4.any(half < most) { return .None }
+    }
+    p.add_rows(4, 16, mut up)
     p.add_rows(12, 16, mut low)
-    [quadrants_of(up[0], low[0]), quadrants_of(up[1], low[1]), quadrants_of(up[2], low[2]), quadrants_of(up[3], low[3])]
+    .Some([quadrants_of(up[0], low[0]), quadrants_of(up[1], low[1]), quadrants_of(up[2], low[2]), quadrants_of(up[3], low[3])])
 }
 
 /// Sums of lanes 0 to 7 and 8 to 15 of `up`, then of `low`. Every lane is below 8192.

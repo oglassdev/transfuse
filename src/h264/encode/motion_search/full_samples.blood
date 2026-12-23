@@ -46,6 +46,8 @@ struct Hunt {
     /// Keep `seeds` up to date; only for 16x16.
     track: bool
     seeds: PartSeeds
+    /// The places to come are far apart, so that most are much worse than the best.
+    wide: bool
 }
 
 impl transfuse.encode.PlaceSearch for Hunt {
@@ -76,7 +78,8 @@ priv fn Hunt.offer(mut t: Hunt, x: i32, y: i32, cost: u32) {
 
 @inline(always) @overflow(wrap)
 priv fn Hunt.track4(mut t: Hunt, px: [i32; 4], py: [i32; 4], at: [u64; 4], extra: [u32; 4]) {
-    let sads = quadrant_sads(t.src.samples[..], t.from, t.r.samples, at, t.r.row)
+    let limit: Option<simd<i32, 4>> = if t.wide { .Some(std.simd.i32x4.splat(t.cost.to_i32()) - std.simd.i32x4.from_array([extra[0].to_i32(), extra[1].to_i32(), extra[2].to_i32(), extra[3].to_i32()])) } else { .None }
+    let .Some(sads) = quadrant_sads(t.src.samples[..], t.from, t.r.samples, at, t.r.row, limit) else { return }
     for i in 0..4u64 {
         let q = sads[i].to_array()
         let parts = std.simd.i32x8.from_array([q[0], q[1], q[2], q[3], q[0] + q[1], q[2] + q[3], q[0] + q[2], q[1] + q[3]])
@@ -100,6 +103,7 @@ fn Hunt.multi_hexagon(mut t: Hunt, reach: i32) {
     // An error worth a bit per two samples leaves little to gain.
     if (t.cost << 9) < (t.w * t.h).to_u32() * t.goal.lambda { return }
     let middle = (t.x, t.y)
+    t.wide = true
     transfuse.encode.cross(mut t, reach)
     let (x, y) = (t.x, t.y)
     if settled && (x, y) == middle {
@@ -113,6 +117,7 @@ fn Hunt.multi_hexagon(mut t: Hunt, reach: i32) {
         transfuse.encode.around(mut t, x, y, [0, 0, 0, 0], [-2, -1, 1, 2])
     }
     transfuse.encode.rings(mut t, x, y, reach)
+    t.wide = false
     // Without a move, everything around has been tried.
     if (t.x, t.y) != (x, y) { let _ = transfuse.encode.hexagon(mut t, reach) }
 }

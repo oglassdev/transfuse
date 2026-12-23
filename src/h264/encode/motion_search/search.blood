@@ -160,7 +160,7 @@ priv fn run_search(
         src, r, x: starts.places.x[0], y: starts.places.y[0], cost: 4294967295,
         min_x: (goal.range.min_x + 3) >> 2, max_x: goal.range.max_x >> 2, min_y: (goal.range.min_y + 3) >> 2, max_y: goal.range.max_y >> 2,
         origin: r.full_at((src.x + part.x).to_i32(), (src.y + part.y).to_i32()),
-        from: src.at[0] + part.y * transfuse.h264.PRED_STRIDE + part.x, w: part.w, h: part.h, goal, track, seeds,
+        from: src.at[0] + part.y * transfuse.h264.PRED_STRIDE + part.x, w: part.w, h: part.h, goal, track, seeds, wide: false,
     }
     transfuse.encode.visit(mut t, starts.places)
     match effort.pattern {

@@ -84,7 +84,7 @@ test "distances match their definitions for every size and depth" (seed: u64) {
             let four = block_sad4(src, from, ref, at, stride, w, h)
             for i in 0..4u64 { assert four[i] == block_sad(src, from, ref, Spot { a: at[i], b: at[i] }, stride, w, h) }
             if w == 16 && h == 16 {
-                let quads = quadrant_sads(src, from, ref, at, stride)
+                let quads = quadrant_sads(src, from, ref, at, stride, .None) ?? [std.simd.i32x4.splat(-1); 4]
                 for i in 0..4u64 {
                     let got = quads[i].to_array()
                     for q in 0..4u64 {
