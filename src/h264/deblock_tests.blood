@@ -384,3 +384,12 @@ test "deblocking a wide picture on many threads matches one thread" {
         }
     }
 }
+
+test "deblocking field macroblocks of the widest pictures reaches the right rows" {
+    provide { std.tasks.PoolTasks } {
+        for chroma in [transfuse.media.Chroma.C420, .C444] {
+            let changed = deblock_compare(deblock_scene(8, chroma, 8, .Frame, true, 1024, 2), "wide")
+            assert changed > 1000
+        }
+    }
+}

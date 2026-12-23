@@ -15,7 +15,7 @@ pub struct Cli {
     pub corpus: str
     @cli.Command(default: "out/ref", value_name: "DIR", help: "Cache of FFmpeg's frame hashes")
     pub reference: str
-    @cli.Command(default: "refs/conformance", value_name: "DIR", help: "Unpacked ITU-T conformance packages, one folder per stream, for streams FFmpeg gets wrong, and in scc and rext, one folder per stream, for tools it lacks")
+    @cli.Command(default: "refs/conformance", value_name: "DIR", help: "Unpacked ITU-T conformance packages, one folder per stream, for streams FFmpeg gets wrong, and in scc, rext and h264-extra, one folder per stream, for tools it lacks")
     pub official: str
     @cli.Command(default: "out/conform.tsv", value_name: "FILE", help: "Table of every result: stream, group, status, detail, FFmpeg's first complaint")
     pub table: str

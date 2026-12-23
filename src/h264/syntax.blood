@@ -144,7 +144,7 @@ pub struct RefPic {
 
 pub struct SliceRefs {
     pub lists: [Vec<RefPic>; 2]
-    /// Bits of the entries of each list that stand in for a missing picture. Only set when concealing.
+    /// Bits of the entries of each list that stand in for a missing picture.
     pub stand_ins: [u32; 2] = [0; 2]
 }
 

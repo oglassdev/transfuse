@@ -74,7 +74,6 @@ pub struct Dpb {
     current: Option<Target>
     /// The first field of a frame whose second field may still come.
     first_field: Option<Target>
-    seen_idr: bool = false
     /// The slot holding a grey picture, if one was needed.
     grey: Option<u16>
     /// Frame buffers, from the active sequence parameter set.
@@ -139,9 +138,7 @@ pub fn Dpb.begin(mut d: Dpb, sps: Sps, h: SliceHeader, mut out: Vec<Action>) -> 
 
     if h.idr {
         d.forget_references()
-        // C.4.4. The flag has no effect in the first IDR picture, even if the stream starts before it.
-        if h.no_output_of_prior_pics && d.seen_idr { d.entries.clear() }
-        d.seen_idr = true
+        // C.4.4 would discard the waiting pictures after `no_output_of_prior_pics_flag`. Like FFmpeg, show them.
         d.output_all(mut out)
         d.drop_unused(-1)
         d.prev_ref_frame_num = .Some(h.frame_num)
@@ -283,7 +280,7 @@ pub fn Dpb.slice_refs(mut d: Dpb, sps: Sps, h: SliceHeader, mut out: Vec<Action>
         for i in 0..count {
             let item = lists[l][i]
             let missing = item.fields == 0 || d.entries[item.entry].slot == NO_SLOT
-            if d.conceal && (missing || d.entries[item.entry].missing) { refs.stand_ins[l] |= 1 << i.to_u32() }
+            if missing || d.entries[item.entry].missing { refs.stand_ins[l] |= 1 << i.to_u32() }
             refs.lists[l].push(if missing { d.substitute(h, target.pic, mut out) } else { d.ref_pic(item) })
         }
     }

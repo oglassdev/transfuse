@@ -57,13 +57,15 @@ test "h264 a missing macroblock without a reference continues the samples above"
     }
 }
 
-test "h264 a lost picture is replaced by the one before it" {
+test "h264 a lost picture is replaced by the one before it, or fails in strict decoding" {
     let data = tall_idr(2)
     data.push_bytes(skipping(3, 2))
     provide { std.tasks.PoolTasks } {
         let (shown, damage) = concealed(data)?
         assert shown.len() == 2 && shown[1] == shown[0]
         assert damage.blocks == 0 && damage.pictures == 1
+        let (strict, failure) = raw_pictures(data)
+        assert strict.len() == 1 && failure is .Some(_)
     }
 }
 

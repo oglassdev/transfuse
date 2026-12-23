@@ -240,7 +240,7 @@ priv fn luma_top(mut buf: [i16], at: u64, stride: u64, whole: bool, l: SampleLim
 
 @inline(always) @overflow(wrap)
 priv fn luma_horizontal(mut buf: [i16], at: u64, stride: u64, whole: bool, l: SampleLimits) {
-    let step = stride & 0xffff
+    let step = stride & 0xf_ffff
     let first = (at - 4 * step) & 0xffff_ffff
     let s = EdgeSamples { p: [all16(0); 4], q: [all16(0); 4] }
     for i in 0..4u64 {
@@ -346,7 +346,7 @@ priv fn four_samples(s: [i16], at: u64) -> u64 {
 priv fn load_columns(s: [i16], a: u64, b: u64, stride: u64) -> [simd<i16, 16>; 4] {
     let top = a & 0xffff_ffff
     let low = b & 0xffff_ffff
-    let step = stride & 0xffff
+    let step = stride & 0xf_ffff
     let r = [all16(0); 4]
     for i in 0..4u64 {
         let y = i * step
@@ -363,7 +363,7 @@ priv fn load_columns(s: [i16], a: u64, b: u64, stride: u64) -> [simd<i16, 16>; 4
 priv fn store_columns(v: [simd<i16, 16>; 4], mut s: [i16], a: u64, b: u64, stride: u64) {
     let top = a & 0xffff_ffff
     let low = b & 0xffff_ffff
-    let step = stride & 0xffff
+    let step = stride & 0xf_ffff
     let x0 = zip16_low(v[0], v[1]); let x1 = zip16_high(v[0], v[1])
     let y0 = zip16_low(v[2], v[3]); let y1 = zip16_high(v[2], v[3])
     let r = [zip32_low(x0, y0), zip32_high(x0, y0), zip32_low(x1, y1), zip32_high(x1, y1)]

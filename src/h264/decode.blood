@@ -24,6 +24,8 @@ priv struct Job {
     state: ParseState
     /// The picture to copy what is missing from, if there is one. Only used when concealing.
     stand_in: Option<RefPic>
+    /// The byte of the stream before the unit that ended the picture.
+    end: u64
     damage: transfuse.media.Damage
     /// Why the picture has no complete syntax. Before parsing: why no more slices came.
     failure: Option<transfuse.media.Error>
@@ -86,6 +88,8 @@ priv struct Decoder {
     /// Fill in what damage leaves out instead of failing.
     conceal: bool
     damage: transfuse.media.Damage
+    /// The byte of the stream at which the current NAL unit starts.
+    at: u64
 }
 
 fn Decoder.new(width: u64, conceal: bool, plane: Option<u32> = .None) -> Decoder {
@@ -96,7 +100,7 @@ fn Decoder.new(width: u64, conceal: bool, plane: Option<u32> = .None) -> Decoder
         sps_bytes: [[] for _ in 0..32], pps_bytes: [[] for _ in 0..256],
         scales: [.None for _ in 0..256], stale_scales: false,
         dpb, format: .None, planned: Batch.new(), parsed: Batch.new(), open: false, last: .None, chain: transfuse.media.Chain.new(), width, renderer: Renderer.new(), plane,
-        conceal, damage: transfuse.media.Damage {},
+        conceal, damage: transfuse.media.Damage {}, at: 0,
     }
 }
 
@@ -131,6 +135,7 @@ pub fn decode_with<E>(data: [u8], conceal: bool, emit: |transfuse.media.Picture|
 /// Takes the next NAL unit. If it fails, leaves it out when concealing, and otherwise hands over what
 /// came before it first.
 fn Decoder.take<E>(mut d: Decoder, data: [u8], span: transfuse.bits.NalSpan, emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+    d.at = span.from
     loop {
         let plan = try d.plan_nal(data, span)
         match move plan {
@@ -155,6 +160,7 @@ fn Decoder.take<E>(mut d: Decoder, data: [u8], span: transfuse.bits.NalSpan, emi
 
 /// Ends the stream and hands over every picture left.
 fn Decoder.finish<E>(mut d: Decoder, data: [u8], emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails { transfuse.media.Error, E } {
+    d.at = data.len()
     d.close_picture()
     d.drain<E>(data, emit)?
     Renderer.finish<E>(mut d.renderer, emit)?
@@ -232,7 +238,7 @@ priv fn Decoder.plan_slice(mut d: Decoder, data: [u8], span: transfuse.bits.NalS
         job.clear()
         job.sps = sps_id
         job.target = d.dpb.begin(sps, h, mut job.before)
-        if d.conceal && d.dpb.lost {
+        if d.dpb.lost {
             job.damage.note(span.from, .Malformed { what: "gap in frame_num" })
             job.damage.pictures = 1
         }
@@ -287,7 +293,7 @@ priv fn Job.new() -> Job {
     let pic = RefPic { slot: 0, structure: .Frame, id: 0, long_term: false, poc: 0, field_poc: [0, 0] }
     Job {
         sps: 0, target: Target { slot: 0, second_field: false, pic }, before: [], after: [], rest: [], slices: [], payloads: [],
-        syntax: PictureSyntax.new(), state: ParseState.new(), stand_in: .None, damage: transfuse.media.Damage {}, failure: .None,
+        syntax: PictureSyntax.new(), state: ParseState.new(), stand_in: .None, end: 0, damage: transfuse.media.Damage {}, failure: .None,
     }
 }
 
@@ -323,6 +329,7 @@ priv fn Decoder.close_picture(mut d: Decoder) {
     let job = d.planned.jobs[at]
     if d.last is .Some(slot) { d.chain.add(job.refers_to(slot)) }
     d.last = .Some(job.target.slot)
+    d.planned.jobs[at].end = std.num.max(d.at, 1) - 1
     if d.conceal { d.planned.jobs[at].stand_in = d.dpb.nearest(d.planned.jobs[at].target.pic) }
     if d.sps[d.planned.jobs[at].sps] is .Some(sps) {
         d.dpb.finish(sps, d.planned.jobs[at].slices[0].header, mut d.planned.jobs[at].after)
@@ -415,14 +422,16 @@ priv fn parse_job(mut job: Job, data: [u8], sets: ParameterSets, conceal: bool) 
         if job.payloads[i].foreign { continue }
         let parsed = try job.parse_units(i, data, s, p)
         if parsed is .Err(e) {
-            if !conceal { fail e.clone() }
             job.damage.note(job.payloads[i].main.from, e)
             job.damage.units += 1
         }
     }
-    if conceal { job.conceal(groups); return }
-    if job.state.lost > 0 { fail .Malformed { what: "missing slice data partition" } }
-    for mb in job.syntax.mbs { if mb.kind is .Missing { fail job.failure.clone() ?? .Malformed { what: "missing macroblocks" } } }
+    job.find_gaps()
+    if conceal {
+        if job.damage.blocks > 0 { conceal_missing(mut job.syntax, mut job.slices, job.stand_in, groups) }
+    } else if job.damage.first is .Some((_, e)) {
+        fail e.clone()
+    }
 }
 
 /// Parses slice `i`.
@@ -434,14 +443,17 @@ priv fn Job.parse_units(mut job: Job, i: u64, data: [u8], s: Sps, p: Pps) fails 
     parse_slice(mut job.syntax, mut job.state, payload, s, p, job.slices[i].header, i.to_u16(), .Some(parts))?
 }
 
-/// Makes up for what the slices left out, and takes note of it.
-priv fn Job.conceal(mut job: Job, slice_groups: bool) {
-    let start = job.payloads[0].main.from
-    let end = job.payloads[job.payloads.len() - 1].main.to
-    if uses_stand_ins(job.syntax, job.slices) { job.damage.note(start, .Malformed { what: "missing reference picture" }); job.damage.pictures = 1 }
-    if job.state.lost > 0 { job.damage.note(end, .Malformed { what: "missing slice data partition" }); job.damage.pictures = 1 }
-    let missing = conceal_missing(mut job.syntax, mut job.slices, job.stand_in, slice_groups)
-    if missing > 0 { job.damage.note(end, .Malformed { what: "missing macroblocks" }); job.damage.pictures = 1 }
+/// Takes note of what the picture lacks after all its slices.
+priv fn Job.find_gaps(mut job: Job) {
+    if uses_stand_ins(job.syntax, job.slices) { job.lacks(job.payloads[0].main.from, .Malformed { what: "missing reference picture" }) }
+    if job.state.lost > 0 { job.lacks(job.end, .Malformed { what: "missing slice data partition" }) }
+    let missing = job.syntax.mbs.count { mb => mb.kind is .Missing }
+    if missing > 0 { job.lacks(job.end, job.failure.clone() ?? .Malformed { what: "missing macroblocks" }) }
     job.damage.blocks = missing
     job.damage.decoded = missing < job.syntax.mbs.len()
+}
+
+priv fn Job.lacks(mut job: Job, at: u64, e: transfuse.media.Error) {
+    job.damage.note(at, e)
+    job.damage.pictures = 1
 }

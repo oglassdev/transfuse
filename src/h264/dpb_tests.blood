@@ -78,17 +78,15 @@ test "h264 B pictures reorder and see references by distance" {
     assert r.greys == 0
 }
 
-test "h264 an IDR picture can discard the pictures still waiting for output, unless it is the first" {
-    for start in [true, false] {
-        let r = Run.new(dpb_sps(0, 3))
-        r.picture(SliceHeader { idr: start, ..header(.I, true, 0, 0, [0, 0]) })
-        r.picture(header(.P, true, 1, 8, [1, 0]))
-        r.picture(SliceHeader { idr: true, no_output_of_prior_pics: true, ..header(.I, true, 0, 0, [0, 0]) })
-        r.picture(header(.P, true, 1, 6, [1, 0]))
-        r.end()
-        let want: Vec<i32> = if start { [0, 6] } else { [0, 8, 0, 6] }
-        assert r.shown == want
-    }
+test "h264 an IDR picture outputs all pictures before it, even with no_output_of_prior_pics_flag" {
+    let r = Run.new(dpb_sps(0, 3))
+    r.picture(SliceHeader { idr: true, ..header(.I, true, 0, 0, [0, 0]) })
+    r.picture(header(.P, true, 1, 8, [1, 0]))
+    r.picture(header(.B, false, 2, 4, [1, 1]))
+    r.picture(SliceHeader { idr: true, no_output_of_prior_pics: true, ..header(.I, true, 0, 0, [0, 0]) })
+    r.picture(header(.P, true, 1, 6, [1, 0]))
+    r.end()
+    assert r.shown == [0, 4, 8, 0, 6]
 }
 
 test "h264 long-term references and list modification" {

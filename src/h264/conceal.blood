@@ -1,11 +1,9 @@
 namespace transfuse.h264
 
-/// Fills in the macroblocks that no slice covered and returns how many there were. They copy
+/// Fills in the macroblocks that no slice covered. They copy
 /// `stand_in` as skipped macroblocks of a P slice of their own, whose vectors are therefore zero.
 /// Without a picture to copy they are predicted from the samples to their left and above.
-fn conceal_missing(mut p: PictureSyntax, mut slices: Vec<Slice>, stand_in: Option<RefPic>, slice_groups: bool) -> u64 {
-    let missing = p.mbs.count { mb => mb.kind is .Missing }
-    if missing == 0 { return 0 }
+fn conceal_missing(mut p: PictureSyntax, mut slices: Vec<Slice>, stand_in: Option<RefPic>, slice_groups: bool) {
     let first = slices[0].header
     let own = slices.len().to_u16()
     let head = Mb {
@@ -30,7 +28,6 @@ fn conceal_missing(mut p: PictureSyntax, mut slices: Vec<Slice>, stand_in: Optio
         weights: .None, mmco: [], ..first.clone()
     }
     slices.push(Slice { header, refs: SliceRefs { lists: [refs, []] } })
-    missing
 }
 
 /// The macroblock to the left, or else above, whose slice a filled one joins to be predicted from it.
@@ -55,6 +52,8 @@ fn uses_stand_ins(p: PictureSyntax, slices: [Slice]) -> bool {
         let halve: u32 = if s.header.mbaff && mb.field { 1 } else { 0 }
         let used = false
         for l in 0..2u64 {
+            // Direct prediction starts from the first picture of list 1, and of list 0 too in spatial mode.
+            if mb.direct != 0 && (l == 1 || s.header.direct_spatial) && (s.refs.stand_ins[l] & 1) != 0 { used = true }
             for r in mb.refs[l] { if r >= 0 && ((s.refs.stand_ins[l] >> (r.to_u32() >> halve)) & 1) != 0 { used = true } }
         }
         used
