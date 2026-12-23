@@ -110,7 +110,7 @@ priv fn random_filter_scene(mut d: FilterDice, f: transfuse.media.Format, log2_c
     let samples = [0i16 for _ in 0..layout.len]
     for i in 0..3u64 {
         let p = layout.planes[i]
-        let bits = if i == 0 { f.luma_bits } else { f.chroma_bits }
+        let bits = f.bits(i)
         let scale = 1i32 << (bits - 8).to_i32()
         let base = if d.one_in(2) { 100 } else if d.one_in(2) { 2 } else { 250 }
         for by in 0..(p.height + 7) / 8 {
@@ -278,9 +278,8 @@ priv fn reference_luma(mut out: Vec<i16>, at: u64, across: u64, along: u64, beta
 priv fn reference_sao(s: FilterScene, i: u64, src: [i16], mut out: Vec<i16>) {
     let f = s.layout.format
     let p = s.layout.planes[i]
-    let sx = if i == 0 { 0 } else { f.chroma.shift_x() }
-    let sy = if i == 0 { 0 } else { f.chroma.shift_y() }
-    let bits = if i == 0 { f.luma_bits } else { f.chroma_bits }
+    let (sx, sy) = f.chroma.shifts(i)
+    let bits = f.bits(i)
     let base = transfuse.media.sample_offset(bits)
     for y in 0..p.height {
         for x in 0..p.width {

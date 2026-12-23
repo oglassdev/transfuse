@@ -5,7 +5,7 @@ namespace transfuse.h264
 
 /// Everything the deblocking of one picture reads.
 pub struct DeblockContext {
-    pub layout: transfuse.media.Layout
+    pub layout: view transfuse.media.Layout
     pub target: RefPic
     /// By `pps_id`, as they were when the picture's slices were parsed.
     pub pps: [Option<Pps>]
@@ -15,17 +15,13 @@ pub struct DeblockContext {
     pub motion: view Motion
 }
 
-fn DeblockContext.is_mbaff(c: DeblockContext) -> bool { c.slices.len() > 0 && c.slices[0].header.mbaff }
-
-/// Table 8-15 from `qPI` 30.
-priv const EDGE_CHROMA_QP: [u8; 22] = [29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39]
+/// Whether a picture's rows are of macroblock pairs.
+fn has_pairs(slices: [Slice]) -> bool { slices.len() > 0 && slices[0].header.mbaff }
 
 /// The picture being filtered: a frame, or the rows of one field.
 @derive(Copy)
 struct FilterGrid {
-    chroma: transfuse.media.Chroma
-    luma_bits: u32
-    chroma_bits: u32
+    format: transfuse.media.Format
     field: bool
     wide: u64
     high: u64
@@ -41,18 +37,18 @@ fn FilterGrid.of(c: DeblockContext) -> FilterGrid {
     let wide = f.width / 16
     let high = if field { f.height / 32 } else { f.height / 16 }
     FilterGrid {
-        chroma: f.chroma, luma_bits: f.luma_bits, chroma_bits: f.chroma_bits, field, wide, high,
+        format: f, field, wide, high,
         first_mb: if bottom { wide * high } else { 0 },
     }
 }
 
-/// The lines of one field in a frame's planes, or all.
-@overflow(wrap)
-fn of_structure(planes: [transfuse.media.Plane; 3], s: Structure) -> [transfuse.media.Plane; 3] {
-    let out = planes
-    if s is .Frame { return out }
-    for p in mut out { p = transfuse.media.Plane { at: if s is .Bottom { p.at + p.stride } else { p.at }, stride: 2 * p.stride, width: p.width, height: p.height / 2 } }
-    out
+/// The lines of a frame's plane that belong to a picture of structure `s`.
+@inline(always)
+fn field_plane(p: transfuse.media.Plane, s: Structure) -> transfuse.media.Plane { if s is .Frame { p } else { p.field(s is .Bottom) } }
+
+/// `field_plane` for every plane.
+fn field_planes(planes: [transfuse.media.Plane; 3], s: Structure) -> [transfuse.media.Plane; 3] {
+    [field_plane(planes[0], s), field_plane(planes[1], s), field_plane(planes[2], s)]
 }
 
 /// The filter parameters of one slice.
@@ -91,13 +87,13 @@ pub fn DeblockLines.new() -> DeblockLines { DeblockLines { canvas: .None, progre
 /// Prepares the counters of `high` rows for a new picture.
 fn reset_progress(mut progress: Vec<std.sync.Atomic<u64>>, high: u64) {
     if progress.len() != high * PROGRESS_STEP { progress = std.Vec.zeroed_atomic_u64(high * PROGRESS_STEP) }
-    clear(progress)
+    transfuse.pipeline.clear_counts(progress)
 }
 
 /// Stores macroblocks or pairs `from..to` of row `y`, which are a span, and the held samples of the span before. Holds
 /// back their own unless the row ends there.
 @overflow(wrap)
-fn Finished.store(f: Finished, s: [i16; 15360], k: SpanShape, y: u64, from: u64, to: u64, wide: u64) {
+fn Finished.store(f: Finished, s: [i16; 15360], k: Shape, y: u64, from: u64, to: u64, wide: u64) {
     for p in 0..k.planes {
         let w = k.width[p]
         let before = if from == 0 { 0 } else { HELD }
@@ -117,8 +113,8 @@ struct Over { canvas: view transfuse.media.Canvas, at: [u64; 3], stride: [u64; 3
 @overflow(wrap)
 fn Finished.over(f: Finished, g: FilterGrid, x: u64, y: u64, high: u64) -> Over {
     wait_for(f.progress, y - 1, std.num.min(x + 2, g.wide))
-    let w = 16u64 >> g.chroma.shift_x()
-    let h = high >> g.chroma.shift_y()
+    let w = 16u64 >> g.format.chroma.shift_x()
+    let h = high >> g.format.chroma.shift_y()
     let p = f.planes
     Over {
         canvas: f.canvas, stride: [p[0].stride, p[1].stride, p[2].stride],
@@ -131,7 +127,7 @@ fn Finished.over(f: Finished, g: FilterGrid, x: u64, y: u64, high: u64) -> Over 
 @overflow(wrap)
 pub fn deblock_picture(c: DeblockContext, mut lines: DeblockLines, mut samples: [i16]) needs { std.tasks.Tasks } {
     let g = FilterGrid.of(c)
-    let pairs = c.is_mbaff()
+    let pairs = has_pairs(c.slices)
     let high = if pairs { g.high / 2 } else { g.high }
     if samples.len() < c.layout.len || !has_work(c, g) { return }
     let rules = rules_of(c)
@@ -140,11 +136,11 @@ pub fn deblock_picture(c: DeblockContext, mut lines: DeblockLines, mut samples: 
     if !fits { lines.canvas = .Some(transfuse.media.Canvas.new(c.layout.format)) }
     let .Some(canvas) = lines.canvas else { return }
     let rows = RowGeometry.of(c.layout, c.target.structure, pairs)
-    let k = SpanShape.of(g.chroma, pairs)
+    let k = Shape.of_span(g.format, pairs)
     let chunk = rows.rows * c.layout.row
     let from = transfuse.media.LEAD_ROWS * c.layout.row
     let to = from + high * chunk
-    let done = Finished { canvas, planes: of_structure(canvas.planes, c.target.structure), progress: lines.progress }
+    let done = Finished { canvas, planes: field_planes(canvas.planes, c.target.structure), progress: lines.progress }
     std.tasks.par_for_chunks_mut(mut samples[from..to], chunk) { y, mut part =>
         let b = SpanBuffer.new()
         let x = 0u64
@@ -178,8 +174,8 @@ pub fn deblock_picture(c: DeblockContext, mut lines: DeblockLines, mut samples: 
 /// in `done`, so rows must start in order.
 @overflow(wrap)
 fn DeblockContext.filter_span(c: DeblockContext, g: FilterGrid, rules: [FilterRule], y: u64, from: u64, to: u64, mut s: [i16; 15360], done: Finished) {
-    let pairs = c.is_mbaff()
-    let w = 16u64 >> g.chroma.shift_x()
+    let pairs = has_pairs(c.slices)
+    let w = 16u64 >> g.format.chroma.shift_x()
     for x in from..to {
         let i = x - from
         let at = [SPAN_AT[0] + 16 * i, SPAN_AT[1] + w * i, SPAN_AT[2] + w * i]
@@ -201,7 +197,7 @@ priv fn has_work(c: DeblockContext, g: FilterGrid) -> bool {
 
 /// Average quantizers of a macroblock's edges in one plane.
 @derive(Copy)
-priv struct EdgeQps { left: i32, up: i32, inner: i32 }
+struct EdgeQps { left: i32, up: i32, inner: i32 }
 
 /// Filters the edges macroblock `(x, y)` controls. `at` is where it is in `s`.
 @inline @overflow(wrap)
@@ -223,24 +219,24 @@ priv fn filter_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64,
     let qp_left = mbs[left].qp.to_i32()
     let qp_up = mbs[up].qp.to_i32()
     let luma = EdgeQps { left: (qp + qp_left + 1) >> 1, up: (qp + qp_up + 1) >> 1, inner: qp }
-    luma_edges(mut s, at[0], SPAN_ROW, bs, whole, luma, rule, g.luma_bits, over, 0)
-    if g.chroma is .Mono { return }
+    luma_edges(mut s, at[0], SPAN_ROW, bs, whole, luma, rule, g.format.luma_bits, over, 0)
+    if g.format.chroma is .Mono { return }
 
     // Each side of an edge maps its own luma QP to chroma before averaging.
     let rule_left = rules[mbs[left].slice.to_u64()]
     let rule_up = rules[mbs[up].slice.to_u64()]
     let qps = [luma; 2]
     for p in 0..2u64 {
-        let q = edge_chroma_qp(qp, rule.chroma_offset[p], g.chroma_bits)
-        let ql = edge_chroma_qp(qp_left, rule_left.chroma_offset[p], g.chroma_bits)
-        let qu = edge_chroma_qp(qp_up, rule_up.chroma_offset[p], g.chroma_bits)
+        let q = chroma_qpc(qp, rule.chroma_offset[p], g.format.chroma_bits)
+        let ql = chroma_qpc(qp_left, rule_left.chroma_offset[p], g.format.chroma_bits)
+        let qu = chroma_qpc(qp_up, rule_up.chroma_offset[p], g.format.chroma_bits)
         qps[p] = EdgeQps { left: (q + ql + 1) >> 1, up: (q + qu + 1) >> 1, inner: q }
     }
-    if g.chroma is .C444 {
-        for p in 0..2u64 { luma_edges(mut s, at[p + 1], SPAN_ROW, bs, whole, qps[p], rule, g.chroma_bits, over, p + 1) }
+    if g.format.chroma is .C444 {
+        for p in 0..2u64 { luma_edges(mut s, at[p + 1], SPAN_ROW, bs, whole, qps[p], rule, g.format.chroma_bits, over, p + 1) }
         return
     }
-    chroma_edges(mut s, at[1], at[2], SPAN_ROW, bs, qps, rule, g.chroma is .C422, g.chroma_bits, over)
+    chroma_edges(mut s, at[1], at[2], SPAN_ROW, bs, qps, rule, g.format.chroma is .C422, g.format.chroma_bits, over)
 }
 
 /// Whether the edge towards neighbour `at` is filtered.
@@ -248,13 +244,6 @@ priv fn filter_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64,
 priv fn edge_usable(mbs: [Mb], at: u64, slice: u64, mode: u32, slices: u64) -> bool {
     let s = mbs[at].slice.to_u64()
     !(mbs[at].kind is .Missing) && s < slices && (mode != 2 || s == slice)
-}
-
-/// `QPC` for `QPY` (8.5.8).
-@inline(always) @overflow(wrap)
-priv fn edge_chroma_qp(qp: i32, offset: i32, bits: u32) -> i32 {
-    let q = std.num.clamp(qp + offset, 48 - 6 * bits.to_i32(), 51)
-    if q < 30 { q } else { EDGE_CHROMA_QP[(q - 30).to_u64()].to_i32() }
 }
 
 /// bS of a macroblock's edges (8.7.2.1), one byte per four luma samples, first sample lowest.

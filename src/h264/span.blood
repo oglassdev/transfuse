@@ -23,21 +23,9 @@ pub struct SpanBuffer {
 
 fn SpanBuffer.new() -> SpanBuffer { SpanBuffer { samples: [0; 15360], edge: [0; 96], scratch: [0; 1632], pad: [0; 1760] } }
 
-/// How the macroblocks or pairs of a picture lie in a span.
-@derive(Copy)
-struct SpanShape { planes: u64, width: [u64; 3], height: [u64; 3] }
-
-@overflow(wrap)
-fn SpanShape.of(chroma: transfuse.media.Chroma, pairs: bool) -> SpanShape {
-    let w = 16u64 >> chroma.shift_x()
-    let high = if pairs { 32u64 } else { 16 }
-    let h = high >> chroma.shift_y()
-    SpanShape { planes: if chroma is .Mono { 1 } else { 3 }, width: [16, w, w], height: [high, h, h] }
-}
-
 /// Exchanges the column left of the span with its unfiltered samples.
 @overflow(wrap)
-fn SpanBuffer.swap_edge(mut b: SpanBuffer, k: SpanShape) {
+fn SpanBuffer.swap_edge(mut b: SpanBuffer, k: Shape) {
     for p in 0..k.planes {
         for y in 0..k.height[p] {
             let at = SPAN_AT[p] + y * SPAN_ROW - 1
@@ -50,7 +38,7 @@ fn SpanBuffer.swap_edge(mut b: SpanBuffer, k: SpanShape) {
 
 /// Keeps the last column of a span of `count` for the next one, before it is filtered.
 @overflow(wrap)
-fn SpanBuffer.keep_edge(mut b: SpanBuffer, k: SpanShape, count: u64) {
+fn SpanBuffer.keep_edge(mut b: SpanBuffer, k: Shape, count: u64) {
     for p in 0..k.planes {
         for y in 0..k.height[p] { b.edge[p * 32 + y] = b.samples[SPAN_AT[p] + y * SPAN_ROW + count * k.width[p] - 1] }
     }
@@ -58,7 +46,7 @@ fn SpanBuffer.keep_edge(mut b: SpanBuffer, k: SpanShape, count: u64) {
 
 /// Moves the last samples of a span of `count` to the left of the next one.
 @overflow(wrap)
-fn SpanBuffer.advance(mut b: SpanBuffer, k: SpanShape, count: u64) {
+fn SpanBuffer.advance(mut b: SpanBuffer, k: Shape, count: u64) {
     for p in 0..k.planes {
         for y in 0..k.height[p] {
             let to = SPAN_AT[p] + y * SPAN_ROW - HELD

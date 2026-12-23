@@ -19,7 +19,7 @@ priv const FIELD_STEP: u64 = 16
 
 pub fn Canvas.new(f: Format) -> Canvas {
     let layout = Layout.of(f)
-    let deep = f.luma_bits > 8 || f.chroma_bits > 8
+    let deep = f.is_deep()
     let planes = layout.planes
     let at = 0u64
     for p in 0..3u64 {
@@ -32,7 +32,7 @@ pub fn Canvas.new(f: Format) -> Canvas {
 }
 
 /// How much memory the samples of a canvas take.
-pub fn Canvas.bytes(f: Format) -> u64 { Layout.of(f).len * (if f.luma_bits > 8 || f.chroma_bits > 8 { 2 } else { 1 }) }
+pub fn Canvas.bytes(f: Format) -> u64 { Layout.of(f).len * (if f.is_deep() { 2 } else { 1 }) }
 
 /// Where line `l` of plane `p` starts.
 @inline(always) @overflow(wrap)
@@ -87,8 +87,8 @@ priv fn Canvas.take_deep(c: Canvas, first: u64, stride: u64, w: u64, h: u64, mut
         let d = to + 16 * k
         for _ in 0..h {
             let r = words[at..at + 4]
-            put_eight(r[0].load(.Relaxed), r[1].load(.Relaxed), mut out, d)
-            put_eight(r[2].load(.Relaxed), r[3].load(.Relaxed), mut out, d + 8)
+            std.simd.i16x8.store_slice(join_deep(r[0].load(.Relaxed), r[1].load(.Relaxed)), mut out, d)
+            std.simd.i16x8.store_slice(join_deep(r[2].load(.Relaxed), r[3].load(.Relaxed)), mut out, d + 8)
             at += stride >> 2
             d += row
         }
@@ -137,64 +137,13 @@ priv fn widen(a: u64, b: u64) -> simd<i16, 16> {
     std.simd.i16x16.widen_u8(std.simd.u8x16.load(t, 0))
 }
 
-/// Stores two words of four 16-bit samples.
+/// Two words of four 16-bit samples.
 @inline(always)
-priv fn put_eight(a: u64, b: u64, mut out: [i16], to: u64) {
+fn join_deep(a: u64, b: u64) -> simd<i16, 8> {
     let t = [0u8; 16]
     std.bytes.store_u64_le_slice(mut t, 0, a)
     std.bytes.store_u64_le_slice(mut t, 8, b)
-    std.simd.i16x8.store_slice(std.simd.i16x8.load(t, 0), mut out, to)
-}
-
-/// Copies a block straight to `to`, rows `row` apart, unless part of it is outside the plane: then it returns
-/// false. Overwrites what is right of the block, up to a multiple of 8, or of 16 if it is wider than 8.
-@inline @overflow(wrap)
-pub fn Canvas.copy_block(c: Canvas, p: Plane, x: i32, y: i32, w: u64, h: u64, mut out: [i16], to: u64, row: u64) -> bool {
-    if x < 0 || y < 0 || x + w.to_i32() > p.width.to_i32() || y + h.to_i32() > p.height.to_i32() { return false }
-    let words: [std.sync.Atomic<u64>] = c.words
-    let first = p.at + y.to_u64() * p.stride + x.to_u64()
-    if c.deep {
-        let s = (first & 3) * 16
-        let up = 48 - s
-        let i = 0u64
-        while i < w {
-            let at = (first + i) >> 2
-            let d = to + i
-            for _ in 0..h {
-                let r = words[at..at + 3]
-                let b = r[1].load(.Relaxed)
-                put_eight((r[0].load(.Relaxed) >> s) | ((b << 16) << up), (b >> s) | ((r[2].load(.Relaxed) << 16) << up), mut out, d)
-                at += p.stride >> 2
-                d += row
-            }
-            i += 8
-        }
-        return true
-    }
-    let s = (first & 7) * 8
-    let up = 56 - s
-    let i = 0u64
-    while i < w {
-        let at = (first + i) >> 3
-        let d = to + i
-        for _ in 0..h {
-            if w - i <= 8 {
-                let r = words[at..at + 2]
-                let v = widen((r[0].load(.Relaxed) >> s) | ((r[1].load(.Relaxed) << 8) << up), 0)
-                let t = [0u8; 32]
-                std.simd.i16x16.store(v, mut t, 0)
-                std.simd.i16x8.store_slice(std.simd.i16x8.load(t, 0), mut out, d)
-            } else {
-                let r = words[at..at + 3]
-                let b = r[1].load(.Relaxed)
-                std.simd.i16x16.store_slice(widen((r[0].load(.Relaxed) >> s) | ((b << 8) << up), (b >> s) | ((r[2].load(.Relaxed) << 8) << up)), mut out, d)
-            }
-            at += p.stride >> 3
-            d += row
-        }
-        i += 16
-    }
-    true
+    std.simd.i16x8.load(t, 0)
 }
 
 /// Stores a run of samples whose length and place are multiples of eight.
@@ -240,11 +189,8 @@ priv fn pack_lines(words: [std.sync.Atomic<u64>], at: u64, stride: u64, s: [i16]
 pub fn Canvas.eight(c: Canvas, at: u64) -> simd<i16, 8> {
     let words: [std.sync.Atomic<u64>] = c.words
     if c.deep {
-        let t = [0u8; 16]
         let from = words[at / 4..at / 4 + 2]
-        std.bytes.store_u64_le_slice(mut t, 0, from[0].load(.Relaxed))
-        std.bytes.store_u64_le_slice(mut t, 8, from[1].load(.Relaxed))
-        return std.simd.i16x8.load(t, 0)
+        return join_deep(from[0].load(.Relaxed), from[1].load(.Relaxed))
     }
     widen_eight(words[at / 8].load(.Relaxed))
 }
@@ -319,7 +265,7 @@ priv fn pack_eight(v: simd<i16, 8>) -> u64 {
     std.bytes.load_u64_le(t, 0)
 }
 
-/// Stores eight samples in two words of a deep canvas.
+/// Stores eight samples in two words, four to each.
 @inline(always)
 priv fn set_deep(to: [std.sync.Atomic<u64>], v: simd<i16, 8>) {
     let t = [0u8; 16]
@@ -350,7 +296,7 @@ priv fn Canvas.sample(c: Canvas, at: u64) -> i16 {
 pub fn Canvas.fill_grey(c: Canvas) {
     let words: [std.sync.Atomic<u64>] = c.words
     for i in 0..3u64 {
-        let v = (mid_sample(if i == 0 { c.layout.format.luma_bits } else { c.layout.format.chroma_bits }).to_i32() & 0xffff).to_u64()
+        let v = (mid_sample(c.layout.format.bits(i)).to_i32() & 0xffff).to_u64()
         let all = if c.deep { v * 0x0001_0001_0001_0001 } else { v * 0x0101_0101_0101_0101 }
         let p = c.planes[i]
         let shift: u64 = if c.deep { 2 } else { 3 }
@@ -422,9 +368,8 @@ pub fn Decoded.write_raw(d: Decoded, mut out: std.bytes.Bytes) {
     for i in 0..3u64 {
         let p = c.planes[i]
         if p.width == 0 { continue }
-        let sx = if i == 0 { 0 } else { f.chroma.shift_x() }
-        let sy = if i == 0 { 0 } else { f.chroma.shift_y() }
-        let offset = sample_offset(if i == 0 { f.luma_bits } else { f.chroma_bits })
+        let (sx, sy) = f.chroma.shifts(i)
+        let offset = sample_offset(f.bits(i))
         let n = (crop.width >> sx) * size
         let line: Vec<u8> = Vec.filled(n + 16, 0u8)
         for y in (crop.top >> sy)..(crop.top + crop.height) >> sy {
@@ -449,21 +394,14 @@ pub fn Decoded.write_raw(d: Decoded, mut out: std.bytes.Bytes) {
 /// Keeps samples for another thread, four to a word. Their number is a multiple of eight.
 @overflow(wrap)
 pub fn keep_samples(s: [i16], words: [std.sync.Atomic<u64>], at: u64) {
-    let to = words[at..at + s.len() / 4]
-    let i = 0u64
-    let v = [0u8; 16]
-    while i + 1 < to.len() {
-        std.simd.i16x8.store(std.simd.i16x8.load_slice(s, 4 * i), mut v, 0)
-        to[i].store(std.bytes.load_u64_le(v, 0), .Relaxed)
-        to[i + 1].store(std.bytes.load_u64_le(v, 8), .Relaxed)
-        i += 2
-    }
+    for i in 0..s.len() / 8 { set_deep(words[at + 2 * i..at + 2 * i + 2], std.simd.i16x8.load_slice(s, 8 * i)) }
 }
 
-/// Gets samples back from `keep_samples`.
+/// Gets samples back from `keep_samples`, a multiple of eight.
 @overflow(wrap)
 pub fn load_samples(words: [std.sync.Atomic<u64>], at: u64, mut out: [i16]) {
-    let from = words[at..at + out.len() / 4]
-    let i = 0u64
-    while i + 1 < from.len() { put_eight(from[i].load(.Relaxed), from[i + 1].load(.Relaxed), mut out, 4 * i); i += 2 }
+    for i in 0..out.len() / 8 {
+        let from = words[at + 2 * i..at + 2 * i + 2]
+        std.simd.i16x8.store_slice(join_deep(from[0].load(.Relaxed), from[1].load(.Relaxed)), mut out, 8 * i)
+    }
 }

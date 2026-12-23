@@ -186,7 +186,7 @@ impl transfuse.pipeline.Body<ParameterSets, Vec<Motion>> for Drawing {
             let syntax = b.planes[c].syntax
             derive_motion(syntax, b.plan.slices, sps, target, store, c, mut m[c])
             if !t.deps.is_empty() { need_lines(m[c], target, sps, mbaff, mut needs) }
-            b.planes[c].flight.reset(DeblockContext { layout: layout.clone(), target, pps: sets.pps, slices: b.plan.slices, syntax, motion: m[c] })
+            b.planes[c].flight.reset(DeblockContext { layout, target, pps: sets.pps, slices: b.plan.slices, syntax, motion: m[c] })
         }
         let done: [std.sync.Atomic<u64>] = b.done
         done[0].store(0, .Relaxed)
@@ -201,7 +201,7 @@ impl transfuse.pipeline.Body<ParameterSets, Vec<Motion>> for Drawing {
         let final = 16 * sps.mbs_high
         for c in 0..plane_count(sps) {
             let p = b.planes[c]
-            let ctx = ReconContext { layout: layout.clone(), pps: sets.pps, scales: sets.scales[c], slices: b.plan.slices, syntax: p.syntax, motion: m[c], frames: pool, target, lines: p.flight.lines }
+            let ctx = ReconContext { layout, pps: sets.pps, scales: sets.scales[c], slices: b.plan.slices, syntax: p.syntax, motion: m[c], frames: pool, target, lines: p.flight.lines }
             final = std.num.min(final, p.flight.draw_row(ctx, y, canvas, c, mut scratch.span[0]))
         }
         let done: [std.sync.Atomic<u64>] = b.done

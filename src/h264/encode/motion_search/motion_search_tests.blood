@@ -107,7 +107,7 @@ fn decoder_prediction(mut c: transfuse.h264.Scene, mvs: [Option<transfuse.h264.M
     }
     let out = [0i16; 1632]
     let pad = [0i16; 1760]
-    transfuse.h264.predict_inter(c.canvases, c.slice, c.pps, c.motion, c.target, c.mb, 0, c.mb_x, c.mb_y, mut out, SCRATCH_AT, mut pad)
+    transfuse.h264.predict_inter(c.canvases, c.slice, c.pps, c.motion, c.target, c.mb, 0, c.mb_x, c.mb_y, mut out, mut pad, transfuse.h264.PredTarget { at: SCRATCH_AT, row: [32; 3] })
     out
 }
 const SCRATCH_AT: [u64; 3] = [0, 512, 528]

@@ -25,17 +25,17 @@ pub fn RowLines.reset(mut l: RowLines, layout: transfuse.media.Layout, sps: Sps)
     let at = 0u64
     for i in 0..3u64 {
         l.planes[i] = at
-        at += (layout.planes[i].width + 3) / 4
+        at += line_words(layout.planes[i])
     }
-    if l.row_words * l.done.len() != at * sps.ctbs_high {
-        l.words = std.Vec.zeroed_atomic_u64(at * sps.ctbs_high)
-    }
+    if l.words.len() != at * sps.ctbs_high { l.words = std.Vec.zeroed_atomic_u64(at * sps.ctbs_high) }
     l.row_words = at
     l.keeps = false
-    if l.done.len() != sps.ctbs_high { l.done = std.Vec.zeroed_atomic_u64(sps.ctbs_high) } else { clear_words(l.done) }
+    if l.done.len() != sps.ctbs_high { l.done = std.Vec.zeroed_atomic_u64(sps.ctbs_high) } else { transfuse.pipeline.clear_counts(l.done) }
 }
 
-priv fn clear_words(words: [std.sync.Atomic<u64>]) { for i in 0..words.len() { words[i].store(0, .Relaxed) } }
+/// Words for a line of a plane, whose samples are kept eight at a time.
+@inline(always)
+priv fn line_words(p: transfuse.media.Plane) -> u64 { (p.width + 7) / 8 * 2 }
 
 /// Everything `recon_row` reads. All rows of a picture share one.
 pub struct ReconContext {
@@ -51,7 +51,7 @@ pub struct ReconContext {
 }
 
 /// Samples to the left of the current CTB kept with those above it.
-priv const SPARE: u64 = 4
+priv const SPARE: u64 = 8
 /// `z_order` of the 4x4 blocks in a CTB, by one coordinate.
 priv const SPREAD: [u8; 16] = [0, 1, 4, 5, 16, 17, 20, 21, 64, 65, 68, 69, 80, 81, 84, 85]
 
@@ -140,7 +140,7 @@ priv fn store_line(ctx: ReconContext, st: RowState, chunk: [i16]) {
             let from = st.col * size
             let to = std.num.min(from + size, plane.width)
             let at = plane.at + ((next >> sy) - 1) * plane.stride - st.chunk_at
-            pack_line(chunk[at + from..at + (to + 3) / 4 * 4], ctx.lines.words, st.row * ctx.lines.row_words + ctx.lines.planes[i] + from / 4)
+            transfuse.media.keep_samples(chunk[at + from..at + (to + 7) / 8 * 8], ctx.lines.words, st.row * ctx.lines.row_words + ctx.lines.planes[i] + from / 4)
         }
     }
     if ctx.lines.keeps { keep_ctb(ctx, st, chunk) }
@@ -148,26 +148,6 @@ priv fn store_line(ctx: ReconContext, st: RowState, chunk: [i16]) {
 }
 
 priv fn finish_ctb(done: [std.sync.Atomic<u64>], row: u64, count: u64) { done[row].store(count, .Release) }
-
-@overflow(wrap)
-priv fn pack_line(src: [i16], words: [std.sync.Atomic<u64>], at: u64) {
-    for i in 0..src.len() / 4 {
-        let s = src[4 * i..4 * i + 4]
-        let v = bits16(s[0]) | (bits16(s[1]) << 16) | (bits16(s[2]) << 32) | (bits16(s[3]) << 48)
-        words[at + i].store(v, .Relaxed)
-    }
-}
-
-@inline(always) @overflow(wrap)
-priv fn bits16(v: i16) -> u64 { (v.to_i32() & 0xffff).to_u64() }
-
-@overflow(wrap)
-priv fn unpack_line(words: [std.sync.Atomic<u64>], at: u64, count: u64, mut dst: [i16]) {
-    for i in 0..count {
-        let v = words[at + i].load(.Relaxed)
-        for k in 0..4u64 { dst[4 * i + k] = ((v >> (16 * k)) & 0xffff).to_i16() }
-    }
-}
 
 /// Copies the samples above the current CTB and its neighbours from the row above, once per CTB.
 @overflow(wrap)
@@ -183,16 +163,14 @@ priv fn load_tops(ctx: ReconContext, mut st: RowState) {
         let size = (1u64 << ctx.sps.log2_ctb.to_u64()) >> sx
         let from = st.col * size
         let to = std.num.min(from + 2 * size, plane.width)
-        let skip = if from == 0 { 0 } else { 1u64 }
-        let at = (st.row - 1) * ctx.lines.row_words + ctx.lines.planes[i] + from / 4 - skip
-        unpack_line(ctx.lines.words, at, (to - from + 3) / 4 + skip, mut st.tops[i][SPARE - 4 * skip..160])
+        let before = if from == 0 { 0 } else { SPARE }
+        let at = (st.row - 1) * ctx.lines.row_words + ctx.lines.planes[i] + (from - before) / 4
+        transfuse.media.load_samples(ctx.lines.words, at, mut st.tops[i][SPARE - before..SPARE + (to - from + 7) / 8 * 8])
     }
 }
 
 @inline(always)
-priv fn shifts(ctx: ReconContext, plane: u64) -> (u64, u64) {
-    if plane == 0 { (0, 0) } else { (ctx.sps.chroma.shift_x(), ctx.sps.chroma.shift_y()) }
-}
+priv fn shifts(ctx: ReconContext, plane: u64) -> (u64, u64) { ctx.sps.chroma.shifts(plane) }
 
 @overflow(wrap)
 priv fn recon_tb(ctx: ReconContext, mut st: RowState, tb: Tb, mut chunk: [i16]) {
@@ -286,7 +264,7 @@ priv fn add_cross(luma: [i16; 1024], scale: i32, luma_bits: i32, chroma_bits: i3
 fn add_residual(residual: [i16; 1024], n: u64, high: i32, mut chunk: [i16], at: u64, stride: u64) {
     if n == 4 {
         let block = chunk[at..at + 3 * stride + 4]
-        let sum = clip16(std.simd.i16x16.sat_add(load4x4(block, stride), std.simd.i16x16.load_slice(residual, 0)), high)
+        let sum = transfuse.mc.clamp16(std.simd.i16x16.sat_add(load4x4(block, stride), std.simd.i16x16.load_slice(residual, 0)), 0, high.to_i16())
         store4x4(sum, mut chunk[at..at + 3 * stride + 4], stride)
     } else if n == 8 {
         let zero = std.simd.i16x8.splat(0)
@@ -301,7 +279,7 @@ fn add_residual(residual: [i16; 1024], n: u64, high: i32, mut chunk: [i16], at: 
             for k in 0..n / 16 {
                 let to = at + y * stride + 16 * k
                 let v = std.simd.i16x16.sat_add(std.simd.i16x16.load_slice(chunk, to), std.simd.i16x16.load_slice(residual, y * n + 16 * k))
-                clip16(v, high).store_slice(mut chunk, to)
+                transfuse.mc.clamp16(v, 0, high.to_i16()).store_slice(mut chunk, to)
             }
         }
     }
@@ -312,7 +290,7 @@ fn add_residual(residual: [i16; 1024], n: u64, high: i32, mut chunk: [i16], at: 
 fn add_flat(residual: i16, n: u64, high: i32, mut chunk: [i16], at: u64, stride: u64) {
     if n == 4 {
         let block = chunk[at..at + 3 * stride + 4]
-        let sum = clip16(std.simd.i16x16.sat_add(load4x4(block, stride), std.simd.i16x16.splat(residual)), high)
+        let sum = transfuse.mc.clamp16(std.simd.i16x16.sat_add(load4x4(block, stride), std.simd.i16x16.splat(residual)), 0, high.to_i16())
         store4x4(sum, mut chunk[at..at + 3 * stride + 4], stride)
     } else if n == 8 {
         let zero = std.simd.i16x8.splat(0)
@@ -327,15 +305,10 @@ fn add_flat(residual: i16, n: u64, high: i32, mut chunk: [i16], at: u64, stride:
             for k in 0..n / 16 {
                 let to = at + y * stride + 16 * k
                 let v = std.simd.i16x16.sat_add(std.simd.i16x16.load_slice(chunk, to), std.simd.i16x16.splat(residual))
-                clip16(v, high).store_slice(mut chunk, to)
+                transfuse.mc.clamp16(v, 0, high.to_i16()).store_slice(mut chunk, to)
             }
         }
     }
-}
-
-@inline(always) @overflow(wrap)
-priv fn clip16(v: simd<i16, 16>, high: i32) -> simd<i16, 16> {
-    std.simd.i16x16.min(std.simd.i16x16.max(v, std.simd.i16x16.splat(0)), std.simd.i16x16.splat(high.to_i16()))
 }
 
 /// The four rows of a 4x4 block in one vector.

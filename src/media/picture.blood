@@ -6,6 +6,9 @@ pub enum Chroma { Mono, C420, C422, C444 }
 /// Luma samples per chroma sample, as shifts. `.Mono` reports the 4:2:0 shifts but has no chroma planes.
 pub fn Chroma.shift_x(c: Chroma) -> u64 { if c is .C444 { 0 } else { 1 } }
 pub fn Chroma.shift_y(c: Chroma) -> u64 { if c is .C444 | .C422 { 0 } else { 1 } }
+/// Both, for the samples of plane `p`.
+@inline(always)
+pub fn Chroma.shifts(c: Chroma, p: u64) -> (u64, u64) { if p == 0 { (0, 0) } else { (c.shift_x(), c.shift_y()) } }
 
 @derive(Copy, Eq)
 pub struct Format {
@@ -18,6 +21,14 @@ pub struct Format {
     pub chroma_bits: u32
 }
 
+/// Bits per sample of plane `p`.
+@inline(always)
+pub fn Format.bits(f: Format, p: u64) -> u32 { if p == 0 { f.luma_bits } else { f.chroma_bits } }
+
+/// Whether samples take two bytes.
+@inline(always)
+pub fn Format.is_deep(f: Format) -> bool { f.luma_bits > 8 || f.chroma_bits > 8 }
+
 /// The part of the coded picture to show, in luma samples.
 @derive(Copy, Eq)
 pub struct Crop { pub left: u64, pub top: u64, pub width: u64, pub height: u64 }
@@ -25,6 +36,12 @@ pub struct Crop { pub left: u64, pub top: u64, pub width: u64, pub height: u64 }
 /// One plane inside `Picture.samples`: sample `(x, y)` is at `at + y * stride + x`.
 @derive(Copy, Eq)
 pub struct Plane { pub at: u64, pub stride: u64, pub width: u64, pub height: u64 }
+
+/// The lines of one field.
+@inline(always) @overflow(wrap)
+pub fn Plane.field(p: Plane, bottom: bool) -> Plane {
+    Plane { at: if bottom { p.at + p.stride } else { p.at }, stride: 2 * p.stride, width: p.width, height: p.height / 2 }
+}
 
 /// Buffer rows above the first picture row. Deblocking hands row chunks to threads four rows early.
 pub const LEAD_ROWS: u64 = 4
@@ -102,20 +119,20 @@ pub fn mid_sample(bits: u32) -> i16 { ((1i32 << (bits - 1).to_i32()) - sample_of
 /// two bytes, little-endian. Mono pictures write luma only.
 pub fn Picture.write_raw(p: Picture, mut out: std.bytes.Bytes) {
     let f = p.layout.format
-    let wide = f.luma_bits > 8 || f.chroma_bits > 8
+    let deep = f.is_deep()
     for i in 0..3u64 {
         let plane = p.layout.planes[i]
         if plane.width == 0 { continue }
-        let sx = if i == 0 { 0 } else { f.chroma.shift_x() }
-        let sy = if i == 0 { 0 } else { f.chroma.shift_y() }
+        let (sx, sy) = f.chroma.shifts(i)
         let w = p.crop.width >> sx
         for y in (p.crop.top >> sy)..(p.crop.top + p.crop.height) >> sy {
             let at = plane.at + y * plane.stride + (p.crop.left >> sx)
             let src = p.samples[at..at + w]
             let start = out.len()
-            out.resize(start + (if wide { 2 * w } else { w }), 0)
-            let dst = out.slice_mut(start, start + (if wide { 2 * w } else { w }))
-            if wide { pack16(src, sample_offset(if i == 0 { f.luma_bits } else { f.chroma_bits }), mut dst) } else { pack8(src, mut dst) }
+            let end = start + (if deep { 2 * w } else { w })
+            out.resize(end, 0)
+            let dst = out.slice_mut(start, end)
+            if deep { pack16(src, sample_offset(f.bits(i)), mut dst) } else { pack8(src, mut dst) }
         }
     }
 }

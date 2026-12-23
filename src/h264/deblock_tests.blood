@@ -42,7 +42,7 @@ priv struct DeblockScene {
 }
 
 priv fn DeblockScene.context(s: DeblockScene) -> DeblockContext {
-    DeblockContext { layout: s.layout.clone(), target: s.target, pps: s.pps, slices: s.slices, syntax: s.syntax, motion: s.motion }
+    DeblockContext { layout: s.layout, target: s.target, pps: s.pps, slices: s.slices, syntax: s.syntax, motion: s.motion }
 }
 
 /// Random macroblocks, motion and samples: `wide` by `high` macroblocks in a frame. Neighbouring
@@ -126,7 +126,7 @@ priv fn deblock_scene(seed: u64, chroma: transfuse.media.Chroma, bits: u32, stru
     let samples = [0i16 for _ in 0..layout.len]
     for i in 0..3u64 {
         let p = layout.planes[i]
-        let depth = if i == 0 { layout.format.luma_bits } else { layout.format.chroma_bits }
+        let depth = layout.format.bits(i)
         let max = (1i32 << depth.to_i32()) - 1
         let unit = 1i32 << (depth - 8).to_i32()
         for y in 0..p.height {
@@ -227,7 +227,7 @@ priv fn deblock_spec_sample(c: DeblockContext, mut s: [i16], plane: u64, vertica
     let average = (qpp + qpq + 1) >> 1
     let index_a = std.num.clamp(average + rule.alpha_offset, 0, 51).to_u64()
     let index_b = std.num.clamp(average + rule.beta_offset, 0, 51).to_u64()
-    let depth = if plane == 0 { f.luma_bits } else { f.chroma_bits }
+    let depth = f.bits(plane)
     let scale = 1i32 << (depth - 8).to_i32()
     let alpha = ALPHA[index_a].to_i32() * scale
     let beta = BETA[index_b].to_i32() * scale

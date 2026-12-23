@@ -289,11 +289,11 @@ priv fn filter_chroma(l: transfuse.media.Layout, e: LumaEdge, vertical: bool, n:
             let a = cb.at + at + far
             let b = cr.at + at + far
             let v = [std.simd.i16x16.splat(0); 8]
-            for i in 2..6u64 { v[i] = join_lanes(std.simd.i16x8.load_slice(chunk, a + i * stride - 4 * stride), std.simd.i16x8.load_slice(chunk, b + i * stride - 4 * stride)) }
+            for i in 2..6u64 { v[i] = transfuse.mc.join8(std.simd.i16x8.load_slice(chunk, a + i * stride - 4 * stride), std.simd.i16x8.load_slice(chunk, b + i * stride - 4 * stride)) }
             chroma_lanes(mut v, per4(tcs), p_on, q_on, max)
             for i in 3..5u64 {
-                std.simd.i16x8.store_slice(low_lanes(v[i]), mut chunk, a + i * stride - 4 * stride)
-                std.simd.i16x8.store_slice(high_lanes(v[i]), mut chunk, b + i * stride - 4 * stride)
+                std.simd.i16x8.store_slice(transfuse.mc.low8(v[i]), mut chunk, a + i * stride - 4 * stride)
+                std.simd.i16x8.store_slice(transfuse.mc.high8(v[i]), mut chunk, b + i * stride - 4 * stride)
             }
         }
         s += if halved { 4 } else { 2 }
@@ -342,16 +342,16 @@ priv fn luma_lanes(mut v: [simd<i16, 16>; 8], e: LumaEdge, bits: u32) -> bool {
     let high_part = d >> four
     let delta = high_part + high_part + high_part + ((low_part + low_part + low_part + std.simd.i16x16.splat(8)) >> four)
     let weak = on & (abs_lanes(delta) < tc * std.simd.i16x16.splat(10))
-    let step = clamp_lanes(delta, zero - tc, tc)
+    let step = transfuse.mc.between16(delta, zero - tc, tc)
     let half = tc >> one
-    let step_p = clamp_lanes((((p2 + p0 + one) >> one) - p1 + step) >> one, zero - half, half)
-    let step_q = clamp_lanes((((q2 + q0 + one) >> one) - q1 - step) >> one, zero - half, half)
+    let step_p = transfuse.mc.between16((((p2 + p0 + one) >> one) - p1 + step) >> one, zero - half, half)
+    let step_q = transfuse.mc.between16((((q2 + q0 + one) >> one) - q1 - step) >> one, zero - half, half)
     let weak_p = weak & p_mask
     let weak_q = weak & q_mask
-    let r1 = std.simd.i16x16.select(weak_p & (dp03 < side), clamp_lanes(p1 + step_p, zero, max), p1)
-    let r0 = std.simd.i16x16.select(weak_p, clamp_lanes(p0 + step, zero, max), p0)
-    let s0 = std.simd.i16x16.select(weak_q, clamp_lanes(q0 - step, zero, max), q0)
-    let s1 = std.simd.i16x16.select(weak_q & (dq03 < side), clamp_lanes(q1 + step_q, zero, max), q1)
+    let r1 = std.simd.i16x16.select(weak_p & (dp03 < side), transfuse.mc.between16(p1 + step_p, zero, max), p1)
+    let r0 = std.simd.i16x16.select(weak_p, transfuse.mc.between16(p0 + step, zero, max), p0)
+    let s0 = std.simd.i16x16.select(weak_q, transfuse.mc.between16(q0 - step, zero, max), q0)
+    let s1 = std.simd.i16x16.select(weak_q & (dq03 < side), transfuse.mc.between16(q1 + step_q, zero, max), q1)
     if strong.any() {
         let tc2 = tc + tc
         let mid = p0 + q0
@@ -359,12 +359,12 @@ priv fn luma_lanes(mut v: [simd<i16, 16>; 8], e: LumaEdge, bits: u32) -> bool {
         let sq = q1 + mid
         let strong_p = strong & p_mask
         let strong_q = strong & q_mask
-        v[1] = std.simd.i16x16.select(strong_p, clamp_lanes((p3 + p3 + p2 + p2 + p2 + sp + four) >> three, p2 - tc2, p2 + tc2), p2)
-        v[2] = std.simd.i16x16.select(strong_p, clamp_lanes((p2 + sp + two) >> two, p1 - tc2, p1 + tc2), std.simd.i16x16.select(strong, p1, r1))
-        v[3] = std.simd.i16x16.select(strong_p, clamp_lanes((p2 + sp + sp + q1 + four) >> three, p0 - tc2, p0 + tc2), std.simd.i16x16.select(strong, p0, r0))
-        v[4] = std.simd.i16x16.select(strong_q, clamp_lanes((p1 + sq + sq + q2 + four) >> three, q0 - tc2, q0 + tc2), std.simd.i16x16.select(strong, q0, s0))
-        v[5] = std.simd.i16x16.select(strong_q, clamp_lanes((sq + q2 + two) >> two, q1 - tc2, q1 + tc2), std.simd.i16x16.select(strong, q1, s1))
-        v[6] = std.simd.i16x16.select(strong_q, clamp_lanes((q3 + q3 + q2 + q2 + q2 + sq + four) >> three, q2 - tc2, q2 + tc2), q2)
+        v[1] = std.simd.i16x16.select(strong_p, transfuse.mc.between16((p3 + p3 + p2 + p2 + p2 + sp + four) >> three, p2 - tc2, p2 + tc2), p2)
+        v[2] = std.simd.i16x16.select(strong_p, transfuse.mc.between16((p2 + sp + two) >> two, p1 - tc2, p1 + tc2), std.simd.i16x16.select(strong, p1, r1))
+        v[3] = std.simd.i16x16.select(strong_p, transfuse.mc.between16((p2 + sp + sp + q1 + four) >> three, p0 - tc2, p0 + tc2), std.simd.i16x16.select(strong, p0, r0))
+        v[4] = std.simd.i16x16.select(strong_q, transfuse.mc.between16((p1 + sq + sq + q2 + four) >> three, q0 - tc2, q0 + tc2), std.simd.i16x16.select(strong, q0, s0))
+        v[5] = std.simd.i16x16.select(strong_q, transfuse.mc.between16((sq + q2 + two) >> two, q1 - tc2, q1 + tc2), std.simd.i16x16.select(strong, q1, s1))
+        v[6] = std.simd.i16x16.select(strong_q, transfuse.mc.between16((q3 + q3 + q2 + q2 + q2 + sq + four) >> three, q2 - tc2, q2 + tc2), q2)
     } else {
         v[2] = r1
         v[3] = r0
@@ -380,9 +380,9 @@ priv fn luma_lanes(mut v: [simd<i16, 16>; 8], e: LumaEdge, bits: u32) -> bool {
 priv fn chroma_lanes(mut v: [simd<i16, 16>; 8], tc: simd<i16, 16>, p_on: simd<i16, 16>, q_on: simd<i16, 16>, max: simd<i16, 16>) {
     let zero = std.simd.i16x16.splat(0)
     let one = std.simd.i16x16.splat(1)
-    let delta = clamp_lanes((v[4] - v[3] + ((v[2] - v[5]) >> std.simd.i16x16.splat(2)) + one) >> one, zero - tc, tc)
-    v[3] = clamp_lanes(v[3] + (delta & p_on), zero, max)
-    v[4] = clamp_lanes(v[4] - (delta & q_on), zero, max)
+    let delta = transfuse.mc.between16((v[4] - v[3] + ((v[2] - v[5]) >> std.simd.i16x16.splat(2)) + one) >> one, zero - tc, tc)
+    v[3] = transfuse.mc.between16(v[3] + (delta & p_on), zero, max)
+    v[4] = transfuse.mc.between16(v[4] - (delta & q_on), zero, max)
 }
 
 /// One luma segment in 32-bit arithmetic, for depths whose sums overflow 16 bits.
@@ -450,8 +450,8 @@ priv fn is_flat(v: [i32; 8], dpq: i32, beta: i32, tc: i32) -> bool {
 priv fn load_columns(s: [i16], a: u64, stride_a: u64, b: u64, stride_b: u64, rows_a: u64, rows_b: u64) -> [simd<i16, 16>; 8] {
     let x = load_transposed(s, a, stride_a, rows_a)
     let y = load_transposed(s, b, stride_b, rows_b)
-    [join_lanes(x[0], y[0]), join_lanes(x[1], y[1]), join_lanes(x[2], y[2]), join_lanes(x[3], y[3]),
-        join_lanes(x[4], y[4]), join_lanes(x[5], y[5]), join_lanes(x[6], y[6]), join_lanes(x[7], y[7])]
+    [transfuse.mc.join8(x[0], y[0]), transfuse.mc.join8(x[1], y[1]), transfuse.mc.join8(x[2], y[2]), transfuse.mc.join8(x[3], y[3]),
+        transfuse.mc.join8(x[4], y[4]), transfuse.mc.join8(x[5], y[5]), transfuse.mc.join8(x[6], y[6]), transfuse.mc.join8(x[7], y[7])]
 }
 
 @inline(always) @overflow(wrap)
@@ -463,9 +463,9 @@ priv fn load_transposed(s: [i16], at: u64, stride: u64, rows: u64) -> [simd<i16,
 
 @inline(always) @overflow(wrap)
 priv fn store_columns(v: [simd<i16, 16>; 8], mut s: [i16], a: u64, stride_a: u64, b: u64, stride_b: u64, rows_a: u64, rows_b: u64) {
-    let x = transpose_lanes([low_lanes(v[0]), low_lanes(v[1]), low_lanes(v[2]), low_lanes(v[3]), low_lanes(v[4]), low_lanes(v[5]), low_lanes(v[6]), low_lanes(v[7])])
+    let x = transpose_lanes([transfuse.mc.low8(v[0]), transfuse.mc.low8(v[1]), transfuse.mc.low8(v[2]), transfuse.mc.low8(v[3]), transfuse.mc.low8(v[4]), transfuse.mc.low8(v[5]), transfuse.mc.low8(v[6]), transfuse.mc.low8(v[7])])
     for i in 0..8u64 { if i < rows_a { std.simd.i16x8.store_slice(x[i], mut s, a + i * stride_a) } }
-    let y = transpose_lanes([high_lanes(v[0]), high_lanes(v[1]), high_lanes(v[2]), high_lanes(v[3]), high_lanes(v[4]), high_lanes(v[5]), high_lanes(v[6]), high_lanes(v[7])])
+    let y = transpose_lanes([transfuse.mc.high8(v[0]), transfuse.mc.high8(v[1]), transfuse.mc.high8(v[2]), transfuse.mc.high8(v[3]), transfuse.mc.high8(v[4]), transfuse.mc.high8(v[5]), transfuse.mc.high8(v[6]), transfuse.mc.high8(v[7])])
     for i in 0..8u64 { if i < rows_b { std.simd.i16x8.store_slice(y[i], mut s, b + i * stride_b) } }
 }
 
@@ -536,25 +536,6 @@ priv fn zip4_high(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
     std.simd.i16x8.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]])
 }
 
-@inline(always)
-priv fn join_lanes(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 16> {
-    let a = x.to_array()
-    let b = y.to_array()
-    std.simd.i16x16.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-}
-
-@inline(always)
-priv fn low_lanes(v: simd<i16, 16>) -> simd<i16, 8> {
-    let a = v.to_array()
-    std.simd.i16x8.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]])
-}
-
-@inline(always)
-priv fn high_lanes(v: simd<i16, 16>) -> simd<i16, 8> {
-    let a = v.to_array()
-    std.simd.i16x8.from_array([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]])
-}
-
 /// Repeats each value over the four samples of its segment.
 @inline(always)
 priv fn per4(a: [i16; 4]) -> simd<i16, 16> {
@@ -579,6 +560,3 @@ priv fn mask_lanes(m: simd<bool, 16>) -> simd<i16, 16> { std.simd.i16x16.select(
 
 @inline(always) @overflow(wrap)
 priv fn abs_lanes(v: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.max(v, std.simd.i16x16.splat(0) - v) }
-
-@inline(always)
-priv fn clamp_lanes(v: simd<i16, 16>, lo: simd<i16, 16>, hi: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.min(std.simd.i16x16.max(v, lo), hi) }

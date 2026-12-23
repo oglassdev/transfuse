@@ -86,11 +86,10 @@ struct Scene {
 /// One sample of plane `p` at macroblock position `(px, py)`, straight from 8.4.2.
 fn spec_sample(c: Scene, p: u64, px: u64, py: u64) -> i32 {
     let f = c.frames[0].layout.format
-    let sx = if p == 0 { 0u64 } else { f.chroma.shift_x() }
-    let sy = if p == 0 { 0u64 } else { f.chroma.shift_y() }
+    let (sx, sy) = f.chroma.shifts(p)
     let lx = px << sx
     let ly = py << sy
-    let bits = if p == 0 { f.luma_bits } else { f.chroma_bits }
+    let bits = f.bits(p)
     let mbaff = c.mb.field && c.target.structure is .Frame
     let bottom = if mbaff { c.mb_y % 2 == 1 } else { c.target.structure is .Bottom }
     let my = if mbaff { c.mb_y / 2 } else { c.mb_y }
@@ -164,7 +163,7 @@ fn noise(f: transfuse.media.Format, seed: u64) -> transfuse.media.Picture {
     let high = [true, false, true, true, false, true]
     for p in 0..3u64 {
         let plane = pic.layout.planes[p]
-        let max = (1u64 << (if p == 0 { f.luma_bits } else { f.chroma_bits }).to_u64()) - 1
+        let max = (1u64 << f.bits(p).to_u64()) - 1
         for y in 0..plane.height {
             for x in 0..plane.width {
                 let pick = r.below(4)
@@ -235,7 +234,7 @@ fn matches_spec(c: Scene) -> bool {
     let scratch: Vec<i16> = Vec.filled(32 * 60, -7i16)
     let at: [u64; 3] = [32 + 4, 32 * 18 + 4, 32 * 40 + 2]
     let pad = [0i16; 1760]
-    predict_inter(c.canvases, c.slice, c.pps, c.motion, c.target, c.mb, 0, c.mb_x, c.mb_y, mut scratch, at, mut pad)
+    predict_inter(c.canvases, c.slice, c.pps, c.motion, c.target, c.mb, 0, c.mb_x, c.mb_y, mut scratch, mut pad, PredTarget { at, row: [32; 3] })
     let planes = if f.chroma is .Mono { 1u64 } else { 3 }
     let written = 0u64
     for p in 0..planes {

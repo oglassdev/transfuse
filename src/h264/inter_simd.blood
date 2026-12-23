@@ -31,11 +31,9 @@ fn round5(sum: simd<i16, 16>, deep: bool, max: i16) -> simd<i16, 16> {
 @inline(always)
 priv fn emit(v: simd<i16, 16>, mut d: [i16], w: u64, mix: bool) {
     let out = if mix { transfuse.mc.mean16(v, fetch(d, w)) } else { v }
-    if w == 16 { std.simd.i16x16.store_slice(out, mut d, 0) } else {
-        let x = out.to_array()
-        if w == 8 { std.simd.i16x8.store_slice(std.simd.i16x8.from_array([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]]), mut d, 0) }
-        else { set_part(mut d, x[0], x[1], x[2], x[3]) }
-    }
+    if w == 16 { std.simd.i16x16.store_slice(out, mut d, 0) }
+    else if w == 8 { std.simd.i16x8.store_slice(transfuse.mc.low8(out), mut d, 0) }
+    else { set_part(mut d, transfuse.mc.low8(out)) }
 }
 
 /// The samples of `d`, 2, 4, 8 or 16, then anything.
@@ -43,7 +41,7 @@ priv fn emit(v: simd<i16, 16>, mut d: [i16], w: u64, mix: bool) {
 priv fn fetch(d: [i16], w: u64) -> simd<i16, 16> {
     if w == 16 { return transfuse.mc.load16(d, 0) }
     let x = if w == 8 { std.simd.i16x8.load_slice(d, 0) } else { part8(d) }
-    join8(x, x)
+    transfuse.mc.join8(x, x)
 }
 
 @inline(always)
@@ -77,29 +75,19 @@ priv fn centre_deep(a: simd<i16, 16>, b: simd<i16, 16>, c: simd<i16, 16>, d: sim
     transfuse.mc.clamp16(transfuse.mc.pack((low + round) >> shift, (high + round) >> shift), 0, max)
 }
 
-/// Eight samples of Cb, then eight of Cr.
-@inline(always)
-priv fn join8(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 16> {
-    let x = a.to_array()
-    let y = b.to_array()
-    std.simd.i16x16.from_array([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]])
-}
-
 /// Writes the first `w` lanes of each half, 2, 4 or 8, to the start of `d` and `gap` later; with
 /// `mix`, their average with what is there.
 @inline(always) @overflow(wrap)
 priv fn emit_pair(new: simd<i16, 16>, mut d: [i16], gap: u64, w: u64, mix: bool) {
     if w == 8 {
-        let v = if mix { transfuse.mc.mean16(new, join8(std.simd.i16x8.load_slice(d, 0), std.simd.i16x8.load_slice(d, gap))) } else { new }
-        let x = v.to_array()
-        std.simd.i16x8.store_slice(std.simd.i16x8.from_array([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]]), mut d, 0)
-        std.simd.i16x8.store_slice(std.simd.i16x8.from_array([x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15]]), mut d, gap)
+        let v = if mix { transfuse.mc.mean16(new, transfuse.mc.join8(std.simd.i16x8.load_slice(d, 0), std.simd.i16x8.load_slice(d, gap))) } else { new }
+        std.simd.i16x8.store_slice(transfuse.mc.low8(v), mut d, 0)
+        std.simd.i16x8.store_slice(transfuse.mc.high8(v), mut d, gap)
         return
     }
-    let v = if mix { transfuse.mc.mean16(new, join8(part8(d[0..w]), part8(d[gap..gap + w]))) } else { new }
-    let x = v.to_array()
-    set_part(mut d[0..w], x[0], x[1], x[2], x[3])
-    set_part(mut d[gap..gap + w], x[8], x[9], x[10], x[11])
+    let v = if mix { transfuse.mc.mean16(new, transfuse.mc.join8(part8(d[0..w]), part8(d[gap..gap + w]))) } else { new }
+    set_part(mut d[0..w], transfuse.mc.low8(v))
+    set_part(mut d[gap..gap + w], transfuse.mc.high8(v))
 }
 
 /// The two or four samples of `d`, then zeros.
@@ -109,10 +97,12 @@ priv fn part8(d: [i16]) -> simd<i16, 8> {
     if d.len() == 4 { std.simd.i16x8.from_array([d[0], d[1], d[2], d[3], z, z, z, z]) } else { std.simd.i16x8.from_array([d[0], d[1], z, z, z, z, z, z]) }
 }
 
+/// Stores the first two or four lanes in `d`.
 @inline(always)
-priv fn set_part(mut d: [i16], a: i16, b: i16, c: i16, e: i16) {
-    d[0] = a; d[1] = b
-    if d.len() == 4 { d[2] = c; d[3] = e }
+priv fn set_part(mut d: [i16], v: simd<i16, 8>) {
+    let x = v.to_array()
+    d[0] = x[0]; d[1] = x[1]
+    if d.len() == 4 { d[2] = x[2]; d[3] = x[3] }
 }
 
 /// Weights for `weight_block`: `((d * w0 + o * w1 + round) >> shift) + offset`, clipped to `max`.

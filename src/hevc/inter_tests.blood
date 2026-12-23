@@ -14,7 +14,7 @@ priv fn mc_ref(f: transfuse.media.Picture, p: u64, x: i32, y: i32) -> i32 {
     let plane = f.layout.planes[p]
     let cx = std.num.clamp(x, 0, plane.width.to_i32() - 1).to_u64()
     let cy = std.num.clamp(y, 0, plane.height.to_i32() - 1).to_u64()
-    f.samples[plane.at + cy * plane.stride + cx].to_i32() + transfuse.media.sample_offset(if p == 0 { f.layout.format.luma_bits } else { f.layout.format.chroma_bits })
+    f.samples[plane.at + cy * plane.stride + cx].to_i32() + transfuse.media.sample_offset(f.layout.format.bits(p))
 }
 
 /// `predSampleLX` at whole position `(x, y)` and a fraction in quarters (luma) or eighths (chroma).
@@ -51,7 +51,7 @@ priv fn mc_noise(f: transfuse.media.Format, seed: u64) -> transfuse.media.Pictur
     let chroma = [false, true, true, false, false, true, true, false]
     for p in 0..3u64 {
         let plane = pic.layout.planes[p]
-        let bits = if p == 0 { f.luma_bits } else { f.chroma_bits }
+        let bits = f.bits(p)
         let max = (1u64 << bits.to_u64()) - 1
         let high = if p == 0 { luma } else { chroma }
         for y in 0..plane.height {
@@ -99,7 +99,7 @@ fn mc_scene(chroma: transfuse.media.Chroma, bits: u32, kind: SliceKind, seed: u6
 /// `pbSamples` of plane `p` at the plane's sample `(x, y)`, from 8.5.3.3.
 priv fn mc_sample(c: McScene, u: MotionUnit, p: u64, x: i32, y: i32) -> i32 {
     let f = c.layout.format
-    let bits = (if p == 0 { f.luma_bits } else { f.chroma_bits }).to_i32()
+    let bits = f.bits(p).to_i32()
     let max = (1i32 << bits) - 1
     let pred = [0i32; 2]
     for l in 0..2u64 {
@@ -141,15 +141,14 @@ priv fn mc_matches(mut c: McScene, pu: Pu, u: MotionUnit) -> bool {
     predict_pu(c.canvases, c.slice, c.sps, c.pps, c.motion, c.layout, pu, mut chunk, from, mut c.pads)
     let f = c.layout.format
     for p in 0..(if f.chroma is .Mono { 1u64 } else { 3 }) {
-        let sx = if p == 0 { 0u64 } else { f.chroma.shift_x() }
-        let sy = if p == 0 { 0u64 } else { f.chroma.shift_y() }
+        let (sx, sy) = f.chroma.shifts(p)
         let plane = c.layout.planes[p]
         let w = pu.w.to_u64() >> sx
         for y in 0..pu.h.to_u64() >> sy {
             let at = plane.at + ((pu.y.to_u64() >> sy) + y) * plane.stride + (pu.x.to_u64() >> sx) - from
             for x in 0..w {
                 let want = mc_sample(c, u, p, ((pu.x.to_u64() >> sx) + x).to_i32(), ((pu.y.to_u64() >> sy) + y).to_i32())
-                let got = chunk[at + x].to_i32() + transfuse.media.sample_offset(if p == 0 { f.luma_bits } else { f.chroma_bits })
+                let got = chunk[at + x].to_i32() + transfuse.media.sample_offset(f.bits(p))
                 if got != want {
                     dbg("plane $p ($x, $y): $got, not $want")
                     return false

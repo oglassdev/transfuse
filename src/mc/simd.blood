@@ -1,4 +1,4 @@
-// Vector steps that motion compensation of both codecs shares. Vectors always span 16 samples.
+// Steps on vectors of 16-bit samples that both codecs share.
 namespace transfuse.mc
 
 @inline(always)
@@ -9,7 +9,30 @@ pub fn splat16(v: i16) -> simd<i16, 16> { std.simd.i16x16.splat(v) }
 
 @inline(always)
 pub fn clamp16(v: simd<i16, 16>, lo: i16, hi: i16) -> simd<i16, 16> {
-    std.simd.i16x16.min(std.simd.i16x16.max(v, splat16(lo)), splat16(hi))
+    between16(v, splat16(lo), splat16(hi))
+}
+
+@inline(always)
+pub fn between16(v: simd<i16, 16>, lo: simd<i16, 16>, hi: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.min(std.simd.i16x16.max(v, lo), hi) }
+
+/// The lanes of `a`, then those of `b`.
+@inline(always)
+pub fn join8(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]])
+}
+
+@inline(always)
+pub fn low8(v: simd<i16, 16>) -> simd<i16, 8> {
+    let x = v.to_array()
+    std.simd.i16x8.from_array([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]])
+}
+
+@inline(always)
+pub fn high8(v: simd<i16, 16>) -> simd<i16, 8> {
+    let x = v.to_array()
+    std.simd.i16x8.from_array([x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15]])
 }
 
 /// Averages with upward rounding. Sums must fit 16 bits.

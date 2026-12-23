@@ -13,126 +13,143 @@ priv fn filter_pair(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u6
 @derive(Copy)
 priv struct PairTop { bs: u32, row: u64, step: u64, up: u64 }
 
-/// `g.field` tells whether the pair is one of field macroblocks.
+/// The edges of one macroblock of a pair. Those with sides of different kinds are apart from the others.
+priv struct PairEdges {
+    addr: u64
+    /// The neighbours of the same kind, or `addr` itself.
+    left: u64
+    up: u64
+    sides: Strengths
+    rows: Strengths
+    tops: [PairTop; 2]
+    over: Option<Over>
+    /// The left edge towards a pair of the other kind, whose first macroblock is `before`.
+    mixed: Option<MixedSide>
+    before: u64
+}
+
+/// Filters one macroblock of pair `(x, y)`. `g.field` tells whether the pair is one of field macroblocks.
 @inline(never) @overflow(wrap)
 priv fn filter_pair_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64, y: u64, bottom: u64, mut buf: [i16; 15360], at: [u64; 3], done: Finished) {
     let mbs: [Mb] = c.syntax.mbs
-    let pair = y * g.wide + x
-    let addr = pair * 2 + bottom
+    let addr = (y * g.wide + x) * 2 + bottom
     let slice = mbs[addr].slice.to_u64()
     if mbs[addr].kind is .Missing || slice >= rules.len() { return }
     let rule = rules[slice]
     if rule.mode == 1 { return }
 
     let left = addr
-    let mixed_left = false
+    let mixed: Option<MixedSide> = .None
     if x > 0 {
         let first = addr - bottom - 2
         let same = mbs[first].field == g.field
         if edge_usable(mbs, first + bottom, slice, rule.mode, rules.len()) && (same || edge_usable(mbs, first + 1 - bottom, slice, rule.mode, rules.len())) {
-            if same { left = first + bottom } else { mixed_left = true }
+            if same { left = first + bottom } else { mixed = .Some(mixed_side(mbs, g, addr)) }
         }
     }
-    // Table 6-4 for the row above. Only a frame macroblock under a field pair touches both of its
-    // macroblocks, by filtering its top edge once for each field.
     let up = addr
     let tops = [PairTop { bs: 0, row: 0, step: 1, up: addr }; 2]
     if !g.field && bottom == 1 {
         if edge_usable(mbs, addr - 1, slice, rule.mode, rules.len()) { up = addr - 1 }
     } else if y > 0 {
-        let first = (pair - g.wide) * 2
+        let first = addr - bottom - 2 * g.wide
         if mbs[first].field == g.field {
             let near = first + (if g.field { bottom } else { 1 })
             if edge_usable(mbs, near, slice, rule.mode, rules.len()) { up = near }
-        } else if g.field {
-            if edge_usable(mbs, first + 1, slice, rule.mode, rules.len()) {
-                tops[0] = PairTop { bs: mixed_top(mbs, addr, first + 1), row: bottom, step: 2, up: first + 1 }
-            }
-        } else {
-            for i in 0..2u64 {
-                if edge_usable(mbs, first + i, slice, rule.mode, rules.len()) {
-                    tops[i] = PairTop { bs: mixed_top(mbs, addr, first + i), row: i, step: 2, up: first + i }
-                }
-            }
-        }
+        } else { tops = mixed_tops(mbs, g, addr, bottom, first, slice, rule.mode, rules.len()) }
     }
     let bs = strengths(c, g, addr, left, up)
     if up != addr && (g.field || bottom == 0) {
         tops[0] = PairTop { bs: bs.h[0], row: if g.field { bottom } else { 0 }, step: if g.field { 2 } else { 1 }, up }
         bs.h[0] = 0
     }
-    let over = if (tops[0].bs | tops[1].bs) != 0 { Option.Some(done.over(g, x, y, 32)) } else { Option<Over>.None }
-
-    let sides = Strengths { v: bs.v, h: [0; 4], some: true }
-    let rows = Strengths { v: [0; 4], h: bs.h, some: true }
-    let beside = if mixed_left { mixed_side(mbs, g, addr) } else { MixedSide { bs: [0; 16], of: [0; 16] } }
-    let before = addr - bottom - 2
-    let step = if g.field { 2u64 } else { 1 }
-    let planes = if g.chroma is .C444 { 3u64 } else { 1 }
-    for p in 0..planes {
-        let stride = SPAN_ROW
-        let bits = if p == 0 { g.luma_bits } else { g.chroma_bits }
-        let start = at[p]
-        let from = start + (if g.field { bottom } else { 16 * bottom }) * stride
-        let qp = plane_qp(mbs, rules, addr, p, bits)
-        let q = EdgeQps {
-            left: (qp + plane_qp(mbs, rules, left, p, bits) + 1) >> 1, up: (qp + plane_qp(mbs, rules, up, p, bits) + 1) >> 1, inner: qp,
-        }
-        if mixed_left {
-            let l = [edge_limits((qp + plane_qp(mbs, rules, before, p, bits) + 1) >> 1, rule), edge_limits((qp + plane_qp(mbs, rules, before + 1, p, bits) + 1) >> 1, rule)]
-            luma_mixed(mut buf, from, stride * step, beside, l, bits)
-        }
-        if (bs.v[0] | bs.v[1] | bs.v[2] | bs.v[3]) != 0 { luma_edges(mut buf, from, stride * step, sides, mbs[addr].transform8, q, rule, bits, .None, 0) }
-        for t in tops {
-            if t.bs == 0 { continue }
-            let e = edge_limits((qp + plane_qp(mbs, rules, t.up, p, bits) + 1) >> 1, rule)
-            if limits_off(e) { continue }
-            let l = limits_by_four(e, t.bs, bits)
-            if over is .Some(o) {
-                luma_top(mut buf, start + t.row * stride, t.step * stride, (t.bs & 4) != 0, l, o.canvas, o.at[p] + t.row * o.stride[p], t.step * o.stride[p])
-            }
-        }
-        if (bs.h[0] | bs.h[1] | bs.h[2] | bs.h[3]) != 0 { luma_edges(mut buf, from, stride * step, rows, mbs[addr].transform8, q, rule, bits, .None, 0) }
+    let e = PairEdges {
+        addr, left, up, sides: Strengths { v: bs.v, h: [0; 4], some: true }, rows: Strengths { v: [0; 4], h: bs.h, some: true }, tops,
+        over: if (tops[0].bs | tops[1].bs) != 0 { .Some(done.over(g, x, y, 32)) } else { .None }, mixed, before: addr - bottom - 2,
     }
-    if g.chroma is .Mono || g.chroma is .C444 { return }
+    for p in 0..(if g.format.chroma is .C444 { 3u64 } else { 1 }) { filter_pair_luma(mbs, rules, rule, g, e, bottom, p, mut buf, at[p]) }
+    if g.format.chroma is .C420 | .C422 { filter_pair_chroma(mbs, rules, rule, g, e, bottom, mut buf, at[1], at[2]) }
+}
 
-    let bits = g.chroma_bits
-    let tall = g.chroma is .C422
-    let stride = SPAN_ROW
-    let cb = at[1]
-    let cr = at[2]
-    let down = (if g.field { bottom } else if tall { 16 * bottom } else { 8 * bottom }) * stride
-    let q = [EdgeQps { left: 0, up: 0, inner: 0 }; 2]
-    let l = [EdgeLimits { alpha: 0, beta: 0, tc0: 0 }; 4]
-    for p in 0..2u64 {
-        let qp = plane_qp(mbs, rules, addr, p + 1, bits)
-        q[p] = EdgeQps {
-            left: (qp + plane_qp(mbs, rules, left, p + 1, bits) + 1) >> 1, up: (qp + plane_qp(mbs, rules, up, p + 1, bits) + 1) >> 1, inner: qp,
-        }
-        if mixed_left {
-            for i in 0..2u64 { l[2 * p + i] = edge_limits((qp + plane_qp(mbs, rules, before + i, p + 1, bits) + 1) >> 1, rule) }
-        }
+/// The top edges of macroblock `addr` towards a pair of the other kind, whose macroblocks start at `first` (table 6-4). Only
+/// a frame macroblock touches both of them, by filtering its top edge once for each field.
+@overflow(wrap)
+priv fn mixed_tops(mbs: [Mb], g: FilterGrid, addr: u64, bottom: u64, first: u64, slice: u64, mode: u32, slices: u64) -> [PairTop; 2] {
+    let tops = [PairTop { bs: 0, row: 0, step: 2, up: addr }; 2]
+    for i in (if g.field { 1u64 } else { 0 })..2 {
+        if !edge_usable(mbs, first + i, slice, mode, slices) { continue }
+        tops[i] = PairTop { bs: mixed_top(mbs, addr, first + i), row: if g.field { bottom } else { i }, step: 2, up: first + i }
     }
-    if mixed_left { chroma_mixed(mut buf, cb + down, cr + down, stride * step, beside, l, g.field, tall, bits) }
-    chroma_edges(mut buf, cb + down, cr + down, stride * step, sides, q, rule, tall, bits, .None)
-    for t in tops {
+    tops
+}
+
+/// Filters luma, or 4:4:4 chroma plane `p`. The pair starts at `start`.
+@inline(always) @overflow(wrap)
+priv fn filter_pair_luma(mbs: [Mb], rules: [FilterRule], rule: FilterRule, g: FilterGrid, e: PairEdges, bottom: u64, p: u64, mut buf: [i16; 15360], start: u64) {
+    let bits = g.format.bits(p)
+    let from = start + (if g.field { bottom } else { 16 * bottom }) * SPAN_ROW
+    let stride = if g.field { 2 * SPAN_ROW } else { SPAN_ROW }
+    let q = pair_qps(mbs, rules, e, p, bits)
+    if e.mixed is .Some(beside) {
+        let l = [edge_limits(q.across(mbs, rules, e.before, p, bits), rule), edge_limits(q.across(mbs, rules, e.before + 1, p, bits), rule)]
+        luma_mixed(mut buf, from, stride, beside, l, bits)
+    }
+    if (e.sides.v[0] | e.sides.v[1] | e.sides.v[2] | e.sides.v[3]) != 0 { luma_edges(mut buf, from, stride, e.sides, mbs[e.addr].transform8, q, rule, bits, .None, 0) }
+    for t in e.tops {
         if t.bs == 0 { continue }
-        let e = [edge_limits((q[0].inner + plane_qp(mbs, rules, t.up, 1, bits) + 1) >> 1, rule), edge_limits((q[1].inner + plane_qp(mbs, rules, t.up, 2, bits) + 1) >> 1, rule)]
-        if limits_off(e[0]) && limits_off(e[1]) { continue }
-        if over is .Some(o) {
+        let limits = edge_limits(q.across(mbs, rules, t.up, p, bits), rule)
+        if limits_off(limits) { continue }
+        if e.over is .Some(o) {
+            luma_top(mut buf, start + t.row * SPAN_ROW, t.step * SPAN_ROW, (t.bs & 4) != 0, limits_by_four(limits, t.bs, bits), o.canvas, o.at[p] + t.row * o.stride[p], t.step * o.stride[p])
+        }
+    }
+    if (e.rows.h[0] | e.rows.h[1] | e.rows.h[2] | e.rows.h[3]) != 0 { luma_edges(mut buf, from, stride, e.rows, mbs[e.addr].transform8, q, rule, bits, .None, 0) }
+}
+
+/// Filters both planes of 4:2:0 or 4:2:2 chroma, where the pair starts at `cb` and `cr`.
+@inline(always) @overflow(wrap)
+priv fn filter_pair_chroma(mbs: [Mb], rules: [FilterRule], rule: FilterRule, g: FilterGrid, e: PairEdges, bottom: u64, mut buf: [i16; 15360], cb: u64, cr: u64) {
+    let bits = g.format.chroma_bits
+    let tall = g.format.chroma is .C422
+    let down = (if g.field { bottom } else if tall { 16 * bottom } else { 8 * bottom }) * SPAN_ROW
+    let stride = if g.field { 2 * SPAN_ROW } else { SPAN_ROW }
+    let q = [pair_qps(mbs, rules, e, 1, bits), pair_qps(mbs, rules, e, 2, bits)]
+    if e.mixed is .Some(beside) {
+        let l = [EdgeLimits { alpha: 0, beta: 0, tc0: 0 }; 4]
+        for i in 0..4u64 { l[i] = edge_limits(q[i >> 1].across(mbs, rules, e.before + (i & 1), (i >> 1) + 1, bits), rule) }
+        chroma_mixed(mut buf, cb + down, cr + down, stride, beside, l, g.field, tall, bits)
+    }
+    chroma_edges(mut buf, cb + down, cr + down, stride, e.sides, q, rule, tall, bits, .None)
+    for t in e.tops {
+        if t.bs == 0 { continue }
+        let l = [edge_limits(q[0].across(mbs, rules, t.up, 1, bits), rule), edge_limits(q[1].across(mbs, rules, t.up, 2, bits), rule)]
+        if limits_off(l[0]) && limits_off(l[1]) { continue }
+        if e.over is .Some(o) {
             let lines = o
             for p in 1..3u64 { lines.at[p] += t.row * o.stride[p]; lines.stride[p] *= t.step }
-            chroma_top(mut buf, cb + t.row * stride, cr + t.row * stride, t.step * stride, t.bs, e, bits, lines)
+            chroma_top(mut buf, cb + t.row * SPAN_ROW, cr + t.row * SPAN_ROW, t.step * SPAN_ROW, t.bs, l, bits, lines)
         }
     }
-    chroma_edges(mut buf, cb + down, cr + down, stride * step, rows, q, rule, tall, bits, .None)
+    chroma_edges(mut buf, cb + down, cr + down, stride, e.rows, q, rule, tall, bits, .None)
 }
+
+@inline(always) @overflow(wrap)
+priv fn pair_qps(mbs: [Mb], rules: [FilterRule], e: PairEdges, p: u64, bits: u32) -> EdgeQps {
+    let q = EdgeQps { left: 0, up: 0, inner: plane_qp(mbs, rules, e.addr, p, bits) }
+    q.left = q.across(mbs, rules, e.left, p, bits)
+    q.up = q.across(mbs, rules, e.up, p, bits)
+    q
+}
+
+/// The average quantizer of an edge between the macroblock and `other`.
+@inline(always) @overflow(wrap)
+priv fn EdgeQps.across(q: EdgeQps, mbs: [Mb], rules: [FilterRule], other: u64, p: u64, bits: u32) -> i32 { (q.inner + plane_qp(mbs, rules, other, p, bits) + 1) >> 1 }
 
 /// The quantizer that macroblock `at` brings to an edge in plane `p`.
 @inline(always) @overflow(wrap)
 priv fn plane_qp(mbs: [Mb], rules: [FilterRule], at: u64, p: u64, bits: u32) -> i32 {
     let qp = mbs[at].qp.to_i32()
-    if p == 0 { qp } else { edge_chroma_qp(qp, rules[mbs[at].slice.to_u64()].chroma_offset[p - 1], bits) }
+    if p == 0 { qp } else { chroma_qpc(qp, rules[mbs[at].slice.to_u64()].chroma_offset[p - 1], bits) }
 }
 
 /// bS of a top edge between a frame and a field macroblock (`mixedModeEdgeFlag` 1).
@@ -178,7 +195,7 @@ priv fn limits_by_lane(l: [EdgeLimits; 4], bs: [u8; 16], of: [u8; 16], bits: u32
         alpha[i] = e.alpha.to_i16()
         tc0[i] = ((e.tc0 >> (8 * bs[i].to_u32())) & 255).to_i16()
     }
-    let scale = all16((bits - 8).to_i16())
+    let scale = transfuse.mc.splat16((bits - 8).to_i16())
     let b = std.simd.i16x16.from_array(beta) << scale
     let t = std.simd.i16x16.from_array(tc0) << scale
     [

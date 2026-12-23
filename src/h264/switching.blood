@@ -35,8 +35,7 @@ priv fn unpack_levels(levels: [i32]) -> SwitchingLevels {
 /// that different predictions can lead to the same picture. Only 8-bit 4:2:0 gets here.
 @cold @overflow(wrap)
 fn recon_switching(mut s: [i16], mb: Mb, all: [i32], sw: Switching, pps: Pps, near: Sides) {
-    let from = std.num.min(mb.levels_at.to_u64(), all.len())
-    let levels = unpack_levels(all[from..std.num.min(from + mb.levels_len.to_u64(), all.len())])
+    let levels = unpack_levels(mb_levels(mb, all))
     let inter = mb.kind is .Inter
     let q = Requant.of(mb.qp.to_i32(), sw.qs, sw.quantized)
     for n in 0..16u64 {

@@ -35,22 +35,19 @@ priv fn edge_limits(qp: i32, r: FilterRule) -> EdgeLimits {
 @inline(always)
 priv fn limits_off(l: EdgeLimits) -> bool { l.alpha == 0 || l.beta == 0 }
 
-@inline(always)
-priv fn all16(x: i16) -> simd<i16, 16> { std.simd.i16x16.splat(x) }
-
 @inline(always) @overflow(wrap)
 priv fn gap16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
     let d = a - b
-    std.simd.i16x16.max(d, all16(0) - d)
+    std.simd.i16x16.max(d, transfuse.mc.splat16(0) - d)
 }
 
 @inline(always) @overflow(wrap)
 priv fn clip_by(v: simd<i16, 16>, by: simd<i16, 16>) -> simd<i16, 16> {
-    std.simd.i16x16.min(std.simd.i16x16.max(v, all16(0) - by), by)
+    transfuse.mc.between16(v, transfuse.mc.splat16(0) - by, by)
 }
 
 @inline(always) @overflow(wrap)
-priv fn asr16(v: simd<i16, 16>, n: i16) -> simd<i16, 16> { v >> all16(n) }
+priv fn asr16(v: simd<i16, 16>, n: i16) -> simd<i16, 16> { v >> transfuse.mc.splat16(n) }
 
 @inline(always)
 priv fn pick16(m: simd<bool, 16>, t: simd<i16, 16>, f: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.select(m, t, f) }
@@ -64,8 +61,8 @@ priv fn limits_by_four(l: EdgeLimits, bs: u32, bits: u32) -> SampleLimits {
     let scale = (bits - 8).to_i16()
     let pattern = std.simd.u8x16.from_array([0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3])
     SampleLimits {
-        alpha: all16(l.alpha.to_i16()) << all16(scale), beta: all16(l.beta.to_i16()) << all16(scale),
-        tc0: tc_lanes(l.tc0, 0, bs, pattern) << all16(scale), max: filter_max(bits),
+        alpha: transfuse.mc.splat16(l.alpha.to_i16()) << transfuse.mc.splat16(scale), beta: transfuse.mc.splat16(l.beta.to_i16()) << transfuse.mc.splat16(scale),
+        tc0: tc_lanes(l.tc0, 0, bs, pattern) << transfuse.mc.splat16(scale), max: filter_max(bits),
     }
 }
 
@@ -75,9 +72,9 @@ priv fn limits_by_two(l: [EdgeLimits; 2], bs: u32, bits: u32) -> SampleLimits {
     let scale = (bits - 8).to_i16()
     let pattern = std.simd.u8x16.from_array([0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7])
     SampleLimits {
-        alpha: by_halves(l[0].alpha.to_i16(), l[1].alpha.to_i16()) << all16(scale),
-        beta: by_halves(l[0].beta.to_i16(), l[1].beta.to_i16()) << all16(scale),
-        tc0: tc_lanes(l[0].tc0, l[1].tc0, bs, pattern) << all16(scale), max: filter_max(bits),
+        alpha: by_halves(l[0].alpha.to_i16(), l[1].alpha.to_i16()) << transfuse.mc.splat16(scale),
+        beta: by_halves(l[0].beta.to_i16(), l[1].beta.to_i16()) << transfuse.mc.splat16(scale),
+        tc0: tc_lanes(l[0].tc0, l[1].tc0, bs, pattern) << transfuse.mc.splat16(scale), max: filter_max(bits),
     }
 }
 
@@ -115,7 +112,7 @@ priv fn edge_passes(p1: simd<i16, 16>, p0: simd<i16, 16>, q0: simd<i16, 16>, q1:
 /// The offset of (8-467) before clipping, regrouped so 14-bit samples stay within 16 bits.
 @inline(always) @overflow(wrap)
 priv fn edge_step(p1: simd<i16, 16>, p0: simd<i16, 16>, q0: simd<i16, 16>, q1: simd<i16, 16>) -> simd<i16, 16> {
-    asr16((q0 - p0) + asr16(p1 - q1 + all16(4), 2), 1)
+    asr16((q0 - p0) + asr16(p1 - q1 + transfuse.mc.splat16(4), 2), 1)
 }
 
 /// Luma and 4:4:4 chroma with bS below 4 (8.7.2.3). Lanes with negative `tc0` keep their samples.
@@ -123,18 +120,18 @@ priv fn edge_step(p1: simd<i16, 16>, p0: simd<i16, 16>, q0: simd<i16, 16>, q1: s
 priv fn filter_normal(mut s: EdgeSamples, l: SampleLimits) {
     let p2 = s.p[2]; let p1 = s.p[1]; let p0 = s.p[0]
     let q0 = s.q[0]; let q1 = s.q[1]; let q2 = s.q[2]
-    let zero = all16(0)
+    let zero = transfuse.mc.splat16(0)
     let beta = l.beta
     let tc0 = l.tc0
-    let max = all16(l.max)
+    let max = transfuse.mc.splat16(l.max)
     let on = edge_passes(p1, p0, q0, q1, l.alpha, beta) & (tc0 >= zero)
     let ap = on & (gap16(p2, p0) < beta)
     let aq = on & (gap16(q2, q0) < beta)
-    let tc = pick16(on, tc0, zero) + pick16(ap, all16(1), zero) + pick16(aq, all16(1), zero)
+    let tc = pick16(on, tc0, zero) + pick16(ap, transfuse.mc.splat16(1), zero) + pick16(aq, transfuse.mc.splat16(1), zero)
     let d = clip_by(edge_step(p1, p0, q0, q1), tc)
-    let mid = asr16(p0 + q0 + all16(1), 1)
-    s.p[0] = std.simd.i16x16.min(std.simd.i16x16.max(p0 + d, zero), max)
-    s.q[0] = std.simd.i16x16.min(std.simd.i16x16.max(q0 - d, zero), max)
+    let mid = asr16(p0 + q0 + transfuse.mc.splat16(1), 1)
+    s.p[0] = transfuse.mc.between16(p0 + d, zero, max)
+    s.q[0] = transfuse.mc.between16(q0 - d, zero, max)
     s.p[1] = p1 + clip_by(asr16(p2 + mid - p1 - p1, 1), pick16(ap, tc0, zero))
     s.q[1] = q1 + clip_by(asr16(q2 + mid - q1 - q1, 1), pick16(aq, tc0, zero))
 }
@@ -150,10 +147,10 @@ priv fn filter_strong_side(a: [simd<i16, 16>; 4], b0: simd<i16, 16>, b1: simd<i1
     let e1 = b1 - a0
     let flat = close & (gap16(a[2], a0) < beta)
     let sum = d1 + d2 + e0
-    let long0 = asr16(sum + d1 + e0 + e1 + all16(4), 3)
-    let long1 = asr16(sum + all16(2), 2)
-    let long2 = asr16((a[3] - a0) + asr16(sum + d2 + d2 + all16(4), 1), 2)
-    let short0 = asr16(d1 + d1 + e1 + all16(2), 2)
+    let long0 = asr16(sum + d1 + e0 + e1 + transfuse.mc.splat16(4), 3)
+    let long1 = asr16(sum + transfuse.mc.splat16(2), 2)
+    let long2 = asr16((a[3] - a0) + asr16(sum + d2 + d2 + transfuse.mc.splat16(4), 1), 2)
+    let short0 = asr16(d1 + d1 + e1 + transfuse.mc.splat16(2), 2)
     [
         pick16(on, a0 + pick16(flat, long0, short0), a0),
         pick16(flat, a0 + long1, a[1]),
@@ -165,7 +162,7 @@ priv fn filter_strong_side(a: [simd<i16, 16>; 4], b0: simd<i16, 16>, b1: simd<i1
 priv fn filter_strong(mut s: EdgeSamples, l: SampleLimits) {
     let beta = l.beta
     let on = edge_passes(s.p[1], s.p[0], s.q[0], s.q[1], l.alpha, beta)
-    let close = on & (gap16(s.p[0], s.q[0]) < asr16(l.alpha, 2) + all16(2))
+    let close = on & (gap16(s.p[0], s.q[0]) < asr16(l.alpha, 2) + transfuse.mc.splat16(2))
     let p = filter_strong_side(s.p, s.q[0], s.q[1], on, close, beta)
     let q = filter_strong_side(s.q, s.p[0], s.p[1], on, close, beta)
     for i in 0..3u64 { s.p[i] = p[i]; s.q[i] = q[i] }
@@ -192,7 +189,7 @@ priv fn luma_edges_in(mut buf: [i16; 15360], at: u64, stride: u64, bs: Strengths
 
     // Four columns at a time. `held` keeps the ones right of an edge for the next edge.
     if (v[0] | v[1] | v[2] | v[3]) != 0 {
-        let s = EdgeSamples { p: [all16(0); 4], q: [all16(0); 4] }
+        let s = EdgeSamples { p: [transfuse.mc.splat16(0); 4], q: [transfuse.mc.splat16(0); 4] }
         let held = 9u64
         for e in 0..4u64 {
             if v[e] == 0 { continue }
@@ -234,7 +231,7 @@ priv fn luma_top(mut buf: [i16; 15360], at: u64, stride: u64, whole: bool, l: Sa
 /// `luma_top` for the rows below the edge.
 @inline(always) @overflow(wrap)
 priv fn luma_across(mut q: [i16], stride: u64, whole: bool, l: SampleLimits, canvas: transfuse.media.Canvas, top: u64, line: u64) {
-    let s = EdgeSamples { p: [all16(0); 4], q: [all16(0); 4] }
+    let s = EdgeSamples { p: [transfuse.mc.splat16(0); 4], q: [transfuse.mc.splat16(0); 4] }
     for i in 0..4u64 {
         s.p[i] = canvas.sixteen(top - (i + 1) * line)
         s.q[i] = std.simd.i16x16.load_slice(q, i * stride)
@@ -249,7 +246,7 @@ priv fn luma_across(mut q: [i16], stride: u64, whole: bool, l: SampleLimits, can
 /// The edge over row 4 of the eight rows in `w`.
 @inline(always) @overflow(wrap)
 priv fn luma_horizontal(mut w: [i16], stride: u64, l: SampleLimits, whole: bool) {
-    let s = EdgeSamples { p: [all16(0); 4], q: [all16(0); 4] }
+    let s = EdgeSamples { p: [transfuse.mc.splat16(0); 4], q: [transfuse.mc.splat16(0); 4] }
     for i in 0..4u64 {
         s.p[i] = std.simd.i16x16.load_slice(w, (3 - i) * stride)
         s.q[i] = std.simd.i16x16.load_slice(w, (4 + i) * stride)
@@ -261,18 +258,8 @@ priv fn luma_horizontal(mut w: [i16], stride: u64, l: SampleLimits, whole: bool)
     }
 }
 
-/// Interleaves lanes from the low (or high) halves of each 128-bit half. The steps of a transposition
-/// use lanes of growing width: chained 16-bit steps make LLVM rebuild every lane from the first inputs.
-@inline(always)
-priv fn zip16_low(x: simd<i16, 16>, y: simd<i16, 16>) -> simd<i16, 16> {
-    let a = x.to_array(); let b = y.to_array()
-    std.simd.i16x16.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3], a[8], b[8], a[9], b[9], a[10], b[10], a[11], b[11]])
-}
-@inline(always)
-priv fn zip16_high(x: simd<i16, 16>, y: simd<i16, 16>) -> simd<i16, 16> {
-    let a = x.to_array(); let b = y.to_array()
-    std.simd.i16x16.from_array([a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7], a[12], b[12], a[13], b[13], a[14], b[14], a[15], b[15]])
-}
+/// `transfuse.mc.zip_low` and `zip_high` for two and for four lanes at a time. The steps of a transposition use lanes of
+/// growing width: chained 16-bit steps make LLVM rebuild every lane from the first inputs.
 @inline(always)
 priv fn zip32_low(x: simd<i16, 16>, y: simd<i16, 16>) -> simd<i16, 16> {
     let a = pairs_of(x).to_array(); let b = pairs_of(y).to_array()
@@ -337,8 +324,8 @@ priv fn set_four(v: u64, mut d: [i16]) {
 priv fn load_columns(top: [i16], low: [i16], stride: u64) -> [simd<i16, 16>; 4] {
     let r0 = load_fours(top, low, 0, stride); let r1 = load_fours(top, low, 1, stride)
     let r2 = load_fours(top, low, 2, stride); let r3 = load_fours(top, low, 3, stride)
-    let x0 = zip16_low(r0, r1); let x1 = zip16_high(r0, r1)
-    let y0 = zip16_low(r2, r3); let y1 = zip16_high(r2, r3)
+    let x0 = transfuse.mc.zip_low(r0, r1); let x1 = transfuse.mc.zip_high(r0, r1)
+    let y0 = transfuse.mc.zip_low(r2, r3); let y1 = transfuse.mc.zip_high(r2, r3)
     let l0 = zip32_low(x0, y0); let h0 = zip32_high(x0, y0)
     let l1 = zip32_low(x1, y1); let h1 = zip32_high(x1, y1)
     [zip64_low(l0, l1), zip64_high(l0, l1), zip64_low(h0, h1), zip64_high(h0, h1)]
@@ -347,8 +334,8 @@ priv fn load_columns(top: [i16], low: [i16], stride: u64) -> [simd<i16, 16>; 4] 
 /// Four columns as rows: rows 0 and 1, then 8 and 9, in the first vector, and so on.
 @inline(always)
 priv fn rows_of(v: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
-    let x0 = zip16_low(v[0], v[1]); let x1 = zip16_high(v[0], v[1])
-    let y0 = zip16_low(v[2], v[3]); let y1 = zip16_high(v[2], v[3])
+    let x0 = transfuse.mc.zip_low(v[0], v[1]); let x1 = transfuse.mc.zip_high(v[0], v[1])
+    let y0 = transfuse.mc.zip_low(v[2], v[3]); let y1 = transfuse.mc.zip_high(v[2], v[3])
     [zip32_low(x0, y0), zip32_high(x0, y0), zip32_low(x1, y1), zip32_high(x1, y1)]
 }
 
@@ -380,17 +367,17 @@ priv fn store_columns(v: [simd<i16, 16>; 4], mut s: [i16; 15360], a: u64, b: u64
 @inline(always) @overflow(wrap)
 priv fn chroma_kernel(mut x: [simd<i16, 16>; 4], l: SampleLimits, whole: bool) {
     let p1 = x[0]; let p0 = x[1]; let q0 = x[2]; let q1 = x[3]
-    let zero = all16(0)
+    let zero = transfuse.mc.splat16(0)
     let on = edge_passes(p1, p0, q0, q1, l.alpha, l.beta)
     if whole {
         let p = p1 - p0
         let q = q1 - q0
-        x[1] = p0 + pick16(on, asr16(p + p + (q1 - p0) + all16(2), 2), zero)
-        x[2] = q0 + pick16(on, asr16(q + q + (p1 - q0) + all16(2), 2), zero)
+        x[1] = p0 + pick16(on, asr16(p + p + (q1 - p0) + transfuse.mc.splat16(2), 2), zero)
+        x[2] = q0 + pick16(on, asr16(q + q + (p1 - q0) + transfuse.mc.splat16(2), 2), zero)
     } else {
-        let d = clip_by(edge_step(p1, p0, q0, q1), pick16(on & (l.tc0 >= zero), l.tc0 + all16(1), zero))
-        x[1] = std.simd.i16x16.min(std.simd.i16x16.max(p0 + d, zero), all16(l.max))
-        x[2] = std.simd.i16x16.min(std.simd.i16x16.max(q0 - d, zero), all16(l.max))
+        let d = clip_by(edge_step(p1, p0, q0, q1), pick16(on & (l.tc0 >= zero), l.tc0 + transfuse.mc.splat16(1), zero))
+        x[1] = transfuse.mc.clamp16(p0 + d, 0, l.max)
+        x[2] = transfuse.mc.clamp16(q0 - d, 0, l.max)
     }
 }
 
@@ -430,30 +417,16 @@ priv fn chroma_edges(mut buf: [i16; 15360], cb: u64, cr: u64, stride: u64, bs: S
 @inline(never) @overflow(wrap)
 priv fn chroma_top(mut buf: [i16; 15360], cb: u64, cr: u64, stride: u64, bs: u32, l: [EdgeLimits; 2], bits: u32, o: Over) {
     let x = [
-        join_eights(o.canvas.eight(o.at[1] - 2 * o.stride[1]), o.canvas.eight(o.at[2] - 2 * o.stride[2])),
-        join_eights(o.canvas.eight(o.at[1] - o.stride[1]), o.canvas.eight(o.at[2] - o.stride[2])),
-        join_eights(std.simd.i16x8.load_slice(buf, cb), std.simd.i16x8.load_slice(buf, cr)),
-        join_eights(std.simd.i16x8.load_slice(buf, cb + stride), std.simd.i16x8.load_slice(buf, cr + stride)),
+        transfuse.mc.join8(o.canvas.eight(o.at[1] - 2 * o.stride[1]), o.canvas.eight(o.at[2] - 2 * o.stride[2])),
+        transfuse.mc.join8(o.canvas.eight(o.at[1] - o.stride[1]), o.canvas.eight(o.at[2] - o.stride[2])),
+        transfuse.mc.join8(std.simd.i16x8.load_slice(buf, cb), std.simd.i16x8.load_slice(buf, cr)),
+        transfuse.mc.join8(std.simd.i16x8.load_slice(buf, cb + stride), std.simd.i16x8.load_slice(buf, cr + stride)),
     ]
     chroma_kernel(mut x, limits_by_two(l, bs, bits), (bs & 4) != 0)
-    o.canvas.set_eight(o.at[1] - o.stride[1], eight_of(x[1], 0))
-    o.canvas.set_eight(o.at[2] - o.stride[2], eight_of(x[1], 1))
-    std.simd.i16x8.store_slice(eight_of(x[2], 0), mut buf, cb)
-    std.simd.i16x8.store_slice(eight_of(x[2], 1), mut buf, cr)
-}
-
-@inline(always)
-priv fn join_eights(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 16> {
-    let c = a.to_array(); let d = b.to_array()
-    std.simd.i16x16.from_array([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
-}
-
-/// The first or, with `half` 1, the last eight lanes.
-@inline(always) @overflow(wrap)
-priv fn eight_of(v: simd<i16, 16>, half: u64) -> simd<i16, 8> {
-    let t = [0u8; 32]
-    std.simd.i16x16.store(v, mut t, 0)
-    std.simd.i16x8.load(t, 16 * half)
+    o.canvas.set_eight(o.at[1] - o.stride[1], transfuse.mc.low8(x[1]))
+    o.canvas.set_eight(o.at[2] - o.stride[2], transfuse.mc.high8(x[1]))
+    std.simd.i16x8.store_slice(transfuse.mc.low8(x[2]), mut buf, cb)
+    std.simd.i16x8.store_slice(transfuse.mc.high8(x[2]), mut buf, cr)
 }
 
 /// One horizontal edge, eight samples wide, of both chroma planes.
@@ -461,12 +434,12 @@ priv fn eight_of(v: simd<i16, 16>, half: u64) -> simd<i16, 8> {
 priv fn chroma_horizontal(mut buf: [i16; 15360], cb: u64, cr: u64, stride: u64, bs: u32, l: [EdgeLimits; 2], bits: u32) {
     let a = cb - 2 * stride
     let b = cr - 2 * stride
-    let x = [all16(0); 4]
-    for i in 0..4u64 { x[i] = join_eights(std.simd.i16x8.load_slice(buf, a + i * stride), std.simd.i16x8.load_slice(buf, b + i * stride)) }
+    let x = [transfuse.mc.splat16(0); 4]
+    for i in 0..4u64 { x[i] = transfuse.mc.join8(std.simd.i16x8.load_slice(buf, a + i * stride), std.simd.i16x8.load_slice(buf, b + i * stride)) }
     chroma_kernel(mut x, limits_by_two(l, bs, bits), (bs & 4) != 0)
     for i in 1..3u64 {
-        std.simd.i16x8.store_slice(eight_of(x[i], 0), mut buf, a + i * stride)
-        std.simd.i16x8.store_slice(eight_of(x[i], 1), mut buf, b + i * stride)
+        std.simd.i16x8.store_slice(transfuse.mc.low8(x[i]), mut buf, a + i * stride)
+        std.simd.i16x8.store_slice(transfuse.mc.high8(x[i]), mut buf, b + i * stride)
     }
 }
 

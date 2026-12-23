@@ -13,6 +13,9 @@ pub fn wait_for(counts: [std.sync.Atomic<u64>], at: u64, need: u64) {
     if counts[at].load(.Acquire) < need { wait_long(counts, at, need) }
 }
 
+/// Sets all counts back to 0, while no row is on its way.
+pub fn clear_counts(counts: [std.sync.Atomic<u64>]) { for i in 0..counts.len() { counts[i].store(0, .Relaxed) } }
+
 @cold
 priv fn wait_long(counts: [std.sync.Atomic<u64>], at: u64, need: u64) {
     // The row above is usually microseconds ahead, while waking up from a nap takes many times that.

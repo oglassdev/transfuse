@@ -80,10 +80,10 @@ priv fn reconstruct(p: PictureSyntax, f: transfuse.media.Format, structure: Stru
     let pps: Vec<Option<Pps>> = [.Some(test_pps(only_intra))]
     let scales: Vec<Option<Scales>> = [.Some(Scales.build(sloped_lists()))]
     let target = RefPic { slot: 0, structure, id: 0, long_term: false, poc: 0, field_poc: [0, 0] }
-    let ctx = ReconContext { layout: blank.layout.clone(), pps, scales, slices, syntax: p, motion, frames: [], target, lines }
+    let ctx = ReconContext { layout: blank.layout, pps, scales, slices, syntax: p, motion, frames: [], target, lines }
     let progress = std.Vec.zeroed_atomic_u64(p.mbs_high * PROGRESS_STEP)
-    let done = Finished { canvas, planes: of_structure(canvas.planes, structure), progress }
-    let rows = Vec.filled(if ctx.is_mbaff() { p.mbs_high / 2 } else { p.mbs_high }, 0u8)
+    let done = Finished { canvas, planes: field_planes(canvas.planes, structure), progress }
+    let rows = Vec.filled(if has_pairs(ctx.slices) { p.mbs_high / 2 } else { p.mbs_high }, 0u8)
     std.tasks.par_for_chunks_mut(mut rows, 1) { y, mut _ => draw_spans(ctx, y, .None, done, mut SpanBuffer.new()) }
     transfuse.media.Decoded { canvas, crop: blank.crop }.to_picture().samples
 }

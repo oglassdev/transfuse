@@ -118,16 +118,15 @@ priv fn predict_screen_pu(ctx: ReconContext, st: RowState, mut x: ScreenScratch,
     let j = UnitJob { frames: ctx.frames, header: slice.header, weighted, layout: ctx.layout, pu, to: ChunkSpot.of(ctx.layout, pu, st.chunk_at) }
     let mid = [0i16; 1136]
     let kept = [0i16; 1024]
-    for p in 0..(if ctx.sps.chroma is .Mono { 1u64 } else { 3 }) {
-        let first = UnitJob.block(j, std.num.min(p, 1))
-        let b = if p == 2 { UnitJob.next_block(j, first) } else { first }
+    for p in 0..j.planes() {
+        let b = j.block(p)
         let fractions = [[0u64; 2]; 2]
         let none = Spot { at: 0, fx: 0, fy: 0 }
         let spots = [none; 2]
         for i in 0..2u64 {
             if s[i] is .Some(a) {
                 if own[i] { fractions[i] = fetch(ctx, st, b, a.mv, chunk, mut x.fetched[i]) }
-                else { spots[i] = UnitJob.fetch_block(j, a, b, mut pads[i]) }
+                else { spots[i] = j.fetch_block(a, b, mut pads[i]) }
             }
         }
         if s[0] is .Some(a) {
@@ -171,9 +170,10 @@ priv fn fetch(ctx: ReconContext, st: RowState, b: PlaneBlock, mv: Mv, chunk: [i1
             continue
         }
         if row != waited { transfuse.pipeline.wait_for(ctx.lines.done, row, last_col + 1); waited = row }
-        let words = [0i16; 96]
-        unpack_line(ctx.lines.kept, ctx.lines.kept_at[b.p] + (y + k) * ctx.lines.kept_words[b.p] + x / 4, (x % 4 + w + 3) / 4, mut words)
-        let _ = std.slice.copy_from(mut out[to..to + w], words[x % 4..x % 4 + w])
+        let line = [0i16; 96]
+        let from = x % 8
+        transfuse.media.load_samples(ctx.lines.kept, ctx.lines.kept_at[b.p] + (y + k) * ctx.lines.kept_words[b.p] + x / 8 * 2, mut line[0..(from + w + 7) / 8 * 8])
+        let _ = std.slice.copy_from(mut out[to..to + w], line[from..from + w])
     }
     fraction
 }
@@ -183,7 +183,7 @@ pub fn RowLines.keep_picture(mut l: RowLines, layout: transfuse.media.Layout) {
     let at = 0u64
     for i in 0..3u64 {
         l.kept_at[i] = at
-        l.kept_words[i] = (layout.planes[i].width + 3) / 4
+        l.kept_words[i] = line_words(layout.planes[i])
         at += l.kept_words[i] * layout.planes[i].height
     }
     if l.kept.len() != at { l.kept = std.Vec.zeroed_atomic_u64(at) }
@@ -203,7 +203,7 @@ priv fn keep_ctb(ctx: ReconContext, st: RowState, chunk: [i16]) {
         let to = std.num.min(from + wide, plane.width)
         for y in st.row * high..std.num.min((st.row + 1) * high, plane.height) {
             let at = plane.at + y * plane.stride - st.chunk_at
-            pack_line(chunk[at + from..at + (to + 3) / 4 * 4], ctx.lines.kept, ctx.lines.kept_at[i] + y * ctx.lines.kept_words[i] + from / 4)
+            transfuse.media.keep_samples(chunk[at + from..at + (to + 7) / 8 * 8], ctx.lines.kept, ctx.lines.kept_at[i] + y * ctx.lines.kept_words[i] + from / 4)
         }
     }
 }

@@ -25,7 +25,7 @@ struct PlaneBlock {
 struct Weights { w0: i32, w1: i32, log2: i32, offset: i32 }
 
 /// What the steps of one unit share.
-priv struct UnitJob {
+struct UnitJob {
     frames: [transfuse.media.Canvas]
     layout: view transfuse.media.Layout
     pu: Pu
@@ -45,9 +45,8 @@ fn ChunkSpot.of(layout: transfuse.media.Layout, pu: Pu, chunk_at: u64) -> ChunkS
     let to = ChunkSpot { at: [0; 3], stride: [0; 3] }
     for p in 0..3u64 {
         let plane = layout.planes[p]
-        let x = pu.x.to_u64() >> (if p == 0 { 0 } else { layout.format.chroma.shift_x() })
-        let y = pu.y.to_u64() >> (if p == 0 { 0 } else { layout.format.chroma.shift_y() })
-        to.at[p] = plane.at + y * plane.stride + x - chunk_at
+        let (sx, sy) = layout.format.chroma.shifts(p)
+        to.at[p] = plane.at + (pu.y.to_u64() >> sy) * plane.stride + (pu.x.to_u64() >> sx) - chunk_at
         to.stride[p] = plane.stride
     }
     to
@@ -101,25 +100,18 @@ priv fn source(list: [RefPic], idx: i8, mv: Mv) -> Option<Source> {
     .Some(Source { slot: list[idx.to_u64()].slot.to_u64(), idx: idx.to_u64(), mv })
 }
 
-/// The unit in plane `p`, 0 or 1.
+/// The unit in plane `p`.
 @inline(always) @overflow(wrap)
 fn UnitJob.block(j: UnitJob, p: u64) -> PlaneBlock {
     let f = j.layout.format
-    let sx = if p == 0 { 0 } else { f.chroma.shift_x() }
-    let sy = if p == 0 { 0 } else { f.chroma.shift_y() }
+    let (sx, sy) = f.chroma.shifts(p)
     let x = j.pu.x.to_u64() >> sx
     let y = j.pu.y.to_u64() >> sy
     PlaneBlock {
         p, x: x.to_i32(), y: y.to_i32(), w: j.pu.w.to_u64() >> sx, h: j.pu.h.to_u64() >> sy,
-        bits: if p == 0 { f.luma_bits } else { f.chroma_bits }, chroma: p != 0,
+        bits: f.bits(p), chroma: p != 0,
         to: j.to.at[p], row: j.to.stride[p],
     }
-}
-
-/// The same block in Cr, given the one in Cb.
-@inline(always) @overflow(wrap)
-fn UnitJob.next_block(j: UnitJob, b: PlaneBlock) -> PlaneBlock {
-    PlaneBlock { p: 2, to: j.to.at[2], ..b }
 }
 
 /// Finds room for the filters' first pass, which only vectors with two fractions need.
@@ -134,9 +126,8 @@ priv fn predict_single(j: UnitJob, s: Source, list: u64, mut chunk: [i16], mut p
 
 @inline(never) @overflow(wrap)
 priv fn predict_one(j: UnitJob, s: Source, list: u64, mut mid: [i16], mut chunk: [i16], mut pads: [Vec<i16>; 2]) {
-    let first = j.block(0)
     for p in 0..j.planes() {
-        let b = if p == 0 { first } else if p == 1 { j.block(1) } else { j.next_block(j.block(1)) }
+        let b = j.block(p)
         if !j.weighted && j.copy_whole(s, b, mut chunk) { continue }
         let spot = j.fetch_block(s, b, mut pads[0])
         one_plane(j, spot.reference(pads[0]), b, s, list, mut mid, mut chunk)
@@ -144,7 +135,7 @@ priv fn predict_one(j: UnitJob, s: Source, list: u64, mut mid: [i16], mut chunk:
 }
 
 @inline(always)
-priv fn UnitJob.planes(j: UnitJob) -> u64 { if j.layout.format.chroma is .Mono { 1 } else { 3 } }
+fn UnitJob.planes(j: UnitJob) -> u64 { if j.layout.format.chroma is .Mono { 1 } else { 3 } }
 
 @inline(always)
 priv fn one_plane(j: UnitJob, r: Reference, b: PlaneBlock, s: Source, list: u64, mut mid: [i16], mut chunk: [i16]) {
@@ -166,7 +157,7 @@ priv fn one_plane_slow(j: UnitJob, r: Reference, b: PlaneBlock, s: Source, list:
 @inline(never) @overflow(wrap)
 priv fn predict_two(j: UnitJob, s0: Source, s1: Source, mut mid: [i16], mut kept: [i16], mut chunk: [i16], mut pads: [Vec<i16>; 2]) {
     for p in 0..j.planes() {
-        let b = if p == 0 { j.block(0) } else if p == 1 { j.block(1) } else { j.next_block(j.block(1)) }
+        let b = j.block(p)
         let a0 = j.fetch_block(s0, b, mut pads[0])
         let a1 = j.fetch_block(s1, b, mut pads[1])
         two_plane(j, a0.reference(pads[0]), a1.reference(pads[1]), b, s0, s1, mut mid, mut kept, mut chunk)
@@ -271,5 +262,16 @@ fn UnitJob.fetch_block(j: UnitJob, s: Source, b: PlaneBlock, mut pad: Vec<i16>) 
 priv fn UnitJob.copy_whole(j: UnitJob, s: Source, b: PlaneBlock, mut chunk: [i16]) -> bool {
     let c: view transfuse.media.Canvas = j.frames[s.slot]
     let (mx, my) = in_eighths(j.layout.format, b, s.mv)
-    ((mx | my) & 7) == 0 && c.copy_block(c.planes[j.source_plane(b)], b.x + (mx >> 3), b.y + (my >> 3), b.w, b.h, mut chunk, b.to, b.row)
+    let p = c.planes[j.source_plane(b)]
+    let (x, y) = (b.x + (mx >> 3), b.y + (my >> 3))
+    if ((mx | my) & 7) != 0 || !p.holds(transfuse.media.Area { x, y, w: b.w, h: b.h }) { return false }
+    let w = (b.w + 7) / 8 * 8
+    if c.is_deep() {
+        let r = c.deep_rows(p, x, y)
+        transfuse.media.store_whole_samples<transfuse.media.DeepRows>(r, r, false, w, b.h, mut chunk[b.to..], b.row)
+    } else {
+        let r = c.byte_rows(p, x, y)
+        transfuse.media.store_whole_samples<transfuse.media.ByteRows>(r, r, false, w, b.h, mut chunk[b.to..], b.row)
+    }
+    true
 }

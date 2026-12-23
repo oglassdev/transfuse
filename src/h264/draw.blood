@@ -60,10 +60,10 @@ fn Flight.draw_row(f: Flight, ctx: ReconContext, y: u64, canvas: transfuse.media
     let .Some(g) = f.grid else { return 0 }
     let planes = canvas.planes
     planes[0] = canvas.planes[first_plane]
-    let done = Finished { canvas, planes: of_structure(planes, ctx.target.structure), progress: f.filtered }
+    let done = Finished { canvas, planes: field_planes(planes, ctx.target.structure), progress: f.filtered }
     draw_spans(ctx, y, if f.filters { .Some(RowFilter { grid: g, rules: f.rules }) } else { .None }, done, mut b)
-    let high = if ctx.is_mbaff() { 32u64 } else { 16 }
-    (y + 1) * high - (if f.filters && y + 1 < row_count(ctx.syntax, ctx.is_mbaff()) { 4 } else { 0 })
+    let high = if has_pairs(ctx.slices) { 32u64 } else { 16 }
+    (y + 1) * high - (if f.filters && y + 1 < row_count(ctx.syntax, has_pairs(ctx.slices)) { 4 } else { 0 })
 }
 
 @derive(Copy)
@@ -73,8 +73,8 @@ struct RowFilter { grid: view FilterGrid, rules: [FilterRule] }
 @overflow(wrap)
 fn draw_spans(ctx: ReconContext, y: u64, filter: Option<RowFilter>, done: Finished, mut b: SpanBuffer) {
     let wide = ctx.syntax.mbs_wide
-    let k = SpanShape.of(ctx.layout.format.chroma, ctx.is_mbaff())
-    let c = DeblockContext { layout: ctx.layout.clone(), target: ctx.target, pps: ctx.pps, slices: ctx.slices, syntax: ctx.syntax, motion: ctx.motion }
+    let k = Shape.of_span(ctx.layout.format, has_pairs(ctx.slices))
+    let c = DeblockContext { layout: ctx.layout, target: ctx.target, pps: ctx.pps, slices: ctx.slices, syntax: ctx.syntax, motion: ctx.motion }
     let from = 0u64
     while from < wide {
         let to = std.num.min(from + SPAN, wide)

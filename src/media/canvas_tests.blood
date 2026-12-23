@@ -7,7 +7,7 @@ priv fn a_pair(f: Format, crop: Crop, mut r: std.rand.Rng) -> Pair {
     let canvas = Canvas.new(f)
     let picture = Picture.new(f, crop)
     for i in 0..3u64 {
-        let bits = if i == 0 { f.luma_bits } else { f.chroma_bits }
+        let bits = f.bits(i)
         let from = picture.layout.planes[i]
         for y in 0..from.height {
             for x in 0..from.width { picture.samples[from.at + y * from.stride + x] = (r.below(1u64 << bits.to_u64()).to_i32() - sample_offset(bits)).to_i16() }
@@ -45,10 +45,7 @@ priv fn repeat_field(mut p: Picture, bottom: bool) {
 }
 
 /// The lines of one field of a plane, or the plane itself.
-priv fn field_of(p: Plane, bottom: Option<bool>) -> Plane {
-    let .Some(b) = bottom else { return p }
-    Plane { at: if b { p.at + p.stride } else { p.at }, stride: 2 * p.stride, width: p.width, height: p.height / 2 }
-}
+priv fn field_of(p: Plane, bottom: Option<bool>) -> Plane { if bottom is .Some(b) { p.field(b) } else { p } }
 
 priv fn clamped(p: Picture, plane: Plane, x: i64, y: i64) -> i16 {
     let xx = std.num.min(std.num.max(x, 0), plane.width.to_i64() - 1).to_u64()
@@ -78,13 +75,6 @@ test "blocks read from a canvas are the picture's samples, clamped at its edges"
                 assert first < 8
                 for v in 0..h {
                     for u in 0..w { assert out[v * row + first + u] == clamped(both.picture, same, x.to_i64() + u.to_i64(), y.to_i64() + v.to_i64()) }
-                }
-                let inside = x >= 0 && y >= 0 && x.to_u64() + w <= from.width && y.to_u64() + h <= from.height
-                let direct: Vec<i16> = Vec.filled(row * 41, 0i16)
-                assert both.canvas.copy_block(from, x, y, w, h, mut direct, 3, row) == inside
-                if !inside { continue }
-                for v in 0..h {
-                    for u in 0..w { assert direct[v * row + 3 + u] == out[v * row + first + u] }
                 }
             }
         }

@@ -46,7 +46,7 @@ pub fn PictureHash.mismatch(h: PictureHash, c: transfuse.media.Canvas) -> Option
     for i in 0..3u64 {
         let plane = c.layout.planes[i]
         if plane.width == 0 { continue }
-        let bits = if i == 0 { f.luma_bits } else { f.chroma_bits }
+        let bits = f.bits(i)
         let wide = bits > 8
         let offset = transfuse.media.sample_offset(bits)
         let hash: [u8; 16] = [0; 16]

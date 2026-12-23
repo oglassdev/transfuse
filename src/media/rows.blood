@@ -55,8 +55,8 @@ pub fn Canvas.deep_rows(c: Canvas, p: Plane, x: i32, y: i32) -> DeepRows from { 
     DeepRows { words: c.words, at: first >> 2, skew: first & 3, step: p.stride >> 2 }
 }
 
-/// Stores `h` rows of `w` samples of `a` in rows `row` apart, or with `both` the averages of `a` and `b`, rounded up. `w` is a
-/// multiple of eight.
+/// Stores `h` rows of `w` samples of `a` in rows `row` apart, or with `both` the averages of `a` and `b`, rounded up. `w` is
+/// a multiple of eight.
 @inline(always) @overflow(wrap)
 pub fn store_whole_samples<R: WordRows>(a: R, b: R, both: bool, w: u64, h: u64, mut dst: [i16], row: u64) {
     if a.is_aligned() && b.is_aligned() { store_columns<R>(a, b, both, false, w, h, mut dst, row) } else { store_columns<R>(a, b, both, true, w, h, mut dst, row) }
@@ -112,13 +112,12 @@ impl WordRows for DeepRows {
         let p = a.words[a.at + (x >> 2) + y * a.step..a.at + (x >> 2) + y * a.step + len]
         let q = b.words[b.at + (x >> 2) + y * b.step..b.at + (x >> 2) + y * b.step + len]
         for i in 0..n {
-            let t = [0u8; 16]
+            let v = [0u64; 2]
             for k in 0..2u64 {
-                let v = word_from(p, 2 * i + k, 16 * a.skew, skewed)
-                if both { v = average(v, word_from(q, 2 * i + k, 16 * b.skew, skewed), 0xfffe_fffe_fffe_fffe) }
-                std.bytes.store_u64_le_slice(mut t, 8 * k, v)
+                v[k] = word_from(p, 2 * i + k, 16 * a.skew, skewed)
+                if both { v[k] = average(v[k], word_from(q, 2 * i + k, 16 * b.skew, skewed), 0xfffe_fffe_fffe_fffe) }
             }
-            std.simd.i16x8.store_slice(std.simd.i16x8.load(t, 0), mut dst, 8 * i)
+            std.simd.i16x8.store_slice(join_deep(v[0], v[1]), mut dst, 8 * i)
         }
     }
 }
@@ -156,8 +155,8 @@ impl Rows for PadRows {
         let a = r.samples[r.at + y * r.stride..r.at + y * r.stride + 9]
         let b = other.samples[other.at + y * other.stride..other.at + y * other.stride + 9]
         RowPair {
-            left: beside(std.simd.i16x8.load_slice(a, 0), std.simd.i16x8.load_slice(b, 0)),
-            right: beside(std.simd.i16x8.load_slice(a, 1), std.simd.i16x8.load_slice(b, 1)),
+            left: transfuse.mc.join8(std.simd.i16x8.load_slice(a, 0), std.simd.i16x8.load_slice(b, 0)),
+            right: transfuse.mc.join8(std.simd.i16x8.load_slice(a, 1), std.simd.i16x8.load_slice(b, 1)),
         }
     }
 
@@ -268,13 +267,6 @@ impl Rows for DeepRows {
 
     @inline(always)
     fn is_short(r: DeepRows) -> bool { false }
-}
-
-@inline(always)
-priv fn beside(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 16> {
-    let x = a.to_array()
-    let y = b.to_array()
-    std.simd.i16x16.from_array([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]])
 }
 
 @inline(always)
