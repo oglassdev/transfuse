@@ -42,7 +42,7 @@ fn RowFilter.take_row(
     transfuse.encode.copy_into(mut f.part, 0, f.bottom)
     transfuse.encode.copy_into(mut f.part, head, picture.samples[(transfuse.media.LEAD_ROWS + y0) * l.row..(transfuse.media.LEAD_ROWS + y1) * l.row])
     {
-        let ctx = transfuse.hevc.FilterContext { sps, pps, slices, syntax, motion, layout: l.clone() }
+        let ctx = transfuse.hevc.FilterContext { sps, pps, slices, syntax, motion, layout: l }
         if transfuse.hevc.needs_deblocking(ctx) {
             transfuse.hevc.deblock_vertical_edges(ctx, y, mut f.part[head..])
             transfuse.hevc.deblock_horizontal_edges(ctx, y, mut f.part[head - transfuse.media.LEAD_ROWS * l.row..])
@@ -52,14 +52,14 @@ fn RowFilter.take_row(
     }
     if !(f.lambda is .None) {
         for x in 0..sps.ctbs_wide { syntax.ctbs[y * sps.ctbs_wide + x].sao = f.offsets.row[x] }
-        let ctx = transfuse.hevc.FilterContext { sps, pps, slices, syntax, motion, layout: l.clone() }
+        let ctx = transfuse.hevc.FilterContext { sps, pps, slices, syntax, motion, layout: l }
         if y > 0 {
             let wide = 3 * transfuse.hevc.line_length(l)
             if f.line.len() != wide { f.line = Vec.filled(wide, 0i16) }
-            transfuse.hevc.keep_edge_lines(ctx, y, .Above, f.part, first_row, mut f.line)
-            transfuse.hevc.sao_row(ctx, y - 1, .Lower, mut f.part, first_row, [], [], mut f.kept)
+            transfuse.hevc.keep_lines_above(ctx, y, f.part, first_row, mut f.line)
+            transfuse.hevc.sao_row(ctx, y - 1, .Lower, mut f.part, first_row, [], mut f.kept)
         }
-        transfuse.hevc.sao_row(ctx, y, if last { .Whole } else { .Upper }, mut f.part, first_row, f.line, [], mut f.kept)
+        transfuse.hevc.sao_row(ctx, y, if last { .Whole } else { .Upper }, mut f.part, first_row, f.line, mut f.kept)
     }
     // The luma lines that became final.
     let from = if y == 0 { 0 } else { y0 - transfuse.hevc.HELD_ROWS }

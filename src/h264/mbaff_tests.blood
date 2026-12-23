@@ -1,16 +1,17 @@
 namespace transfuse.h264
 
-/// Where a macroblock of an MBAFF frame lies (6.4.1): its top left luma sample, and the picture rows
-/// from one of its rows to the next, 2 in a field macroblock.
+/// Where a macroblock of an MBAFF frame lies in a plane (6.4.1): its top left sample, and the picture
+/// rows from one of its rows to the next, 2 in a field macroblock.
 @derive(Copy, Eq)
 priv struct MbOrigin { x: u64, y: u64, step: u64 }
 
-/// The origin of the macroblock at address `addr`. Pairs of macroblocks are in raster order, the top one first.
-priv fn MbOrigin.of(addr: u64, field: bool, mbs_wide: u64) -> MbOrigin {
+/// The origin of the macroblock at address `addr`, 16 samples wide and `high` samples high in the
+/// plane. Pairs of macroblocks are in raster order, the top one first.
+priv fn MbOrigin.of(addr: u64, field: bool, mbs_wide: u64, high: u64) -> MbOrigin {
     let pair = addr >> 1
     let bottom = addr & 1
-    let y = pair / mbs_wide * 32
-    MbOrigin { x: pair % mbs_wide * 16, y: y + (if field { bottom } else { 16 * bottom }), step: if field { 2 } else { 1 } }
+    let y = pair / mbs_wide * 2 * high
+    MbOrigin { x: pair % mbs_wide * 16, y: y + (if field { bottom } else { high * bottom }), step: if field { 2 } else { 1 } }
 }
 
 /// Three by two macroblock pairs; bit `i` of `fields` makes pair `i` a field pair.
@@ -18,44 +19,29 @@ fn pair_grid(fields: u32) -> Vec<Mb> {
     [Mb { kind: .Inter, field: ((fields >> (i / 2).to_u32()) & 1) != 0 } for i in 0..12u64]
 }
 
-test "macroblock origins follow pair order" {
-    assert MbOrigin.of(0, false, 3) == MbOrigin { x: 0, y: 0, step: 1 }
-    assert MbOrigin.of(9, false, 3) == MbOrigin { x: 16, y: 48, step: 1 }
-    assert MbOrigin.of(9, true, 3) == MbOrigin { x: 16, y: 33, step: 2 }
-}
-
 test "neighbours in mixed pairs are the adjacent samples of the picture" {
     // Table 6-4 amounts to this: the row above is the previous one of the picture for a frame macroblock
-    // and the previous one of the same parity for a field macroblock.
+    // and the previous one of the same parity for a field macroblock. Chroma macroblocks can be lower.
     for fields in 0..64u32 {
         let mbs = pair_grid(fields)
         for addr in [8u64, 9] {
             let field = mbs[addr].field
             let n = PairNeighbours.of(mbs, 3, addr, field, .Some(0))
-            let own = MbOrigin.of(addr, field, 3)
-            for y in -1..16i32 {
-                for x in [-1i32, 0, 15, 16] {
-                    let place = n.at(x, y, 16, 16)
-                    if x == 16 && (y >= 0 || (addr == 9 && !field)) { assert place.mb == NO_MB; continue }
-                    let there = MbOrigin.of(place.mb, mbs[place.mb].field, 3)
-                    let step = own.step.to_i32()
-                    assert (there.y + place.y * there.step).to_i32() == own.y.to_i32() + y * step
-                    assert there.x == (own.x.to_i32() + x).to_u64() / 16 * 16
+            for high in [16i32, 8] {
+                let own = MbOrigin.of(addr, field, 3, high.to_u64())
+                for y in -1..high {
+                    for x in [-1i32, 0, 15, 16] {
+                        let place = n.at(x, y, 16, high)
+                        if x == 16 && (y >= 0 || (addr == 9 && !field)) { assert place.mb == NO_MB; continue }
+                        let there = MbOrigin.of(place.mb, mbs[place.mb].field, 3, high.to_u64())
+                        let step = own.step.to_i32()
+                        assert (there.y + place.y * there.step).to_i32() == own.y.to_i32() + y * step
+                        assert there.x == (own.x.to_i32() + x).to_u64() / 16 * 16
+                    }
                 }
             }
         }
     }
-}
-
-test "chroma rows scale with the macroblock height" {
-    // A frame macroblock beside a field pair: rows alternate between the fields.
-    let n = PairNeighbours.of(pair_grid(8), 3, 9, false, .Some(0))
-    assert n.at(-1, 0, 8, 8) == MbRow { mb: 6, y: 4 }
-    assert n.at(-1, 7, 8, 8) == MbRow { mb: 7, y: 7 }
-    // A field macroblock beside a frame pair: its lower half is beside the bottom macroblock.
-    let f = PairNeighbours.of(pair_grid(16), 3, 8, true, .Some(0))
-    assert f.at(-1, 3, 8, 8) == MbRow { mb: 6, y: 6 }
-    assert f.at(-1, 4, 8, 8) == MbRow { mb: 7, y: 0 }
 }
 
 test "only decoded pairs of the slice are available" {

@@ -64,7 +64,7 @@ fn Flight.draw_ctb_row(f: Flight, ctx: ReconContext, y: u64, canvas: transfuse.m
     let len = (HEAD_ROWS + (1u64 << ctx.sps.log2_ctb)) * ctx.layout.row + 64
     if scratch.part.len() != len { scratch.part = Vec.filled(len, 0i16) }
     recon_row(ctx, y, mut scratch.part[HEAD_ROWS * ctx.layout.row..], mut scratch.pads)
-    let filters = FilterContext { sps: ctx.sps, pps: ctx.pps, slices: ctx.slices, syntax: ctx.syntax, motion: ctx.motion, layout: ctx.layout.clone() }
+    let filters = FilterContext { sps: ctx.sps, pps: ctx.pps, slices: ctx.slices, syntax: ctx.syntax, motion: ctx.motion, layout: ctx.layout }
     f.finish_ctb_row(filters, y, canvas, first_plane, mut scratch)
 }
 
@@ -96,17 +96,17 @@ fn Flight.finish_ctb_row(f: Flight, ctx: FilterContext, y: u64, canvas: transfus
         if y > 0 {
             let wide = 3 * line_length(l)
             if scratch.line.len() != wide { scratch.line = Vec.filled(wide, 0i16) }
-            keep_edge_lines(ctx, y, .Above, scratch.part, first_row, mut scratch.line)
-            sao_row(ctx, y - 1, .Lower, mut scratch.part, first_row, [], [], mut scratch.kept)
+            keep_lines_above(ctx, y, scratch.part, first_row, mut scratch.line)
+            sao_row(ctx, y - 1, .Lower, mut scratch.part, first_row, [], mut scratch.kept)
         }
-        sao_row(ctx, y, if last { .Whole } else { .Upper }, mut scratch.part, first_row, scratch.line, [], mut scratch.kept)
+        sao_row(ctx, y, if last { .Whole } else { .Upper }, mut scratch.part, first_row, scratch.line, mut scratch.kept)
     }
     let from = if y == 0 { 0 } else { y0 - held }
     let to = if last { high } else { y1 - held }
     for p in 0..3u64 {
         let plane = l.planes[p]
         if plane.width == 0 { continue }
-        let sy = if p == 0 { 0 } else { l.format.chroma.shift_y() }
+        let (_, sy) = l.format.chroma.shifts(p)
         let wide = (plane.width + 7) / 8 * 8
         for line in (from >> sy)..(to >> sy) {
             let at = plane.at + line * plane.stride - first_row * l.row

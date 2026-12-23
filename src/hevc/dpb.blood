@@ -185,6 +185,33 @@ priv fn Dpb.apply_set(mut d: Dpb, h: SliceHeader, poc: i32, lsb_mask: i32, mut m
     for i in 0..keep.len() { d.entries[i].marking = keep[i] }
 }
 
+/// The order count of a picture (8.3.1) that neither restarts nor follows the end of a sequence.
+@overflow(wrap)
+priv fn Dpb.order_count(d: Dpb, lsb: i32, period: i32) -> i32 {
+    let before = d.anchor & (period - 1)
+    let msb = d.anchor - before
+    if lsb < before && before - lsb >= period / 2 { msb + period + lsb }
+    else if lsb > before && lsb - before > period / 2 { msb - period + lsb }
+    else { msb + lsb }
+}
+
+/// Gives the entries `missing` of the reference picture set another picture, or a grey one if there is none.
+priv fn Dpb.replace_missing(mut d: Dpb, missing: [[u64; 2]], mut out: Vec<Action>) {
+    for m in missing {
+        let r = d.sets[m[0]][m[1]]
+        // It keeps its order count and marking, which vectors are predicted from.
+        if d.nearest(r.poc, false) is .Some(near) { d.sets[m[0]][m[1]] = RefPic { slot: near.slot, missing: true, ..r }; continue }
+        // One picture can stand in for a count that the set names twice.
+        let slot = if d.find(r.poc, -1, true) is .Some(i) { i.to_u16() } else {
+            let marking: Marking = if r.long_term { .LongTerm } else { .ShortTerm }
+            let s = d.take_slot(Entry { poc: r.poc, marking, waiting: false, latency: 0, rested: false, grey: true })
+            out.push(.Grey { slot: s, poc: r.poc })
+            s
+        }
+        d.sets[m[0]][m[1]] = RefPic { slot, ..r }
+    }
+}
+
 /// Starts the picture whose first slice has header `h`. `out` gets the actions to run before decoding it.
 @overflow(wrap)
 pub fn Dpb.begin(mut d: Dpb, sps: Sps, h: SliceHeader, mut out: Vec<Action>) -> Target {
@@ -193,14 +220,7 @@ pub fn Dpb.begin(mut d: Dpb, sps: Sps, h: SliceHeader, mut out: Vec<Action>) -> 
     if irap { d.drop_rasl = restart }
     let rasl = is_rasl(h.nal_type)
     let period = 1i32 << sps.poc_lsb_bits.to_i32()
-    let lsb = h.poc_lsb.to_i32()
-    let poc = if restart || d.fresh { lsb } else {
-        let before = d.anchor & (period - 1)
-        let msb = d.anchor - before
-        if lsb < before && before - lsb >= period / 2 { msb + period + lsb }
-        else if lsb > before && lsb - before > period / 2 { msb - period + lsb }
-        else { msb + lsb }
-    }
+    let poc = if restart || d.fresh { h.poc_lsb.to_i32() } else { d.order_count(h.poc_lsb.to_i32(), period) }
     if rasl && d.drop_rasl { return Target { slot: 0, poc, skip: true } }
     d.fresh = false
     // Leading pictures (6 to 9) and sub-layer non-reference pictures never anchor (8.3.1).
@@ -233,19 +253,7 @@ pub fn Dpb.begin(mut d: Dpb, sps: Sps, h: SliceHeader, mut out: Vec<Action>) -> 
     d.started = true
 
     d.lacks_reference = !missing.is_empty()
-    for m in missing {
-        let r = d.sets[m[0]][m[1]]
-        // It keeps its order count and marking, which vectors are predicted from.
-        if d.nearest(r.poc, false) is .Some(near) { d.sets[m[0]][m[1]] = RefPic { slot: near.slot, missing: true, ..r }; continue }
-        // One picture can stand in for a count that the set names twice.
-        let slot = if d.find(r.poc, -1, true) is .Some(i) { i.to_u16() } else {
-            let marking: Marking = if r.long_term { .LongTerm } else { .ShortTerm }
-            let s = d.take_slot(Entry { poc: r.poc, marking, waiting: false, latency: 0, rested: false, grey: true })
-            out.push(.Grey { slot: s, poc: r.poc })
-            s
-        }
-        d.sets[m[0]][m[1]] = RefPic { slot, ..r }
-    }
+    d.replace_missing(missing, mut out)
     // Marked as a reference from now on so that its slot stays taken.
     let slot = d.take_slot(Entry { poc, marking: .ShortTerm, waiting: false, latency: 0, rested: false })
     d.current = .Some(slot)

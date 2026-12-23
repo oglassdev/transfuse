@@ -222,13 +222,11 @@ pub fn PaletteUnit.finish(
     }
 }
 
-priv const ESCAPE_SCALE: [i64; 6] = [40, 45, 51, 57, 64, 72]
-
 /// (8-77), (8-78)
 @overflow(wrap)
 priv fn scale_escape(v: u32, qp: i8, bits: u32) -> i32 fails { transfuse.media.Error } {
     if v >> (bits + 1) != 0 { fail .Malformed { what: "palette_escape_val" } }
     let q = std.num.max(qp, 0).to_u64()
-    let scaled = (((v.to_i64() * ESCAPE_SCALE[q % 6]) << (q / 6).to_i64()) + 32) >> 6
+    let scaled = (((v.to_i64() * LEVEL_SCALE[q % 6]) << (q / 6).to_i64()) + 32) >> 6
     std.num.min(scaled, (1i64 << bits.to_i64()) - 1).to_i32()
 }

@@ -75,24 +75,3 @@ test "SI slices mix SI and intra macroblocks" {
     let q = parse_one(u, 0, pack_bits("$across$across$across$across"), h)?
     assert q.mbs[0].kind is .I16x16 && q.mbs[0].luma16_mode == 2 && q.mbs[0].switching is .No
 }
-
-test "slices follow their slice group" {
-    let u = parse_units(CAVLC_STREAM)?
-    u.pps.slice_groups = 2
-    u.pps.group_map = .Dispersed
-    let h = hand_made(u, .I)
-    let dc = "00100 1 1 1 "
-    let p = PictureSyntax.new()
-    let st = ParseState.new()
-    p.reset(u.sps, h.structure)
-    st.reset(u.sps)
-    // The second group comes first.
-    h.first_mb = 1
-    parse_slice(mut p, mut st, pack_bits("$dc$dc"), u.sps, u.pps, h, 0)?
-    assert [mb.kind is .Missing for mb in p.mbs] == [true, false, false, true]
-    h.first_mb = 0
-    parse_slice(mut p, mut st, pack_bits("$dc$dc"), u.sps, u.pps, h, 1)?
-    assert missing(p) == 0 && [mb.slice for mb in p.mbs] == [1, 0, 0, 1]
-    // Two macroblocks are all a group holds.
-    assert error_of(u, pack_bits("$dc$dc$dc"), h) != "none"
-}

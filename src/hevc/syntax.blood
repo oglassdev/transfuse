@@ -23,7 +23,7 @@ pub struct PictureSyntax {
 }
 
 pub fn PictureSyntax.new() -> PictureSyntax {
-    PictureSyntax { ctbs: [], pus: [], tbs: [], levels: [], units: [], qps: [], units_wide: 0, units_high: 0, pu_tbs: [] }
+    PictureSyntax { ctbs: [], pus: [], tbs: [], levels: [], units: [], qps: [], units_wide: 0, units_high: 0 }
 }
 
 /// Empties `p` for a new picture, keeping its memory.

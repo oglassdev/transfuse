@@ -1,8 +1,8 @@
 namespace transfuse.hevc
 
-/// Fills in the coding tree blocks that no slice covered, of the only plane or of a separate one. They copy the picture's `stand_in`, in a P slice
-/// of their own whose vectors are therefore zero. Without a picture to copy they are predicted from the
-/// samples to their left or above. Their edges aren't deblocked.
+/// Fills in the coding tree blocks that no slice covered, of the only plane or of a separate one. They copy the picture's
+/// `stand_in`, in a P slice of their own whose vectors are therefore zero. Without a picture to copy they are predicted
+/// from the samples to their left or above. Their edges aren't deblocked.
 fn conceal_missing(mut p: PictureSyntax, mut plan: PicturePlan, par: Parameters, colour_plane: u32) {
     let own = plan.slices.len().to_u16()
     let first = plan.slices[0].header

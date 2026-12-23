@@ -7,5 +7,5 @@ pub struct FilterContext {
     pub slices: [Slice]
     pub syntax: view PictureSyntax
     pub motion: view Motion
-    pub layout: transfuse.media.Layout
+    pub layout: view transfuse.media.Layout
 }

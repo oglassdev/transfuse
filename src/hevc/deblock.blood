@@ -235,8 +235,8 @@ priv fn filter_vertical_luma(l: transfuse.media.Layout, e: LumaEdge, n: u64, mut
     let a = at - 4
     let b = a + 8 * l.row
     let rows_b = if n > 2 { 8u64 } else { 0 }
-    let v = load_columns(chunk, a, l.row, b, l.row, 8, rows_b)
-    if luma_lanes(mut v, e, l.format.luma_bits) { store_columns(v, mut chunk, a, l.row, b, l.row, 8, rows_b) }
+    let v = load_columns(chunk, a, b, l.row, 8, rows_b)
+    if luma_lanes(mut v, e, l.format.luma_bits) { store_columns(v, mut chunk, a, b, l.row, 8, rows_b) }
 }
 
 @inline(never) @overflow(wrap)
@@ -282,9 +282,9 @@ priv fn filter_chroma(l: transfuse.media.Layout, e: LumaEdge, vertical: bool, n:
             let a = cb.at + at + far * stride - 4
             let b = cr.at + at + far * stride - 4
             let rows = if two { 8u64 } else { 4 }
-            let v = load_columns(chunk, a, stride, b, stride, rows, rows)
+            let v = load_columns(chunk, a, b, stride, rows, rows)
             chroma_lanes(mut v, per4(tcs), p_on, q_on, max)
-            store_columns(v, mut chunk, a, stride, b, stride, rows, rows)
+            store_columns(v, mut chunk, a, b, stride, rows, rows)
         } else {
             let a = cb.at + at + far
             let b = cr.at + at + far
@@ -447,9 +447,9 @@ priv fn is_flat(v: [i32; 8], dpq: i32, beta: i32, tc: i32) -> bool {
 /// Loads 8 columns of 16 rows as 8 vectors: `rows_a` rows from `a` in the low lanes and `rows_b`
 /// from `b` in the high lanes. Missing rows are zero.
 @inline(always) @overflow(wrap)
-priv fn load_columns(s: [i16], a: u64, stride_a: u64, b: u64, stride_b: u64, rows_a: u64, rows_b: u64) -> [simd<i16, 16>; 8] {
-    let x = load_transposed(s, a, stride_a, rows_a)
-    let y = load_transposed(s, b, stride_b, rows_b)
+priv fn load_columns(s: [i16], a: u64, b: u64, stride: u64, rows_a: u64, rows_b: u64) -> [simd<i16, 16>; 8] {
+    let x = load_transposed(s, a, stride, rows_a)
+    let y = load_transposed(s, b, stride, rows_b)
     [transfuse.mc.join8(x[0], y[0]), transfuse.mc.join8(x[1], y[1]), transfuse.mc.join8(x[2], y[2]), transfuse.mc.join8(x[3], y[3]),
         transfuse.mc.join8(x[4], y[4]), transfuse.mc.join8(x[5], y[5]), transfuse.mc.join8(x[6], y[6]), transfuse.mc.join8(x[7], y[7])]
 }
@@ -458,82 +458,15 @@ priv fn load_columns(s: [i16], a: u64, stride_a: u64, b: u64, stride_b: u64, row
 priv fn load_transposed(s: [i16], at: u64, stride: u64, rows: u64) -> [simd<i16, 8>; 8] {
     let v = [std.simd.i16x8.splat(0); 8]
     for i in 0..8u64 { if i < rows { v[i] = std.simd.i16x8.load_slice(s, at + i * stride) } }
-    transpose_lanes(v)
+    transpose8(v)
 }
 
 @inline(always) @overflow(wrap)
-priv fn store_columns(v: [simd<i16, 16>; 8], mut s: [i16], a: u64, stride_a: u64, b: u64, stride_b: u64, rows_a: u64, rows_b: u64) {
-    let x = transpose_lanes([transfuse.mc.low8(v[0]), transfuse.mc.low8(v[1]), transfuse.mc.low8(v[2]), transfuse.mc.low8(v[3]), transfuse.mc.low8(v[4]), transfuse.mc.low8(v[5]), transfuse.mc.low8(v[6]), transfuse.mc.low8(v[7])])
-    for i in 0..8u64 { if i < rows_a { std.simd.i16x8.store_slice(x[i], mut s, a + i * stride_a) } }
-    let y = transpose_lanes([transfuse.mc.high8(v[0]), transfuse.mc.high8(v[1]), transfuse.mc.high8(v[2]), transfuse.mc.high8(v[3]), transfuse.mc.high8(v[4]), transfuse.mc.high8(v[5]), transfuse.mc.high8(v[6]), transfuse.mc.high8(v[7])])
-    for i in 0..8u64 { if i < rows_b { std.simd.i16x8.store_slice(y[i], mut s, b + i * stride_b) } }
-}
-
-/// Transposes an 8x8 block. Interleaving 1, 2, then 4 samples at a time is the order LLVM turns
-/// into single unpack instructions.
-@inline(always)
-priv fn transpose_lanes(v: [simd<i16, 8>; 8]) -> [simd<i16, 8>; 8] {
-    let t0 = zip1_low(v[0], v[1])
-    let t1 = zip1_high(v[0], v[1])
-    let t2 = zip1_low(v[2], v[3])
-    let t3 = zip1_high(v[2], v[3])
-    let t4 = zip1_low(v[4], v[5])
-    let t5 = zip1_high(v[4], v[5])
-    let t6 = zip1_low(v[6], v[7])
-    let t7 = zip1_high(v[6], v[7])
-    let u0 = zip2_low(t0, t2)
-    let u1 = zip2_high(t0, t2)
-    let u2 = zip2_low(t1, t3)
-    let u3 = zip2_high(t1, t3)
-    let u4 = zip2_low(t4, t6)
-    let u5 = zip2_high(t4, t6)
-    let u6 = zip2_low(t5, t7)
-    let u7 = zip2_high(t5, t7)
-    [zip4_low(u0, u4), zip4_high(u0, u4), zip4_low(u1, u5), zip4_high(u1, u5),
-        zip4_low(u2, u6), zip4_high(u2, u6), zip4_low(u3, u7), zip4_high(u3, u7)]
-}
-
-/// `zipN_low` interleaves the low halves of two vectors N samples at a time, `zipN_high` the high halves.
-@inline(always)
-priv fn zip1_low(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
-    let a = x.to_array()
-    let b = y.to_array()
-    std.simd.i16x8.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]])
-}
-
-@inline(always)
-priv fn zip1_high(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
-    let a = x.to_array()
-    let b = y.to_array()
-    std.simd.i16x8.from_array([a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]])
-}
-
-@inline(always)
-priv fn zip2_low(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
-    let a = x.to_array()
-    let b = y.to_array()
-    std.simd.i16x8.from_array([a[0], a[1], b[0], b[1], a[2], a[3], b[2], b[3]])
-}
-
-@inline(always)
-priv fn zip2_high(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
-    let a = x.to_array()
-    let b = y.to_array()
-    std.simd.i16x8.from_array([a[4], a[5], b[4], b[5], a[6], a[7], b[6], b[7]])
-}
-
-@inline(always)
-priv fn zip4_low(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
-    let a = x.to_array()
-    let b = y.to_array()
-    std.simd.i16x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
-}
-
-@inline(always)
-priv fn zip4_high(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
-    let a = x.to_array()
-    let b = y.to_array()
-    std.simd.i16x8.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]])
+priv fn store_columns(v: [simd<i16, 16>; 8], mut s: [i16], a: u64, b: u64, stride: u64, rows_a: u64, rows_b: u64) {
+    let x = transpose8([transfuse.mc.low8(v[0]), transfuse.mc.low8(v[1]), transfuse.mc.low8(v[2]), transfuse.mc.low8(v[3]), transfuse.mc.low8(v[4]), transfuse.mc.low8(v[5]), transfuse.mc.low8(v[6]), transfuse.mc.low8(v[7])])
+    for i in 0..8u64 { if i < rows_a { std.simd.i16x8.store_slice(x[i], mut s, a + i * stride) } }
+    let y = transpose8([transfuse.mc.high8(v[0]), transfuse.mc.high8(v[1]), transfuse.mc.high8(v[2]), transfuse.mc.high8(v[3]), transfuse.mc.high8(v[4]), transfuse.mc.high8(v[5]), transfuse.mc.high8(v[6]), transfuse.mc.high8(v[7])])
+    for i in 0..8u64 { if i < rows_b { std.simd.i16x8.store_slice(y[i], mut s, b + i * stride) } }
 }
 
 /// Repeats each value over the four samples of its segment.

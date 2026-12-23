@@ -320,8 +320,8 @@ priv fn columns32(c: [i16; 1024], rows: u64, col: u64, mut mid: [i16; 1024]) {
 priv fn columns(c: [i16; 1024], n: u64, rows: u64, col: u64, mut mid: [i16; 1024]) {
     let e = [std.simd.i32x8.splat(0); 32]
     let step = n / 8
-    let even = odd_rows(c, n, rows, col, 0, 2 * step, 2)
-    let odd = odd_rows(c, n, rows, col, step, 2 * step, 2)
+    let even = row_pairs(c, n, rows, col, 0, 2 * step, 2)
+    let odd = row_pairs(c, n, rows, col, step, 2 * step, 2)
     for k in 0..4u64 {
         let a = dot(even, EVEN8, 4, k, active(0, 2 * step, 2, rows))
         let b = dot(odd, ODD8, 4, k, active(step, 2 * step, 2, rows))
@@ -330,7 +330,7 @@ priv fn columns(c: [i16; 1024], n: u64, rows: u64, col: u64, mut mid: [i16; 1024
     }
     if n >= 16 {
         let half = n / 16
-        let odd = odd_rows(c, n, rows, col, half, 2 * half, 4)
+        let odd = row_pairs(c, n, rows, col, half, 2 * half, 4)
         for k in 0..8u64 {
             let a = e[k]
             let b = dot(odd, ODD16, 8, k, active(half, 2 * half, 4, rows))
@@ -339,7 +339,7 @@ priv fn columns(c: [i16; 1024], n: u64, rows: u64, col: u64, mut mid: [i16; 1024
         }
     }
     if n == 32 {
-        let odd = odd_rows(c, n, rows, col, 1, 2, 8)
+        let odd = row_pairs(c, n, rows, col, 1, 2, 8)
         for k in 0..16u64 {
             let a = e[k]
             let b = dot(odd, ODD32, 16, k, active(1, 2, 8, rows))
@@ -356,9 +356,9 @@ priv fn active(first: u64, gap: u64, pairs: u64, rows: u64) -> u64 {
     if rows <= first { 0 } else { std.num.min(pairs, (rows - 1 - first) / (2 * gap) + 1) }
 }
 
-/// Those row pairs, interleaved.
+/// The rows of those pairs, interleaved.
 @inline(always) @overflow(wrap)
-priv fn odd_rows(c: [i16; 1024], n: u64, rows: u64, col: u64, first: u64, gap: u64, pairs: u64) -> [simd<i16, 16>; 8] {
+priv fn row_pairs(c: [i16; 1024], n: u64, rows: u64, col: u64, first: u64, gap: u64, pairs: u64) -> [simd<i16, 16>; 8] {
     let v = [std.simd.i16x16.splat(0); 8]
     for p in 0..active(first, gap, pairs, rows) {
         let y = first + 2 * p * gap

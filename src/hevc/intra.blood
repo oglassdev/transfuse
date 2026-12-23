@@ -11,7 +11,7 @@ pub struct IntraBlock {
     pub log2: u32
     pub mode: u8
     pub bits: u32
-    /// [i16; 160] may be smoothed: luma, or any plane in 4:4:4, unless `intra_smoothing_disabled_flag`.
+    /// The neighbours may be smoothed: luma, or any plane in 4:4:4, unless `intra_smoothing_disabled_flag`.
     pub smooth: bool
     /// The strong filter of 32x32 luma blocks is on.
     pub strong: bool
@@ -50,15 +50,12 @@ fn predict_from(b: IntraBlock, p: [i16; 160], mut dst: [i16], at: u64, stride: u
     else { angular(p, b, mut dst, at, stride) }
 }
 
-@inline(always) @overflow(wrap)
-priv fn magnitude(v: i32) -> i32 { std.num.max(v, -v) }
-
 /// `filterFlag` of 8.4.4.2.3.
 @inline @overflow(wrap)
 fn needs_smoothing(log2: u32, mode: u8) -> bool {
     if mode == 1 || log2 < 3 { return false }
     let m = mode.to_i32()
-    let distance = std.num.min(magnitude(m - 26), magnitude(m - 10))
+    let distance = std.num.min((m - 26).abs(), (m - 10).abs())
     distance > (if log2 == 3 { 7 } else if log2 == 4 { 1 } else { 0 })
 }
 
@@ -72,8 +69,8 @@ fn smooth_neighbours(p: [i16; 160], b: IntraBlock, mut out: [i16; 160]) {
     let corner = p[CORNER].to_i32()
     let last = p[to].to_i32()
     let limit = 1 << (b.bits - 5).to_i32()
-    if b.strong && b.log2 == 5 && magnitude(corner + last - 2 * p[CORNER + n].to_i32()) < limit
-        && magnitude(corner + first - 2 * p[CORNER - n].to_i32()) < limit {
+    if b.strong && b.log2 == 5 && (corner + last - 2 * p[CORNER + n].to_i32()).abs() < limit
+        && (corner + first - 2 * p[CORNER - n].to_i32()).abs() < limit {
         for i in 0..64u64 {
             let k = i.to_i32()
             out[from + i] = (((64 - k) * first + k * corner + 32) >> 6).to_i16()
@@ -236,7 +233,8 @@ priv fn angular(p: [i16; 160], b: IntraBlock, mut dst: [i16], at: u64, stride: u
             for y in 0..n / 8 {
                 let r = [std.simd.i16x8.splat(0); 8]
                 for i in 0..8u64 { r[i] = blend8(main, v[i].0 + 8 * y, v[i].1, b.bits) }
-                store_transposed(r, mut dst, at + 8 * y * stride + 8 * x, stride)
+                let rows = transpose8(r)
+                for i in 0..8u64 { rows[i].store_slice(mut dst, at + (8 * y + i) * stride + 8 * x) }
             }
         }
     }
@@ -328,16 +326,18 @@ priv fn angular4(main: [i16; 112], angle: i32, vertical: bool, bits: u32, mut ds
     store4x4(std.simd.i16x16.from_array(v), mut dst[at..at + 3 * stride + 4], stride)
 }
 
-/// Stores the transpose of an 8x8 block.
-@inline(always) @overflow(wrap)
-priv fn store_transposed(r: [simd<i16, 8>; 8], mut dst: [i16], at: u64, stride: u64) {
+/// Transposes an 8x8 block.
+@inline(always)
+fn transpose8(r: [simd<i16, 8>; 8]) -> [simd<i16, 8>; 8] {
     let a = zip4(r[0], r[1], r[2], r[3])
     let b = zip4(r[4], r[5], r[6], r[7])
+    let out = r
     for i in 0..4u64 {
         let p = a[i].to_array(); let q = b[i].to_array()
-        std.simd.i16x8.from_array([p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3]]).store_slice(mut dst, at + 2 * i * stride)
-        std.simd.i16x8.from_array([p[4], p[5], p[6], p[7], q[4], q[5], q[6], q[7]]).store_slice(mut dst, at + (2 * i + 1) * stride)
+        out[2 * i] = std.simd.i16x8.from_array([p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3]])
+        out[2 * i + 1] = std.simd.i16x8.from_array([p[4], p[5], p[6], p[7], q[4], q[5], q[6], q[7]])
     }
+    out
 }
 
 /// Lanes `2i` and `2i + 1` of four vectors, side by side, for `i` in 0..4.

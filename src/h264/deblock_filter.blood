@@ -224,22 +224,15 @@ priv fn luma_edges_in(mut buf: [i16; 15360], at: u64, stride: u64, bs: Strengths
 /// The top edge, with the rows over it in `canvas`, the last one a `line` before `top`.
 @inline(never) @overflow(wrap)
 priv fn luma_top(mut buf: [i16; 15360], at: u64, stride: u64, whole: bool, l: SampleLimits, canvas: transfuse.media.Canvas, top: u64, line: u64) {
-    if stride == SPAN_ROW { luma_across(mut buf[at..at + 3 * SPAN_ROW + 16], SPAN_ROW, whole, l, canvas, top, line) }
-    else { luma_across(mut buf[at..at + 6 * SPAN_ROW + 16], 2 * SPAN_ROW, whole, l, canvas, top, line) }
-}
-
-/// `luma_top` for the rows below the edge.
-@inline(always) @overflow(wrap)
-priv fn luma_across(mut q: [i16], stride: u64, whole: bool, l: SampleLimits, canvas: transfuse.media.Canvas, top: u64, line: u64) {
     let s = EdgeSamples { p: [transfuse.mc.splat16(0); 4], q: [transfuse.mc.splat16(0); 4] }
     for i in 0..4u64 {
         s.p[i] = canvas.sixteen(top - (i + 1) * line)
-        s.q[i] = std.simd.i16x16.load_slice(q, i * stride)
+        s.q[i] = std.simd.i16x16.load_slice(buf, at + i * stride)
     }
     if whole { filter_strong(mut s, l) } else { filter_normal(mut s, l) }
     for i in 0..(if whole { 3u64 } else { 2 }) {
         canvas.set_sixteen(top - (i + 1) * line, s.p[i])
-        std.simd.i16x16.store_slice(s.q[i], mut q, i * stride)
+        std.simd.i16x16.store_slice(s.q[i], mut buf, at + i * stride)
     }
 }
 

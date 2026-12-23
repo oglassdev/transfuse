@@ -174,9 +174,6 @@ priv fn Planner.read_picture(mut p: Planner, data: [u8]) -> Option<PicturePlan> 
     p.close()
 }
 
-/// After a failure: the picture being gathered, which lacks at least the slice that failed.
-pub fn Planner.abandon(mut p: Planner) -> Option<PicturePlan> { p.close() }
-
 /// The pictures still waiting at the end of the stream.
 pub fn Planner.finish(mut p: Planner, mut out: Vec<Action>) { p.dpb.flush(mut out) }
 
@@ -187,7 +184,8 @@ priv fn keep(mut s: Stored, move payload: Vec<u8>, version: u64) -> bool {
     true
 }
 
-priv fn Planner.close(mut p: Planner) -> Option<PicturePlan> {
+/// Ends the picture being gathered, which after a failure lacks at least the slice that failed.
+fn Planner.close(mut p: Planner) -> Option<PicturePlan> {
     p.skipping = false
     if p.open.is_empty() { return .None }
     p.dpb.finish(mut p.open[0].after)

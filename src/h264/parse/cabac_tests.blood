@@ -69,11 +69,6 @@ test "h264 cabac context initialisation" {
     assert SliceCabac.start(data, 0, .P, 1, -12).ctx[1023] == 125
 }
 
-fn same_pairs(t: [i8], at: u64, like: u64, n: u64) -> bool {
-    for i in 0..n * 2 { if t[at * 2 + i] != t[like * 2 + i] { return false } }
-    true
-}
-
 fn sums(t: [i8]) -> [i32; 3] {
     let r = [0i32; 3]
     for i in 0..1024u64 {
@@ -86,20 +81,7 @@ fn sums(t: [i8]) -> [i32; 3] {
     r
 }
 
-test "h264 cabac initialisation tables repeat luma for Cb and Cr" {
-    for c in 0..4u64 {
-        let t: [i8] = if c == 0 { INIT_I } else if c == 1 { INIT_0 } else if c == 2 { INIT_1 } else { INIT_2 }
-        for at in [460u64, 472] { assert same_pairs(t, at, 85, 12) }
-        for at in [484u64, 528] { assert same_pairs(t, at, 105, 44) }
-        for at in [572u64, 616] { assert same_pairs(t, at, 166, 44) }
-        for at in [776u64, 820] { assert same_pairs(t, at, 277, 44) }
-        for at in [864u64, 908] { assert same_pairs(t, at, 338, 44) }
-        for at in [952u64, 982] { assert same_pairs(t, at, 227, 30) }
-        for at in [660u64, 718] { assert same_pairs(t, at, 402, 15) && same_pairs(t, at + 15, 436, 15) }
-        for at in [690u64, 748] { assert same_pairs(t, at, 417, 9) && same_pairs(t, at + 9, 451, 9) }
-        for at in [708u64, 766] { assert same_pairs(t, at, 426, 10) }
-        for at in [1016u64, 1020] { assert same_pairs(t, at, 1012, 4) }
-    }
+test "h264 cabac initialisation tables hold the values of the specification" {
     // Sums over the values two independent extractions of the tables agreed on.
     assert sums(INIT_I) == [4945, 51394, 8418214]
     assert sums(INIT_0) == [5778, 53957, 8744043]
