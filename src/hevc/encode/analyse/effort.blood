@@ -5,6 +5,8 @@ struct Effort {
     search: SearchEffort
     part_search: SearchEffort
     ref_frames: u32
+    /// Refer to pictures too that others then have to wait for longer, which takes work from threads.
+    late_refs: bool
     /// Count chroma when inter predictions are compared.
     chroma: bool
     /// Merge candidates tried without a residual, and how far behind the best they may be.
@@ -35,7 +37,7 @@ struct Effort {
 /// The settings of a level from 0, the fastest, to 5, the smallest output. The others differ from level 3 as listed.
 fn Effort.of(level: u32) -> Effort {
     let e = Effort {
-        search: SearchEffort.of(2), part_search: SearchEffort.of(2), ref_frames: 5, chroma: true,
+        search: SearchEffort.of(2), part_search: SearchEffort.of(2), ref_frames: 5, late_refs: false, chroma: true,
         merge_tries: 3, merge_margin: 20, merge_first: true, intra_tries: 4, intra_margin: 28, doubt_inter: true, full_tries: 3, full_margin: 18,
         divisions: 2, division_gain: -8, divide_unclear: true, amp_to: 6, inter_depth: 2,
     }
@@ -70,6 +72,7 @@ fn Effort.of(level: u32) -> Effort {
         e.division_gain = -16
     }
     if level > 4 {
+        e.late_refs = true
         e.divisions = 6
         e.division_gain = -64
     }

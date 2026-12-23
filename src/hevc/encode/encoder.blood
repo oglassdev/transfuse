@@ -69,7 +69,7 @@ pub fn Encoder.new(options: transfuse.encode.EncodeOptions) -> Encoder {
     if pps.transquant_bypass { for p in mut table { p.lambda.sad = LOSSLESS_LAMBDA << (sps.luma_bits - 8) } }
     let effort = Effort.of(if options.draft { std.num.min(options.effort, DRAFT_EFFORT) } else { options.effort })
     Encoder {
-        lookahead: transfuse.encode.Lookahead.new(planning(options)), order: SliceOrder.new(ref_frames(options)),
+        lookahead: transfuse.encode.Lookahead.new(planning(options)), order: SliceOrder.new(ref_frames(options), !effort.late_refs),
         setup: Setup { sps: move sps, pps: [move pps, move weighted], geometry: move geometry, effort: move effort, prices: table },
         dpb: transfuse.hevc.Dpb.new(), sources: [], pushed: 0, seen: 0, pool: [], shelves: Shelves.new(), shelf_of: [], free: [], writers: [], jobs: [], written: 0, spare: [], spare_rows: SpareRows { benches: [], jobs: [] },
         pace: if options.kept_limit() is .Some(_) { .Limited } else if options.rate is .Bitrate { .. } { .Steered } else { .Free }, clock: move clock,

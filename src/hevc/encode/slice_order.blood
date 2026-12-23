@@ -4,6 +4,8 @@ namespace transfuse.hevc.encode
 /// on, to know which pictures a reference picture set has to keep.
 struct SliceOrder {
     max_refs: u64
+    /// Leave out references that aren't worth waiting for.
+    hasty: bool
     /// References in coding order.
     marked: Vec<Marked>
 }
@@ -11,7 +13,7 @@ struct SliceOrder {
 @derive(Copy)
 priv struct Marked { frame: u64, poc: i32 }
 
-fn SliceOrder.new(max_refs: u64) -> SliceOrder { SliceOrder { max_refs: std.num.max(max_refs, 1), marked: [] } }
+fn SliceOrder.new(max_refs: u64, hasty: bool) -> SliceOrder { SliceOrder { hasty, max_refs: std.num.max(max_refs, 1), marked: [] } }
 
 /// The plan's weights, with offsets in the range of the samples.
 @overflow(wrap)
@@ -28,14 +30,14 @@ priv fn weights_of(p: transfuse.encode.Plan, refs: Vec<u64>, sps: transfuse.hevc
     .Some(transfuse.hevc.WeightTable { luma_denom: 6, chroma_denom: 6, lists: [move entries, []] })
 }
 
-/// The references worth waiting for: a picture coded later than a nearer one on the same side adds little, but
-/// makes this one start later.
+/// The references to use, if `hasty` only those worth waiting for: a picture coded later than a nearer one on the
+/// same side adds little, but makes this one start later.
 priv fn SliceOrder.worthwhile(s: SliceOrder, refs: Vec<u64>) -> Vec<u64> {
     let out: Vec<u64> = []
     let least = s.marked.len()
     for r in refs {
         let at = s.marked.find_index({ m => m.frame == r }) ?? continue
-        if at < least { out.push(r); least = at }
+        if at < least || !s.hasty { out.push(r); least = at }
     }
     out
 }
