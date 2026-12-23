@@ -1,0 +1,248 @@
+namespace transfuse.hevc.encode
+
+/// How to choose levels.
+@derive(Copy)
+pub struct QuantRule {
+    /// Squared error worth one bit.
+    pub lambda: f32
+    /// Search for the levels with the least `squared error + lambda * bits`. Otherwise round with `keep`.
+    pub trellis: bool
+    /// How much of a step is added before rounding down: 0.5 rounds to nearest, less widens the dead zone.
+    pub keep: f32
+}
+
+/// A transform block of one plane.
+@derive(Copy)
+pub struct TbSpec {
+    pub log2: u32
+    pub plane: u8
+    /// As in `Tb`.
+    pub intra: u8
+    /// As in `Tb`: with the bit depth offset.
+    pub qp: i32
+    /// Bits per sample of the plane.
+    pub bits: u32
+    /// Context of its coded block flag.
+    pub cbf_ctx: u64
+    /// `sign_data_hiding_enabled_flag`.
+    pub sign_hiding: bool
+    /// `transform_skip_enabled_flag`.
+    pub skip_allowed: bool
+}
+
+/// How a block was coded and what it costs.
+@derive(Copy)
+pub struct Coded {
+    /// `.None`, `.Transform` or `.Skip`.
+    pub residual: transfuse.hevc.Residual
+    pub levels_len: u32
+    /// Squared error, measured on coefficients: without the rounding and clipping of samples, and within
+    /// about 1% because the transform's matrix is only nearly orthogonal.
+    pub error: f32
+    /// The same if nothing were coded.
+    pub energy: f32
+    /// In 1/256 bit: the coded block flag, `transform_skip_flag` and `residual_coding()`.
+    pub bits: f32
+}
+
+@inline(always)
+fn TbSpec.is_dst(b: TbSpec) -> bool { b.log2 == 2 && b.plane == 0 && b.intra != transfuse.hevc.INTER }
+
+/// `scanIdx` for 4:2:0 (7.4.9.11).
+@inline(always)
+fn TbSpec.scan(b: TbSpec) -> u64 {
+    if b.log2 > 3 || (b.log2 == 3 && b.plane > 0) { 0 } else if b.intra >= 6 && b.intra <= 14 { 2 } else if b.intra >= 22 && b.intra <= 30 { 1 } else { 0 }
+}
+
+@inline(always)
+fn TbSpec.kind(b: TbSpec) -> BlockKind { BlockKind { log2: b.log2, chroma: one_if(b.plane > 0), scan: b.scan(), sign_hiding: b.sign_hiding } }
+
+/// Buffers for quantising. What they hold between calls has no meaning, so reuse one per thread.
+pub struct QuantScratch {
+    priv residual: [i16; 1024]
+    priv mid: [i16; 1024]
+    /// Coefficients by cell, then in units of quantiser steps.
+    x: [f32; 1024]
+    /// Magnitudes of the levels by cell: whole numbers.
+    l: [f32; 1024]
+    /// Nonzero levels of each sub-block in scan order, a bit per scan position.
+    sig: [u16; 64]
+    /// By `log2 - 2` and cell: what undoes the norms of the transform's rows. The DST's come last.
+    priv norms: [[f32; 1024]; 5]
+    priv t: transfuse.hevc.TransformScratch
+}
+
+@overflow(wrap)
+pub fn QuantScratch.new() -> QuantScratch {
+    let t = QuantScratch {
+        residual: [0; 1024], mid: [0; 1024], x: [0.0; 1024], l: [0.0; 1024], sig: [0; 64], norms: [[0.0; 1024]; 5],
+        t: transfuse.hevc.TransformScratch.new(),
+    }
+    for k in 0..5u64 {
+        let n = if k == 4 { 4u64 } else { 4u64 << k }
+        let squares = [0.0f32; 32]
+        for i in 0..n {
+            for j in 0..n {
+                let m = if k == 4 { transfuse.hevc.DST[(i / 2) * 8 + 2 * j + i % 2] } else { entry(i * (32 / n), std.num.min(j, n - 1 - j)) }
+                squares[i] += (m.to_i32() * m.to_i32()).to_f32()
+            }
+        }
+        for i in 0..n { for j in 0..n { t.norms[k][i * n + j] = 1.0 / (squares[i] * squares[j]) } }
+    }
+    t
+}
+
+/// The levels found for one block, whose magnitudes and places are in the scratch.
+@derive(Copy)
+struct Picked {
+    any: bool
+    /// In units of squared steps.
+    error: f32
+    energy: f32
+}
+
+/// Divides the first `n * n` cells of `x` by the quantiser step, rounds, and marks the nonzero levels in `sig`.
+@inline(always) @overflow(wrap)
+fn QuantScratch.quantise(mut t: QuantScratch, b: BlockKind, norm: u64, per: f32, keep: f32) -> Picked {
+    // Adding and subtracting this rounds to nearest, which with half a step less rounds down.
+    let whole = std.simd.f32x8.splat(12582912.0)
+    let offset = std.simd.f32x8.splat(keep - 0.5)
+    let factor = std.simd.f32x8.splat(per)
+    let none = std.simd.f32x8.splat(0.0)
+    let error = none
+    let energy = none
+    // By `y << 3 | x` of the sub-block, a bit per `x << 2 | y` in it.
+    let masks = [0u16; 64]
+    let all = 0u32
+    let n = 1u64 << b.log2
+    for i in 0..n * n / 8 {
+        let x = std.simd.f32x8.load_slice(t.x, 8 * i) * factor
+        if norm < 5 { x = x * std.simd.f32x8.load_slice(t.norms[norm], 8 * i) }
+        let u = std.simd.f32x8.abs(x)
+        let l = std.simd.f32x8.abs((u + offset + whole) - whole)
+        std.simd.f32x8.store_slice(x, mut t.x, 8 * i)
+        std.simd.f32x8.store_slice(l, mut t.l, 8 * i)
+        let d = u - l
+        error = std.simd.f32x8.fma(d, d, error)
+        energy = std.simd.f32x8.fma(u, u, energy)
+        let found = std.simd.boolx8.bitmask(l == none) ^ 255
+        if found == 0 { continue }
+        all |= found
+        if n == 4 { masks[0] |= (found << (8 * i.to_u32())).to_u16() } else {
+            let col = (8 * i) >> b.log2
+            let at = ((((8 * i) & (n - 1)) >> 2) << 3) | (col >> 2)
+            let up = (4 * (col & 3)).to_u32()
+            masks[at & 63] |= ((found & 15) << up).to_u16()
+            masks[(at + 8) & 63] |= ((found >> 4) << up).to_u16()
+        }
+    }
+    if all != 0 {
+        let order = (b.log2 - 2).to_u64() * 192 + b.scan * 64
+        for i in 0..1u64 << (2 * (b.log2 - 2)) {
+            let left = masks[transfuse.hevc.SCAN_BLOCKS[(order + i) & 1023].to_u64() & 63].to_u32()
+            let sig = 0u32
+            while left != 0 {
+                let c = left.trailing_zeros().to_u64()
+                left &= left - 1
+                sig |= 1u32 << transfuse.hevc.ORDER4[(b.scan * 16 + ((c & 3) << 2) + (c >> 2)) & 63].to_u32()
+            }
+            t.sig[i & 63] = sig.to_u16()
+        }
+    }
+    Picked { any: all != 0, error: std.simd.f32x8.reduce_add(error), energy: std.simd.f32x8.reduce_add(energy) }
+}
+
+priv const LEVEL_SCALE: [f32; 6] = [40.0, 45.0, 51.0, 57.0, 64.0, 72.0]
+
+/// What a level of 1 means after scaling (8.6.3) with flat factors.
+@inline(always) @overflow(wrap)
+fn TbSpec.scale(b: TbSpec) -> f32 {
+    let qp = std.num.clamp(b.qp, 0, 99)
+    LEVEL_SCALE[(qp % 6).to_u64()] * (16u32 << (qp / 6).to_u32()).to_f32() / (1u32 << (b.bits + b.log2 - 5)).to_f32()
+}
+
+/// Chooses levels with the DCT, DST or `transform_skip_flag`.
+@overflow(wrap)
+fn Quantizer.pick(q: Quantizer, mut t: QuantScratch, b: TbSpec, kind: BlockKind, skip: bool) -> Picked {
+    // The squared size of a step in samples, and coefficients in steps before the norms.
+    let step = b.scale() * (1u32 << b.bits).to_f32() / 8192.0
+    let per = 1.0 / step
+    let norm = 5u64
+    if skip {
+        for i in 0..16u64 { t.x[i] = t.residual[(i & 3) * 4 + (i >> 2)].to_f32() }
+    } else {
+        forward(t.residual, b.log2, b.is_dst(), b.bits, mut t.mid, mut t.x)
+        norm = if b.is_dst() { 4 } else { (b.log2 - 2).to_u64() }
+        // The inverse divides by `2^(27 - bits)`.
+        per = (1u32 << (27 - b.bits + first_shift(b.log2, b.bits).to_u32())).to_f32() / b.scale()
+        step = b.scale() * (1u32 << (12 + b.log2)).to_f32() / (1u32 << (27 - b.bits)).to_f32()
+    }
+    let p = t.quantise(kind, norm, per, q.rule.keep)
+    p.error *= step * step
+    p.energy *= step * step
+    p
+}
+
+/// Quantises the residuals of transform blocks.
+@derive(Copy)
+pub struct Quantizer { pub costs: view ResidualCosts, pub rule: QuantRule }
+
+/// Codes `source - prediction` and appends its levels to `out` as the decoder leaves them. Chooses `.None` if
+/// levels aren't worth their bits.
+pub fn Quantizer.code(q: Quantizer, mut t: QuantScratch, b: TbSpec, source: Samples, prediction: Samples, mut out: Vec<i32>) -> Coded {
+    let c = q.estimate(mut t, b, source, prediction)
+    if !(c.residual is .None) { t.put(b.kind(), mut out) }
+    c
+}
+
+/// What `code` would return, without keeping any levels: for choosing a mode or a transform size.
+@overflow(wrap)
+pub fn Quantizer.estimate(q: Quantizer, mut t: QuantScratch, b: TbSpec, source: Samples, prediction: Samples) -> Coded {
+    subtract(source, prediction, b.log2, mut t.residual)
+    let kind = b.kind()
+    let cbf = q.costs.bins[b.cbf_ctx & 255]
+    let p = q.pick(mut t, b, kind, false)
+    let none = Coded { residual: .None, levels_len: 0, error: p.energy, energy: p.energy, bits: cbf[0] }
+    if !p.any { return none }
+    let bits = cbf[1] + q.costs.measure(t, kind)
+    if (p.energy - p.error) * 256.0 <= (bits - cbf[0]) * q.rule.lambda { return none }
+    let count = 0u32
+    for i in 0..1u64 << (2 * (b.log2 - 2)) { count += t.sig[i & 63].popcount().to_u32() }
+    Coded { residual: .Transform, levels_len: count, error: p.error, energy: p.energy, bits }
+}
+
+/// Appends the levels in coding order.
+@overflow(wrap)
+fn QuantScratch.put(t: QuantScratch, b: BlockKind, mut out: Vec<i32>) {
+    let order = (b.log2 - 2).to_u64() * 192 + b.scan * 64
+    let i = 1u64 << (2 * (b.log2 - 2))
+    while i > 0 {
+        i -= 1
+        let left = t.sig[i & 63].to_u32()
+        let xy = transfuse.hevc.SCAN_BLOCKS[(order + i) & 1023].to_u64()
+        while left != 0 {
+            let n = 31 - left.leading_zeros()
+            left ^= 1u32 << n
+            let cell = cell_at(b, xy, n.to_u64()) & 1023
+            let m = t.l[cell].to_i32()
+            let raster = ((cell & ((1u64 << b.log2) - 1)) << b.log2) | (cell >> b.log2)
+            out.push(transfuse.hevc.pack_level(if t.x[cell] < 0.0 { -m } else { m }, raster.to_u32()))
+        }
+    }
+}
+
+/// Adds the residual of coded levels to the prediction in `samples`, with the decoder's own code.
+@overflow(wrap)
+pub fn QuantScratch.reconstruct(mut t: QuantScratch, b: TbSpec, kind: transfuse.hevc.Residual, levels: [i32], mut samples: [i16], at: u64, stride: u64) {
+    if kind is .None || levels.len() == 0 { return }
+    let s = transfuse.hevc.Scaling { qp: b.qp, bits: b.bits, factors: [] }
+    let high = (1i32 << b.bits.to_i32()) - 1
+    let n = 1u64 << b.log2
+    if kind is .Skip { t.t.skip(levels, b.log2, false, s) } else {
+        if !b.is_dst() && transfuse.hevc.flat_residual(levels, b.log2, s) is .Some(v) {
+            return transfuse.hevc.add_flat(v, n, high, mut samples, at, stride)
+        }
+        t.t.transform(levels, b.log2, b.is_dst(), s)
+    }
+    transfuse.hevc.add_residual(t.t.residual, n, high, mut samples, at, stride)
+}

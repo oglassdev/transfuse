@@ -1,0 +1,408 @@
+// Motion search for one reference at a time: full samples by absolute differences, then half and quarter
+// samples by Hadamard magnitudes of the exact prediction's error.
+namespace transfuse.hevc.encode
+
+/// Row distance of blocks in `CtuSource` and `SearchWork`.
+priv const WORK_ROW: u64 = 64
+
+/// The source samples of one coding tree block.
+pub struct CtuSource {
+    /// Rows `WORK_ROW` apart.
+    luma: [i16; 4096]
+    /// Its luma position in the picture.
+    pub x: u64
+    pub y: u64
+}
+
+pub fn CtuSource.new() -> CtuSource { CtuSource { luma: [0; 4096], x: 0, y: 0 } }
+
+/// Copies the 64x64 block at `(x, y)`, or what the picture has of it.
+@overflow(wrap)
+pub fn CtuSource.load(mut s: CtuSource, p: transfuse.media.Picture, x: u64, y: u64) {
+    s.x = x
+    s.y = y
+    let plane = p.layout.planes[0]
+    let w = std.num.min(plane.width - x, WORK_ROW)
+    for row in 0..std.num.min(plane.height - y, 64) {
+        let at = plane.at + (y + row) * plane.stride + x
+        let from = p.samples[at..at + w]
+        for i in 0..w { s.luma[row * WORK_ROW + i] = from[i] }
+    }
+}
+
+/// A prediction block, in luma samples of the picture. It lies inside one coding tree block.
+@derive(Copy, Eq)
+pub struct SearchBlock { pub x: u64, pub y: u64, pub w: u64, pub h: u64 }
+
+/// What a vector costs besides its prediction's error.
+@derive(Copy)
+pub struct SearchGoal {
+    /// The predictors that `mvd` counts from; the same twice if there is only one.
+    pub preds: [transfuse.hevc.Mv; 2]
+    /// What a bit is worth in `block_satd`, times 256.
+    pub lambda: u32
+}
+
+/// How full-sample places are searched, after the candidates.
+@derive(Copy, Eq)
+pub enum SearchPattern { Diamond, Hexagon, MultiHexagon, Exhaustive }
+
+@derive(Copy, Eq)
+pub struct SearchEffort {
+    pub pattern: SearchPattern
+    /// Farthest a pattern looks from the best candidate, in full samples.
+    pub reach: i32
+    /// Most steps of the half and the quarter sample refinement.
+    pub half_steps: u32
+    pub quarter_steps: u32
+    /// Refine with all 8 neighbours instead of 4.
+    pub square: bool
+    /// How many starting vectors compete at their exact place too, the predictors first.
+    pub exact: u64
+}
+
+/// `level` from 0, the fastest, to 5, exhaustive.
+pub fn SearchEffort.of(level: u32) -> SearchEffort {
+    match level {
+        0 => SearchEffort { pattern: .Diamond, reach: 8, half_steps: 1, quarter_steps: 1, square: false, exact: 1 },
+        1 => SearchEffort { pattern: .Hexagon, reach: 16, half_steps: 1, quarter_steps: 1, square: false, exact: 2 },
+        2 => SearchEffort { pattern: .Hexagon, reach: 16, half_steps: 2, quarter_steps: 2, square: false, exact: 4 },
+        3 => SearchEffort { pattern: .MultiHexagon, reach: 16, half_steps: 2, quarter_steps: 3, square: false, exact: 16 },
+        4 => SearchEffort { pattern: .MultiHexagon, reach: 32, half_steps: 3, quarter_steps: 4, square: true, exact: 16 },
+        _ => SearchEffort { pattern: .Exhaustive, reach: 32, half_steps: 4, quarter_steps: 4, square: true, exact: 16 },
+    }
+}
+
+/// A vector with its cost: `error`, the prediction's `block_satd`, plus the bits of `mvd` times lambda.
+/// `mvp` tells which predictor is cheaper.
+@derive(Copy, Eq)
+pub struct Found { pub mv: transfuse.hevc.Mv, pub mvp: u8, pub cost: u32, pub error: u32 }
+
+/// Bits of a component of `mvd` with CABAC, in 1/256, by the length of its size in binary: two flags of
+/// about a bit together, the sign, and from 2 on an Exp-Golomb code (7.3.8.9).
+priv const MVD_BITS: [u16; 32] = [
+    180, 768, 1280, 1792, 2304, 2816, 3328, 3840, 4352, 4864, 5376, 5888, 6400, 6912, 7424, 7936,
+    8448, 8448, 8448, 8448, 8448, 8448, 8448, 8448, 8448, 8448, 8448, 8448, 8448, 8448, 8448, 8448,
+]
+
+@inline(always) @overflow(wrap)
+priv fn component_bits(d: i32) -> u32 {
+    let size = (if d < 0 { -d } else { d }).to_u32()
+    MVD_BITS[((32 - size.leading_zeros()) & 31).to_u64()].to_u32()
+}
+
+@inline(always) @overflow(wrap)
+priv fn SearchGoal.bits(g: SearchGoal, i: u64, x: i32, y: i32) -> u32 {
+    component_bits(x - g.preds[i & 1].x.to_i32()) + component_bits(y - g.preds[i & 1].y.to_i32())
+}
+
+/// Cost of the vector `(x, y)` with the cheaper predictor.
+@inline(always) @overflow(wrap)
+fn SearchGoal.vector_cost(g: SearchGoal, x: i32, y: i32) -> u32 {
+    let bits = g.bits(0, x, y)
+    if g.preds[0] != g.preds[1] { bits = std.num.min(bits, g.bits(1, x, y)) }
+    (bits * g.lambda + 32768) >> 16
+}
+
+@inline(always)
+priv fn SearchGoal.found(g: SearchGoal, x: i32, y: i32, cost: u32, error: u32) -> Found {
+    Found { mv: vector(x, y), mvp: if g.bits(1, x, y) < g.bits(0, x, y) { 1 } else { 0 }, cost, error }
+}
+
+@inline(always) @overflow(wrap)
+priv fn vector(x: i32, y: i32) -> transfuse.hevc.Mv { transfuse.hevc.Mv { x: x.to_i16(), y: y.to_i16() } }
+
+/// Buffers for one thread, so that no block needs its own.
+pub struct SearchWork {
+    pred: [i16; 4096]
+    /// First pass of a 16 samples wide strip.
+    mid: [i16; 1136]
+}
+pub fn SearchWork.new() -> SearchWork { SearchWork { pred: [0; 4096], mid: [0; 1136] } }
+
+/// The state of a full-sample search.
+priv struct Hunt {
+    /// Full samples, as are the bounds.
+    x: i32
+    y: i32
+    cost: i32
+    min_x: i32
+    max_x: i32
+    min_y: i32
+    max_y: i32
+    /// Index of the reference sample for vector 0, and of the source block.
+    origin: u64
+    from: u64
+    w: u64
+    h: u64
+    goal: SearchGoal
+    /// Note the best vectors for the parts of a square block.
+    track: bool
+    parts: PartBests
+}
+
+/// Tries four places, moved into range.
+@overflow(wrap)
+priv fn Hunt.try4(mut t: Hunt, src: [i16], r: RefPlanes, xs: simd<i32, 4>, ys: simd<i32, 4>) {
+    let x4 = std.simd.i32x4.min(std.simd.i32x4.max(xs, std.simd.i32x4.splat(t.min_x)), std.simd.i32x4.splat(t.max_x))
+    let y4 = std.simd.i32x4.min(std.simd.i32x4.max(ys, std.simd.i32x4.splat(t.min_y)), std.simd.i32x4.splat(t.max_y))
+    let px = x4.to_array()
+    let py = y4.to_array()
+    let offset = (y4 * std.simd.i32x4.splat(r.stride.to_i32()) + x4).to_array()
+    let at = [0u64; 4]
+    let extra = [0i32; 4]
+    for i in 0..4u64 {
+        at[i] = (t.origin.to_i64() + offset[i].to_i64()).to_u64()
+        extra[i] = t.goal.vector_cost(px[i] * 4, py[i] * 4).to_i32()
+    }
+    if t.track {
+        let cells = cell_sads(src, t.from, r.full, at, r.stride, t.w)
+        for i in 0..4u64 {
+            let sum = t.parts.offer(cells[i], extra[i], px[i], py[i])
+            t.offer(px[i], py[i], sum + extra[i])
+        }
+        return
+    }
+    let sads = block_sads(src, t.from, r.full, at, r.stride, t.w, t.h).to_array()
+    for i in 0..4u64 { t.offer(px[i], py[i], sads[i] + extra[i]) }
+}
+
+@inline(always)
+priv fn Hunt.offer(mut t: Hunt, x: i32, y: i32, cost: i32) {
+    if cost < t.cost { t.cost = cost; t.x = x; t.y = y }
+}
+
+@inline(always) @overflow(wrap)
+priv fn Hunt.around(mut t: Hunt, src: [i16], r: RefPlanes, x: i32, y: i32, dx: [i32; 4], dy: [i32; 4]) {
+    t.try4(src, r, std.simd.i32x4.splat(x) + std.simd.i32x4.from_array(dx), std.simd.i32x4.splat(y) + std.simd.i32x4.from_array(dy))
+}
+
+@overflow(wrap)
+priv fn Hunt.diamond(mut t: Hunt, src: [i16], r: RefPlanes, steps: i32) {
+    for _ in 0..steps {
+        let (x, y) = (t.x, t.y)
+        t.around(src, r, x, y, [-1, 1, 0, 0], [0, 0, -1, 1])
+        if t.x == x && t.y == y { return }
+    }
+}
+
+/// Corners of a hexagon in order around it.
+priv const HEX_X: [i32; 6] = [-2, -1, 1, 2, 1, -1]
+priv const HEX_Y: [i32; 6] = [0, -2, -2, 0, 2, 2]
+
+/// Moves a hexagon of radius 2 to its best corner until its middle is best, then tries all 8 neighbours.
+/// Returns whether none of those was better.
+@overflow(wrap)
+priv fn Hunt.hexagon(mut t: Hunt, src: [i16], r: RefPlanes, steps: i32) -> bool {
+    let (x, y) = (t.x, t.y)
+    t.around(src, r, x, y, [-2, -1, 1, 2], [0, -2, -2, 0])
+    t.around(src, r, x, y, [1, -1, 0, 0], [2, 2, -1, 1])
+    for _ in 1..steps {
+        let corner = 6u64
+        for i in 0..6u64 { if t.x == x + HEX_X[i] && t.y == y + HEX_Y[i] { corner = i } }
+        if corner == 6 { break }
+        x = t.x
+        y = t.y
+        // Only the three corners ahead are new. The fourth place looks one step further.
+        let a = (corner + 5) % 6
+        let b = (corner + 1) % 6
+        t.around(src, r, x, y, [HEX_X[a], HEX_X[corner], HEX_X[b], 2 * HEX_X[corner]], [HEX_Y[a], HEX_Y[corner], HEX_Y[b], 2 * HEX_Y[corner]])
+    }
+    x = t.x
+    y = t.y
+    t.around(src, r, x, y, [-1, 0, 1, -1], [-1, -1, -1, 0])
+    t.around(src, r, x, y, [1, -1, 0, 1], [0, 1, 1, 1])
+    t.x == x && t.y == y
+}
+
+/// Quarter of a ring of 16 places, which is stretched along x as motion mostly is; the other quarters mirror it.
+priv const RING_X: [i32; 4] = [4, 4, 2, 0]
+priv const RING_Y: [i32; 4] = [1, 2, 3, 4]
+
+/// A hexagon, then unless that matched well the unsymmetrical cross and widening rings of the UMHexagonS
+/// method, and a hexagon again if they moved.
+@overflow(wrap)
+priv fn Hunt.multi_hexagon(mut t: Hunt, src: [i16], r: RefPlanes, reach: i32) {
+    let start = (t.x, t.y)
+    let _ = t.hexagon(src, r, reach)
+    // A part starts from the best place for it that the larger block's search tried, so only one that moves
+    // differently needs a wide search of its own.
+    if !t.track && t.x == start.0 && t.y == start.1 { return }
+    // An error worth a bit per two samples leaves little to gain.
+    if (t.cost.to_u64() << 9) < t.w * t.h * t.goal.lambda.to_u64() { return }
+    let (x, y) = (t.x, t.y)
+    let d = 1i32
+    while d < reach {
+        t.around(src, r, x, y, [-d, d, -d - 2, d + 2], [0, 0, 0, 0])
+        if d < reach / 2 { t.around(src, r, x, y, [0, 0, 0, 0], [-d, d, -d - 2, d + 2]) }
+        d += 4
+    }
+    x = t.x
+    y = t.y
+    for k in 1..reach / 4 + 1 {
+        for i in 0..3u64 {
+            let (a, b) = (k * RING_X[i], k * RING_Y[i])
+            t.around(src, r, x, y, [a, -a, a, -a], [b, b, -b, -b])
+        }
+        t.around(src, r, x, y, [0, 0, 4 * k, -4 * k], [4 * k, -4 * k, 0, 0])
+    }
+    if t.x != start.0 || t.y != start.1 { let _ = t.hexagon(src, r, reach) }
+}
+
+@overflow(wrap)
+priv fn Hunt.exhaustive(mut t: Hunt, src: [i16], r: RefPlanes, reach: i32) {
+    let (x, y) = (t.x, t.y)
+    for dy in -reach..reach + 1 {
+        let dx = -reach
+        while dx <= reach {
+            t.around(src, r, x, y, [dx, dx + 1, dx + 2, dx + 3], [dy, dy, dy, dy])
+            dx += 4
+        }
+    }
+}
+
+/// Finds a vector for a square block of 16, 32 or 64, and notes in `seeds` what it learns about the
+/// smaller blocks inside. So search larger blocks first. The result costs no more than the vector 0 or, up to
+/// the effort's `exact`, the predictors and `candidates`, of which at most 10 count.
+pub fn search_square(
+    src: CtuSource, r: RefPlanes, block: SearchBlock, goal: SearchGoal, effort: SearchEffort, candidates: [transfuse.hevc.Mv],
+    mut seeds: SearchSeeds, mut work: SearchWork,
+) -> Found {
+    run_search(src, r, block, goal, effort, candidates, true, mut seeds, mut work)
+}
+
+/// The same for blocks of every other size and shape, which leave no seeds.
+pub fn search_part(
+    src: CtuSource, r: RefPlanes, block: SearchBlock, goal: SearchGoal, effort: SearchEffort, candidates: [transfuse.hevc.Mv],
+    mut seeds: SearchSeeds, mut work: SearchWork,
+) -> Found {
+    run_search(src, r, block, goal, effort, candidates, false, mut seeds, mut work)
+}
+
+/// Distinct starting vectors, and distinct full-sample places among them.
+priv struct Starts { v: [transfuse.hevc.Mv; 16], n: u64, x: [i32; 16], y: [i32; 16], whole: u64 }
+
+@overflow(wrap)
+priv fn Starts.add(mut s: Starts, v: transfuse.hevc.Mv) {
+    if s.n == 16 { return }
+    for k in 0..s.n { if s.v[k & 15] == v { return } }
+    s.v[s.n & 15] = v
+    s.n += 1
+    let x = (v.x.to_i32() + 2) >> 2
+    let y = (v.y.to_i32() + 2) >> 2
+    for k in 0..s.whole { if s.x[k & 15] == x && s.y[k & 15] == y { return } }
+    s.x[s.whole & 15] = x
+    s.y[s.whole & 15] = y
+    s.whole += 1
+}
+
+@overflow(wrap)
+priv fn run_search(
+    src: CtuSource, r: RefPlanes, block: SearchBlock, goal: SearchGoal, effort: SearchEffort, candidates: [transfuse.hevc.Mv],
+    square: bool, mut seeds: SearchSeeds, mut work: SearchWork,
+) -> Found {
+    let s = Starts { v: [vector(0, 0); 16], n: 0, x: [0; 16], y: [0; 16], whole: 0 }
+    s.add(goal.preds[0])
+    s.add(goal.preds[1])
+    s.add(vector(0, 0))
+    let (cx, cy) = (block.x - src.x, block.y - src.y)
+    let known = seeds.of(cx, cy, block.w, block.h)
+    for v in known { s.add(v) }
+    for i in 0..std.num.min(candidates.len(), 10) { s.add(candidates[i]) }
+    let (px, py) = (block.x.to_i32(), block.y.to_i32())
+    // As far as `hold` leaves a block in place.
+    let t = Hunt {
+        x: 0, y: 0, cost: 2147483647,
+        min_x: std.num.max(-(px + block.w.to_i32() + 4), -8192), max_x: std.num.min(r.width.to_i32() + 3 - px, 8191),
+        min_y: std.num.max(-(py + block.h.to_i32() + 4), -8192), max_y: std.num.min(r.height.to_i32() + 3 - py, 8191),
+        origin: r.at(px, py), from: cy * WORK_ROW + cx, w: block.w, h: block.h, goal, track: square, parts: PartBests.new(),
+    }
+    let i = 0u64
+    while i < s.whole {
+        // The last place repeats.
+        let k = [i & 15, std.num.min(i + 1, s.whole - 1) & 15, std.num.min(i + 2, s.whole - 1) & 15, std.num.min(i + 3, s.whole - 1) & 15]
+        t.try4(src.luma, r, std.simd.i32x4.from_array([s.x[k[0]], s.x[k[1]], s.x[k[2]], s.x[k[3]]]), std.simd.i32x4.from_array([s.y[k[0]], s.y[k[1]], s.y[k[2]], s.y[k[3]]]))
+        i += 4
+    }
+    match effort.pattern {
+        .Diamond => t.diamond(src.luma, r, effort.reach),
+        .Hexagon => { let _ = t.hexagon(src.luma, r, effort.reach) }
+        .MultiHexagon => t.multi_hexagon(src.luma, r, effort.reach),
+        .Exhaustive => t.exhaustive(src.luma, r, effort.reach),
+    }
+    let f = Fine { block, from: t.from, goal, x: 0, y: 0, cost: 4294967295, error: 0 }
+    let _ = f.offer(src.luma, r, t.x * 4, t.y * 4, mut work)
+    let _ = f.offer(src.luma, r, 0, 0, mut work)
+    for k in 0..std.num.min(s.n, effort.exact) {
+        let v = s.v[k & 15]
+        if v != vector(t.x * 4, t.y * 4) { let _ = f.offer(src.luma, r, v.x.to_i32(), v.y.to_i32(), mut work) }
+    }
+    f.refine(src.luma, r, 2, effort.half_steps, effort.square, mut work)
+    f.refine(src.luma, r, 1, effort.quarter_steps, effort.square, mut work)
+    if block.w == block.h { seeds.keep(cx, cy, block.w, vector(f.x, f.y), if square { .Some(t.parts) } else { .None }) }
+    goal.found(f.x, f.y, f.cost, f.error)
+}
+
+/// The state of a sub-sample search.
+priv struct Fine {
+    block: SearchBlock
+    /// Index of the source block.
+    from: u64
+    goal: SearchGoal
+    x: i32
+    y: i32
+    cost: u32
+    error: u32
+}
+
+/// The neighbours: 4 across and down, then the corners. Each is opposite the next or the last.
+priv const NEAR_X: [i32; 8] = [-1, 1, 0, 0, -1, 1, -1, 1]
+priv const NEAR_Y: [i32; 8] = [0, 0, -1, 1, -1, 1, 1, -1]
+
+@overflow(wrap)
+priv fn Fine.refine(mut f: Fine, src: [i16], r: RefPlanes, step: i32, rounds: u32, square: bool, mut work: SearchWork) {
+    // The neighbour that was the middle before.
+    let back = 8u64
+    for _ in 0..rounds {
+        let (x, y) = (f.x, f.y)
+        let to = 8u64
+        for i in 0..(if square { 8u64 } else { 4 }) {
+            if i == back { continue }
+            if f.offer(src, r, x + step * NEAR_X[i], y + step * NEAR_Y[i], mut work) { to = i }
+        }
+        if to == 8 { return }
+        back = to ^ 1
+    }
+}
+
+/// Tries a vector, and returns whether it is the best so far.
+@overflow(wrap)
+priv fn Fine.offer(mut f: Fine, src: [i16], r: RefPlanes, x: i32, y: i32, mut work: SearchWork) -> bool {
+    if x < -32768 || x > 32767 || y < -32768 || y > 32767 { return false }
+    let extra = f.goal.vector_cost(x, y)
+    if extra >= f.cost { return false }
+    let error = single_error(src, f.from, r, f.block, x, y, mut work)
+    if error + extra >= f.cost { return false }
+    f.x = x
+    f.y = y
+    f.cost = error + extra
+    f.error = error
+    true
+}
+
+/// `block_satd` of the prediction with the vector `(x, y)`.
+@overflow(wrap)
+priv fn single_error(src: [i16], from: u64, r: RefPlanes, b: SearchBlock, x: i32, y: i32, mut work: SearchWork) -> u32 {
+    let (px, py) = r.hold(b.x.to_i32() * 4 + x, b.y.to_i32() * 4 + y, b.w, b.h)
+    if (px | py) & 1 != 0 {
+        r.interpolate(px, py, b.w, b.h, mut work.mid, mut work.pred)
+        return block_satd(src, from, WORK_ROW, work.pred, 0, WORK_ROW, b.w, b.h)
+    }
+    let at = r.at(px >> 2, py >> 2)
+    if py & 2 == 0 {
+        if px & 2 == 0 { return block_satd(src, from, WORK_ROW, r.full, at, r.stride, b.w, b.h) }
+        return block_satd(src, from, WORK_ROW, r.across, at, r.stride, b.w, b.h)
+    }
+    if px & 2 == 0 { return block_satd(src, from, WORK_ROW, r.down, at, r.stride, b.w, b.h) }
+    block_satd(src, from, WORK_ROW, r.centre, at, r.stride, b.w, b.h)
+}

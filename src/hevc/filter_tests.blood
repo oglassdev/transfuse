@@ -2,17 +2,17 @@
 /// 8.7.3, on random pictures whose coding units are all 8x8.
 namespace transfuse.hevc
 
-priv struct FilterDice { state: u64 }
+struct FilterDice { state: u64 }
 
 @overflow(wrap)
-priv fn FilterDice.below(mut d: FilterDice, n: u64) -> u64 {
+fn FilterDice.below(mut d: FilterDice, n: u64) -> u64 {
     d.state = d.state * 6364136223846793005 + 1442695040888963407
     (d.state >> 33) % n
 }
-priv fn FilterDice.one_in(mut d: FilterDice, n: u64) -> bool { d.below(n) == 0 }
-priv fn FilterDice.between(mut d: FilterDice, lo: i32, hi: i32) -> i32 { lo + d.below((hi - lo + 1).to_u64()).to_i32() }
+fn FilterDice.one_in(mut d: FilterDice, n: u64) -> bool { d.below(n) == 0 }
+fn FilterDice.between(mut d: FilterDice, lo: i32, hi: i32) -> i32 { lo + d.below((hi - lo + 1).to_u64()).to_i32() }
 
-priv struct FilterScene {
+struct FilterScene {
     sps: Sps
     pps: Pps
     slices: Vec<Slice>
@@ -22,7 +22,7 @@ priv struct FilterScene {
     samples: Vec<i16>
 }
 
-priv fn FilterScene.context(s: FilterScene) -> FilterContext {
+fn FilterScene.context(s: FilterScene) -> FilterContext {
     FilterContext { sps: s.sps, pps: s.pps, slices: s.slices, syntax: s.syntax, motion: s.motion, layout: s.layout }
 }
 

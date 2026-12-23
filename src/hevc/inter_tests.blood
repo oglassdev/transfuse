@@ -65,7 +65,7 @@ priv fn mc_noise(f: transfuse.media.Format, seed: u64) -> transfuse.media.Pictur
     pic
 }
 
-priv struct McScene {
+struct McScene {
     sps: Sps
     pps: Pps
     slice: Slice
@@ -74,10 +74,10 @@ priv struct McScene {
     layout: transfuse.media.Layout
 }
 
-priv const MC_WIDTH: u64 = 96
-priv const MC_HEIGHT: u64 = 128
+const MC_WIDTH: u64 = 96
+const MC_HEIGHT: u64 = 128
 
-priv fn mc_scene(chroma: transfuse.media.Chroma, bits: u32, kind: SliceKind, seed: u64) -> McScene {
+fn mc_scene(chroma: transfuse.media.Chroma, bits: u32, kind: SliceKind, seed: u64) -> McScene {
     let f = transfuse.media.Format { width: MC_WIDTH, height: MC_HEIGHT, chroma, luma_bits: bits, chroma_bits: bits }
     let sps = Sps { chroma, width: MC_WIDTH, height: MC_HEIGHT, luma_bits: bits, chroma_bits: bits, log2_ctb: 6, ctbs_wide: 2, ctbs_high: 2, ..scene_sps() }
     McScene {
@@ -156,14 +156,14 @@ priv fn mc_matches(mut c: McScene, pu: Pu, u: MotionUnit) -> bool {
     true
 }
 
-priv fn mc_pu(x: u64, y: u64, w: u64, h: u64) -> Pu {
+fn mc_pu(x: u64, y: u64, w: u64, h: u64) -> Pu {
     Pu {
         x: x.to_u16(), y: y.to_u16(), w: w.to_u8(), h: h.to_u8(), cu_x: x.to_u16(), cu_y: y.to_u16(), cu_log2: 6, mode: .P2Nx2N, part: 0,
         merge: false, merge_idx: 0, refs: [0, -1], mvds: [mv(0, 0); 2], mvp: [0; 2],
     }
 }
 
-priv const MC_SIZES: [[u64; 2]; 24] = [
+const MC_SIZES: [[u64; 2]; 24] = [
     [8, 4], [4, 8], [8, 8], [16, 4], [16, 12], [4, 16], [12, 16], [16, 8], [8, 16], [16, 16], [32, 8], [32, 24],
     [8, 32], [24, 32], [32, 16], [16, 32], [32, 32], [64, 16], [64, 48], [16, 64], [48, 64], [64, 32], [32, 64], [64, 64],
 ]

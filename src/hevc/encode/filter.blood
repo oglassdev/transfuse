@@ -22,19 +22,27 @@ pub struct SaoRule {
 pub fn filter_picture(
     sps: transfuse.hevc.Sps, pps: transfuse.hevc.Pps, mut slices: Vec<transfuse.hevc.Slice>, mut syntax: transfuse.hevc.PictureSyntax,
     motion: transfuse.hevc.Motion, source: transfuse.media.Picture, rule: SaoRule, mut picture: transfuse.media.Picture,
-) needs { std.tasks.Tasks } {
+) -> SaoGain needs { std.tasks.Tasks } {
     let layout = picture.layout
     {
         let ctx = transfuse.hevc.FilterContext { sps, pps, slices, syntax, motion, layout }
         if transfuse.hevc.needs_deblocking(ctx) { deblock_reconstruction(ctx, mut picture.samples) }
     }
     for c in mut syntax.ctbs { c.sao = [.Off; 3] }
-    for s in mut slices {
-        s.header.sao_luma = false
-        s.header.sao_chroma = false
+    let gain = SaoGain {}
+    let on = [false, false]
+    if sps.sao && !(rule.effort is .Off) {
+        let (chosen, flags, g) = choose_sao(transfuse.hevc.FilterContext { sps, pps, slices, syntax, motion, layout }, source.samples, picture.samples, rule)
+        on = flags
+        gain = g
+        for i in 0..chosen.len() { syntax.ctbs[i].sao = chosen[i] }
     }
-    let ctx = transfuse.hevc.FilterContext { sps, pps, slices, syntax, motion, layout }
-    if transfuse.hevc.needs_sao(ctx) { transfuse.hevc.sao_picture(ctx, mut picture.samples) }
+    for s in mut slices {
+        s.header.sao_luma = on[0]
+        s.header.sao_chroma = on[1]
+    }
+    if on[0] || on[1] { transfuse.hevc.sao_picture(transfuse.hevc.FilterContext { sps, pps, slices, syntax, motion, layout }, mut picture.samples) }
+    gain
 }
 
 /// Both deblocking passes over a whole picture.

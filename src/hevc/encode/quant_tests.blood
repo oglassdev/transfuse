@@ -1,0 +1,103 @@
+namespace transfuse.hevc.encode
+
+struct Random { state: u64 }
+
+@overflow(wrap)
+fn Random.below(mut r: Random, n: u64) -> u64 {
+    r.state = r.state * 6364136223846793005 + 1442695040888963407
+    (r.state >> 33) % n
+}
+
+/// From `-size` to `size`.
+fn Random.around(mut r: Random, size: i32) -> i32 { r.below((2 * size + 1).to_u64()).to_i32() - size }
+
+/// A 32x32 source over mid-grey: a slope, an edge and noise, up to `size` off.
+fn a_source(mut r: Random, bits: u32, size: i32) -> Vec<i16> {
+    let grey = 1i32 << (bits - 1).to_i32()
+    let (dx, dy, edge, step) = (r.around(size), r.around(size), r.below(32).to_i32(), r.around(size))
+    let noise = 1 + r.below(1 + (size / 4).to_u64()).to_i32()
+    let out: Vec<i16> = []
+    for y in 0..32i32 { for x in 0..32i32 {
+        let v = grey + dx * (x - 8) / 32 + dy * (y - 8) / 32 + (if x + y / 2 > edge { step } else { 0 }) + r.around(noise)
+        out.push(std.num.clamp(v, 0, 2 * grey - 1).to_i16())
+    } }
+    out
+}
+
+/// Every kind of block: luma of all sizes and chroma up to 16x16, inter and with each scan.
+fn a_block(mut r: Random, round: u64, qp: i32, bits: u32) -> TbSpec {
+    let plane = (round / 4 % 3).to_u8()
+    let modes: [u8; 4] = [transfuse.hevc.INTER, 1, 10, 26]
+    let log2 = if plane == 0 { 2 + (round % 4).to_u32() } else { 2 + (round % 3).to_u32() }
+    TbSpec {
+        log2, plane, intra: modes[r.below(4)], qp, bits, sign_hiding: false, skip_allowed: false,
+        cbf_ctx: if plane == 0 { transfuse.hevc.CTX_CBF_LUMA } else { transfuse.hevc.CTX_CBF_CHROMA },
+    }
+}
+
+fn squared_error(a: [i16], b: [i16], n: u64) -> f32 {
+    let sum = 0i64
+    for y in 0..n { for x in 0..n {
+        let d = a[y * 32 + x].to_i64() - b[y * 32 + x].to_i64()
+        sum += d * d
+    } }
+    sum.to_f32()
+}
+
+fn a_rule(qp: i32, bits: u32, trellis: bool) -> QuantRule {
+    QuantRule { lambda: 0.57 * std.f32.exp2((qp - 12).to_f32() / 3.0), trellis, keep: 0.3 }
+}
+
+fn check_blocks(seed: u64, trellis: bool, sign_hiding: bool, skip_allowed: bool) {
+    let r = Random { state: seed }
+    let t = QuantScratch.new()
+    for round in 0..1600u64 {
+        let bits = if round % 5 == 4 { 10u32 } else { 8 }
+        let qp = r.below(52 + 6 * (bits - 8).to_u64()).to_i32()
+        let states = transfuse.hevc.Contexts.new(round % 3, qp).states
+        let costs = ResidualCosts.build(states)
+        let b = TbSpec { sign_hiding, skip_allowed, ..a_block(mut r, round, qp, bits) }
+        let n = 1u64 << b.log2
+        let source = a_source(mut r, bits, 1 + r.below(100u64 << (bits - 8)).to_i32())
+        let s: Vec<i16> = [(1i16 << (bits - 1).to_i16()) for _ in 0..1024]
+        let q = Quantizer { costs, rule: a_rule(qp, bits, trellis) }
+        let from = Samples { data: source, at: 0, stride: 32 }
+        let levels: Vec<i32> = [7]
+        let c = q.code(mut t, b, from, Samples { data: s, at: 0, stride: 32 }, mut levels)
+        assert levels.len() == 1 + c.levels_len.to_u64()
+        let e = q.estimate(mut t, b, from, Samples { data: s, at: 0, stride: 32 })
+        assert e.bits == c.bits && e.error == c.error && e.levels_len == c.levels_len
+        // The integer matrices are only nearly orthogonal.
+        assert std.f32.abs(c.energy - squared_error(source, s, n)) <= 4.0 + 0.012 * c.energy
+
+        t.reconstruct(b, c.residual, levels[1..], mut s, 0, 32)
+        // Rounding samples adds up to 1/12 each on average, but less where the error is small.
+        let real = squared_error(source, s, n)
+        let size = (n * n).to_f32()
+        assert std.f32.abs(real - c.error) <= 4.0 + 0.2 * size + 0.15 * c.error + 0.0001 * c.energy
+    }
+}
+
+test "dead-zone levels reconstruct with the error the quantiser says" { check_blocks(1, false, false, false) }
+
+test "the transform of a basis function is one coefficient" {
+    let t = QuantScratch.new()
+    let costs = ResidualCosts.build(transfuse.hevc.Contexts.new(1, 30).states)
+    let r = Random { state: 4 }
+    for round in 0..1200u64 {
+        let bits = if round % 2 == 0 { 8u32 } else { 10 }
+        let b = a_block(mut r, round, 34, bits)
+        let n = 1u64 << b.log2
+        let level = std.num.max((20 * n / 32).to_i32(), 2) * (if r.below(2) == 0 { 1 } else { -1 }) * (if bits == 8 { 1 } else { 4 })
+        let at = r.below(n * n).to_u32()
+        let grey: Vec<i16> = [(1i16 << (bits - 1).to_i16()) for _ in 0..1024]
+        let s = grey.clone()
+        t.reconstruct(b, .Transform, [transfuse.hevc.pack_level(level, at)], mut s, 0, 32)
+        let out: Vec<i32> = []
+        let q = Quantizer { costs, rule: QuantRule { lambda: 0.0, trellis: false, keep: 0.5 } }
+        let c = q.code(mut t, b, Samples { data: s, at: 0, stride: 32 }, Samples { data: grey, at: 0, stride: 32 }, mut out)
+        assert out.len() == 1
+        assert transfuse.hevc.position_of(out[0]) == at.to_u64()
+        assert transfuse.hevc.level_of(out[0]) == level
+    }
+}

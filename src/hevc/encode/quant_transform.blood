@@ -1,0 +1,199 @@
+namespace transfuse.hevc.encode
+
+// Forward transforms multiply by the matrix of 8.6.4.2 where the decoder multiplies by its transpose.
+// Like the decoder they use `madd`, on pairs of input rows. The first pass rounds to 16 bits with one bit
+// to spare, so that the second can still fold its input once; that error is far below the one of rounding
+// samples. Coefficients come out column by column: the one of column `x` and row `y` is in cell
+// `x << log2 | y`.
+
+/// A block in a buffer: its first sample and the distance between rows.
+@derive(Copy)
+pub struct Samples { pub data: [i16], pub at: u64, pub stride: u64 }
+
+/// Matrix entry of row `i` of the 32-point transform and column `j` below 16.
+@inline(always) @overflow(wrap)
+priv fn entry(i: u64, j: u64) -> i16 {
+    let at = 2 * ((i >> 2) * 16 + j) + ((i >> 1) & 1)
+    if (i & 1) == 0 { transfuse.hevc.EVEN32[at & 255] } else { transfuse.hevc.ODD32[at & 255] }
+}
+
+@inline(always)
+priv fn interleave(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 16> {
+    let p = a.to_array(); let q = b.to_array()
+    std.simd.i16x16.from_array([
+        p[0], q[0], p[1], q[1], p[2], q[2], p[3], q[3], p[4], q[4], p[5], q[5], p[6], q[6], p[7], q[7],
+    ])
+}
+
+@inline(always)
+priv fn splat_pair(a: i16, b: i16) -> simd<i16, 16> {
+    std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b])
+}
+
+/// Splits the first `2 * half` rows into sums and differences with their mirror images.
+@inline(always) @overflow(wrap)
+priv fn fold(mut r: [simd<i16, 8>; 32], half: u64) -> [simd<i16, 16>; 8] {
+    let odd = [std.simd.i16x16.splat(0); 8]
+    let d = [std.simd.i16x8.splat(0); 16]
+    for k in 0..half {
+        d[k] = std.simd.i16x8.wrapping_sub(r[k], r[2 * half - 1 - k])
+        r[k] = std.simd.i16x8.wrapping_add(r[k], r[2 * half - 1 - k])
+    }
+    for p in 0..half / 2 { odd[p] = interleave(d[2 * p], d[2 * p + 1]) }
+    odd
+}
+
+/// Row `i` of the 32-point matrix times `2 * pairs` input rows.
+@inline(always) @overflow(wrap)
+priv fn dot(v: [simd<i16, 16>; 8], pairs: u64, i: u64) -> simd<i32, 8> {
+    let sum = std.simd.i32x8.splat(0)
+    for p in 0..pairs { sum = sum + std.simd.i16x16.madd(v[p], splat_pair(entry(i, 2 * p), entry(i, 2 * p + 1))) }
+    sum
+}
+
+/// One pass of an `n`-point transform over eight columns, with `folds` steps of the butterfly before
+/// the rest is multiplied out. Called with constants, so the loops unroll.
+@inline(always) @overflow(wrap)
+priv fn forward_pass(rows: [simd<i16, 8>; 32], n: u64, folds: u64) -> [simd<i32, 8>; 32] {
+    let r = rows
+    let out = [std.simd.i32x8.splat(0); 32]
+    let step = 32 / n
+    let size = n
+    for f in 0..folds {
+        let odd = fold(mut r, size / 2)
+        // Odd outputs of a transform of `size` points.
+        for i in 0..size / 2 { out[(2 * i + 1) * (n / size)] = dot(odd, size / 4, (2 * i + 1) * (32 / size)) }
+        size = size / 2
+    }
+    let v = [std.simd.i16x16.splat(0); 8]
+    for p in 0..size / 2 { v[p] = interleave(r[2 * p], r[2 * p + 1]) }
+    for i in 0..size { out[i * (n / size)] = dot(v, size / 2, i * (32 / size)) }
+    out
+}
+
+@inline(always) @overflow(wrap)
+priv fn narrow(v: simd<i32, 8>, shift: i32) -> simd<i16, 8> {
+    let a = ((v + std.simd.i32x8.splat((1 << shift) >> 1)) >> std.simd.i32x8.splat(shift)).to_array()
+    std.simd.i16x8.from_array([
+        a[0].to_i16(), a[1].to_i16(), a[2].to_i16(), a[3].to_i16(), a[4].to_i16(), a[5].to_i16(), a[6].to_i16(), a[7].to_i16(),
+    ])
+}
+
+@inline(always)
+priv fn zip_low(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = x.to_array(); let b = y.to_array()
+    std.simd.i16x8.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]])
+}
+
+@inline(always)
+priv fn zip_high(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = x.to_array(); let b = y.to_array()
+    std.simd.i16x8.from_array([a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]])
+}
+
+/// Three rounds of interleaving rows with those four further on transpose an 8x8 block.
+@inline(always)
+priv fn transpose8(v: [simd<i16, 8>; 8]) -> [simd<i16, 8>; 8] {
+    let r = v
+    for round in 0..3u64 {
+        r = [
+            zip_low(r[0], r[4]), zip_high(r[0], r[4]), zip_low(r[1], r[5]), zip_high(r[1], r[5]),
+            zip_low(r[2], r[6]), zip_high(r[2], r[6]), zip_low(r[3], r[7]), zip_high(r[3], r[7]),
+        ]
+    }
+    r
+}
+
+/// The right shift of the first pass, which `Steps` makes up for.
+@inline(always) @overflow(wrap)
+priv fn first_shift(log2: u32, bits: u32) -> i32 { (log2 + bits).to_i32() - (if log2 == 2 { 9 } else { 8 }) }
+
+/// Both passes for 8 points and more.
+@inline(always) @overflow(wrap)
+priv fn forward_wide(residual: [i16; 1024], n: u64, folds: u64, shift: i32, mut mid: [i16; 1024], mut out: [f32; 1024]) {
+    for g in 0..n / 8 {
+        let rows = [std.simd.i16x8.splat(0); 32]
+        for y in 0..n { rows[y] = std.simd.i16x8.load_slice(residual, y * n + 8 * g) }
+        let v = forward_pass(rows, n, folds)
+        for y in 0..n { narrow(v[y], shift).store_slice(mut mid, y * n + 8 * g) }
+    }
+    for g in 0..n / 8 {
+        let rows = [std.simd.i16x8.splat(0); 32]
+        for h in 0..n / 8 {
+            let b = [std.simd.i16x8.splat(0); 8]
+            for y in 0..8u64 { b[y] = std.simd.i16x8.load_slice(mid, (8 * g + y) * n + 8 * h) }
+            let t = transpose8(b)
+            for x in 0..8u64 { rows[8 * h + x] = t[x] }
+        }
+        let v = forward_pass(rows, n, 1)
+        for x in 0..n { std.simd.i32x8.to_f32(v[x]).store_slice(mut out, x * n + 8 * g) }
+    }
+}
+
+@inline(never)
+priv fn forward8(r: [i16; 1024], shift: i32, mut mid: [i16; 1024], mut out: [f32; 1024]) { forward_wide(r, 8, 1, shift, mut mid, mut out) }
+@inline(never)
+priv fn forward16(r: [i16; 1024], shift: i32, mut mid: [i16; 1024], mut out: [f32; 1024]) { forward_wide(r, 16, 2, shift, mut mid, mut out) }
+@inline(never)
+priv fn forward32(r: [i16; 1024], shift: i32, mut mid: [i16; 1024], mut out: [f32; 1024]) { forward_wide(r, 32, 3, shift, mut mid, mut out) }
+
+@inline(always)
+priv fn two_pairs(a: i16, b: i16, c: i16, d: i16) -> simd<i16, 16> {
+    std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, c, d, c, d, c, d, c, d])
+}
+
+/// One pass over four columns, given rows in order. Output rows 0, 1 and 2, 3 share a vector each.
+/// `m` pairs the matrix rows 0, 1 and 2, 3 like `EVEN8`.
+@inline(always) @overflow(wrap)
+priv fn forward_pass4(r: [i16; 16], m: [i16; 16]) -> [simd<i32, 8>; 2] {
+    let p = std.simd.i16x16.from_array([
+        r[0], r[4], r[1], r[5], r[2], r[6], r[3], r[7], r[0], r[4], r[1], r[5], r[2], r[6], r[3], r[7],
+    ])
+    let q = std.simd.i16x16.from_array([
+        r[8], r[12], r[9], r[13], r[10], r[14], r[11], r[15], r[8], r[12], r[9], r[13], r[10], r[14], r[11], r[15],
+    ])
+    [
+        std.simd.i16x16.madd(p, two_pairs(m[0], m[2], m[1], m[3])) + std.simd.i16x16.madd(q, two_pairs(m[4], m[6], m[5], m[7])),
+        std.simd.i16x16.madd(p, two_pairs(m[8], m[10], m[9], m[11])) + std.simd.i16x16.madd(q, two_pairs(m[12], m[14], m[13], m[15])),
+    ]
+}
+
+@inline(never) @overflow(wrap)
+priv fn forward4(residual: [i16; 1024], dst: bool, shift: i32, mut out: [f32; 1024]) {
+    let m = if dst { transfuse.hevc.DST } else { transfuse.hevc.EVEN8 }
+    let v = forward_pass4(std.simd.i16x16.load_slice(residual, 0).to_array(), m)
+    let a = narrow(v[0], shift).to_array()
+    let b = narrow(v[1], shift).to_array()
+    let h = forward_pass4([a[0], a[4], b[0], b[4], a[1], a[5], b[1], b[5], a[2], a[6], b[2], b[6], a[3], a[7], b[3], b[7]], m)
+    std.simd.i32x8.to_f32(h[0]).store_slice(mut out, 0)
+    std.simd.i32x8.to_f32(h[1]).store_slice(mut out, 8)
+}
+
+/// `a - b`, with `1 << log2` samples to a row.
+@inline(always) @overflow(wrap)
+priv fn subtract(a: Samples, b: Samples, log2: u32, mut out: [i16; 1024]) {
+    let n = 1u64 << log2
+    for y in 0..n {
+        let p = a.data[a.at + y * a.stride..a.at + y * a.stride + n]
+        let q = b.data[b.at + y * b.stride..b.at + y * b.stride + n]
+        if n == 4 {
+            for x in 0..4u64 { out[y * 4 + x] = p[x] - q[x] }
+        } else {
+            for g in 0..n / 8 {
+                std.simd.i16x8.wrapping_sub(std.simd.i16x8.load_slice(p, 8 * g), std.simd.i16x8.load_slice(q, 8 * g)).store_slice(mut out, y * n + 8 * g)
+            }
+        }
+    }
+}
+
+/// Transforms a residual of `bits`-bit samples.
+@overflow(wrap)
+priv fn forward(residual: [i16; 1024], log2: u32, dst: bool, bits: u32, mut mid: [i16; 1024], mut out: [f32; 1024]) {
+    let shift = first_shift(log2, bits)
+    match log2 {
+        2 => forward4(residual, dst, shift, mut out)
+        3 => forward8(residual, shift, mut mid, mut out)
+        4 => forward16(residual, shift, mut mid, mut out)
+        _ => forward32(residual, shift, mut mid, mut out)
+    }
+}

@@ -1,0 +1,139 @@
+/// How the samples of a coding tree block differ from the source, by what sample adaptive offset can tell apart.
+namespace transfuse.hevc.encode
+
+/// One plane of one block. An offset `o` on a class of samples changes their squared error by
+/// `count * o * o - 2 * o * sum`, if no sample is clipped.
+@derive(Copy)
+struct SaoStats {
+    /// By `SaoEoClass`, then `edgeIdx - 1`: samples, and the sum of `source - sample`.
+    edge_counts: [[i32; 4]; 4]
+    edge_sums: [[i32; 4]; 4]
+    /// By band.
+    band_counts: [i32; 32]
+    band_sums: [i32; 32]
+}
+const NO_STATS: SaoStats = SaoStats { edge_counts: [[0; 4]; 4], edge_sums: [[0; 4]; 4], band_counts: [0; 32], band_sums: [0; 32] }
+
+/// One plane of one block: `at` in the picture, which has the same layout as the source.
+@derive(Copy)
+priv struct StatsBlock { at: u64, stride: u64, w: u64, h: u64 }
+
+/// Fills in the blocks of CTB row `row`, from the deblocked `samples`. `step` 2 looks at every other row of samples.
+@overflow(wrap)
+fn gather_stats(ctx: transfuse.hevc.FilterContext, row: u64, source: [i16], samples: [i16], step: u64, mut out: [[SaoStats; 3]]) {
+    let sps = ctx.sps
+    let l = ctx.layout
+    let skips = ctx.pps.transquant_bypass || (if sps.pcm is .Some(p) { p.loop_filter_disabled } else { false })
+    for c in 0..std.num.min(sps.ctbs_wide, out.len()) {
+        let usable = transfuse.hevc.usable_neighbours(ctx, c, row)
+        for i in 0..3u64 {
+            let plane = l.planes[i]
+            out[c][i] = NO_STATS
+            if plane.width == 0 { continue }
+            let sx = if i == 0 { 0 } else { l.format.chroma.shift_x() }
+            let sy = if i == 0 { 0 } else { l.format.chroma.shift_y() }
+            let w = (1u64 << sps.log2_ctb) >> sx
+            let h = (1u64 << sps.log2_ctb) >> sy
+            let b = StatsBlock {
+                at: plane.at + row * h * plane.stride + c * w, stride: plane.stride,
+                w: std.num.min(w, plane.width - c * w), h: std.num.min(h, plane.height - row * h),
+            }
+            let bits = if i == 0 { l.format.luma_bits } else { l.format.chroma_bits }
+            // Bit `x` of `kept[y]` is set for samples that the filters leave alone.
+            let kept = [0u64; 64]
+            if skips { for y in 0..b.h { for x in 0..b.w {
+                let unit = (((row * h + y) << sy) >> 2) * ctx.syntax.units_wide + (((c * w + x) << sx) >> 2)
+                if (ctx.syntax.units[unit] & transfuse.hevc.UNIT_NO_FILTER) != 0 { kept[y & 63] = kept[y & 63] | (1u64 << x) }
+            } } }
+            add_bands(source, samples, b, bits, step, kept, mut out[c][i])
+            for class in 0..4u64 { add_edges(source, samples, b, class, usable, step, kept, mut out[c][i]) }
+        }
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn add_bands(source: [i16], samples: [i16], b: StatsBlock, bits: u32, step: u64, kept: [u64; 64], mut out: SaoStats) {
+    // The count in the high half and the sum in the low half of one word.
+    let both = [0i64; 32]
+    let shift = (bits - 5).to_i16()
+    let y = 0u64
+    while y < b.h {
+        let r = samples[b.at + y * b.stride..b.at + y * b.stride + b.w]
+        let s = source[b.at + y * b.stride..b.at + y * b.stride + b.w]
+        let skip = kept[y & 63]
+        for x in 0..b.w {
+            if skip != 0 && (skip >> x) & 1 != 0 { continue }
+            let band = (r[x] >> shift).to_u64() & 31
+            both[band] = both[band] + (1i64 << 32) + s[x].to_i64() - r[x].to_i64()
+        }
+        y += step
+    }
+    for k in 0..32u64 {
+        let count = (both[k] + (1i64 << 31)) >> 32
+        out.band_counts[k] = count.to_i32() * step.to_i32()
+        out.band_sums[k] = (both[k] - (count << 32)).to_i32() * step.to_i32()
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn add_edges(source: [i16], samples: [i16], b: StatsBlock, class: u64, usable: u32, step: u64, kept: [u64; 64], mut out: SaoStats) {
+    let .Edge { rows, shift, usable: spans } = transfuse.hevc.edge_kind(class.to_u8(), usable) else { return }
+    let zero = std.simd.i16x16.splat(0)
+    let ramp = std.simd.i16x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    // A block has at most 256 samples per lane, so counts fit 16 bits.
+    let counts = [zero; 4]
+    let sums = [std.simd.i32x8.splat(0); 4]
+    let y = 0u64
+    while y < b.h {
+        let at = b.at + y * b.stride
+        let first = at + 1 - shift + rows[0].to_u64() * b.stride - b.stride
+        let second = at + shift - 1 + rows[1].to_u64() * b.stride - b.stride
+        let skip = kept[y & 63]
+        let ok = spans[if y == 0 { 0 } else if y + 1 == b.h { 2 } else { 1 }]
+        y += step
+        // The row above or below may be outside the picture.
+        if ok == 0 { continue }
+        let whole = ok == transfuse.hevc.SPAN_FIRST | transfuse.hevc.SPAN_MIDDLE | transfuse.hevc.SPAN_LAST && skip == 0
+        let x = 0u64
+        while x < b.w {
+            let v = std.simd.i16x16.load_slice(samples, at + x)
+            let k = side_of(v, std.simd.i16x16.load_slice(samples, first + x)) + side_of(v, std.simd.i16x16.load_slice(samples, second + x))
+            let d = std.simd.i16x16.load_slice(source, at + x) - v
+            if !whole || x + 16 > b.w { k = k & allowed_lanes(ramp, x, b.w, ok, skip) }
+            for i in 0..4u64 {
+                // -1 in the lanes of this category.
+                let m = std.simd.i16x16.select(k == std.simd.i16x16.splat(CATEGORY[i]), std.simd.i16x16.splat(-1), zero)
+                counts[i] = counts[i] - m
+                sums[i] = sums[i] - std.simd.i16x16.madd(d, m)
+            }
+            x += 16
+        }
+    }
+    for i in 0..4u64 {
+        out.edge_counts[class][i] = std.simd.i32x8.reduce_add(std.simd.i16x16.madd(counts[i], std.simd.i16x16.splat(1))) * step.to_i32()
+        out.edge_sums[class][i] = std.simd.i32x8.reduce_add(sums[i]) * step.to_i32()
+    }
+}
+
+/// The sum of both neighbours' signs for `edgeIdx` 1, 2, 3 and 4.
+priv const CATEGORY: [i16; 4] = [-2, -1, 1, 2]
+
+/// `Sign(a - b)`.
+@inline(always) @overflow(wrap)
+priv fn side_of(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let zero = std.simd.i16x16.splat(0)
+    let minus = std.simd.i16x16.splat(-1)
+    std.simd.i16x16.select(a < b, minus, zero) - std.simd.i16x16.select(a > b, minus, zero)
+}
+
+/// -1 in the lanes from `x` that are inside the block and have both neighbours.
+@overflow(wrap)
+priv fn allowed_lanes(ramp: simd<i16, 16>, x: u64, w: u64, ok: u8, kept: u64) -> simd<i16, 16> {
+    let lanes = ramp.to_array()
+    for i in 0..16u64 {
+        let at = x + lanes[i].to_u64()
+        let part = if at == 0 { transfuse.hevc.SPAN_FIRST } else if at + 1 == w { transfuse.hevc.SPAN_LAST } else { transfuse.hevc.SPAN_MIDDLE }
+        lanes[i] = if at < w && (ok & part) != 0 && (kept >> (at & 63)) & 1 == 0 { -1 } else { 0 }
+    }
+    std.simd.i16x16.from_array(lanes)
+}

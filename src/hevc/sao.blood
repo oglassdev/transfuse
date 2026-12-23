@@ -141,7 +141,7 @@ priv fn keep_line(work: [SaoBlock], all: bool, src: [i16], at: u64, mut kept: [i
 priv struct SaoBlock { x: u64, w: u64, offsets: [i16; 4], kind: SaoKind }
 
 @derive(Copy)
-priv enum SaoKind {
+pub enum SaoKind {
     Band { first: u8 },
     /// The neighbours are in kept rows `rows[0]` and `rows[1]` (0 above, 1 the same, 2 below),
     /// `1 - shift` samples to the right and as many to the left. `usable` has the `SPAN_*` bits
@@ -150,13 +150,13 @@ priv enum SaoKind {
 }
 
 /// Which samples of a span have both neighbours: those between the ends, and each end.
-priv const SPAN_MIDDLE: u8 = 1
-priv const SPAN_FIRST: u8 = 2
-priv const SPAN_LAST: u8 = 4
+pub const SPAN_MIDDLE: u8 = 1
+pub const SPAN_FIRST: u8 = 2
+pub const SPAN_LAST: u8 = 4
 
 /// `usable` is from `usable_neighbours`.
 @overflow(wrap)
-priv fn edge_kind(class: u8, usable: u32) -> SaoKind {
+pub fn edge_kind(class: u8, usable: u32) -> SaoKind {
     // Table 8-13. `shift` is 1 plus the second neighbour's horizontal distance.
     let shift = match class { 0 => 2u64, 1 => 1u64, 2 => 2u64, _ => 0u64 }
     let vertical = class != 0
@@ -191,7 +191,7 @@ priv fn band_span(mut out: [i16], to: u64, w: u64, first: u8, offsets: [i16; 4],
 
 /// Neighbouring blocks whose samples may take part, as bits of a 3x3 grid: `1 << (3 * (dy + 1) + dx + 1)`.
 @overflow(wrap)
-priv fn usable_neighbours(ctx: FilterContext, x: u64, y: u64) -> u32 {
+pub fn usable_neighbours(ctx: FilterContext, x: u64, y: u64) -> u32 {
     let wide = ctx.sps.ctbs_wide
     let ctbs = ctx.syntax.ctbs.view_of()
     let cur = ctbs[y * wide + x]

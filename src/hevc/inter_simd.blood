@@ -20,7 +20,7 @@ pub const CHROMA_TAPS: [[i16; 4]; 8] = [
 
 /// What a strip kernel does with each vector of predictions.
 @derive(Copy, Eq)
-priv enum Sink {
+enum Sink {
     /// Keeps them, in rows of 16.
     Keep,
     /// Rounds them to samples.
@@ -31,7 +31,7 @@ priv enum Sink {
 
 /// One strip. Its destination starts at index 0.
 @derive(Copy)
-priv struct Strip {
+struct Strip {
     at: u64
     stride: u64
     fx: u64
@@ -206,7 +206,7 @@ priv fn finish(v: simd<i16, 16>, sink: Sink, r: Rounding, kept: [i16], y: u64, m
 }
 
 /// Interpolates one strip of up to 16 columns into `out`. `mid` has room for 16 by `h + 7` samples.
-priv fn strip_run(src: [i16], s: Strip, sink: Sink, kept: [i16], mut mid: [i16], mut out: [i16]) {
+fn strip_run(src: [i16], s: Strip, sink: Sink, kept: [i16], mut mid: [i16], mut out: [i16]) {
     if s.chroma {
         match sink {
             .Keep => strip_kernel(src, s, .Keep, true, kept, mut mid, mut out),

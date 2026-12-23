@@ -262,7 +262,7 @@ priv fn add_cross(luma: [i16; 1024], scale: i32, luma_bits: i32, chroma_bits: i3
 
 /// Picture construction (8.6.7).
 @overflow(wrap)
-priv fn add_residual(residual: [i16; 1024], n: u64, high: i32, mut chunk: [i16], at: u64, stride: u64) {
+fn add_residual(residual: [i16; 1024], n: u64, high: i32, mut chunk: [i16], at: u64, stride: u64) {
     if n == 4 {
         let block = chunk[at..at + 3 * stride + 4]
         let sum = clip16(std.simd.i16x16.sat_add(load4x4(block, stride), std.simd.i16x16.load_slice(residual, 0)), high)
@@ -288,7 +288,7 @@ priv fn add_residual(residual: [i16; 1024], n: u64, high: i32, mut chunk: [i16],
 
 /// The same with one residual value for the whole block.
 @overflow(wrap)
-priv fn add_flat(residual: i16, n: u64, high: i32, mut chunk: [i16], at: u64, stride: u64) {
+fn add_flat(residual: i16, n: u64, high: i32, mut chunk: [i16], at: u64, stride: u64) {
     if n == 4 {
         let block = chunk[at..at + 3 * stride + 4]
         let sum = clip16(std.simd.i16x16.sat_add(load4x4(block, stride), std.simd.i16x16.splat(residual)), high)
