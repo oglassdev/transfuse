@@ -66,30 +66,35 @@ priv fn propagate(frames: [LowFrame], base: u64, size: LowSize, s: Step, own: [f
     let hi = s.hi - first
     if s.kind is .Forward {
         let inter = f.best_before(s.frame - s.lo)
-        for i in 0..n {
-            let amount = passed_on(f, i, inter.costs[i], own[i], hidden)
-            if amount > 0.0 { credit(mut to[lo].future, size, i, inter.shifts[i], amount) }
-        }
+        let amounts = passed_on(f.intra, inter.costs, own, hidden)
+        for i in 0..n { if amounts[i] > 0.0 { credit(mut to[lo].future, size, i, inter.shifts[i], amounts[i]) } }
         return
     }
     let pair = f.pair(s.frame - s.lo, s.hi - s.frame)
-    let a = f.before[place_of(f.before, s.frame - s.lo)]
-    let b = f.after[place_of(f.after, s.hi - s.frame)]
+    let a = f.before[place_of(f.before, s.frame - s.lo)].shifts.view_of()
+    let b = f.after[place_of(f.after, s.hi - s.frame)].shifts.view_of()
+    let amounts = passed_on(f.intra, pair.costs, own, hidden)
     for i in 0..n {
-        let block = pair.blocks[i]
-        if block.lists == 0 { continue }
-        let amount = passed_on(f, i, block.cost, own[i], hidden)
-        if block.lists == 3 { amount = amount / 2.0 }
-        if block.lists & 1 != 0 { credit(mut to[lo].future, size, i, a.shifts[i], amount) }
-        if block.lists & 2 != 0 { credit(mut to[hi].future, size, i, b.shifts[i], amount) }
+        let lists = pair.lists[i]
+        if lists == 0 { continue }
+        let amount = if lists == 3 { amounts[i] / 2.0 } else { amounts[i] }
+        if lists & 1 != 0 { credit(mut to[lo].future, size, i, a[i], amount) }
+        if lists & 2 != 0 { credit(mut to[hi].future, size, i, b[i], amount) }
     }
 }
 
-@inline(always)
-priv fn passed_on(f: LowFrame, i: u64, inter: u16, own: f32, hidden: f32) -> f32 {
-    let intra = f.intra[i]
-    if inter >= intra { return 0.0 }
-    PASSED_ON * own * std.f32.min((intra - inter).to_f32() + hidden, intra.to_f32()) / intra.to_f32()
+/// What each macroblock takes from its references.
+@overflow(wrap)
+priv fn passed_on(intra: [u16], inter: [u16], own: [f32], hidden: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(own.len(), 0.0f32)
+    let d = out.view_of_mut()
+    if intra.len() != d.len() || inter.len() != d.len() || own.len() != d.len() { return out }
+    for i in 0..d.len() {
+        let whole = intra[i].to_f32()
+        let saved = whole - inter[i].to_f32()
+        d[i] = if saved <= 0.0 { 0.0 } else { PASSED_ON * own[i] * std.f32.min(saved + hidden, whole) / whole }
+    }
+    out
 }
 
 /// Spreads `amount` over the up to four macroblocks under macroblock `i` shifted by `s`. Parts

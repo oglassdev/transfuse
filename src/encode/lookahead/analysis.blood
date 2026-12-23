@@ -126,7 +126,7 @@ fn Lookahead.complete(mut la: Lookahead, steps: [Step]) needs { std.tasks.Tasks 
         i += 1
     }
 
-    let between = [s for s in steps if s.kind is .Between && la.frames[s.frame - base].pair(s.frame - s.lo, s.hi - s.frame).blocks.is_empty()]
+    let between = [s for s in steps if s.kind is .Between && la.frames[s.frame - base].pair(s.frame - s.lo, s.hi - s.frame).costs.is_empty()]
     let now = la.frames.view_of()
     let pairs = std.tasks.par_map_dynamic(between.view_of(), 1) { s => pair_costs(now, base, s, size) }
     let j = 0u64
@@ -135,7 +135,8 @@ fn Lookahead.complete(mut la: Lookahead, steps: [Step]) needs { std.tasks.Tasks 
         let f = s.frame - base
         let k = la.frames[f].place_of_pair(s.frame - s.lo, s.hi - s.frame)
         la.frames[f].pairs[k].sum = blocks.fold(0u64) { a, b => a + b.cost.to_u64() }
-        la.frames[f].pairs[k].blocks = move blocks
+        la.frames[f].pairs[k].costs = [b.cost for b in blocks]
+        la.frames[f].pairs[k].lists = [b.lists for b in blocks]
         j += 1
     }
 }

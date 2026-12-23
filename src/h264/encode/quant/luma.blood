@@ -92,7 +92,7 @@ priv fn Quantizer.add4(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16
     let rule = c.rule_of(plane)
     let grid = FlagGrid.of(c.left, c.top, plane, c.absent(), false)
     let skip = false
-    let costs = c.costs.blocks[CATS[plane][2].to_u64()]
+    let costs: view LevelCosts = c.costs.blocks[CATS[plane][2].to_u64()]
     for pair in 0..8u64 {
         if !plain && pair & 1 == 0 {
             let error = left_out(source, s, block_at(plane, 2 * pair), 8, 8, rule.lambda)

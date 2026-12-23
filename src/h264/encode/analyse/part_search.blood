@@ -39,6 +39,13 @@ struct Search {
     quad_rough: [[u32; 4]; 2]
 }
 
+fn Search.none() -> Search {
+    Search {
+        range: MvRange { min_x: 0, max_x: 0, min_y: 0, max_y: 0 }, seeds: [[PartSeeds.new(); 16]; 2], whole: [[STILL; 16]; 2], ref_cost: [[0; 16]; 2], refs: [0; 2],
+        rough: 0xffff_ffff, quad_rough: [[0xffff_ffff; 4]; 2],
+    }
+}
+
 /// Whether quadrants look worth a search of their own: the places for them that the whole macroblock's search came
 /// past cost at most `limit` 16ths of the best whole one.
 @overflow(wrap)
@@ -70,19 +77,16 @@ fn Current.search_list(
     best
 }
 
-/// Searches the whole macroblock in every reference of both lists. Returns the best of each list, without
-/// the cost of `mb_type`. `more` has further candidates by list.
+/// Searches the whole macroblock in every reference of both lists, for which `s` is still empty. Returns the best of
+/// each list, without the cost of `mb_type`. `more` has further candidates by list.
 @overflow(wrap)
 fn Current.search_lists(
-    cur: Current, c: PictureContext, m: transfuse.h264.Motion, mut w: Workbench, more: [[transfuse.h264.Mv; 2]; 2]
-) -> (Search, [PartFound; 2]) {
+    cur: Current, c: PictureContext, m: transfuse.h264.Motion, mut w: Workbench, more: [[transfuse.h264.Mv; 2]; 2], mut s: Search
+) -> [PartFound; 2] {
     let from = cur.search_source()
     let refs = if c.params.kind is .B { std.num.min(c.effort.pair_refs, MAX_REFS) } else { MAX_REFS }
-    let s = Search {
-        range: MvRange.of(c.sps.level, c.planes[c.plane_of[0][0]], from.x, from.y), seeds: [[PartSeeds.new(); 16]; 2],
-        whole: [[STILL; 16]; 2], ref_cost: [[0; 16]; 2], rough: 0xffff_ffff, quad_rough: [[0xffff_ffff; 4]; 2],
-        refs: [std.num.min(c.params.num_ref[0].to_u64(), refs), if c.params.kind is .B { std.num.min(c.params.num_ref[1].to_u64(), refs) } else { 0 }],
-    }
+    s.range = MvRange.of(c.sps.level, c.planes[c.plane_of[0][0]], from.x, from.y)
+    s.refs = [std.num.min(c.params.num_ref[0].to_u64(), refs), if c.params.kind is .B { std.num.min(c.params.num_ref[1].to_u64(), refs) } else { 0 }]
     let addr = cur.y * c.sps.mbs_wide + cur.x
     let found = [NOT_FOUND; 2]
     for l in 0..2u64 {
@@ -113,7 +117,7 @@ fn Current.search_lists(
             found[l].offer(l, r, f.mv, pred, f.cost + s.ref_cost[l][r])
         }
     }
-    (s, found)
+    found
 }
 
 @overflow(wrap)

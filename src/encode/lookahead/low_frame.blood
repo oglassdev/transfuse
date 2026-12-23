@@ -71,16 +71,20 @@ struct LowFrame {
 /// `C2` of the SSIM definition for 8-bit samples: below this the eye, and SSIM, see any error.
 priv const SSIM_C2: f64 = 58.5225
 
-fn LowFrame.new(p: transfuse.media.Picture, size: LowSize) -> LowFrame {
+/// Rows of blocks that a thread works on at a time.
+priv const BLOCK_ROWS: u64 = 4
+
+fn LowFrame.new(p: transfuse.media.Picture, size: LowSize) -> LowFrame needs { std.tasks.Tasks } {
     let plane = p.layout.planes[0]
     let shift = p.layout.format.luma_bits - 8
     let luma = halve(p.samples.view_of(), plane, size, shift)
     let chroma_shift = p.layout.format.chroma_bits - 8
+    let which = [0u64, 1, 2]
+    let stats = std.tasks.par_map_dynamic(which, 1) { i =>
+        if i == 0 { stats_of(luma.view_of(), size.at, size.stride, size.wide * 8, size.high * 8, 0) } else { plane_stats(p, i, chroma_shift) }
+    }
     LowFrame {
-        stats: [
-            stats_of(luma.view_of(), size.at, size.stride, size.wide * 8, size.high * 8, 0),
-            plane_stats(p, 1, chroma_shift), plane_stats(p, 2, chroma_shift),
-        ],
+        stats: [stats[0], stats[1], stats[2]],
         masking: masking(p.samples.view_of(), plane, size, shift),
         profile: profile_of(luma.view_of(), size), luma: move luma, intra: [], intra_sum: 0, intra_outline: 0, texture: [], information: [], before: [], after: [], faded: [], pairs: [],
     }
@@ -98,15 +102,23 @@ fn LowFrame.has_pair(f: LowFrame, back: u64, ahead: u64) -> bool { f.pairs.any {
 fn LowFrame.place_of_pair(f: LowFrame, back: u64, ahead: u64) -> u64 { f.pairs.find_index { p => p.back == back && p.ahead == ahead } ?? 0 }
 fn LowFrame.pair(f: LowFrame, back: u64, ahead: u64) -> view Pair { f.pairs[f.place_of_pair(back, ahead)] }
 
-/// Averages 2x2 samples and replicates the edges.
-priv fn halve(src: [i16], p: transfuse.media.Plane, size: LowSize, shift: u32) -> Vec<i16> {
+/// Averages 2x2 samples and repeats the edges.
+priv fn halve(src: [i16], p: transfuse.media.Plane, size: LowSize, shift: u32) -> Vec<i16> needs { std.tasks.Tasks } {
     let out: Vec<i16> = Vec.filled(size.len, 0)
     let w = size.wide * 8
-    for y in 0..size.high * 8 {
-        let a = p.at + 2 * y * p.stride
-        let b = a + p.stride
-        let at = size.at + y * size.stride
-        halve_row(src[a..a + 2 * w], src[b..b + 2 * w], mut out.slice_mut(at, at + w), shift.to_i32())
+    let first = LOW_PAD * size.stride
+    let end = first + size.high * 8 * size.stride
+    let band = 8 * BLOCK_ROWS
+    std.tasks.par_for_chunks_mut(mut out.slice_mut(first, end), band * size.stride) { n, mut rows =>
+        for i in 0..rows.len() / size.stride {
+            let a = p.at + 2 * (n * band + i) * p.stride
+            let b = a + p.stride
+            let at = i * size.stride + LOW_PAD
+            halve_row(src[a..a + 2 * w], src[b..b + 2 * w], mut rows[at..at + w], shift.to_i32())
+            let (left, right) = (rows[at], rows[at + w - 1])
+            for k in at - LOW_PAD..at { rows[k] = left }
+            for k in at + w..at + w + LOW_PAD { rows[k] = right }
+        }
     }
     pad(mut out, size)
     out
@@ -123,16 +135,9 @@ priv fn halve_row(a: [i16], b: [i16], mut d: [i16], shift: i32) {
     }
 }
 
+/// Repeats the first and last row above and below the picture.
 priv fn pad(mut s: Vec<i16>, size: LowSize) {
-    let w = size.wide * 8
     let h = size.high * 8
-    for y in 0..h {
-        let at = size.at + y * size.stride
-        let left = s[at]
-        let right = s[at + w - 1]
-        for i in at - LOW_PAD..at { s[i] = left }
-        for i in at + w..at + w + LOW_PAD { s[i] = right }
-    }
     let first = LOW_PAD * size.stride
     let last = (LOW_PAD + h - 1) * size.stride
     for y in 0..LOW_PAD {
@@ -177,19 +182,20 @@ priv fn sums(row: [i16]) -> (u32, u32) {
     (sum, squares)
 }
 
-priv fn masking(src: [i16], p: transfuse.media.Plane, size: LowSize, shift: u32) -> Vec<f32> {
+priv fn masking(src: [i16], p: transfuse.media.Plane, size: LowSize, shift: u32) -> Vec<f32> needs { std.tasks.Tasks } {
     let unit = (1u64 << (2 * shift).to_u64()).to_f64()
-    let out: Vec<f32> = Vec.with_capacity(size.wide * size.high)
-    for my in 0..size.high {
-        for mx in 0..size.wide {
+    let out: Vec<f32> = Vec.filled(size.wide * size.high, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut out, BLOCK_ROWS * size.wide) { n, mut part =>
+        for i in 0..part.len() {
+            let (mx, my) = (i % size.wide, n * BLOCK_ROWS + i / size.wide)
             let at = p.at + (my * p.stride + mx) * 16
             // The sum of logarithms is that of the product.
             let product = 1.0
-            for i in 0..4u64 {
-                let variance = variance8(src, at + (i & 1) * 8 + (i >> 1) * 8 * p.stride, p.stride).to_f64() / 4096.0 / unit
+            for k in 0..4u64 {
+                let variance = variance8(src, at + (k & 1) * 8 + (k >> 1) * 8 * p.stride, p.stride).to_f64() / 4096.0 / unit
                 product *= 2.0 * variance + SSIM_C2
             }
-            out.push((std.f64.log2(product) / 4.0).to_f32())
+            part[i] = (std.f64.log2(product) / 4.0).to_f32()
         }
     }
     out

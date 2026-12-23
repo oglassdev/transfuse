@@ -221,9 +221,9 @@ priv fn BlockSearch.cross(mut b: BlockSearch, distance: i32) {
 /// Which prediction a block of a B picture uses: bit 0 for list 0, bit 1 for list 1, 0 for intra.
 @derive(Copy)
 struct PairBlock { cost: u16, lists: u8 }
-/// Blocks of a B picture between the pictures `back` earlier and `ahead` later. Until a step needs them, only the cost of
-/// those that choices look at is known.
-struct Pair { back: u64, ahead: u64, blocks: Vec<PairBlock>, outline: u64, sum: u64 }
+/// Blocks of a B picture between the pictures `back` earlier and `ahead` later, as in `PairBlock`. Until a step needs
+/// them, only what those cost that choices look at is known.
+struct Pair { back: u64, ahead: u64, costs: Vec<u16>, lists: Vec<u8>, outline: u64, sum: u64 }
 
 /// The pictures of a B picture's prediction.
 priv struct Between { cur: [i16], ref0: [i16], ref1: [i16], intra: [u16], size: LowSize, a: view Inter, b: view Inter }
@@ -255,5 +255,5 @@ priv fn pair_costs(frames: [LowFrame], base: u64, s: Step, size: LowSize) -> Vec
 
 priv fn pair_outline(frames: [LowFrame], base: u64, s: Step, size: LowSize) -> Pair {
     let p = Between.of(frames, base, s, size)
-    Pair { back: s.frame - s.lo, ahead: s.hi - s.frame, blocks: [], outline: size.outline { i => p.choose(i).cost }, sum: 0 }
+    Pair { back: s.frame - s.lo, ahead: s.hi - s.frame, costs: [], lists: [], outline: size.outline { i => p.choose(i).cost }, sum: 0 }
 }
