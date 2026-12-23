@@ -130,10 +130,8 @@ fn block_anywhere(mut r: std.rand.Rng, w: u64, h: u64) -> SearchBlock {
 
 /// The luma error of a block's motion without anything known about it.
 fn fresh_error(src: CtuSource, planes: [std.sync.Shared<RefPlanes>], b: SearchBlock, u: transfuse.hevc.MotionUnit) -> u32 {
-    let seeds = [SearchSeeds.new(), SearchSeeds.new()]
-    let pairs = PairErrors.new()
-    let work = SearchWork.new()
-    motion_error(src, planes, [[0u8; 16], [1u8; 16]], b, u, mut seeds, mut pairs, mut work)
+    let m = MotionSearch { src: src.clone(), seeds: [SearchSeeds.new(), SearchSeeds.new()], ..MotionSearch.new() }
+    m.luma_error(planes, [[0u8; 16], [1u8; 16]], b, u)
 }
 
 /// Whether the search knows a vector's prediction exactly: half samples, or full ones in a pair.
@@ -146,28 +144,25 @@ fn is_stored(u: transfuse.hevc.MotionUnit) -> bool {
 test "errors are those of the decoder's prediction, inside and far outside" {
     provide { std.tasks.PoolTasks } {
         let r = std.rand.seeded(4)
-        let work = SearchWork.new()
-        let src = CtuSource.new()
-        let seeds = [SearchSeeds.new(), SearchSeeds.new()]
-        let pairs = PairErrors.new()
+        let m = MotionSearch { seeds: [SearchSeeds.new(), SearchSeeds.new()], ..MotionSearch.new() }
         for bits in [8u32, 10] {
             let formats: [transfuse.media.Chroma; 4] = [.C420, .C422, .C444, .C420]
             for seed in 0..4u64 {
                 let c = transfuse.hevc.mc_scene(formats[seed], bits, .B, seed + 1)
-                src.sx = formats[seed].shift_x()
-                src.sy = formats[seed].shift_y()
+                m.src.sx = formats[seed].shift_x()
+                m.src.sy = formats[seed].shift_y()
                 let planes = shared([planes_from(c.frames[0]), planes_from(c.frames[1])])
                 // The scene's lists are pictures 0 and 1, and 1 and 0.
                 let slots = [[0u8; 16], [1u8; 16]]
                 slots[0][1] = 1
                 slots[1][1] = 0
                 let max = (1u64 << bits.to_u64()) - 1
-                for i in 0..src.luma.len() { src.luma[i] = r.below(max + 1).to_i16() }
-                for i in 0..src.chroma.len() { src.chroma[i] = r.below(max + 1).to_i16() }
+                for i in 0..m.src.luma.len() { m.src.luma[i] = r.below(max + 1).to_i16() }
+                for i in 0..m.src.chroma.len() { m.src.chroma[i] = r.below(max + 1).to_i16() }
                 for i in 0..384u64 {
                     let size = transfuse.hevc.MC_SIZES[i % 24]
                     let b = block_anywhere(mut r, size[0], size[1])
-                    src.y = b.y / 64 * 64
+                    m.src.y = b.y / 64 * 64
                     let u = one_vector(vector(0, 0))
                     for l in 0..2u64 {
                         let reach = if r.below(11) == 0 { 4095i32 } else { 75 }
@@ -180,14 +175,13 @@ test "errors are those of the decoder's prediction, inside and far outside" {
                     // Half samples, or full ones for pairs.
                     let mask = if i % 3 < 2 { -2 } else { -4 }
                     if r.below(2) == 0 { for l in 0..2u64 { u.mvs[l] = vector(u.mvs[l].x.to_i32() & mask, u.mvs[l].y.to_i32() & mask) } }
-                    // Each is a new coding tree block, as `src.y` may have moved.
-                    seeds[0].clear()
-                    seeds[1].clear()
-                    pairs.clear()
-                    let want = defined_errors(src, b, decoded_block(mut c, b, u))
-                    let luma = motion_error(src, planes, slots, b, u, mut seeds, mut pairs, mut work)
+                    // Each is a new coding tree block, as `m.src.y` may have moved.
+                    for k in 0..2u64 { m.seeds[k].clear() }
+                    m.pairs.clear()
+                    let want = defined_errors(m.src, b, decoded_block(mut c, b, u))
+                    let luma = m.luma_error(planes, slots, b, u)
                     if is_stored(u) { assert luma == want[0] }
-                    assert chroma_error(src, planes, slots, b, u, mut seeds, mut pairs, mut work) == want[1]
+                    assert m.chroma_error(planes, slots, b, u) == want[1]
                 }
                 release(move planes)
             }

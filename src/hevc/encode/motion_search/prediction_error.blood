@@ -15,7 +15,7 @@ priv fn measured_luma(src: CtuSource, r: RefPlanes, b: SearchBlock, v: transfuse
     let from = src.from(b)
     let (x, y) = r.place(b, v)
     if (x | y) & 1 != 0 {
-        r.draw_luma(x, y, b.w, b.h, mut pred)
+        r.draw_luma(x, y, b.w, b.h, .Mean, [], mut pred)
         return satd_shares(src.luma, from, pred, 0, WORK_ROW, b, apart, mut shares)
     }
     let at = r.at(x >> 2, y >> 2)
@@ -61,9 +61,9 @@ fn double_luma(src: CtuSource, planes: [std.sync.Shared<RefPlanes>], b: SearchBl
     }
     if !kept {
         kept = true
-        planes[sides[0].slot].with { r => keep_luma(r, b, sides[0].mv, mut work) }
+        planes[sides[0].slot].with { r => let (x, y) = r.place(b, sides[0].mv); r.draw_luma(x, y, b.w, b.h, .Sum, [], mut work.kept) }
     }
-    planes[sides[1].slot].with { r => draw_luma(r, b, sides[1].mv, mut work) }
+    planes[sides[1].slot].with { r => let (x, y) = r.place(b, sides[1].mv); r.draw_luma(x, y, b.w, b.h, .MeanWith, work.kept, mut work.pred) }
     if !is_tiled(b) { return block_satd(src.luma, src.from(b), WORK_ROW, work.pred, 0, WORK_ROW, b.w, b.h) }
     (tile_satds(src.luma, src.from(b), WORK_ROW, work.pred, 0, WORK_ROW, b.w, b.h, mut tiles.errors[spot.at..]) + 1) >> 1
 }
@@ -75,17 +75,7 @@ priv fn pair_key(sides: [Side; 2]) -> [u64; 2] {
     if a < b { [a, b] } else { [b, a] }
 }
 
-@overflow(wrap)
-priv fn keep_luma(r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, mut work: SearchWork) {
-    let (x, y) = r.place(b, v)
-    r.draw_first(x, y, b.w, b.h, mut work.kept)
-}
-@overflow(wrap)
-priv fn draw_luma(r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, mut work: SearchWork) {
-    let (x, y) = r.place(b, v)
-    r.draw_second(x, y, b.w, b.h, work.kept, mut work.pred)
-}
-
+/// The same for both chroma planes.
 @overflow(wrap)
 fn double_chroma(src: CtuSource, planes: [std.sync.Shared<RefPlanes>], b: SearchBlock, sides: [Side; 2], mut tiles: TileErrors, mut work: SearchWork) -> u32 {
     let spot = TileSpot { at: 0, known: false }
@@ -134,31 +124,24 @@ priv fn chroma_satd(src: CtuSource, b: SearchBlock, plane: u64, mut pred: [i16],
     tile_satds4(src.chroma, from, WORK_ROW, pred, 0, WORK_ROW, wide, high, src.sx, src.sy, mut shares)
 }
 
-/// Luma error of a whole prediction unit's motion, one-sided or a pair.
-/// `slots[X][refIdxLX]` is the index in `planes` and `seeds` of each reference.
-fn motion_error(
-    src: CtuSource, planes: [std.sync.Shared<RefPlanes>], slots: [[u8; 16]; 2], b: SearchBlock, unit: transfuse.hevc.MotionUnit,
-    mut seeds: [SearchSeeds], mut pairs: PairErrors, mut work: SearchWork,
-) -> u32 {
+/// Luma error of a prediction unit's motion, one-sided or a pair. `slots[X][refIdxLX]` is the index of each reference in `planes`.
+fn MotionSearch.luma_error(mut m: MotionSearch, planes: [std.sync.Shared<RefPlanes>], slots: [[u8; 16]; 2], b: SearchBlock, unit: transfuse.hevc.MotionUnit) -> u32 {
     let sides = sides_of(slots, unit)
     if unit.refs[0] >= 0 && unit.refs[1] >= 0 {
         let kept = false
-        double_luma(src, planes, b, sides, mut kept, mut pairs.luma, mut work)
-    } else {
-        let s = if unit.refs[0] >= 0 { sides[0] } else { sides[1] }
-        planes[s.slot].with { r => single_luma(src, r, b, s.mv, mut seeds[s.slot].luma, mut work) }
+        return double_luma(m.src, planes, b, sides, mut kept, mut m.pairs.luma, mut m.work)
     }
+    let s = if unit.refs[0] >= 0 { sides[0] } else { sides[1] }
+    planes[s.slot].with { r => single_luma(m.src, r, b, s.mv, mut m.seeds[s.slot].luma, mut m.work) }
 }
 
 /// Error of both chroma planes, or 0 without any.
-fn chroma_error(
-    src: CtuSource, planes: [std.sync.Shared<RefPlanes>], slots: [[u8; 16]; 2], b: SearchBlock, unit: transfuse.hevc.MotionUnit, mut seeds: [SearchSeeds], mut pairs: PairErrors, mut work: SearchWork,
-) -> u32 {
+fn MotionSearch.chroma_error(mut m: MotionSearch, planes: [std.sync.Shared<RefPlanes>], slots: [[u8; 16]; 2], b: SearchBlock, unit: transfuse.hevc.MotionUnit) -> u32 {
     let sides = sides_of(slots, unit)
     let s = if unit.refs[0] >= 0 { sides[0] } else { sides[1] }
     if planes[s.slot].with({ r => r.cb.is_empty() }) { return 0 }
-    if unit.refs[0] >= 0 && unit.refs[1] >= 0 { return double_chroma(src, planes, b, sides, mut pairs.chroma, mut work) }
-    planes[s.slot].with { r => single_chroma(src, r, b, s.mv, mut seeds[s.slot].chroma, mut work) }
+    if unit.refs[0] >= 0 && unit.refs[1] >= 0 { return double_chroma(m.src, planes, b, sides, mut m.pairs.chroma, mut m.work) }
+    planes[s.slot].with { r => single_chroma(m.src, r, b, s.mv, mut m.seeds[s.slot].chroma, mut m.work) }
 }
 
 priv fn sides_of(slots: [[u8; 16]; 2], unit: transfuse.hevc.MotionUnit) -> [Side; 2] {

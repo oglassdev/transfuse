@@ -1,5 +1,8 @@
 namespace transfuse.hevc.encode
 
+/// How many 16ths of the best estimate that of a prediction worth coding may be.
+priv const MARGIN: u64 = 18
+
 /// A way to predict a unit, with its estimated cost. An undivided one has the same guess twice.
 struct Finalist { part: transfuse.hevc.PartMode, units: [Guess; 2], cost: u32, coded: bool }
 
@@ -29,7 +32,7 @@ fn Finalists.finish(f: Finalists, c: PictureContext, mut w: Workbench, whole: Pr
     best.estimate = f.list[0].cost
     for i in 0..std.num.min(c.effort.full_tries, 4) {
         let g = f.list[i]
-        if !comes_close(g.cost, f.list[0].cost, c.effort.full_margin) { break }
+        if !comes_close(g.cost, f.list[0].cost, MARGIN) { break }
         if g.coded { continue }
         let (_, blocks) = blocks_of(w.cur, whole.n, g.part)
         w.code_guesses(c, Prospect { part: g.part, blocks, ..whole }, g.units, mut best)
@@ -39,11 +42,10 @@ fn Finalists.finish(f: Finalists, c: PictureContext, mut w: Workbench, whole: Pr
 /// Estimates the divisions that the search of the whole unit speaks for.
 @overflow(wrap)
 fn Finalists.divide(mut f: Finalists, c: PictureContext, mut w: Workbench, p: Prospect, found: Searched) {
-    let limit = f.list[0].cost
     if p.n.log2 == 3 {
         let (across, down) = w.cuts(c, p.n, found.best)
-        if across { f.estimate(c, mut w, p, .P2NxN, limit) }
-        if down { f.estimate(c, mut w, p, .PNx2N, limit) }
+        if across { f.estimate(c, mut w, p, .P2NxN) }
+        if down { f.estimate(c, mut w, p, .PNx2N) }
         return
     }
     let left = found.divided
@@ -54,7 +56,7 @@ fn Finalists.divide(mut f: Finalists, c: PictureContext, mut w: Workbench, p: Pr
         for i in 1..count { if left[i] < left[k % 6] { k = i } }
         if left[k % 6] == NEVER || left[k % 6].to_u64() * 256 > found.full.to_u64() * (256 - c.effort.division_gain).to_u64() { return }
         left[k % 6] = NEVER
-        f.estimate(c, mut w, p, DIVISIONS[k % 6], limit)
+        f.estimate(c, mut w, p, DIVISIONS[k % 6])
     }
 }
 
@@ -62,7 +64,7 @@ fn Finalists.divide(mut f: Finalists, c: PictureContext, mut w: Workbench, p: Pr
 priv fn Workbench.cuts(w: Workbench, c: PictureContext, n: Quad, g: Guess) -> (bool, bool) {
     let l = if g.unit.refs[0] >= 0 { 0u64 } else { 1 }
     if g.unit.refs[l] < 0 { return (false, false) }
-    let cells = w.seeds[c.plane_of[l][(g.unit.refs[l] & 15).to_u64()].to_u64()].cells(n.x, n.y)
+    let cells = w.motion.seeds[c.plane_of[l][(g.unit.refs[l] & 15).to_u64()].to_u64()].cells(n.x, n.y)
     let (rows, columns) = (cells[0] == cells[1] && cells[2] == cells[3], cells[0] == cells[2] && cells[1] == cells[3])
     if rows && columns { (false, false) } else if c.effort.divide_unclear { (true, true) } else { (rows, columns) }
 }
@@ -74,10 +76,9 @@ fn comes_close(cost: u32, of: u32, margin: u64) -> bool { cost != NEVER && cost.
 /// Bits that a vector of its own has to save over merging, which mostly turns out better than it looks.
 const OWN_BITS: u32 = 3
 
-/// Estimates a division into two units, or gives up where the first is dear enough already. `limit` is the best
-/// estimate without a division.
+/// Estimates a division into two units.
 @overflow(wrap)
-priv fn Finalists.estimate(mut f: Finalists, c: PictureContext, mut w: Workbench, whole: Prospect, part: transfuse.hevc.PartMode, limit: u32) {
+priv fn Finalists.estimate(mut f: Finalists, c: PictureContext, mut w: Workbench, whole: Prospect, part: transfuse.hevc.PartMode) {
     let (_, blocks) = blocks_of(w.cur, whole.n, part)
     let p = Prospect { part, blocks, ..whole }
     let none = p.no_guess(w.cur, 0)
@@ -91,10 +92,7 @@ priv fn Finalists.estimate(mut f: Finalists, c: PictureContext, mut w: Workbench
         if units[i].cost == NEVER { total = NEVER; break }
         total += units[i].cost
         // The second unit's candidates depend on the first.
-        if i == 0 {
-            if !comes_close(total, limit, 18) { return }
-            fill_motion(mut w.job.motion, w.cur, blocks[0], units[0].unit)
-        }
+        if i == 0 { fill_motion(mut w.job.motion, w.cur, blocks[0], units[0].unit) }
     }
     fill_motion(mut w.job.motion, w.cur, blocks[0], transfuse.hevc.NO_MOTION)
     f.offer(part, units, total)

@@ -48,9 +48,9 @@ fn Workbench.merge_guesses(mut w: Workbench, c: PictureContext, p: Prospect, i: 
         let seen = false
         for g in 0..count { seen = seen || out[g].unit == unit }
         if seen || !c.allows(p.blocks[i], unit) { continue }
-        let cost = motion_error(w.search, c.planes, c.plane_of, p.blocks[i], unit, mut w.seeds, mut w.pairs, mut w.work) + p.bits(k.to_u32() + 1)
+        let cost = w.motion.luma_error(c.planes, c.plane_of, p.blocks[i], unit) + p.bits(k.to_u32() + 1)
         // Where luma alone costs more than the best candidate, chroma changes nothing.
-        if c.effort.chroma && (count == 0 || cost < out[0].cost) { cost += chroma_error(w.search, c.planes, c.plane_of, p.blocks[i], unit, mut w.seeds, mut w.pairs, mut w.work) }
+        if c.effort.chroma && (count == 0 || cost < out[0].cost) { cost += w.motion.chroma_error(c.planes, c.plane_of, p.blocks[i], unit) }
         let at = count
         while at > 0 && out[at - 1].cost > cost {
             out[at] = out[at - 1]
@@ -93,10 +93,9 @@ fn Workbench.search_guess(mut w: Workbench, c: PictureContext, p: Prospect, i: u
     let (a, b) = (one.sides[0].cost, one.sides[1].cost)
     let best = if b < a { one.sides[1] } else { one.sides[0] }
     let refs = [one.sides[0].unit.refs[0], one.sides[1].unit.refs[1]]
-    let near = a != NEVER && b != NEVER && std.num.max(a, b) / 2 <= best.cost
     // 8x4 and 4x8 units can't have two vectors.
-    if near && p.blocks[i].w + p.blocks[i].h != 12 { w.search_both(c, p, i, one, mut best) }
-    if c.effort.chroma && best.cost != NEVER { best.cost += chroma_error(w.search, c.planes, c.plane_of, p.blocks[i], best.unit, mut w.seeds, mut w.pairs, mut w.work) }
+    if a != NEVER && b != NEVER && p.blocks[i].w + p.blocks[i].h != 12 { w.search_both(c, p, i, one, mut best) }
+    if c.effort.chroma && best.cost != NEVER { best.cost += w.motion.chroma_error(c.planes, c.plane_of, p.blocks[i], best.unit) }
     Searched { best, refs, full: one.full, divided: one.divided }
 }
 
@@ -126,7 +125,7 @@ priv fn Workbench.search_ref(mut w: Workbench, c: PictureContext, p: Prospect, i
         } else if one.sides[l].unit.refs[l] >= 0 { starts[count] = one.sides[l].unit.mvs[l]; count += 1 }
         let slot = c.plane_of[l][r & 15].to_u64()
         let effort = if p.part is .P2Nx2N && block.w > 8 { c.effort.search } else { c.effort.part_search }
-        f = c.planes[slot].with { r => search(w.search, r, block, goal, effort, starts[0..count], mut w.seeds[slot], mut w.work) }
+        f = c.planes[slot].with { r => search(w.motion.src, r, block, goal, effort, starts[0..count], mut w.motion.seeds[slot], mut w.motion.work) }
         if c.mirrored { one.tried.push((r, goal, f)) }
     }
     one.full = std.num.min(one.full, f.full)
@@ -145,8 +144,8 @@ priv fn Workbench.search_both(mut w: Workbench, c: PictureContext, p: Prospect, 
     let lists = c.slice.refs.lists
     let refs = [one.sides[0].unit.refs[0].to_u64(), one.sides[1].unit.refs[1].to_u64()]
     let f = search_pair(
-        w.search, c.planes, [c.plane_of[0][refs[0] & 15].to_u64(), c.plane_of[1][refs[1] & 15].to_u64()], p.blocks[i], one.goals,
-        [one.sides[0].unit.mvs[0], one.sides[1].unit.mvs[1]], best.cost + best.cost / 32, mut w.pairs.luma, mut w.work,
+        w.motion.src, c.planes, [c.plane_of[0][refs[0] & 15].to_u64(), c.plane_of[1][refs[1] & 15].to_u64()], p.blocks[i], one.goals,
+        [one.sides[0].unit.mvs[0], one.sides[1].unit.mvs[1]], best.cost + best.cost / 32, mut w.motion.pairs.luma, mut w.motion.work,
     )
     let cost = f.cost + p.bits(4 + ref_bits(lists[0].len(), refs[0]) + ref_bits(lists[1].len(), refs[1]))
     if cost >= best.cost { return }

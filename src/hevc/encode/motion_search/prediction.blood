@@ -25,26 +25,17 @@ priv fn RefPlanes.stored(r: RefPlanes, x: i32, y: i32) -> [i16] {
     }
 }
 
-/// Approximates the prediction of a luma block from the place that `hold` returned. Rows of `out` are `WORK_ROW` apart.
-fn RefPlanes.draw_luma(r: RefPlanes, x: i32, y: i32, w: u64, h: u64, mut out: [i16]) {
-    let p = between(x, y)
-    mix(r.stored(p[0].0, p[0].1), r.stored(p[1].0, p[1].1), r.stride, w, h, .Mean, [], mut out)
-}
-
-/// One of two sides for `draw_second`.
-fn RefPlanes.draw_first(r: RefPlanes, x: i32, y: i32, w: u64, h: u64, mut out: [i16]) {
-    let p = between(x, y)
-    mix(r.stored(p[0].0, p[0].1), r.stored(p[1].0, p[1].1), r.stride, w, h, .Sum, [], mut out)
-}
-
-/// The mean of this side and the first.
-fn RefPlanes.draw_second(r: RefPlanes, x: i32, y: i32, w: u64, h: u64, first: [i16], mut out: [i16]) {
-    let p = between(x, y)
-    mix(r.stored(p[0].0, p[0].1), r.stored(p[1].0, p[1].1), r.stride, w, h, .MeanWith, first, mut out)
-}
-
+/// What to make of the two stored positions of a vector: the prediction, one of two sides for `MeanWith`, or the mean of this side
+/// and that one.
 @derive(Copy, Eq)
-priv enum Mix { Mean, Sum, MeanWith }
+enum Mix { Mean, Sum, MeanWith }
+
+/// Approximates the prediction of a luma block from the place that `hold` returned. Rows of `out` and `first` are `WORK_ROW` apart.
+@inline(always)
+fn RefPlanes.draw_luma(r: RefPlanes, x: i32, y: i32, w: u64, h: u64, how: Mix, first: [i16], mut out: [i16]) {
+    let p = between(x, y)
+    mix(r.stored(p[0].0, p[0].1), r.stored(p[1].0, p[1].1), r.stride, w, h, how, first, mut out)
+}
 
 @inline(always) @overflow(wrap)
 priv fn mix(a: [i16], b: [i16], stride: u64, w: u64, h: u64, how: Mix, first: [i16], mut out: [i16]) {

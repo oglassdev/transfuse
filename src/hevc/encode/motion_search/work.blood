@@ -1,6 +1,25 @@
 namespace transfuse.hevc.encode
 
-/// Buffers for one thread, so that no block needs its own.
+/// What measuring and searching motion in one coding tree block after another works with.
+struct MotionSearch {
+    src: CtuSource
+    /// By the reference's place in `PictureContext.planes`.
+    seeds: Vec<SearchSeeds>
+    pairs: PairErrors
+    work: SearchWork
+}
+
+fn MotionSearch.new() -> MotionSearch { MotionSearch { src: CtuSource.new(), seeds: [], pairs: PairErrors.new(), work: SearchWork.new() } }
+
+/// Moves on to a coding tree block.
+fn MotionSearch.enter(mut m: MotionSearch, c: PictureContext, cur: Current) {
+    m.src.load(c.source, cur.x, cur.y)
+    while m.seeds.len() < c.planes.len() { m.seeds.push(SearchSeeds.new()) }
+    for l in 0..2u64 { for r in 0..std.num.min(c.slice.refs.lists[l].len(), 16) { m.seeds[c.plane_of[l][r].to_u64()].clear() } }
+    m.pairs.clear()
+}
+
+/// Buffers, so that no block needs its own.
 struct SearchWork {
     pred: [i16; 4096]
     /// First pass of a 16 samples wide strip.

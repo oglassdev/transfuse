@@ -24,7 +24,7 @@ priv fn mode_bits(candidates: [u8; 3], mode: u8) -> u32 {
 priv fn Workbench.choose_luma(mut w: Workbench, c: PictureContext, price: Price, b: PlaneSpot, candidates: [u8; 3], limit: IntraLimit) -> Option<(u8, f32)> {
     let n = 1u64 << b.log2.to_u64()
     let at = canvas_at(0, b.x, b.y)
-    let lines = IntraLines.of(intra_block(c, 0, b.log2, 0), neighbour_line(w.s, w.cur.sides, c.shape, w.cur.size, 0, b.x, b.y, n, c.sps.luma_bits))
+    let lines = IntraLines.of(intra_block(c, 0, b.log2, 0), neighbour_line(w.recon, w.cur.sides, c.shape, w.cur.size, 0, b.x, b.y, n, c.sps.luma_bits))
     let l = lines.rank(Samples { data: w.source, at, stride: CANVAS_ROW }, candidates, price.lambda.sad, limit, mut w.probe) ?? return .None
     let count = 1u64
     for i in 1..(if c.slice.header.kind is .I { 4 } else { c.effort.intra_tries }) {
@@ -37,7 +37,7 @@ priv fn Workbench.choose_luma(mut w: Workbench, c: PictureContext, price: Price,
     let whole = Coded { residual: .None, levels_len: 0, cost: 0.0 }
     for i in 0..count {
         let from = w.job.marks()
-        lines.predict(l.modes[i], mut w.s, at, CANVAS_ROW)
+        lines.predict(l.modes[i], mut w.recon, at, CANVAS_ROW)
         let coded = w.code_levels(c, price, b, l.modes[i])
         let cost = coded.bits() + mode_bits(candidates, l.modes[i]).to_f32()
         if cost >= best { w.job.cut(from); continue }
@@ -46,7 +46,7 @@ priv fn Workbench.choose_luma(mut w: Workbench, c: PictureContext, price: Price,
         mode = l.modes[i]
         whole = coded
     }
-    if mode != l.modes[count - 1] { lines.predict(mode, mut w.s, at, CANVAS_ROW) }
+    if mode != l.modes[count - 1] { lines.predict(mode, mut w.recon, at, CANVAS_ROW) }
     if !(whole.residual is .None) { w.reconstruct(c, w.job.tbs.len() - 1) }
     .Some((mode, w.divide_luma(c, price, b, mode, whole, base) + mode_bits(candidates, mode).to_f32()))
 }
@@ -57,8 +57,8 @@ priv fn Workbench.code_luma(mut w: Workbench, c: PictureContext, price: Price, b
     let n = 1u64 << b.log2.to_u64()
     let at = canvas_at(0, b.x, b.y)
     let base = w.job.marks()
-    let line = neighbour_line(w.s, w.cur.sides, c.shape, w.cur.size, 0, b.x, b.y, n, c.sps.luma_bits)
-    transfuse.hevc.predict_intra(intra_block(c, 0, b.log2, mode), line, mut w.s, at, CANVAS_ROW)
+    let line = neighbour_line(w.recon, w.cur.sides, c.shape, w.cur.size, 0, b.x, b.y, n, c.sps.luma_bits)
+    transfuse.hevc.predict_intra(intra_block(c, 0, b.log2, mode), line, mut w.recon, at, CANVAS_ROW)
     w.divide_luma(c, price, b, mode, w.code_block(c, price, b, mode), base)
 }
 
@@ -71,10 +71,9 @@ priv fn Workbench.divide_luma(mut w: Workbench, c: PictureContext, price: Price,
     if coded.residual is .None || b.log2 == c.sps.log2_min_tb || b.depth >= c.sps.max_transform_depth_intra { return whole }
 
     let held = (b.log2 - 2).to_u64() & 3
-    copy_rows(w.s, at, CANVAS_ROW, mut w.held[held], 0, n, n)
+    copy_rows(w.recon, at, CANVAS_ROW, mut w.held[held], 0, n, n)
     let single = w.job.marks()
-    let flag = w.costs.bins[(transfuse.hevc.CTX_SPLIT_TU + 5 - b.log2.to_u64()) & 255]
-    let parts = (flag[1] - flag[0]) / 256.0
+    let parts = w.dividing_bits(b)
     for i in 0..4u64 {
         parts += w.code_luma(c, price, b.quarter(i), mode)
         if parts >= whole { break }
@@ -84,7 +83,7 @@ priv fn Workbench.divide_luma(mut w: Workbench, c: PictureContext, price: Price,
         return parts
     }
     w.job.cut(single)
-    copy_rows(w.held[held], 0, n, mut w.s, at, CANVAS_ROW, n)
+    copy_rows(w.held[held], 0, n, mut w.recon, at, CANVAS_ROW, n)
     whole
 }
 

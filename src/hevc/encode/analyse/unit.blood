@@ -46,15 +46,15 @@ fn Workbench.consider(mut w: Workbench, c: PictureContext, n: Quad, from: Marks,
     let error = w.error_of(c.shape, price, n)
     if c.params.lossless && error > 0.0 { w.job.cut(from); return }
     let near = w.near
-    let run = w.run
+    let qps = w.qps
     w.frozen.bits = 0
-    put_coding_unit(mut w.frozen, c.params, mut near, mut run, cu, w.job.pus.view_of()[from.pus..], w.job.tbs.view_of()[from.tbs..], w.job.levels)
+    put_coding_unit(mut w.frozen, c.params, mut near, mut qps, cu, w.job.pus.view_of()[from.pus..], w.job.tbs.view_of()[from.tbs..], w.job.levels)
     let cost = error / price.lambda.ssd + w.frozen.bits.to_f32() / 256.0
     if cost >= best.cost { w.job.cut(from); return }
     w.job.cus.push(CodingUnit {
         pus_at: from.pus.to_u32(), pus_len: (w.job.pus.len() - from.pus).to_u32(), tbs_at: from.tbs.to_u32(), tbs_len: (w.job.tbs.len() - from.tbs).to_u32(), ..cu
     })
     w.job.splice(best.base, from)
-    copy_square(w.s[..], mut w.saved[n.depth.to_u64()][..], c.shape, n.x, n.y, n.size)
+    copy_square(w.recon[..], mut w.saved[n.depth.to_u64()][..], c.shape, n.x, n.y, n.size)
     best = Best { cost, skip: cu.skip, part: cu.part, motion, ..best }
 }

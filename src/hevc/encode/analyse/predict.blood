@@ -22,14 +22,14 @@ priv fn place_in(cur: Current, f: PlaneShape, b: SearchBlock, p: u64) -> u64 { c
 /// Keeps one of two sides of plane `p` in `work`.
 @overflow(wrap)
 priv fn Workbench.keep_side(mut w: Workbench, c: PictureContext, r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, p: u64) {
-    draw_kept(r.plane(p), r.strip_of(b, v, p, c.shape), b.w >> c.shape.x[p], mut w.work.mid, mut w.work.kept)
+    draw_kept(r.plane(p), r.strip_of(b, v, p, c.shape), b.w >> c.shape.x[p], mut w.motion.work.mid, mut w.motion.work.kept)
 }
 
 /// Predicts plane `p` from the kept side and this one.
 @overflow(wrap)
 priv fn Workbench.add_side(mut w: Workbench, c: PictureContext, r: RefPlanes, b: SearchBlock, v: transfuse.hevc.Mv, p: u64) {
     let to = place_in(w.cur, c.shape, b, p)
-    draw_double(r.plane(p), r.strip_of(b, v, p, c.shape), b.w >> c.shape.x[p], w.work.kept, mut w.work.mid, mut w.s[to..])
+    draw_double(r.plane(p), r.strip_of(b, v, p, c.shape), b.w >> c.shape.x[p], w.motion.work.kept, mut w.motion.work.mid, mut w.recon[to..])
 }
 
 @overflow(wrap)
@@ -40,14 +40,14 @@ priv fn Workbench.predict_from_one(mut w: Workbench, c: PictureContext, r: RefPl
         let to = place_in(w.cur, c.shape, b, p)
         let block = transfuse.hevc.PlaneBlock { p, x: 0, y: 0, w: wide, h: s.h, bits: s.bits, chroma: p > 0, to, row: CANVAS_ROW }
         let .Some(k) = c.weights_of(l, unit.refs[l].to_u64(), block) else {
-            draw_single(r.plane(p), s, wide, mut w.work.mid, mut w.s[to..])
+            draw_single(r.plane(p), s, wide, mut w.motion.work.mid, mut w.recon[to..])
             continue
         }
-        draw_kept(r.plane(p), s, wide, mut w.work.mid, mut w.work.kept)
+        draw_kept(r.plane(p), s, wide, mut w.motion.work.mid, mut w.motion.work.kept)
         let x = 0u64
         while x < wide {
-            let kept = w.work.kept[x * s.h..(x + 16) * s.h]
-            transfuse.hevc.blend_strip(kept, kept, block, k, false, to + x, mut w.s)
+            let kept = w.motion.work.kept[x * s.h..(x + 16) * s.h]
+            transfuse.hevc.blend_strip(kept, kept, block, k, false, to + x, mut w.recon)
             x += 16
         }
     }

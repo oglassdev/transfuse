@@ -46,16 +46,20 @@ fn write_slice(
 fn put_slice<S: transfuse.bits.BinSink>(
     mut s: S, p: CodeParams, sps: transfuse.hevc.Sps, syn: transfuse.hevc.PictureSyntax, cus: [CodingUnit], qp: i32,
 ) {
-    let w = SliceWalk { next: 0, near: Neighbours.start(), qp: QpState.start(qp), above: [NO_NEIGHBOUR for _ in 0..sps.ctbs_wide] }
+    let w = SliceWalk { p, sps, syn, cus, next: 0, near: Neighbours.start(), qp: QpState.start(qp), above: [NO_NEIGHBOUR for _ in 0..sps.ctbs_wide] }
     for addr in 0..syn.ctbs.len() {
-        put_ctb(mut s, mut w, p, sps, syn, cus, addr)
+        w.put_ctb(mut s, addr)
         s.terminate(addr + 1 == syn.ctbs.len())
     }
     assert w.next == cus.len()
 }
 
-/// What the next coding tree block depends on.
+/// What to write, and what the next coding tree block depends on.
 priv struct SliceWalk {
+    p: view CodeParams
+    sps: view transfuse.hevc.Sps
+    syn: view transfuse.hevc.PictureSyntax
+    cus: [CodingUnit]
     /// Index of the next coding unit.
     next: u64
     near: Neighbours
@@ -66,37 +70,32 @@ priv struct SliceWalk {
 
 /// `coding_tree_unit()` (7.3.8.2).
 @overflow(wrap)
-priv fn put_ctb<S: transfuse.bits.BinSink>(
-    mut s: S, mut w: SliceWalk, p: CodeParams, sps: transfuse.hevc.Sps, syn: transfuse.hevc.PictureSyntax, cus: [CodingUnit], addr: u64,
-) {
-    let wide = sps.ctbs_wide
+priv fn SliceWalk.put_ctb<S: transfuse.bits.BinSink>(mut w: SliceWalk, mut s: S, addr: u64) {
+    let wide = w.sps.ctbs_wide
     let x = addr % wide
     if x == 0 { w.near = Neighbours.start() }
     w.near.next_ctb(if addr >= wide { .Some(w.above[x]) } else { .None })
-    put_sao(
-        mut s, p, syn.ctbs[addr].sao, if x > 0 { .Some(syn.ctbs[addr - 1].sao) } else { .None },
-        if addr >= wide { .Some(syn.ctbs[addr - wide].sao) } else { .None },
-    )
-    put_quadtree(mut s, mut w, p, sps, syn, cus, x << p.log2_ctb.to_u64(), (addr / wide) << p.log2_ctb.to_u64(), p.log2_ctb)
+    let ctbs = w.syn.ctbs.view_of()
+    put_sao(mut s, w.p, ctbs[addr].sao, if x > 0 { .Some(ctbs[addr - 1].sao) } else { .None }, if addr >= wide { .Some(ctbs[addr - wide].sao) } else { .None })
+    let log2 = w.p.log2_ctb
+    w.put_quadtree(mut s, x << log2.to_u64(), (addr / wide) << log2.to_u64(), log2)
     w.above[x] = w.near.bottom()
 }
 
 /// `coding_quadtree()` (7.3.8.4): a node is split if the next coding unit is smaller.
 @overflow(wrap)
-priv fn put_quadtree<S: transfuse.bits.BinSink>(
-    mut s: S, mut w: SliceWalk, p: CodeParams, sps: transfuse.hevc.Sps, syn: transfuse.hevc.PictureSyntax, cus: [CodingUnit], x: u64, y: u64, log2: u32,
-) {
+priv fn SliceWalk.put_quadtree<S: transfuse.bits.BinSink>(mut w: SliceWalk, mut s: S, x: u64, y: u64, log2: u32) {
     let size = 1u64 << log2.to_u64()
-    let cu = cus[w.next]
+    let cu = w.cus[w.next]
     let split = cu.log2.to_u32() < log2
-    if x + size > sps.width || y + size > sps.height { assert split } else if log2 > p.log2_min_cb { put_split(mut s, p, w.near, x, y, log2, split) }
-    if log2 >= p.log2_qp_group { w.qp.start_group(p, x, y) }
+    if x + size > w.sps.width || y + size > w.sps.height { assert split } else if log2 > w.p.log2_min_cb { put_split(mut s, w.p, w.near, x, y, log2, split) }
+    if log2 >= w.p.log2_qp_group { w.qp.start_group(w.p, x, y) }
     if split {
         let half = size >> 1
         for i in 0..4u64 {
             let cx = x + (i & 1) * half
             let cy = y + (i >> 1) * half
-            if cx < sps.width && cy < sps.height { put_quadtree(mut s, mut w, p, sps, syn, cus, cx, cy, log2 - 1) }
+            if cx < w.sps.width && cy < w.sps.height { w.put_quadtree(mut s, cx, cy, log2 - 1) }
         }
         return
     }
@@ -105,7 +104,7 @@ priv fn put_quadtree<S: transfuse.bits.BinSink>(
     let pus = cu.pus_at.to_u64()
     let tbs = cu.tbs_at.to_u64()
     put_coding_unit(
-        mut s, p, mut w.near, mut w.qp, cu, syn.pus[pus..pus + cu.pus_len.to_u64()], syn.tbs[tbs..tbs + cu.tbs_len.to_u64()], syn.levels,
+        mut s, w.p, mut w.near, mut w.qp, cu, w.syn.pus[pus..pus + cu.pus_len.to_u64()], w.syn.tbs[tbs..tbs + cu.tbs_len.to_u64()], w.syn.levels,
     )
     // A unit without coefficients can't choose its QP.
     assert w.qp.qp == cu.qp.to_i32()

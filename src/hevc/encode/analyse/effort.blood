@@ -9,17 +9,14 @@ struct Effort {
     late_refs: bool
     /// Count chroma when inter predictions are compared.
     chroma: bool
-    /// Merge candidates tried without a residual.
-    merge_tries: u64
     /// Code the best merge candidate with its residual, whatever the search for motion finds.
     merge_first: bool
     /// Intra modes tried in full in pictures with inter prediction, up to 4.
     intra_tries: u64
     /// Try four intra modes even where inter is better than one.
     doubt_inter: bool
-    /// Inter predictions tried with a residual, up to 4, and how many 16ths of the best estimate theirs may be.
+    /// Inter predictions tried with a residual, up to 4.
     full_tries: u64
-    full_margin: u64
     /// Divisions of a unit into two that are estimated, up to 6. Full samples have to save this many 256ths of the undivided
     /// unit's cost, or if it is negative may add that much, since parts can also merge.
     divisions: u64
@@ -38,13 +35,12 @@ fn Effort.of(level: u32) -> Effort {
     let quick = SearchEffort { wide_from: 64, quarter_steps: 0 }
     // One likely way to code each block, picked by luma alone.
     let e = Effort {
-        search: quick, part_search: quick, late_refs: false, chroma: false, merge_tries: 2, merge_first: false, intra_tries: 1, doubt_inter: false,
-        full_tries: 1, full_margin: 18, divisions: 1, division_gain: 4, divide_unclear: false, unequal: false, inter_depth: 1,
+        search: quick, part_search: quick, late_refs: false, chroma: false, merge_first: false, intra_tries: 1, doubt_inter: false,
+        full_tries: 1, divisions: 1, division_gain: 4, divide_unclear: false, unequal: false, inter_depth: 1,
     }
     if level > 0 {
         // Finer vectors, and a second candidate for most choices, since estimates are often wrong about the best.
         e.search = SearchEffort { wide_from: 32, quarter_steps: 1 }
-        e.merge_tries = 3
         e.merge_first = true
         e.intra_tries = 2
         e.full_tries = 2
@@ -72,7 +68,6 @@ fn Effort.of(level: u32) -> Effort {
     if level > 3 {
         // Coding in full what estimates put further behind.
         e.full_tries = 4
-        e.full_margin = 22
         e.divisions = 4
         e.division_gain = -16
     }

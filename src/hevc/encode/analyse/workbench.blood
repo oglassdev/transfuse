@@ -6,7 +6,7 @@ struct Workbench {
     /// The results.
     job: RowJob
     /// Reconstruction in progress.
-    s: [i16; 28128]
+    recon: [i16; 28128]
     /// The best way so far to code a block, by depth.
     saved: Vec<[i16; 28128]>
     /// Source samples in the same places.
@@ -21,26 +21,22 @@ struct Workbench {
     /// The luma residual that cross-component prediction starts from, and the prediction without it.
     crossing: [i16; 1024]
     plain: [i16; 1024]
-    search: CtuSource
-    /// By place in `PictureContext.planes`.
-    seeds: Vec<SearchSeeds>
-    pairs: PairErrors
-    work: SearchWork
+    motion: MotionSearch
     scratch: QuantScratch
     /// The contexts as if the row were coded so far, and prices with those before the current unit.
     running: AdaptiveCost
     frozen: FrozenCost
     costs: ResidualCosts
     near: Neighbours
-    run: QpState
+    qps: QpState
 }
 
 /// For a row whose contexts start as `ctx`. It has no block and no buffers for results yet.
 fn Workbench.new(c: PictureContext, ctx: [u8; 256]) -> Workbench {
     Workbench {
-        cur: Current.of(c.sps, 0, 0), job: RowJob.new(), s: [0; 28128], saved: [[0; 28128] for _ in 0..5], source: [0; 28128], probe: [0; 4096], held: [[0; 1024]; 4], leaves: [0; 64], order: [],
-        crossing: [0; 1024], plain: [0; 1024], search: CtuSource.new(), seeds: [], pairs: PairErrors.new(), work: SearchWork.new(), scratch: QuantScratch.new(),
-        running: AdaptiveCost { ctx }, frozen: FrozenCost { ctx }, costs: ResidualCosts.of(c.params, ctx), near: Neighbours.start(), run: QpState.start(c.qp),
+        cur: Current.of(c.sps, 0, 0), job: RowJob.new(), recon: [0; 28128], saved: [[0; 28128] for _ in 0..5], source: [0; 28128], probe: [0; 4096], held: [[0; 1024]; 4], leaves: [0; 64], order: [],
+        crossing: [0; 1024], plain: [0; 1024], motion: MotionSearch.new(), scratch: QuantScratch.new(),
+        running: AdaptiveCost { ctx }, frozen: FrozenCost { ctx }, costs: ResidualCosts.of(c.params, ctx), near: Neighbours.start(), qps: QpState.start(c.qp),
     }
 }
 
@@ -50,7 +46,7 @@ fn Workbench.restart(mut w: Workbench, c: PictureContext, ctx: [u8; 256]) {
     w.frozen = FrozenCost { ctx }
     w.costs = ResidualCosts.of(c.params, ctx)
     w.near = Neighbours.start()
-    w.run = QpState.start(c.qp)
+    w.qps = QpState.start(c.qp)
 }
 
 /// Moves on to a coding tree block, given those above it. `corner` holds the samples above to the left.
@@ -63,10 +59,7 @@ fn Workbench.enter(mut w: Workbench, c: PictureContext, move cur: Current, above
     put_motion(mut w.job.motion, (w.cur.x + w.cur.size) / 4, wide, above_right)
     w.near.next_ctb(if w.cur.sides.up { .Some(above.near) } else { .None })
     if c.slice.header.kind is .I { return }
-    w.search.load(c.source, w.cur.x, w.cur.y)
-    while w.seeds.len() < c.planes.len() { w.seeds.push(SearchSeeds.new()) }
-    for l in 0..2u64 { for r in 0..std.num.min(c.slice.refs.lists[l].len(), 16) { w.seeds[c.plane_of[l][r].to_u64()].clear() } }
-    w.pairs.clear()
+    w.motion.enter(c, w.cur)
 }
 
 /// Loads the samples of the block and those around it.
@@ -82,15 +75,15 @@ priv fn Workbench.load_samples(mut w: Workbench, c: PictureContext, above: CtbEd
         for r in 0..std.num.min(w.cur.size >> f.y[p], plane.height - py) {
             let to = canvas_at(p, 0, r)
             // The row's last samples are the next block's left neighbours.
-            w.s[to - 1] = w.s[to + n - 1]
+            w.recon[to - 1] = w.recon[to + n - 1]
             let at = plane.at + (py + r) * plane.stride + px
             copy_row(mut w.source[to..to + wide], c.source.samples[at..at + wide])
         }
         let line = canvas_at(p, 0, 0) - CANVAS_ROW
-        w.s[line - 1] = corner[p]
+        w.recon[line - 1] = corner[p]
         let from = 64 * p
-        copy_row(mut w.s[line..line + n], above.samples[from..from + n])
-        copy_row(mut w.s[line + n..line + 2 * n], above_right.samples[from..from + n])
+        copy_row(mut w.recon[line..line + n], above.samples[from..from + n])
+        copy_row(mut w.recon[line + n..line + 2 * n], above_right.samples[from..from + n])
         corner[p] = above.samples[from + n - 1]
     }
 }
@@ -114,7 +107,7 @@ fn Workbench.leave(mut w: Workbench, c: PictureContext) {
         for r in 0..std.num.min(w.cur.size >> f.y[p], plane.height - py) {
             let from = canvas_at(p, 0, r)
             let at = plane.at + (py + r) * plane.stride + px - chunk_at
-            copy_row(mut w.job.samples.slice_mut(at, at + wide), w.s[from..from + wide])
+            copy_row(mut w.job.samples.slice_mut(at, at + wide), w.recon[from..from + wide])
         }
     }
 }
@@ -127,7 +120,7 @@ fn Workbench.edge(w: Workbench, f: PlaneShape) -> CtbEdge {
     for p in 0..f.count {
         let n = w.cur.size >> f.x[p]
         let from = canvas_at(p, 0, (w.cur.size >> f.y[p]) - 1)
-        copy_row(mut e.samples[64 * p..64 * p + n], w.s[from..from + n])
+        copy_row(mut e.samples[64 * p..64 * p + n], w.recon[from..from + n])
     }
     let last = w.cur.size / 4 * units_wide + w.cur.x / 4
     for i in 0..w.cur.size / 4 { if w.cur.x / 4 + i < units_wide { e.motion[i] = w.job.motion[last + i] } }
@@ -141,7 +134,7 @@ fn Workbench.error_of(w: Workbench, f: PlaneShape, price: Price, n: Quad) -> f32
     let out = 0.0f32
     for p in 0..f.count {
         let at = canvas_at(p, n.x >> f.x[p], n.y >> f.y[p])
-        let e = block_ssd(w.source, at, CANVAS_ROW, w.s, at, CANVAS_ROW, n.size >> f.x[p], n.size >> f.y[p]).to_f32()
+        let e = block_ssd(w.source, at, CANVAS_ROW, w.recon, at, CANVAS_ROW, n.size >> f.x[p], n.size >> f.y[p]).to_f32()
         out += if p == 0 { e } else { e * price.lambda.chroma }
     }
     out

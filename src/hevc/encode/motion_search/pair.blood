@@ -4,11 +4,10 @@ namespace transfuse.hevc.encode
 @derive(Copy)
 struct FoundPair { mvs: [transfuse.hevc.Mv; 2], mvps: [u8; 2], cost: u32 }
 
-/// How often the two vectors take turns, and most quarter samples one moves each time.
-priv const PAIR_TURNS: u64 = 2
+/// Most quarter samples a vector moves.
 priv const PAIR_STEPS: u32 = 3
 
-/// Refines the vectors of a bi-predicted block, one by one with the other held. The result costs no more
+/// Refines the vectors of a bi-predicted block, first that of list 1 and then the other. The result costs no more
 /// than `start`, which best comes from a search in each reference. `slots` are their indices in `planes`.
 /// If `start` costs more than `limit`, it is returned as it is.
 @overflow(wrap)
@@ -20,17 +19,12 @@ fn search_pair(
     let f = Fine.of(src, block, goals[1], mvs[1])
     let kept = false
     let _ = f.offer_pair(planes, [Side { slot: slots[0], mv: mvs[0] }, Side { slot: slots[1], mv: mvs[1] }], f.x, f.y, mut kept, mut pairs, mut work)
-    let near = f.cost + goals[0].cost_of(mvs[0]) <= limit
-    for round in 0..(if near { PAIR_TURNS } else { 0 }) {
-        let l = (round + 1) & 1
-        f.goal = goals[l]
-        f.x = mvs[l].x.to_i32()
-        f.y = mvs[l].y.to_i32()
-        if round > 0 { f.cost = f.error + goals[l].cost_of(mvs[l]) }
-        f.turn(planes, Side { slot: slots[1 - l], mv: mvs[1 - l] }, slots[l], mut pairs, mut work)
-        // The other vector already suits this one.
-        if round > 0 && f.mv() == mvs[l] { break }
-        mvs[l] = f.mv()
+    if f.cost + goals[0].cost_of(mvs[0]) <= limit {
+        f.turn(planes, Side { slot: slots[0], mv: mvs[0] }, slots[1], mut pairs, mut work)
+        mvs[1] = f.mv()
+        f = Fine { goal: goals[0], x: mvs[0].x.to_i32(), y: mvs[0].y.to_i32(), cost: f.error + goals[0].cost_of(mvs[0]), ..f }
+        f.turn(planes, Side { slot: slots[1], mv: mvs[1] }, slots[0], mut pairs, mut work)
+        mvs[0] = f.mv()
     }
     FoundPair {
         mvs, mvps: [goals[0].cheaper(mvs[0].x.to_i32(), mvs[0].y.to_i32()), goals[1].cheaper(mvs[1].x.to_i32(), mvs[1].y.to_i32())],

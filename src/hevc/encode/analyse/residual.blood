@@ -37,8 +37,8 @@ fn Workbench.code_levels(mut w: Workbench, c: PictureContext, price: Price, b: P
     let first = w.job.levels.len()
     let q = Quantizer { costs: w.costs, lambda: if b.plane == 0 { price.lambda.ssd } else { price.lambda.ssd / price.lambda.chroma } }
     let spec = spec_of(c, price, b, intra)
-    let coded = if !c.params.lossless { q.code(mut w.scratch, spec, Samples { data: w.source, at, stride }, Samples { data: w.s, at, stride }, mut w.job.levels) } else {
-        q.code_exact(mut w.scratch, spec, Samples { data: w.source, at, stride }, Samples { data: w.s, at, stride }, c.sps.explicit_rdpcm, mut w.job.levels)
+    let coded = if !c.params.lossless { q.code(mut w.scratch, spec, Samples { data: w.source, at, stride }, Samples { data: w.recon, at, stride }, mut w.job.levels) } else {
+        q.code_exact(mut w.scratch, spec, Samples { data: w.source, at, stride }, Samples { data: w.recon, at, stride }, c.sps.explicit_rdpcm, mut w.job.levels)
     }
     if coded.residual is .None && intra == transfuse.hevc.INTER { return coded }
     w.job.tbs.push(transfuse.hevc.Tb {
@@ -64,9 +64,16 @@ fn Workbench.reconstruct(mut w: Workbench, c: PictureContext, i: u64) {
     let plane = t.plane.to_u64()
     let f = c.shape
     let at = canvas_at(plane, t.x.to_u64() - (w.cur.x >> f.x[plane]), t.y.to_u64() - (w.cur.y >> f.y[plane]))
-    w.scratch.reconstruct(t, if plane == 0 { c.sps.luma_bits } else { c.sps.chroma_bits }, w.job.levels, mut w.s, at, CANVAS_ROW)
+    w.scratch.reconstruct(t, if plane == 0 { c.sps.luma_bits } else { c.sps.chroma_bits }, w.job.levels, mut w.recon, at, CANVAS_ROW)
 }
 
 /// What `code_block` made of a luma block, in bits.
 @inline
 fn Coded.bits(c: Coded) -> f32 { c.cost / 256.0 }
+
+/// What `split_transform_flag` of a luma block costs more if it is split.
+@inline @overflow(wrap)
+fn Workbench.dividing_bits(w: Workbench, b: PlaneSpot) -> f32 {
+    let flag = w.costs.bins[(transfuse.hevc.CTX_SPLIT_TU + 5 - b.log2.to_u64()) & 255]
+    (flag[1] - flag[0]) / 256.0
+}

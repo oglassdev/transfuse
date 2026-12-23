@@ -2,7 +2,8 @@ namespace transfuse.hevc.encode
 
 /// Below this cost in bits per sample a skipped unit isn't worth a search.
 priv const CALM: f32 = 0.02
-/// How many 16ths of the best estimate that of a merge candidate worth trying may be.
+/// Merge candidates tried without a residual, and how many 16ths of the best estimate theirs may be.
+priv const MERGE_TRIES: u64 = 2
 priv const MERGE_MARGIN: u64 = 20
 
 /// Tries a node as an inter unit. Everything is estimated first; the best few get a residual.
@@ -13,7 +14,7 @@ fn Workbench.try_inter(mut w: Workbench, c: PictureContext, n: Quad, mut best: B
     let none = whole.no_guess(w.cur, 0)
     let merges = [none; 5]
     let count = w.merge_guesses(c, whole, 0, mut merges)
-    for i in 0..std.num.min(c.effort.merge_tries, count) {
+    for i in 0..std.num.min(MERGE_TRIES, count) {
         if !comes_close(merges[i].cost, merges[0].cost, MERGE_MARGIN) { break }
         w.try_skip(c, n, merges[i], mut best)
     }

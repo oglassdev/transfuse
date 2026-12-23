@@ -46,8 +46,8 @@ fn search(
     let f = Fine.of(src, block, goal, full)
     let _ = f.offer(r, f.x, f.y, mut seeds, mut work)
     for v in goal.preds { if v != full { let _ = f.offer(r, v.x.to_i32(), v.y.to_i32(), mut seeds, mut work) } }
-    let placed = f.halves(r, mut seeds, mut work)
-    f.quarters(r, if placed { effort.quarter_steps } else { std.num.max(effort.quarter_steps, 1) }, mut seeds, mut work)
+    let steps = if f.halves(r, mut seeds, mut work) { effort.quarter_steps } else { std.num.max(effort.quarter_steps, 1) }
+    f.quarters(r, steps, mut seeds, mut work)
     let divided = if square { t.parts.division_costs() } else { [NEVER; 6] }
     if block.w == block.h { seeds.keep(x, y, block.w, f.mv(), if square { .Some(t.parts) } else { .None }) }
     Found { mv: f.mv(), mvp: goal.cheaper(f.x, f.y), cost: f.cost, full: t.cost.to_u32(), divided }

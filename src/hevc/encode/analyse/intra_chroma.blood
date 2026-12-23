@@ -18,9 +18,9 @@ priv fn Workbench.choose_chroma(mut w: Workbench, c: PictureContext, price: Pric
         if i > 0 {
             // The upper block isn't coded yet, so the source stands in for it.
             let above = canvas_at(p, x, top - 1)
-            copy_row(mut w.s[above..above + size], w.source[above..above + size])
+            copy_row(mut w.recon[above..above + size], w.source[above..above + size])
         }
-        lines[2 * i + p - 1] = neighbour_line(w.s, w.cur.sides, f, w.cur.size, p, x, top, size, c.sps.chroma_bits)
+        lines[2 * i + p - 1] = neighbour_line(w.recon, w.cur.sides, f, w.cur.size, p, x, top, size, c.sps.chroma_bits)
     } }
     let best = NEVER
     let choice = 4u8
@@ -83,8 +83,8 @@ priv fn Workbench.code_chroma_of(mut w: Workbench, c: PictureContext, price: Pri
         let size = 1u64 << log2.to_u64()
         for k in 0..f.stacked {
             let b = PlaneSpot { plane: p, x: luma.x >> f.x[p], y: (luma.y >> f.y[p]) + k * size, log2, depth: luma.depth }
-            let line = neighbour_line(w.s, w.cur.sides, f, w.cur.size, p, b.x, b.y, size, c.sps.chroma_bits)
-            transfuse.hevc.predict_intra(intra_block(c, p, log2, mode), line, mut w.s, canvas_at(p, b.x, b.y), CANVAS_ROW)
+            let line = neighbour_line(w.recon, w.cur.sides, f, w.cur.size, p, b.x, b.y, size, c.sps.chroma_bits)
+            transfuse.hevc.predict_intra(intra_block(c, p, log2, mode), line, mut w.recon, canvas_at(p, b.x, b.y), CANVAS_ROW)
             let _ = if crossed is .Some(t) { w.code_crossed(c, price, b, mode, t) } else { w.code_block(c, price, b, mode) }
             w.order.push(w.job.tbs[w.job.tbs.len() - 1])
         }

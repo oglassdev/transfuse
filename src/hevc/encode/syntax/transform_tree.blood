@@ -1,5 +1,15 @@
 namespace transfuse.hevc.encode
 
+/// A unit's transform tree on its way into a slice.
+priv struct TreeWalk {
+    p: view CodeParams
+    cu: CodingUnit
+    /// The unit's blocks, and which is next.
+    tbs: [transfuse.hevc.Tb]
+    at: u64
+    levels: [i32]
+}
+
 /// The place of a transform tree node: its luma position, its parent's, and its quadrant there.
 @derive(Copy)
 priv struct Node { x: u64, y: u64, log2: u32, depth: u32, parent_x: u64, parent_y: u64, index: u32 }
@@ -10,9 +20,9 @@ priv fn put_transforms<S: transfuse.bits.BinSink>(
 ) {
     let x = cu.x.to_u64()
     let y = cu.y.to_u64()
-    let at = 0u64
-    put_transform_node(mut s, p, mut qp, cu, tbs, levels, mut at, Node { x, y, log2: cu.log2.to_u32(), depth: 0, parent_x: x, parent_y: y, index: 0 }, if p.has_chroma() { 5 } else { 0 })
-    assert at == tbs.len()
+    let w = TreeWalk { p, cu, tbs, at: 0, levels }
+    w.put_node(mut s, mut qp, Node { x, y, log2: cu.log2.to_u32(), depth: 0, parent_x: x, parent_y: y, index: 0 }, if p.has_chroma() { 5 } else { 0 })
+    assert w.at == tbs.len()
 }
 
 /// Whether a transform block belongs to a node of at least 8x8 luma samples, or 4x4 in 4:4:4.
@@ -23,33 +33,33 @@ priv fn Node.holds(n: Node, p: CodeParams, t: transfuse.hevc.Tb) -> bool {
     ((t.x.to_u64() << sx) ^ n.x) >> size == 0 && ((t.y.to_u64() << sy) ^ n.y) >> size == 0
 }
 
-/// One node of the transform tree, from `tbs[at]` on. `parent` has the parent's `cbf_cb` in bits 0 and 1, for the
-/// upper and lower block in 4:2:2, and `cbf_cr` in bits 2 and 3.
+/// One node of the transform tree. `parent` has the parent's `cbf_cb` in bits 0 and 1, for the upper and lower block in
+/// 4:2:2, and `cbf_cr` in bits 2 and 3.
 @overflow(wrap)
-priv fn put_transform_node<S: transfuse.bits.BinSink>(
-    mut s: S, p: CodeParams, mut qp: QpState, cu: CodingUnit, tbs: [transfuse.hevc.Tb], levels: [i32], mut at: u64, n: Node, parent: u32,
-) {
-    let split = put_split_transform(mut s, p, cu, tbs, at, n)
-    let chroma = if (n.log2 > 2 || p.chroma is .C444) && p.has_chroma() { put_chroma_flags(mut s, p, tbs, at, n, parent, split) } else { parent }
-    if !split { return put_transform_unit(mut s, p, mut qp, cu, tbs, levels, mut at, n, chroma) }
+priv fn TreeWalk.put_node<S: transfuse.bits.BinSink>(mut w: TreeWalk, mut s: S, mut qp: QpState, n: Node, parent: u32) {
+    let split = w.put_split(mut s, n)
+    let chroma = if (n.log2 > 2 || w.p.chroma is .C444) && w.p.has_chroma() { w.put_chroma_flags(mut s, n, parent, split) } else { parent }
+    if !split { return w.put_unit(mut s, mut qp, n, chroma) }
     let half = 1u64 << (n.log2 - 1).to_u64()
     for i in 0..4u32 {
         let child = Node {
             x: n.x + (i & 1).to_u64() * half, y: n.y + (i >> 1).to_u64() * half, log2: n.log2 - 1, depth: n.depth + 1,
             parent_x: n.x, parent_y: n.y, index: i,
         }
-        put_transform_node(mut s, p, mut qp, cu, tbs, levels, mut at, child, chroma)
+        w.put_node(mut s, mut qp, child, chroma)
     }
 }
 
 /// `split_transform_flag`, if it doesn't follow. Returns whether the node is split.
 @inline(always) @overflow(wrap)
-priv fn put_split_transform<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, cu: CodingUnit, tbs: [transfuse.hevc.Tb], at: u64, n: Node) -> bool {
-    let quarters = cu.intra && cu.part is .PNxN && n.depth == 0
-    let inter_split = p.depth_inter == 0 && !cu.intra && !(cu.part is .P2Nx2N) && n.depth == 0
-    let max_depth = if cu.intra { p.depth_intra + bit(cu.part is .PNxN) } else { p.depth_inter }
+priv fn TreeWalk.put_split<S: transfuse.bits.BinSink>(w: TreeWalk, mut s: S, n: Node) -> bool {
+    let p = w.p
+    let quarters = w.cu.intra && w.cu.part is .PNxN && n.depth == 0
+    let inter_split = p.depth_inter == 0 && !w.cu.intra && !(w.cu.part is .P2Nx2N) && n.depth == 0
+    let max_depth = if w.cu.intra { p.depth_intra + bit(w.cu.part is .PNxN) } else { p.depth_inter }
     // A node is split if its first block is smaller.
-    let split = at < tbs.len() && n.log2 > 2 && n.holds(p, tbs[at]) && tbs[at].log2.to_u32() + (if tbs[at].plane == 0 { 0u32 } else { p.chroma.shift_x().to_u32() }) < n.log2
+    let split = w.at < w.tbs.len() && n.log2 > 2 && n.holds(p, w.tbs[w.at])
+        && w.tbs[w.at].log2.to_u32() + (if w.tbs[w.at].plane == 0 { 0u32 } else { p.chroma.shift_x().to_u32() }) < n.log2
     if n.log2 <= p.log2_max_tb && n.log2 > p.log2_min_tb && n.depth < max_depth && !quarters {
         s.bin(transfuse.hevc.CTX_SPLIT_TU.to_u32() + 5 - n.log2, bit(split))
         return split
@@ -61,15 +71,14 @@ priv fn put_split_transform<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, 
 
 /// `cbf_cb` and `cbf_cr` where the parent has any. Returns them like `parent`.
 @inline(always) @overflow(wrap)
-priv fn put_chroma_flags<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, tbs: [transfuse.hevc.Tb], at: u64, n: Node, parent: u32, split: bool) -> u32 {
+priv fn TreeWalk.put_chroma_flags<S: transfuse.bits.BinSink>(w: TreeWalk, mut s: S, n: Node, parent: u32, split: bool) -> u32 {
     let flags = 0u32
     // Flags for the upper and the lower block come only where the blocks are.
-    let two = p.chroma is .C422 && (!split || n.log2 == 3)
-    let i = at
-    while i < tbs.len() && n.holds(p, tbs[i]) {
-        let low = if two { (tbs[i].y.to_u64() >> (n.log2 - 1).to_u64()).to_u32() & 1 } else { 0 }
-        if tbs[i].plane > 0 && !(tbs[i].residual is .None) { flags |= (1u32 << low) << (2 * tbs[i].plane.to_u32() - 2) }
-        i += 1
+    let two = w.p.chroma is .C422 && (!split || n.log2 == 3)
+    for t in w.tbs[w.at..] {
+        if !n.holds(w.p, t) { break }
+        let low = if two { (t.y.to_u64() >> (n.log2 - 1).to_u64()).to_u32() & 1 } else { 0 }
+        if t.plane > 0 && !(t.residual is .None) { flags |= (1u32 << low) << (2 * t.plane.to_u32() - 2) }
     }
     for c in 0..2u32 {
         if ((parent >> (2 * c)) & 3) == 0 { continue }
@@ -81,46 +90,51 @@ priv fn put_chroma_flags<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, tbs
 
 /// `transform_unit()` (7.3.8.10) of a node that isn't split, after its `cbf_luma`. `chroma` has the node's flags.
 @inline(always) @overflow(wrap)
-priv fn put_transform_unit<S: transfuse.bits.BinSink>(
-    mut s: S, p: CodeParams, mut qp: QpState, cu: CodingUnit, tbs: [transfuse.hevc.Tb], levels: [i32], mut at: u64, n: Node, chroma: u32,
-) {
-    let has_luma = at < tbs.len() && tbs[at].plane == 0 && tbs[at].x.to_u64() == n.x && tbs[at].y.to_u64() == n.y
-    assert if has_luma { tbs[at].log2.to_u32() == n.log2 } else { !cu.intra }
-    let luma = has_luma && !(tbs[at].residual is .None)
-    if cu.intra || n.depth != 0 || chroma != 0 { s.bin(transfuse.hevc.CTX_CBF_LUMA.to_u32() + bit(n.depth == 0), bit(luma)) } else { assert luma }
-    if (luma || chroma != 0) && p.qp_delta && !qp.coded {
-        put_qp_delta(mut s, qp_delta(p, qp.qp, cu.qp.to_i32()))
-        qp.qp = cu.qp.to_i32()
+priv fn TreeWalk.put_unit<S: transfuse.bits.BinSink>(mut w: TreeWalk, mut s: S, mut qp: QpState, n: Node, chroma: u32) {
+    let has_luma = w.next_is(0, n.x, n.y)
+    assert if has_luma { w.tbs[w.at].log2.to_u32() == n.log2 } else { !w.cu.intra }
+    let luma = has_luma && !(w.tbs[w.at].residual is .None)
+    if w.cu.intra || n.depth != 0 || chroma != 0 { s.bin(transfuse.hevc.CTX_CBF_LUMA.to_u32() + bit(n.depth == 0), bit(luma)) } else { assert luma }
+    if (luma || chroma != 0) && w.p.qp_delta && !qp.coded {
+        put_qp_delta(mut s, qp_delta(w.p, qp.qp, w.cu.qp.to_i32()))
+        qp.qp = w.cu.qp.to_i32()
         qp.coded = true
     }
-    if luma { put_transform_block(mut s, p, tbs[at], levels) }
-    if has_luma { at += 1 }
+    if has_luma { w.put_next(mut s) }
     // Except in 4:4:4, four 4x4 luma blocks share their chroma blocks, which follow the last one.
-    let shared = n.log2 == 2 && !(p.chroma is .C444)
+    let shared = n.log2 == 2 && !(w.p.chroma is .C444)
     if shared && n.index != 3 { return }
-    let x = (if shared { n.parent_x } else { n.x }) >> p.chroma.shift_x()
-    let y = (if shared { n.parent_y } else { n.y }) >> p.chroma.shift_y()
-    if p.cross_component { return put_crossed_blocks(mut s, p, cu, tbs, levels, mut at, n, luma) }
+    if w.p.cross_component { return w.put_crossed_blocks(mut s, n, luma) }
+    let x = (if shared { n.parent_x } else { n.x }) >> w.p.chroma.shift_x()
+    let y = (if shared { n.parent_y } else { n.y }) >> w.p.chroma.shift_y()
     // Any but the first blocks of a plane are further down.
-    let lower = if p.chroma is .C422 { y + (if shared { 4 } else { 1u64 << (n.log2 - 1).to_u64() }) } else { y }
-    while at < tbs.len() && tbs[at].plane > 0 && tbs[at].x.to_u64() == x && (tbs[at].y.to_u64() == y || tbs[at].y.to_u64() == lower) {
-        if !(tbs[at].residual is .None) { put_transform_block(mut s, p, tbs[at], levels) }
-        at += 1
-    }
+    let lower = if w.p.chroma is .C422 { y + (if shared { 4 } else { 1u64 << (n.log2 - 1).to_u64() }) } else { y }
+    while w.at < w.tbs.len() && w.tbs[w.at].plane > 0 && w.tbs[w.at].x.to_u64() == x && (w.tbs[w.at].y.to_u64() == y || w.tbs[w.at].y.to_u64() == lower) { w.put_next(mut s) }
+}
+
+/// Whether the next block is that of a plane at `(x, y)`.
+@inline(always)
+priv fn TreeWalk.next_is(w: TreeWalk, plane: u64, x: u64, y: u64) -> bool {
+    w.at < w.tbs.len() && w.tbs[w.at].plane.to_u64() == plane && w.tbs[w.at].x.to_u64() == x && w.tbs[w.at].y.to_u64() == y
+}
+
+/// The levels of the next block, if it has any.
+@inline(always) @overflow(wrap)
+priv fn TreeWalk.put_next<S: transfuse.bits.BinSink>(mut w: TreeWalk, mut s: S) {
+    if !(w.tbs[w.at].residual is .None) { put_transform_block(mut s, w.p, w.tbs[w.at], w.levels) }
+    w.at += 1
 }
 
 /// The chroma blocks of a node in 4:4:4 with cross-component prediction. `luma` is its `cbf_luma`.
 @overflow(wrap)
-priv fn put_crossed_blocks<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, cu: CodingUnit, tbs: [transfuse.hevc.Tb], levels: [i32], mut at: u64, n: Node, luma: bool) {
-    let half = 1u64 << (cu.log2 - 1).to_u64()
-    let quarter = (if n.x - cu.x.to_u64() >= half { 1u64 } else { 0 }) + (if n.y - cu.y.to_u64() >= half { 2 } else { 0 })
-    let crossed = luma && (!cu.intra || cu.chroma_modes[quarter] == 4)
+priv fn TreeWalk.put_crossed_blocks<S: transfuse.bits.BinSink>(mut w: TreeWalk, mut s: S, n: Node, luma: bool) {
+    let half = 1u64 << (w.cu.log2 - 1).to_u64()
+    let quarter = (if n.x - w.cu.x.to_u64() >= half { 1u64 } else { 0 }) + (if n.y - w.cu.y.to_u64() >= half { 2 } else { 0 })
+    let crossed = luma && (!w.cu.intra || w.cu.chroma_modes[quarter] == 4)
     for plane in 1..3u64 {
-        let own = at < tbs.len() && tbs[at].plane.to_u64() == plane && tbs[at].x.to_u64() == n.x && tbs[at].y.to_u64() == n.y
-        if crossed { put_res_scale(mut s, plane - 1, if own { tbs[at].cross } else { 0 }) }
-        if !own { continue }
-        if !(tbs[at].residual is .None) { put_transform_block(mut s, p, tbs[at], levels) }
-        at += 1
+        let own = w.next_is(plane, n.x, n.y)
+        if crossed { put_res_scale(mut s, plane - 1, if own { w.tbs[w.at].cross } else { 0 }) }
+        if own { w.put_next(mut s) }
     }
 }
 

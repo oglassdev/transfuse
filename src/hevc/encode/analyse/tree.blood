@@ -30,24 +30,24 @@ struct Best {
 /// syntax, motion, samples and neighbours as after coding the node.
 @overflow(wrap)
 fn Workbench.choose_tree(mut w: Workbench, c: PictureContext, n: Quad) -> f32 {
-    if n.log2 >= c.group_log2() { w.run.start_group(c.params, w.cur.x + n.x, w.cur.y + n.y) }
+    if n.log2 >= c.group_log2() { w.qps.start_group(c.params, w.cur.x + n.x, w.cur.y + n.y) }
     if n.x + n.size > w.cur.sides.wide || n.y + n.size > w.cur.sides.high { return w.code_children(c, n, HUGE) }
     let before = w.job.marks()
     let near = w.near
-    let run = w.run
+    let qps = w.qps
     let best = Best { base: before, cost: HUGE, estimate: NEVER, skip: false, part: .P2Nx2N, motion: [transfuse.hevc.NO_MOTION; 2] }
     if n.log2 < 6 || !near.all_smaller() { w.choose_unit(c, n, mut best) }
     let can_split = n.log2 > c.sps.log2_min_cb
     if can_split { best.cost += w.split_cost(c, near, n, false) }
     let contexts = w.running.ctx
     if best.cost < HUGE && (!can_split || best.skip) {
-        w.settle_on(c, n, best, near, run)
+        w.settle_on(c, n, best, near, qps)
         return best.cost
     }
 
     let single = w.job.marks()
     w.near = near
-    w.run = run
+    w.qps = qps
     fill_motion(mut w.job.motion, w.cur, whole_of(w.cur, n), transfuse.hevc.NO_MOTION)
     let flag = w.split_cost(c, near, n, true)
     put_split(mut w.running, c.params, near, w.cur.x + n.x, w.cur.y + n.y, n.log2, true)
@@ -58,7 +58,7 @@ fn Workbench.choose_tree(mut w: Workbench, c: PictureContext, n: Quad) -> f32 {
     }
     w.job.cut(single)
     w.running.ctx = contexts
-    w.settle_on(c, n, best, near, run)
+    w.settle_on(c, n, best, near, qps)
     best.cost
 }
 
@@ -86,17 +86,17 @@ priv fn Workbench.code_children(mut w: Workbench, c: PictureContext, n: Quad, li
     cost
 }
 
-/// Makes the best way to code a unit the current state. `near` and `run` are those before it.
+/// Makes the best way to code a unit the current state. `near` and `qps` are those before it.
 @overflow(wrap)
-priv fn Workbench.settle_on(mut w: Workbench, c: PictureContext, n: Quad, best: Best, near: Neighbours, run: QpState) {
-    copy_square(w.saved[n.depth.to_u64()][..], mut w.s[..], c.shape, n.x, n.y, n.size)
+priv fn Workbench.settle_on(mut w: Workbench, c: PictureContext, n: Quad, best: Best, near: Neighbours, qps: QpState) {
+    copy_square(w.saved[n.depth.to_u64()][..], mut w.recon[..], c.shape, n.x, n.y, n.size)
     let (count, blocks) = blocks_of(w.cur, n, best.part)
     for i in 0..count { fill_motion(mut w.job.motion, w.cur, blocks[i], best.motion[i]) }
     w.near = near
-    w.run = run
+    w.qps = qps
     if n.log2 > c.sps.log2_min_cb { put_split(mut w.running, c.params, near, w.cur.x + n.x, w.cur.y + n.y, n.log2, false) }
     let cu = w.job.cus[w.job.cus.len() - 1]
-    put_coding_unit(mut w.running, c.params, mut w.near, mut w.run, cu, w.job.pus.view_of()[cu.pus_at.to_u64()..], w.job.tbs.view_of()[cu.tbs_at.to_u64()..], w.job.levels)
+    put_coding_unit(mut w.running, c.params, mut w.near, mut w.qps, cu, w.job.pus.view_of()[cu.pus_at.to_u64()..], w.job.tbs.view_of()[cu.tbs_at.to_u64()..], w.job.levels)
     w.frozen.ctx = w.running.ctx
     w.costs.rebuild(c.params, w.running.ctx)
 }

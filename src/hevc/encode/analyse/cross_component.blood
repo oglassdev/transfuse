@@ -16,7 +16,7 @@ fn Workbench.code_crossed(mut w: Workbench, c: PictureContext, price: Price, b: 
         put_res_scale(mut cost, b.plane - 1, if i == 0 { 0 } else { scale })
         flags[i] = cost.bits.to_f32()
     }
-    copy_rows(w.s, at, CANVAS_ROW, mut w.plain, 0, n, n)
+    copy_rows(w.recon, at, CANVAS_ROW, mut w.plain, 0, n, n)
     let base = w.job.marks()
     let plain = w.code_levels(c, price, b, intra)
     let single = w.job.marks()
@@ -31,7 +31,7 @@ fn Workbench.code_crossed(mut w: Workbench, c: PictureContext, price: Price, b: 
         return Coded { cost: crossed.cost + flags[1], ..crossed }
     }
     w.job.cut(single)
-    copy_rows(w.plain, 0, n, mut w.s, at, CANVAS_ROW, n)
+    copy_rows(w.plain, 0, n, mut w.recon, at, CANVAS_ROW, n)
     if !(plain.residual is .None) { w.reconstruct(c, w.job.tbs.len() - 1) }
     Coded { cost: plain.cost + flags[0], ..plain }
 }
@@ -45,7 +45,7 @@ priv fn Workbench.likely_scale(w: Workbench, at: u64, n: u64) -> i8 {
         for x in 0..n {
             let l = w.crossing[(y * n + x) & 1023].to_i64()
             own += l * l
-            shared += l * (w.source[at + y * CANVAS_ROW + x] - w.s[at + y * CANVAS_ROW + x]).to_i64()
+            shared += l * (w.source[at + y * CANVAS_ROW + x] - w.recon[at + y * CANVAS_ROW + x]).to_i64()
         }
     }
     let ratio = 8 * shared.abs()
@@ -58,10 +58,10 @@ priv fn Workbench.likely_scale(w: Workbench, at: u64, n: u64) -> i8 {
 @overflow(wrap)
 priv fn Workbench.add_crossed(mut w: Workbench, at: u64, n: u64, scale: i8) {
     for y in 0..n {
-        for x in 0..n { w.s[at + y * CANVAS_ROW + x] += ((scale.to_i32() * w.crossing[(y * n + x) & 1023].to_i32()) >> 3).to_i16() }
+        for x in 0..n { w.recon[at + y * CANVAS_ROW + x] += ((scale.to_i32() * w.crossing[(y * n + x) & 1023].to_i32()) >> 3).to_i16() }
     }
 }
 
 priv fn Workbench.clip(mut w: Workbench, at: u64, n: u64, high: i16) {
-    for y in 0..n { for x in 0..n { w.s[at + y * CANVAS_ROW + x] = std.num.clamp(w.s[at + y * CANVAS_ROW + x], 0, high) } }
+    for y in 0..n { for x in 0..n { w.recon[at + y * CANVAS_ROW + x] = std.num.clamp(w.recon[at + y * CANVAS_ROW + x], 0, high) } }
 }

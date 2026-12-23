@@ -12,7 +12,7 @@ struct Fine {
     error: u32
 }
 
-/// `v` is where a search for a pair starts.
+/// Starts at `v`, whose error isn't known yet.
 fn Fine.of(src: CtuSource, block: SearchBlock, goal: SearchGoal, v: transfuse.hevc.Mv) -> Fine {
     Fine { src, block, goal, x: v.x.to_i32(), y: v.y.to_i32(), cost: NEVER, error: 0 }
 }

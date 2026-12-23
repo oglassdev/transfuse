@@ -29,8 +29,7 @@ priv fn Workbench.code_luma_tree(mut w: Workbench, c: PictureContext, price: Pri
         }
         // A few levels are never cheaper apart.
         if coded.levels_len <= 3 || b.log2 == c.sps.log2_min_tb || b.depth >= c.sps.max_transform_depth_inter { return whole }
-        let flag = w.costs.bins[(transfuse.hevc.CTX_SPLIT_TU + 5 - b.log2.to_u64()) & 255]
-        whole += (flag[0] - flag[1]) / 256.0
+        whole -= w.dividing_bits(b)
     }
     let single = w.job.marks()
     let kept = w.leaves
