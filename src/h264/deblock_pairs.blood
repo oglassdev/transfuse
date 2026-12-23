@@ -1,23 +1,12 @@
 namespace transfuse.h264
 
-/// Filters one row of macroblock pairs of an MBAFF frame, like `filter_row`.
-@overflow(wrap)
-priv fn filter_pairs(c: DeblockContext, g: FilterGrid, rules: [FilterRule], y: u64, mut part: [i16], rows: RowGeometry, below: Below) {
-    for x in 0..g.wide {
-        filter_pair(c, g, rules, x, y, mut part, rows.at, below)
-        if y + 1 == g.high / 2 { continue }
-        keep_pair(g, part, rows, x, below, ((y & below.mask) * g.wide + x) * 2 * below.words)
-        below.progress[y * PROGRESS_STEP].store(x + 1, .Release)
-    }
-}
-
 /// Filters the edges of pair `(x, y)`, the top macroblock's first. `at` is where the row of pairs
-/// starts in `buf`. The row above is in `buf` too when `below` is empty.
+/// starts in `buf`. The row above is in `buf` too, unless there is `done`.
 @inline(never) @overflow(wrap)
-priv fn filter_pair(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64, y: u64, mut buf: [i16], at: [u64; 3], below: Below) {
+priv fn filter_pair(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64, y: u64, mut buf: [i16], at: [u64; 3], done: Option<Finished>) {
     let own = g
     own.field = c.syntax.mbs[(y * g.wide + x) * 2].field
-    for bottom in 0..2u64 { filter_pair_mb(c, own, rules, x, y, bottom, mut buf, at, below) }
+    for bottom in 0..2u64 { filter_pair_mb(c, own, rules, x, y, bottom, mut buf, at, done) }
 }
 
 /// A top edge that crosses into the pair above. Its q0 samples are in row `row` of the pair, and its
@@ -27,7 +16,7 @@ priv struct PairTop { bs: u32, row: u64, step: u64, up: u64 }
 
 /// `g.field` tells whether the pair is one of field macroblocks.
 @inline(never) @overflow(wrap)
-priv fn filter_pair_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64, y: u64, bottom: u64, mut buf: [i16], at: [u64; 3], below: Below) {
+priv fn filter_pair_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x: u64, y: u64, bottom: u64, mut buf: [i16], at: [u64; 3], done: Option<Finished>) {
     let mbs: [Mb] = c.syntax.mbs
     let pair = y * g.wide + x
     let addr = pair * 2 + bottom
@@ -73,13 +62,12 @@ priv fn filter_pair_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x:
         tops[0] = PairTop { bs: bs.h[0], row: if g.field { bottom } else { 0 }, step: if g.field { 2 } else { 1 }, up }
         bs.h[0] = 0
     }
-    if below.words > 0 && (tops[0].bs | tops[1].bs) != 0 { wait_for(below.progress, y - 1, std.num.min(x + 2, g.wide)) }
+    let over = if (tops[0].bs | tops[1].bs) != 0 && done is .Some(d) { Option.Some(d.over(g, x, y, 32)) } else { Option<Over>.None }
 
     let sides = Strengths { v: bs.v, h: [0; 4], some: true }
     let rows = Strengths { v: [0; 4], h: bs.h, some: true }
     let beside = if mixed_left { mixed_side(mbs, g, addr) } else { MixedSide { bs: [0; 16], of: [0; 16] } }
     let before = addr - bottom - 2
-    let above = if y == 0 { 0u64 } else { (((y - 1) & below.mask) * g.wide + x) * 2 * below.words }
     let step = if g.field { 2u64 } else { 1 }
     let planes = if g.chroma is .C444 { 3u64 } else { 1 }
     for p in 0..planes {
@@ -95,19 +83,19 @@ priv fn filter_pair_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x:
             let l = [edge_limits((qp + plane_qp(mbs, rules, before, p, bits) + 1) >> 1, rule), edge_limits((qp + plane_qp(mbs, rules, before + 1, p, bits) + 1) >> 1, rule)]
             luma_mixed(mut buf, from, stride * step, beside, l, bits)
         }
-        if (bs.v[0] | bs.v[1] | bs.v[2] | bs.v[3]) != 0 { luma_edges(mut buf, from, stride * step, sides, mbs[addr].transform8, q, rule, bits, [], 0) }
+        if (bs.v[0] | bs.v[1] | bs.v[2] | bs.v[3]) != 0 { luma_edges(mut buf, from, stride * step, sides, mbs[addr].transform8, q, rule, bits, .None, 0) }
         for t in tops {
             if t.bs == 0 { continue }
             let e = edge_limits((qp + plane_qp(mbs, rules, t.up, p, bits) + 1) >> 1, rule)
             if limits_off(e) { continue }
             let l = limits_by_four(e, t.bs, bits)
-            if below.words == 0 {
-                luma_horizontal(mut buf, start + t.row * stride, t.step * stride, (t.bs & 4) != 0, l)
+            if over is .Some(o) {
+                luma_pair_top(mut buf, start, stride, t, l, o.canvas, o.at[p], o.stride[p])
             } else {
-                luma_pair_top(mut buf, start, stride, t, l, below.samples, above + 32 * p)
+                luma_horizontal(mut buf, start + t.row * stride, t.step * stride, (t.bs & 4) != 0, l)
             }
         }
-        if (bs.h[0] | bs.h[1] | bs.h[2] | bs.h[3]) != 0 { luma_edges(mut buf, from, stride * step, rows, mbs[addr].transform8, q, rule, bits, [], 0) }
+        if (bs.h[0] | bs.h[1] | bs.h[2] | bs.h[3]) != 0 { luma_edges(mut buf, from, stride * step, rows, mbs[addr].transform8, q, rule, bits, .None, 0) }
     }
     if g.chroma is .Mono || g.chroma is .C444 { return }
 
@@ -129,18 +117,18 @@ priv fn filter_pair_mb(c: DeblockContext, g: FilterGrid, rules: [FilterRule], x:
         }
     }
     if mixed_left { chroma_mixed(mut buf, cb + down, cr + down, stride * step, beside, l, g.field, tall, bits) }
-    chroma_edges(mut buf, cb + down, cr + down, stride * step, sides, q, rule, tall, bits, [], 0)
+    chroma_edges(mut buf, cb + down, cr + down, stride * step, sides, q, rule, tall, bits, .None)
     for t in tops {
         if t.bs == 0 { continue }
         let e = [edge_limits((q[0].inner + plane_qp(mbs, rules, t.up, 1, bits) + 1) >> 1, rule), edge_limits((q[1].inner + plane_qp(mbs, rules, t.up, 2, bits) + 1) >> 1, rule)]
         if limits_off(e[0]) && limits_off(e[1]) { continue }
-        if below.words == 0 {
-            chroma_horizontal(mut buf, cb + t.row * stride, cr + t.row * stride, t.step * stride, t.bs, e, bits)
+        if over is .Some(o) {
+            chroma_pair_top(mut buf, cb, cr, stride, t, e, bits, o)
         } else {
-            chroma_pair_top(mut buf, cb, cr, stride, t, e, bits, below.samples, above + 32)
+            chroma_horizontal(mut buf, cb + t.row * stride, cr + t.row * stride, t.step * stride, t.bs, e, bits)
         }
     }
-    chroma_edges(mut buf, cb + down, cr + down, stride * step, rows, q, rule, tall, bits, [], 0)
+    chroma_edges(mut buf, cb + down, cr + down, stride * step, rows, q, rule, tall, bits, .None)
 }
 
 /// The quantizer that macroblock `at` brings to an edge in plane `p`.
@@ -244,100 +232,38 @@ priv fn mixed_columns(mut buf: [i16], a: u64, b: u64, stride: u64, limits: [Samp
     store_columns(x, mut buf, a, b, stride)
 }
 
-/// Hands on the bottom samples of pair `x` like `keep_bottom`: eight rows of a plane filtered like
-/// luma, four of other chroma. A field needs half of them.
-@inline @overflow(wrap)
-priv fn keep_pair(g: FilterGrid, part: [i16], rows: RowGeometry, x: u64, below: Below, at: u64) {
-    let last = x + 1 == g.wide
-    let words = below.words
-    let own = below.samples[at..at + 2 * words]
-    let before = if x > 0 { below.samples[at - 2 * words..at] } else { own }
-    for p in 0..(if words == 48 { 3u64 } else { 1 }) {
-        let from = rows.at[p] + 24 * rows.stride[p] + 16 * x
-        keep_luma(part, from, rows.stride[p], own, before, 32 * p, x > 0, last)
-        keep_luma(part, from + 4 * rows.stride[p], rows.stride[p], own, before, 32 * p + 16, x > 0, last)
-    }
-    if words != 24 { return }
-    let low = (32u64 >> g.chroma.shift_y()) - 4
-    for p in 0..2u64 {
-        for i in 0..4u64 {
-            let from = rows.at[p + 1] + (low + i) * rows.stride[p + 1] + 8 * x
-            let to = 32 + 8 * p + 2 * i
-            if x > 0 { before[to + 1].store(four_samples(part, from - 4), .Relaxed) }
-            own[to].store(four_samples(part, from), .Relaxed)
-            if last { own[to + 1].store(four_samples(part, from + 4), .Relaxed) }
-        }
-    }
-}
-
-/// Puts the rows that the pairs below can change back into the picture.
-@overflow(wrap)
-priv fn restore_pairs(g: FilterGrid, mut part: [i16], rows: RowGeometry, below: Below, y: u64) {
-    let words = below.words
-    for x in 0..g.wide {
-        let at = ((y & below.mask) * g.wide + x) * 2 * words
-        let own = below.samples[at..at + 2 * words]
-        for p in 0..(if words == 48 { 3u64 } else { 1 }) {
-            for i in 4..8u64 {
-                let to = rows.at[p] + (24 + i) * rows.stride[p] + 16 * x
-                std.simd.i16x16.store_slice(unpack_words(own, 32 * p + 4 * i), mut part[to..to + 16], 0)
-            }
-        }
-        if words != 24 { continue }
-        let low = (32u64 >> g.chroma.shift_y()) - 4
-        for p in 0..2u64 {
-            for i in 2..4u64 {
-                let to = rows.at[p + 1] + (low + i) * rows.stride[p + 1] + 8 * x
-                store_four(own[32 + 8 * p + 2 * i].load(.Relaxed), mut part, to)
-                store_four(own[33 + 8 * p + 2 * i].load(.Relaxed), mut part, to + 4)
-            }
-        }
-    }
-}
-
-/// `luma_top` for a pair that starts at `at`, with eight rows over it in `below`.
+/// `luma_top` for a pair that starts at `at`.
 @inline(never) @overflow(wrap)
-priv fn luma_pair_top(mut buf: [i16], at: u64, stride: u64, e: PairTop, l: SampleLimits, below: [std.sync.Atomic<u64>], above: u64) {
-    let own = below[above..above + 32]
+priv fn luma_pair_top(mut buf: [i16], at: u64, stride: u64, e: PairTop, l: SampleLimits, canvas: transfuse.media.Canvas, top: u64, line: u64) {
     let t = [0i16; 128]
     for i in 0..4u64 {
-        let q = at + (e.row + i * e.step) * stride
-        std.simd.i16x16.store_slice(unpack_words(own, 4 * (8 + e.row - (i + 1) * e.step)), mut t, 48 - 16 * i)
-        std.simd.i16x16.store_slice(load_row(buf, q), mut t, 64 + 16 * i)
+        canvas.get(top + e.row * line - (i + 1) * e.step * line, mut t[48 - 16 * i..64 - 16 * i])
+        std.simd.i16x16.store_slice(load_row(buf, at + (e.row + i * e.step) * stride), mut t, 64 + 16 * i)
     }
     let whole = (e.bs & 4) != 0
     luma_horizontal(mut t, 64, 16, whole, l)
     for i in 0..(if whole { 3u64 } else { 2 }) {
-        let b = [0u8; 32]
-        std.simd.i16x16.store(load_row(t, 48 - 16 * i), mut b, 0)
-        let to = 4 * (8 + e.row - (i + 1) * e.step)
-        for w in 0..4u64 { own[to + w].store(std.bytes.load_u64_le(b, 8 * w), .Relaxed) }
+        canvas.set(top + e.row * line - (i + 1) * e.step * line, t[48 - 16 * i..64 - 16 * i])
         let q = at + (e.row + i * e.step) * stride
         std.simd.i16x16.store_slice(load_row(t, 64 + 16 * i), mut buf[q..q + 16], 0)
     }
 }
 
-/// `chroma_top` for a pair, with four rows of Cb and then of Cr in `below`.
+/// `chroma_top` for a pair.
 @inline(never) @overflow(wrap)
-priv fn chroma_pair_top(mut buf: [i16], cb: u64, cr: u64, stride: u64, e: PairTop, l: [EdgeLimits; 2], bits: u32, below: [std.sync.Atomic<u64>], above: u64) {
-    let own = below[above..above + 16]
+priv fn chroma_pair_top(mut buf: [i16], cb: u64, cr: u64, stride: u64, e: PairTop, l: [EdgeLimits; 2], bits: u32, o: Over) {
     let t = [0i16; 64]
     for i in 0..2u64 {
-        let from = 2 * (4 + e.row - (i + 1) * e.step)
-        let q = (e.row + i * e.step) * stride
-        for w in 0..2u64 {
-            store_four(own[from + w].load(.Relaxed), mut t, 16 - 16 * i + 4 * w)
-            store_four(own[from + 8 + w].load(.Relaxed), mut t, 24 - 16 * i + 4 * w)
+        for p in 0..2u64 {
+            let line = o.stride[p + 1]
+            o.canvas.get(o.at[p + 1] + e.row * line - (i + 1) * e.step * line, mut t[16 - 16 * i + 8 * p..24 - 16 * i + 8 * p])
         }
+        let q = (e.row + i * e.step) * stride
         std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(buf, cb + q), mut t, 32 + 16 * i)
         std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(buf, cr + q), mut t, 40 + 16 * i)
     }
     chroma_horizontal(mut t, 32, 40, 16, e.bs, l, bits)
-    let to = 2 * (4 + e.row - e.step)
-    for w in 0..2u64 {
-        own[to + w].store(four_samples(t, 16 + 4 * w), .Relaxed)
-        own[to + 8 + w].store(four_samples(t, 24 + 4 * w), .Relaxed)
-    }
+    for p in 0..2u64 { o.canvas.set(o.at[p + 1] + e.row * o.stride[p + 1] - e.step * o.stride[p + 1], t[16 + 8 * p..24 + 8 * p]) }
     std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(t, 32), mut buf, cb + e.row * stride)
     std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(t, 40), mut buf, cr + e.row * stride)
 }

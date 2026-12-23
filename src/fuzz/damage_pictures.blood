@@ -1,0 +1,57 @@
+namespace transfuse.fuzz
+
+/// Units `from..to` of a stream: a picture's slices and what comes with them.
+@derive(Copy)
+priv struct Span { from: u64, to: u64 }
+
+/// Where pictures start and end, going by the first slice of each.
+priv fn Units.pictures(u: Units) -> Vec<Span> {
+    let starts: Vec<u64> = []
+    let head = header_len(u.codec)
+    for i in 0..u.list.len() {
+        // In both codecs the first bit is set if the slice starts with the first block.
+        if u.role(i) == Role.Slice && u.list[i].len() > head && u.list[i][head] & 0x80 != 0 { starts.push(i) }
+    }
+    [Span { from: starts[i], to: if i + 1 < starts.len() { starts[i + 1] } else { u.list.len() } } for i in 0..starts.len()]
+}
+
+/// Loses, repeats or swaps whole pictures, so that references are missing or come twice, or goes on with another
+/// stream for a while.
+fn Units.damage_pictures(mut u: Units, donor: Units, mut rng: std.rand.Rng) {
+    let all = u.pictures()
+    if all.is_empty() { return }
+    let one = all[rng.below(all.len())]
+    match rng.below(5) {
+        0 | 1 => u.list = [u.list[i].clone() for i in 0..u.list.len() if i < one.from || i >= one.to],
+        2 => {
+            let copy = [u.list[i].clone() for i in one.from..one.to]
+            u.insert_all(all[rng.below(all.len())].from, copy)
+        },
+        3 => {
+            let other = all[rng.below(all.len())]
+            let (a, b) = if one.from <= other.from { (one, other) } else { (other, one) }
+            if a.from == b.from { return }
+            let list = [u.list[i].clone() for i in 0..a.from]
+            for s in [b, Span { from: a.to, to: b.from }, a, Span { from: b.to, to: u.list.len() }] { for i in s.from..s.to { list.push(u.list[i].clone()) } }
+            u.list = move list
+        },
+        _ => {
+            // The donor's start, then this stream again from its own start.
+            let part = Units { codec: donor.codec, list: [n.clone() for n in donor.list] }
+            part.shorten(mut rng)
+            if part.list.any({ n => n.len() > 300_000 }) { return }
+            part.list.truncate(60)
+            let again = [n.clone() for n in u.list]
+            u.list.truncate(one.to)
+            for n in part.list { u.list.push(n.clone()) }
+            if rng.below(2) == 0 { for n in again { u.list.push(n.clone()) } }
+        },
+    }
+}
+
+priv fn Units.insert_all(mut u: Units, at: u64, more: [Vec<u8>]) {
+    let list = [u.list[i].clone() for i in 0..at]
+    for n in more { list.push(n.clone()) }
+    for i in at..u.list.len() { list.push(u.list[i].clone()) }
+    u.list = move list
+}

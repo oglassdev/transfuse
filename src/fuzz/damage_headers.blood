@@ -1,0 +1,90 @@
+namespace transfuse.fuzz
+
+/// Changes some slice headers so that they still parse: other order counts, frame numbers, references, lists, weights
+/// or fields, or pictures that aren't shown. Slice data stays where it is.
+fn Units.mislead(mut u: Units, mut rng: std.rand.Rng) {
+    // One in this many slices.
+    let every = [1u64, 2, 5, 20][rng.below(4)]
+    match u.codec { .H264 => u.mislead_h264(every, mut rng), .Hevc => u.mislead_hevc(every, mut rng) }
+}
+
+/// How often to look for a change that still parses.
+priv const TRIES: u32 = 40
+
+priv fn flip_some(bytes: [u8], bits: u64, mut rng: std.rand.Rng) -> Vec<u8> {
+    let out = bytes.to_vec()
+    for _ in 0..1 + rng.below(3) {
+        let at = rng.below(bits)
+        out[at / 8] ^= 0x80u8 >> (at % 8).to_u8()
+    }
+    out
+}
+
+/// Replaces what comes after the NAL unit header.
+priv fn Units.set_payload(mut u: Units, i: u64, payload: [u8]) {
+    let unit = u.list[i][..header_len(u.codec)].to_vec()
+    unit.push_bytes(escape(payload))
+    u.list[i] = move unit
+}
+
+priv fn Units.mislead_hevc(mut u: Units, every: u64, mut rng: std.rand.Rng) {
+    let sps: Vec<Option<transfuse.hevc.Sps>> = [.None for _ in 0..16u64]
+    let pps: Vec<Option<transfuse.hevc.Pps>> = [.None for _ in 0..64u64]
+    for i in 0..u.list.len() {
+        if u.list[i].len() < 4 { continue }
+        let kind = (u.list[i][0].to_u32() >> 1) & 63
+        let payload = transfuse.bits.unescape(u.list[i][2..])
+        if kind == 33 {
+            let parsed = try transfuse.hevc.parse_sps(payload.bytes)
+            if parsed is .Ok(p) { sps[p.id.to_u64()] = .Some(p.clone()) }
+        } else if kind == 34 {
+            let parsed = try transfuse.hevc.parse_pps(payload.bytes)
+            if parsed is .Ok(p) { pps[p.id.to_u64()] = .Some(p.clone()) }
+        }
+        if kind > 21 || rng.below(every) > 0 { continue }
+        let before = try transfuse.hevc.parse_slice_header(payload.bytes, payload.removed, kind, 0, sps, pps, .None)
+        let .Ok(h) = before else { continue }
+        if rng.below(8) == 0 {
+            // Another kind of picture: not a reference, or one to leave out after a random access.
+            if !transfuse.hevc.is_irap(kind) { u.list[i][0] = ([0u8, 1, 8, 9][rng.below(4)] << 1) | (u.list[i][0] & 1) }
+            continue
+        }
+        for _ in 0..TRIES {
+            let changed = flip_some(payload.bytes, 8 * h.data_at, mut rng)
+            let after = try transfuse.hevc.parse_slice_header(changed, payload.removed, kind, 0, sps, pps, .None)
+            let .Ok(x) = after else { continue }
+            if x.data_at != h.data_at || x.first_in_picture != h.first_in_picture || x.segment_addr != h.segment_addr || x == h { continue }
+            u.set_payload(i, changed)
+            break
+        }
+    }
+}
+
+priv fn Units.mislead_h264(mut u: Units, every: u64, mut rng: std.rand.Rng) {
+    let sps: Vec<Option<transfuse.h264.Sps>> = [.None for _ in 0..32u64]
+    let pps: Vec<Option<transfuse.h264.Pps>> = [.None for _ in 0..256u64]
+    for i in 0..u.list.len() {
+        if u.list[i].len() < 3 { continue }
+        let kind = u.list[i][0].to_u32() & 31
+        let ref_idc = (u.list[i][0].to_u32() >> 5) & 3
+        let payload = transfuse.bits.unescape(u.list[i][1..]).bytes
+        if kind == 7 {
+            let parsed = try transfuse.h264.parse_sps(payload)
+            if parsed is .Ok(p) { sps[p.id.to_u64()] = .Some(p.clone()) }
+        } else if kind == 8 {
+            let parsed = try transfuse.h264.parse_pps(payload, sps)
+            if parsed is .Ok(p) { pps[p.id.to_u64()] = .Some(p.clone()) }
+        }
+        if !(kind is 1 | 2 | 5) || rng.below(every) > 0 { continue }
+        let before = try transfuse.h264.parse_slice_header(payload, kind, ref_idc, sps, pps)
+        let .Ok(h) = before else { continue }
+        for _ in 0..TRIES {
+            let changed = flip_some(payload, h.data_pos, mut rng)
+            let after = try transfuse.h264.parse_slice_header(changed, kind, ref_idc, sps, pps)
+            let .Ok(x) = after else { continue }
+            if x.data_pos != h.data_pos || x.first_mb != h.first_mb { continue }
+            u.set_payload(i, changed)
+            break
+        }
+    }
+}

@@ -6,16 +6,17 @@ struct Flight {
     grid: Option<FilterGrid>
     rules: Vec<FilterRule>
     lines: RowLines
-    filtered: DeblockLines
+    /// See `Finished`.
+    filtered: Vec<std.sync.Atomic<u64>>
 }
 
-fn Flight.new() -> Flight { Flight { filters: false, grid: .None, rules: [], lines: RowLines.new(), filtered: DeblockLines.new() } }
+fn Flight.new() -> Flight { Flight { filters: false, grid: .None, rules: [], lines: RowLines.new(), filtered: [] } }
 
 fn Flight.reset(mut f: Flight, c: DeblockContext) {
     let g = FilterGrid.of(c)
     f.filters = has_work(c, g)
     f.rules = rules_of(c)
-    f.filtered.reset(g, KEPT_ROWS)
+    reset_progress(mut f.filtered, g.high)
     f.lines.reset(c.syntax.mbs_wide, c.syntax.mbs_high, c.layout.format.chroma)
     f.grid = .Some(move g)
 }
@@ -52,59 +53,25 @@ fn need_lines(m: Motion, target: RefPic, sps: Sps, mbaff: bool, mut needs: [u64]
     }
 }
 
-/// Reconstructs and filters row `y` and puts it into plane `first_plane` of `canvas` and those after it. The
-/// bottom lines, which the row below still changes, follow with that one. Returns how many lines of the picture are final
-/// once the rows above are in place too.
+/// Reconstructs and filters row `y` and puts it into plane `first_plane` of `canvas` and those after it. The row below
+/// still changes the bottom lines there. Returns how many lines of the picture are final once the rows above are in place too.
 @overflow(wrap)
 fn Flight.draw_row(f: Flight, ctx: ReconContext, y: u64, canvas: transfuse.media.Canvas, first_plane: u64, mut part: Vec<i16>) -> u64 {
     let mbaff = ctx.is_mbaff()
-    let structure = ctx.target.structure
-    let rows = RowGeometry.of(ctx.layout, structure, mbaff)
+    let rows = RowGeometry.of(ctx.layout, ctx.target.structure, mbaff)
     let len = rows.rows * ctx.layout.row
     if part.len() != len { part = Vec.filled(len, 0i16) }
     recon_row(ctx, y, mut part)
-    let below = f.filtered.below()
-    if f.filters && f.grid is .Some(g) {
-        let c = DeblockContext { layout: ctx.layout.clone(), target: ctx.target, pps: ctx.pps, slices: ctx.slices, syntax: ctx.syntax, motion: ctx.motion }
-        c.filter_part(g, f.rules, y, mut part, rows, below)
-    }
-    let last = y + 1 == row_count(ctx.syntax, mbaff)
     let high = if mbaff { 32u64 } else { 16 }
-    let planes = if ctx.layout.format.chroma is .Mono { 1u64 } else { 3 }
-    for p in 0..planes {
-        let lines = high >> (if p == 0 { 0 } else { ctx.layout.format.chroma.shift_y() })
-        let to = PlaneRow { rows, structure, plane: p, first: y * lines, onto: first_plane + p }
-        to.put(canvas, part, 0, lines - (if f.filters && !last { held_lines(ctx.layout.format.chroma, p, mbaff) } else { 0 }))
+    let .Some(g) = f.grid else { return 0 }
+    let planes = canvas.planes
+    planes[0] = canvas.planes[first_plane]
+    let done = Finished { canvas, planes: of_structure(planes, ctx.target.structure), progress: f.filtered }
+    if !f.filters {
+        done.store(g, part, rows, y, 0, g.wide, high)
+        return (y + 1) * high
     }
-    if f.filters && y > 0 && f.grid is .Some(g) {
-        // Filtering waits only where it changes the row above.
-        wait_for(below.progress, y - 1, ctx.syntax.mbs_wide)
-        restore_part(mbaff, g, mut part, rows, below, y - 1)
-        for p in 0..planes {
-            let lines = high >> (if p == 0 { 0 } else { ctx.layout.format.chroma.shift_y() })
-            let to = PlaneRow { rows, structure, plane: p, first: (y - 1) * lines, onto: first_plane + p }
-            to.put(canvas, part, lines - held_lines(ctx.layout.format.chroma, p, mbaff), lines)
-        }
-    }
-    (y + 1) * high - (if f.filters && !last { 4 } else { 0 })
-}
-
-/// How many lines of a row filtering the row below can change: three of a plane filtered like luma, else one, and up
-/// to four or two where fields are filtered apart.
-priv fn held_lines(chroma: transfuse.media.Chroma, plane: u64, mbaff: bool) -> u64 {
-    if plane == 0 || chroma is .C444 { if mbaff { 4 } else { 3 } } else if mbaff { 2 } else { 1 }
-}
-
-/// A row of one plane: line `first` of the frame or field and those after it. `onto` is the canvas's plane.
-priv struct PlaneRow { rows: RowGeometry, structure: Structure, plane: u64, first: u64, onto: u64 }
-
-/// Stores lines `from..to` of the row.
-@inline @overflow(wrap)
-priv fn PlaneRow.put(r: PlaneRow, canvas: transfuse.media.Canvas, part: [i16], from: u64, to: u64) {
-    let wide = canvas.planes[r.onto].width
-    for l in from..to {
-        let at = r.rows.at[r.plane] + l * r.rows.stride[r.plane]
-        let line = match r.structure { .Frame => r.first + l, .Top => 2 * (r.first + l), .Bottom => 2 * (r.first + l) + 1 }
-        canvas.put(canvas.line(r.onto, line), part[at..at + wide])
-    }
+    let c = DeblockContext { layout: ctx.layout.clone(), target: ctx.target, pps: ctx.pps, slices: ctx.slices, syntax: ctx.syntax, motion: ctx.motion }
+    c.filter_part(g, f.rules, y, mut part, rows, done)
+    (y + 1) * high - (if y + 1 < row_count(ctx.syntax, mbaff) { 4 } else { 0 })
 }

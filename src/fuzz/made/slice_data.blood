@@ -1,0 +1,86 @@
+namespace transfuse.fuzz
+
+/// One slice as a NAL unit without start code: the coding tree blocks of `syn` from `h.segment_addr` on that have the same
+/// `Ctb.slice`. `cus` are its coding units in decoding order. With wavefronts each row is a substream.
+fn made_slice(syn: transfuse.hevc.PictureSyntax, cus: [transfuse.hevc.encode.CodingUnit], sps: transfuse.hevc.Sps, pps: transfuse.hevc.Pps, h: transfuse.hevc.SliceHeader) -> Vec<u8> {
+    let init = transfuse.hevc.encode.initial_states(h)
+    let s = transfuse.hevc.encode.SliceWriter { c: transfuse.bits.CabacEncoder.start([]), ctx: init }
+    let first = h.segment_addr.to_u64()
+    let wide = sps.ctbs_wide
+    // How rows are coded makes no difference to what is in them.
+    let p = transfuse.hevc.encode.CodeParams.of(sps, transfuse.hevc.Pps { wavefront: false, ..pps.clone() }, h)
+    let w = SliceWalk {
+        next: 0, near: transfuse.hevc.encode.Neighbours.start(), qp: transfuse.hevc.encode.QpState.start(h.qp),
+        above: [transfuse.hevc.encode.NO_NEIGHBOUR for _ in 0..wide],
+    }
+    let after_second = init
+    let starts: Vec<u64> = []
+    for addr in first..syn.ctbs.len() {
+        w.put_ctb(mut s, p, sps, syn, cus, addr, first)
+        if addr % wide == 1 { after_second = s.ctx }
+        let more = addr + 1 < syn.ctbs.len() && syn.ctbs[addr + 1].slice == syn.ctbs[addr].slice
+        s.terminate(!more)
+        if !more { break }
+        if !pps.wavefront || (addr + 1) % wide != 0 { continue }
+        // end_of_subset_one_bit. The next row starts from the state after the second block of this one, if the slice has that.
+        s.terminate(true)
+        starts.push(s.c.bytes.len())
+        s.ctx = if wide > 1 && addr + 2 >= first + wide { after_second } else { init }
+        w.qp = transfuse.hevc.encode.QpState.start(h.qp)
+    }
+    assert w.next == cus.len()
+    made_slice_unit(h, sps, pps, s.c.bytes, starts)
+}
+
+/// What the next coding tree block depends on.
+priv struct SliceWalk {
+    /// Index of the next coding unit.
+    next: u64
+    near: transfuse.hevc.encode.Neighbours
+    qp: transfuse.hevc.encode.QpState
+    /// By column.
+    above: Vec<transfuse.hevc.encode.NearEdge>
+}
+
+/// `coding_tree_unit()` (7.3.8.2) of a slice that starts at `first`.
+priv fn SliceWalk.put_ctb(
+    mut w: SliceWalk, mut s: transfuse.hevc.encode.SliceWriter, p: transfuse.hevc.encode.CodeParams, sps: transfuse.hevc.Sps,
+    syn: transfuse.hevc.PictureSyntax, cus: [transfuse.hevc.encode.CodingUnit], addr: u64, first: u64,
+) {
+    let wide = sps.ctbs_wide
+    let x = addr % wide
+    let has_left = x > 0 && addr > first
+    let has_top = addr >= first + wide
+    if !has_left { w.near = transfuse.hevc.encode.Neighbours.start() }
+    w.near.next_ctb(if has_top { .Some(w.above[x]) } else { .None })
+    transfuse.hevc.encode.put_sao(
+        mut s, p, syn.ctbs[addr].sao, if has_left { .Some(syn.ctbs[addr - 1].sao) } else { .None }, if has_top { .Some(syn.ctbs[addr - wide].sao) } else { .None },
+    )
+    w.put_quadtree(mut s, p, sps, syn, cus, x << p.log2_ctb.to_u64(), (addr / wide) << p.log2_ctb.to_u64(), p.log2_ctb)
+    w.above[x] = w.near.bottom()
+}
+
+/// `coding_quadtree()` (7.3.8.4): a node is split if the next coding unit is smaller.
+priv fn SliceWalk.put_quadtree(
+    mut w: SliceWalk, mut s: transfuse.hevc.encode.SliceWriter, p: transfuse.hevc.encode.CodeParams, sps: transfuse.hevc.Sps,
+    syn: transfuse.hevc.PictureSyntax, cus: [transfuse.hevc.encode.CodingUnit], x: u64, y: u64, log2: u32,
+) {
+    let size = 1u64 << log2.to_u64()
+    let cu = cus[w.next]
+    let split = cu.log2.to_u32() < log2
+    if x + size <= sps.width && y + size <= sps.height && log2 > p.log2_min_cb { transfuse.hevc.encode.put_split(mut s, p, w.near, x, y, log2, split) }
+    if split {
+        let half = size >> 1
+        for i in 0..4u64 {
+            let (cx, cy) = (x + (i & 1) * half, y + (i >> 1) * half)
+            if cx < sps.width && cy < sps.height { w.put_quadtree(mut s, p, sps, syn, cus, cx, cy, log2 - 1) }
+        }
+        return
+    }
+    w.next += 1
+    let pus = cu.pus_at.to_u64()
+    let tbs = cu.tbs_at.to_u64()
+    transfuse.hevc.encode.put_coding_unit(
+        mut s, p, mut w.near, mut w.qp, cu, syn.pus[pus..pus + cu.pus_len.to_u64()], syn.tbs[tbs..tbs + cu.tbs_len.to_u64()], syn.levels,
+    )
+}

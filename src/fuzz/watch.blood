@@ -47,7 +47,7 @@ pub struct Lane {
 }
 
 /// Runs a lane until `stop_ns`. When a child ends, the next one goes on from there.
-pub fn watch(lane: Lane, setup: Setup, stop_ns: u64) -> Log needs { std.sys.Process, std.sys.Clock } {
+pub fn watch(lane: Lane, setup: Setup, stop_ns: u64) -> Log needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let log = Log.new()
     let next = lane.first
     let left = lane.count
@@ -69,8 +69,27 @@ pub fn watch(lane: Lane, setup: Setup, stop_ns: u64) -> Log needs { std.sys.Proc
     log
 }
 
+/// How many times the time limit a case may take while it is busy.
+priv const PATIENCE: u64 = 10
+
+/// In how many percent of samples over a second some thread of a process runs, wants to run, or waits for a disk or memory.
+priv fn busy_share(pid: u32) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let busy = 0u64
+    for _ in 0..50u32 {
+        let any = false
+        for t in std.sys.Fs.list("/proc/$pid/task") ?? [] {
+            // The state comes after the name, which is in parentheses.
+            let words = (std.sys.Fs.read_text("/proc/$pid/task/${t.name}/stat") ?? "").split(") ")
+            if words.len() > 1 && (words[1].starts_with("R") || words[1].starts_with("D")) { any = true }
+        }
+        if any { busy += 1 }
+        std.time.sleep(std.time.millis(20))
+    }
+    2 * busy
+}
+
 /// Runs one child until it ends, fails or reaches `stop_ns`, and returns whether it was the last.
-priv fn follow(args: [str], threads: u64, setup: Setup, stop_ns: u64, mut log: Log) -> bool needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+priv fn follow(args: [str], threads: u64, setup: Setup, stop_ns: u64, mut log: Log) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let cmd = std.sys.command("bash")
     // Address space beyond this makes an allocation trap instead of taking the machine's memory. Every
     // thread reserves far more than it uses.
@@ -90,8 +109,17 @@ priv fn follow(args: [str], threads: u64, setup: Setup, stop_ns: u64, mut log: L
         let now = std.sys.Clock.now()
         if now >= stop_ns { return true }
         if now > since + setup.timeout_ns {
-            log.fail_case(running ?? 0, "hang", "still running after ${setup.timeout_ns / 1_000_000_000} s")
-            return false
+            // A slow machine leaves threads waiting for a processor. In a hang they wait for each other.
+            let busy = busy_share(child.pid())
+            let seconds = (std.sys.Clock.now() - since) / 1_000_000_000
+            if busy < 50 {
+                log.fail_case(running ?? 0, "hang", "after $seconds s, no thread wants to run in ${100 - busy}% of samples")
+                return false
+            }
+            if now > since + PATIENCE * setup.timeout_ns {
+                log.fail_case(running ?? 0, "endless", "still busy after $seconds s")
+                return false
+            }
         }
         chunk.clear()
         let got = try { child.read_stdout_within(mut chunk, 200_000_000)? } catch {

@@ -4,7 +4,7 @@ namespace transfuse.fuzz
 /// failure of `kind`.
 priv fn fails_alike(data: [u8], number: u64, kind: str, threads: [u64], path: str, setup: Setup) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     std.sys.Fs.write_atomic(path, data) ?? return false
-    let args = ["--file", path.clone(), "--case-number", "$number", "--ffmpeg", if kind.starts_with("FFmpeg") { "1" } else { "0" }].to_vec()
+    let args = ["--file", path.clone(), "--case-number", "$number", "--ffmpeg", if kind.starts_with("FFmpeg") || kind.starts_with("two programs") { "1" } else { "0" }].to_vec()
     for a in setup.selection { args.push(a.clone()) }
     let logs: Vec<Log> = []
     for t in threads {
@@ -23,6 +23,8 @@ pub fn shrink(move c: Case, number: u64, kind: str, threads: [u64], path: str, s
         std.sys.Fs.write_atomic(path, c.data()) ?? ()
         return false
     }
+    // Without any of its parts it would no longer be a valid stream.
+    if c.job is .Check { .. } { return true }
     // A video file needs its header.
     let first = if c.job is .Encode { .. } { 1u64 } else { 0 }
     let step = std.num.max(1, c.parts.len() / 2)

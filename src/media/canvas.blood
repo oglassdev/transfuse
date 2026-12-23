@@ -196,37 +196,107 @@ pub fn Canvas.copy_block(c: Canvas, p: Plane, x: i32, y: i32, w: u64, h: u64, mu
 
 /// Stores a run of samples whose length and place are multiples of eight.
 @inline @overflow(wrap)
-pub fn Canvas.put(c: Canvas, at: u64, s: [i16]) {
+pub fn Canvas.put(c: Canvas, at: u64, s: [i16]) { c.put_lines(at, 0, s, s.len(), 0, 1) }
+
+/// Stores `h` lines of `w` samples, which are `stride` apart in the canvas and `row` apart in `s`. `at` and `w` are
+/// multiples of eight.
+@inline @overflow(wrap)
+pub fn Canvas.put_lines(c: Canvas, at: u64, stride: u64, s: [i16], w: u64, row: u64, h: u64) {
     let words: [std.sync.Atomic<u64>] = c.words
     if c.deep {
-        let to = words[at / 4..at / 4 + s.len() / 4]
-        let i = 0u64
-        while i + 1 < to.len() {
-            let v = [0u8; 16]
-            std.simd.i16x8.store(std.simd.i16x8.load_slice(s, 4 * i), mut v, 0)
-            to[i].store(std.bytes.load_u64_le(v, 0), .Relaxed)
-            to[i + 1].store(std.bytes.load_u64_le(v, 8), .Relaxed)
-            i += 2
+        for y in 0..h {
+            let line = s[y * row..y * row + w]
+            let to = words[(at + y * stride) / 4..(at + y * stride + w) / 4]
+            for i in 0..w / 8 { set_eight(to[2 * i..2 * i + 2], std.simd.i16x8.load_slice(line, 8 * i)) }
         }
         return
     }
-    let to = words[at / 8..at / 8 + s.len() / 8]
-    let i = 0u64
-    let t = [0u8; 16]
-    let even = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 128, 128, 128, 128, 128, 128, 128, 128])
-    while i + 1 < to.len() {
-        let v = [0u8; 32]
-        std.simd.i16x16.store(std.simd.i16x16.load_slice(s, 8 * i), mut v, 0)
-        std.simd.u8x16.store(std.simd.u8x16.load(v, 0).swizzle(even), mut t, 0)
-        to[i].store(std.bytes.load_u64_le(t, 0), .Relaxed)
-        std.simd.u8x16.store(std.simd.u8x16.load(v, 16).swizzle(even), mut t, 0)
-        to[i + 1].store(std.bytes.load_u64_le(t, 0), .Relaxed)
-        i += 2
+    // Columns of fixed widths, which the compiler unrolls and checks the bounds of once a line.
+    let x = 0u64
+    while x + 128 <= w { pack_lines(words, at + x, stride, s, x, 128, row, h); x += 128 }
+    if x + 64 <= w { pack_lines(words, at + x, stride, s, x, 64, row, h); x += 64 }
+    if x + 32 <= w { pack_lines(words, at + x, stride, s, x, 32, row, h); x += 32 }
+    while x < w { pack_lines(words, at + x, stride, s, x, 8, row, h); x += 8 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn pack_lines(words: [std.sync.Atomic<u64>], at: u64, stride: u64, s: [i16], x: u64, w: u64, row: u64, h: u64) {
+    let n = w / 8
+    for y in 0..h {
+        let line = s[x + y * row..x + y * row + w]
+        let to = words[(at + y * stride) / 8..(at + y * stride) / 8 + n]
+        for i in 0..n / 4 {
+            pack_words(to[4 * i..4 * i + 4], std.simd.i16x16.load_slice(line, 32 * i), std.simd.i16x16.load_slice(line, 32 * i + 16))
+        }
+        if n == 1 { to[0].store(pack_eight(std.simd.i16x8.load_slice(line, 0)), .Relaxed) }
     }
-    if i < to.len() {
-        let v = 0u64
-        for k in 0..8u64 { v = v | (s[8 * i + k].to_u64() << (8 * k)) }
-        to[i].store(v, .Relaxed)
+}
+
+/// `put` for a few samples.
+@inline(always) @overflow(wrap)
+pub fn Canvas.set(c: Canvas, at: u64, s: [i16]) {
+    let words: [std.sync.Atomic<u64>] = c.words
+    let n = s.len() / 8
+    if c.deep {
+        let to = words[at / 4..at / 4 + 2 * n]
+        for i in 0..n { set_eight(to[2 * i..2 * i + 2], std.simd.i16x8.load_slice(s, 8 * i)) }
+        return
+    }
+    let to = words[at / 8..at / 8 + n]
+    for i in 0..n { to[i].store(pack_eight(std.simd.i16x8.load_slice(s, 8 * i)), .Relaxed) }
+}
+
+/// Stores 32 samples as four words of bytes.
+@inline(always)
+priv fn pack_words(to: [std.sync.Atomic<u64>], a: simd<i16, 16>, b: simd<i16, 16>) {
+    let t = [0u8; 32]
+    std.simd.i16x16.store(a, mut t, 0)
+    let x = std.simd.u8x32.load(t, 0).to_array()
+    std.simd.i16x16.store(b, mut t, 0)
+    let y = std.simd.u8x32.load(t, 0).to_array()
+    std.simd.u8x32.store(std.simd.u8x32.from_array([
+        x[0], x[2], x[4], x[6], x[8], x[10], x[12], x[14], x[16], x[18], x[20], x[22], x[24], x[26], x[28], x[30],
+        y[0], y[2], y[4], y[6], y[8], y[10], y[12], y[14], y[16], y[18], y[20], y[22], y[24], y[26], y[28], y[30],
+    ]), mut t, 0)
+    for w in 0..4u64 { to[w].store(std.bytes.load_u64_le(t, 8 * w), .Relaxed) }
+}
+
+/// Eight samples as the bytes of a word.
+@inline(always)
+priv fn pack_eight(v: simd<i16, 8>) -> u64 {
+    let t = [0u8; 16]
+    std.simd.i16x8.store(v, mut t, 0)
+    let x = std.simd.u8x16.load(t, 0).to_array()
+    std.simd.u8x16.store(std.simd.u8x16.from_array([x[0], x[2], x[4], x[6], x[8], x[10], x[12], x[14], 0, 0, 0, 0, 0, 0, 0, 0]), mut t, 0)
+    std.bytes.load_u64_le(t, 0)
+}
+
+/// Stores eight samples in two words of a deep canvas.
+@inline(always)
+priv fn set_eight(to: [std.sync.Atomic<u64>], v: simd<i16, 8>) {
+    let t = [0u8; 16]
+    std.simd.i16x8.store(v, mut t, 0)
+    to[0].store(std.bytes.load_u64_le(t, 0), .Relaxed)
+    to[1].store(std.bytes.load_u64_le(t, 8), .Relaxed)
+}
+
+/// Copies `out.len()` samples from `at` to `out`. Both are multiples of eight.
+@inline(always) @overflow(wrap)
+pub fn Canvas.get(c: Canvas, at: u64, mut out: [i16]) {
+    let words: [std.sync.Atomic<u64>] = c.words
+    let n = out.len() / 8
+    if c.deep {
+        let from = words[at / 4..at / 4 + 2 * n]
+        for i in 0..n { put_eight(from[2 * i].load(.Relaxed), from[2 * i + 1].load(.Relaxed), mut out, 8 * i) }
+        return
+    }
+    let from = words[at / 8..at / 8 + n]
+    for i in 0..n {
+        let t = [0u8; 16]
+        std.bytes.store_u64_le_slice(mut t, 0, from[i].load(.Relaxed))
+        let x = std.simd.u8x16.load(t, 0).to_array()
+        std.simd.u8x16.store(std.simd.u8x16.from_array([x[0], 0, x[1], 0, x[2], 0, x[3], 0, x[4], 0, x[5], 0, x[6], 0, x[7], 0]), mut t, 0)
+        std.simd.i16x8.store_slice(std.simd.i16x8.load(t, 0), mut out, 8 * i)
     }
 }
 

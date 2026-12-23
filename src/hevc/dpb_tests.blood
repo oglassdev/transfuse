@@ -149,6 +149,26 @@ test "the nearest picture stands in for a missing reference, or a grey one if th
     assert empty.lacks_reference
 }
 
+test "a picture of another size that still waits to be shown never stands in" {
+    let d = Dpb.new()
+    let out: Vec<Action> = []
+    let small = Sps { max_reorder: 3, ..small_sps() }
+    let large = Sps { width: 128, ctbs_wide: 8, ..small.clone() }
+    let _ = d.begin(small, picture_header(19, 1, []), mut out)
+    d.finish(mut out)
+    let changed = d.begin(large, picture_header(1, 5, []), mut out)
+    assert d.stand_in is .None
+    d.finish(mut out)
+    // The first picture is nearer to both this one and the reference it lacks.
+    let h = picture_header(1, 2, [-1])
+    h.num_ref = [1, 0]
+    let _ = d.begin(large, h, mut out)
+    let refs = d.slice_refs(h)?
+    assert out.is_empty() && refs.lists[0][0].slot == changed.slot
+    let near = d.stand_in ?? RefPic { slot: 99, poc: 0, long_term: false }
+    assert near.slot == changed.slot
+}
+
 test "the picture itself is the last reference, and always in list 0" {
     let d = Dpb.new()
     let out: Vec<Action> = []

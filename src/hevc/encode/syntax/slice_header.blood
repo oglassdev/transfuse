@@ -64,7 +64,7 @@ priv fn put_inter_fields(mut w: transfuse.bits.BitWriter, h: transfuse.hevc.Slic
 }
 
 /// `pred_weight_table()` (7.3.6.3). Default weights are sent as absent.
-priv fn put_weights(mut w: transfuse.bits.BitWriter, t: transfuse.hevc.WeightTable, sps: transfuse.hevc.Sps) {
+fn put_weights(mut w: transfuse.bits.BitWriter, t: transfuse.hevc.WeightTable, sps: transfuse.hevc.Sps) {
     let has_chroma = !(sps.chroma is .Mono)
     w.ue(t.luma_denom)
     if has_chroma { w.se(t.chroma_denom.to_i32() - t.luma_denom.to_i32()) }

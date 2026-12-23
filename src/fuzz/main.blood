@@ -19,7 +19,7 @@ pub struct Cli {
     pub jobs: Option<u64>
     @cli.Command(default: "20", value_name: "SECONDS", help: "Time limit per case")
     pub timeout: u64
-    @cli.Command(default: "1700", value_name: "MB", help: "Peak memory limit per case, or 0 for none, which a build with --tsan or --asan needs")
+    @cli.Command(default: "2200", value_name: "MB", help: "Peak memory limit per case, or 0 for none, which a build with --tsan or --asan needs")
     pub memory: u64
     @cli.Command(default: "corpus", value_name: "DIR", help: "Folder with the conformance streams")
     pub corpus: str
@@ -29,6 +29,8 @@ pub struct Cli {
     pub out: str
     @cli.Command(default: "1", value_name: "N", help: "Let FFmpeg check one in N encoded streams, or 0 for none")
     pub ffmpeg: u64
+    @cli.Command(value_name: "OLD,NEW", help: "Also decode every damaged stream with two transfuse programs, which must give the same frames and both succeed or both fail")
+    pub against: Option<str>
     @cli.Command(value_name: "FIRST,STEP,COUNT", help: "Used by the program itself: run these cases in this process")
     pub worker: Option<str>
     @cli.Command(value_name: "PATH", help: "Used by the program itself: run --case-number with this file in this process")
@@ -57,15 +59,17 @@ priv fn run_all(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process
         }
     }
     let filters = [std.text.lower(f) for f in c.filters]
+    let against: Vec<str> = if c.against is .Some(two) { two.split(",") } else { [] }
+    if !(against.len() is 0 | 2) { fail std.sys.io(.Invalid, "--against") }
     let streams = [s.clone() for s in everything if is_wanted(s, filters)]
-    let supply = Supply { encoders: encoders_in(filters), streams: move streams, everything: move everything, seed: c.seed }
-    if supply.streams.is_empty() && supply.encoders.is_empty() { fail std.sys.io(.Invalid, "no stream matches") }
+    let supply = Supply { encoders: encoders_in(filters), makes: filters.is_empty() || filters.any({ f => MADE.contains(f) }), streams: move streams, everything: move everything, seed: c.seed }
+    if supply.streams.is_empty() && supply.encoders.is_empty() && !supply.makes { fail std.sys.io(.Invalid, "no stream matches") }
     if c.file is .Some(path) {
         let number = c.case_number ?? 0
         let one = supply.case(number)?
         if one.job is .Encode { recipe } { one.job = .Encode { recipe: Recipe { expected: .Any, ..recipe } } }
         one.parts = [std.sys.Fs.read(path)?]
-        let _ = run_case(number, one, if c.ffmpeg > 0 { .Some("$path.h264") } else { .None })?
+        let _ = run_case(number, one, if c.ffmpeg > 0 { .Some("$path.h264") } else { .None }, against)?
         return 0
     }
     if c.worker is .Some(lane) {
@@ -75,7 +79,7 @@ priv fn run_all(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process
             let number = words[0] + i * words[1]
             let checked = c.ffmpeg > 0 && std.rand.splitmix_mix(number) % c.ffmpeg == 0
             // Memory stays with the process, so the cases after a large one need a new one to be measured.
-            if run_case(number, supply.case(number)?, if checked { .Some("${c.out}/seed${c.seed}-case$number.h264") } else { .None })? > 300_000 { break }
+            if run_case(number, supply.case(number)?, if checked { .Some("${c.out}/seed${c.seed}-case$number.h264") } else { .None }, against)? > 300_000 { break }
         }
         return 0
     }
@@ -84,6 +88,7 @@ priv fn run_all(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process
     for t in threads { if t < 1 || t > 64 { fail std.sys.io(.Invalid, "--threads") } }
     std.sys.Fs.make_dir_all(c.out)?
     let selection = ["--seed", "${c.seed}", "--corpus", c.corpus.clone(), "--official", c.official.clone(), "--out", c.out.clone()].to_vec()
+    if c.against is .Some(two) { selection.push("--against"); selection.push(two.clone()) }
     for f in c.filters { selection.push(f.clone()) }
     let setup = Setup { program: std.sys.Process.self_path()?, selection, timeout_ns: c.timeout * 1_000_000_000, limit_mb: c.memory }
     let jobs = std.num.max(1, c.jobs ?? std.num.min(transfuse.conform.default_jobs(), 8))
@@ -104,10 +109,11 @@ priv fn run_all(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process
         let f = found[i]
         let one = supply.case(f.number)?
         let source = one.source.clone()
-        let kind = match one.job { .Decode { codec, .. } => transfuse.conform.codec_name(codec), .Encode { recipe } => "encode-${transfuse.conform.codec_name(recipe.codec)}" }
-        let path = "${c.out}/$kind-seed${c.seed}-case${f.number}.${if one.job is .Decode { .. } { "bin" } else { "video" }}"
+        let kind = match one.job { .Decode { codec, .. } => transfuse.conform.codec_name(codec), .Check { .. } => "made-hevc", .Encode { recipe } => "encode-${transfuse.conform.codec_name(recipe.codec)}" }
+        let path = "${c.out}/$kind-seed${c.seed}-case${f.number}.${if one.job is .Encode { .. } { "video" } else { "bin" }}"
         let command = match one.job {
             .Decode { conceal, .. } => "out/transfuse decode $path -o /dev/null -t ${f.threads}${if conceal { "" } else { " --strict" }}",
+            .Check { .. } => "out/transfuse decode $path -o /dev/null -t ${f.threads} --strict",
             .Encode { recipe } => "out/transfuse encode $path -o $path.h264 ${recipe.arguments()} -t ${f.threads}",
         }
         let counts = if f.kind == DEPENDS { [threads[0], f.threads].to_vec() } else { [f.threads].to_vec() }

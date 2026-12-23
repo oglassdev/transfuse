@@ -15,6 +15,7 @@ struct Entry {
     /// Counts up in decoding order. Damaged streams can repeat an order count, and slot numbers depend on the
     /// batches, so this decides between equals.
     number: u64 = 0
+    format: Option<transfuse.media.Format> = .None
     /// Stands in for a missing picture.
     grey: bool = false
     /// Can stand in for others: it was a reference or waited for output when the current picture began.
@@ -116,7 +117,7 @@ priv fn Dpb.used_slots(d: Dpb) -> u32 {
 }
 
 priv fn Dpb.take_slot(mut d: Dpb, entry: Entry) -> u16 {
-    let e = Entry { number: d.next, ..entry }
+    let e = Entry { number: d.next, format: d.format, ..entry }
     d.next += 1
     for i in 0..d.entries.len() {
         if d.entries[i].rested { d.entries[i] = e; return i.to_u16() }
@@ -205,7 +206,7 @@ pub fn Dpb.begin(mut d: Dpb, sps: Sps, h: SliceHeader, mut out: Vec<Action>) -> 
     // Leading pictures (6 to 9) and sub-layer non-reference pictures never anchor (8.3.1).
     if h.temporal_id == 0 && !(h.nal_type <= 14 && h.nal_type & 1 == 0) && !(h.nal_type >= 6 && h.nal_type <= 9) { d.anchor = poc }
 
-    for e in mut d.entries { e.intact = !e.is_free() && !e.grey && d.format == .Some(sps.format()) }
+    for e in mut d.entries { e.intact = !e.is_free() && !e.grey && e.format == .Some(sps.format()) }
     d.stand_in = d.nearest(poc, restart)
     for i in 0..3u64 { d.sets[i].clear() }
     let missing: Vec<[u64; 2]> = []

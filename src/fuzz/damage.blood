@@ -19,9 +19,9 @@ pub fn Units.parts(u: Units) -> Vec<Vec<u8>> {
 }
 
 @derive(Copy, Eq)
-priv enum Role { Slice, Sps, OtherSet, Other }
+enum Role { Slice, Sps, OtherSet, Other }
 
-priv fn Units.role(u: Units, i: u64) -> Role {
+fn Units.role(u: Units, i: u64) -> Role {
     let first = u.list[i][0].to_u32()
     match u.codec {
         .H264 => match first & 31 { 1 | 5 => .Slice, 7 => .Sps, 8 => .OtherSet, _ => .Other },
@@ -32,7 +32,7 @@ priv fn Units.role(u: Units, i: u64) -> Role {
     }
 }
 
-priv fn header_len(codec: transfuse.Codec) -> u64 { match codec { .H264 => 1, .Hevc => 2 } }
+fn header_len(codec: transfuse.Codec) -> u64 { match codec { .H264 => 1, .Hevc => 2 } }
 
 /// Keeps a part short enough to decode in some milliseconds: the parameter sets and slices of a
 /// random length, usually from the start.
@@ -56,7 +56,7 @@ pub fn Units.shorten(mut u: Units, mut rng: std.rand.Rng) {
 pub fn Units.damage(mut u: Units, donor: Units, mut rng: std.rand.Rng) {
     for _ in 0..1 + std.num.min(rng.below(4), rng.below(4)) {
         if u.list.is_empty() { return }
-        match rng.below(18) {
+        match rng.below(24) {
             0 | 1 | 2 => { let i = u.pick_header(mut rng); u.flip_bits(i, true, mut rng) },
             3 | 4 | 5 => { let i = u.pick_header(mut rng); u.change_code(i, mut rng) },
             6 => { let i = rng.below(u.list.len()); u.flip_bits(i, false, mut rng) },
@@ -75,6 +75,8 @@ pub fn Units.damage(mut u: Units, donor: Units, mut rng: std.rand.Rng) {
             13 => u.resize_picture(mut rng),
             14 => u.borrow_sets(donor, mut rng),
             15 | 16 => u.lose_partitions(mut rng),
+            17 | 18 | 19 => u.damage_pictures(donor, mut rng),
+            20 | 21 | 22 => u.mislead(mut rng),
             _ => u.borrow_unit(donor, mut rng),
         }
     }

@@ -3,6 +3,8 @@ namespace transfuse.fuzz
 pub enum Job {
     /// Decode the parts: NAL units with start codes.
     Decode { codec: transfuse.Codec, conceal: bool },
+    /// The same for a valid stream.
+    Check { made: Made },
     /// Encode the parts: a file's header and pictures.
     Encode { recipe: Recipe },
 }
@@ -10,9 +12,11 @@ pub enum Job {
 /// Something to feed to a decoder or the encoder, in parts that can be left out to make it smaller.
 pub struct Case { pub job: Job, pub source: str, pub parts: Vec<Vec<u8>> }
 
-pub fn Case.data(c: Case) -> Vec<u8> {
+pub fn Case.data(c: Case) -> Vec<u8> { joined(c.parts) }
+
+priv fn joined(parts: [Vec<u8>]) -> Vec<u8> {
     let out: Vec<u8> = []
-    for p in c.parts { out.push_bytes(p) }
+    for p in parts { out.push_bytes(p) }
     out
 }
 
@@ -20,12 +24,16 @@ pub fn Case.data(c: Case) -> Vec<u8> {
 pub struct Supply {
     /// What to encode to.
     pub encoders: Vec<transfuse.Codec>
+    /// Make up H.265 streams.
+    pub makes: bool
     /// Streams to damage.
     pub streams: Vec<transfuse.conform.Stream>
     /// Streams to take NAL units from.
     pub everything: Vec<transfuse.conform.Stream>
     pub seed: u64
 }
+
+pub const MADE: str = "hevc/made"
 
 /// Case `number` of a seed: the same for every run with the same streams. Every third one is for the
 /// encoder, if both are wanted.
@@ -36,6 +44,17 @@ pub fn Supply.case(s: Supply, number: u64) -> Case needs { std.sys.Fs } fails { 
         if !s.everything.is_empty() && rng.below(6) == 0 { return s.transcoding_case(codec, mut rng)? }
         let (recipe, parts) = make_clip(codec, mut rng)
         return Case { job: .Encode { recipe }, source: "generated pictures", parts: move parts }
+    }
+    if s.makes && (s.streams.is_empty() || rng.below(4) == 0) {
+        let made = make_hevc(mut rng)
+        let units = Units { codec: .Hevc, list: [] }
+        for q in made.sequences { for n in q { units.list.push(n.clone()) } }
+        let source = MADE
+        if rng.below(2) == 0 { return Case { job: .Check { made: move made }, source, parts: units.parts() } }
+        let donor = Units { codec: .Hevc, list: [] }
+        for q in make_hevc(mut rng).sequences { for n in q { donor.list.push(n.clone()) } }
+        units.damage(donor, mut rng)
+        return Case { job: .Decode { codec: .Hevc, conceal: rng.below(2) == 0 }, source, parts: units.parts() }
     }
     let stream = s.streams[rng.below(s.streams.len())]
     let units = Units.split(stream.codec, std.sys.Fs.read(stream.path)?)
@@ -69,8 +88,7 @@ priv fn Supply.transcoding_case(s: Supply, to: transfuse.Codec, mut rng: std.ran
 
 /// Luma samples in as many pictures as there are NAL units.
 priv fn samples_in(units: Units, codec: transfuse.Codec) -> u64 {
-    let data: Vec<u8> = []
-    for p in units.parts() { data.push_bytes(p) }
+    let data = joined(units.parts())
     let format = try transfuse.stream_format(data, transfuse.bits.split_annexb(data), codec)
     if format is .Ok(f) { f.width * f.height * units.list.len() } else { 0 }
 }
@@ -119,10 +137,45 @@ pub fn hash_bytes(seed: u64, bytes: [u8]) -> u64 {
     h
 }
 
+/// A valid stream must decode without an error or damage. Several sequences in a row, and separate colour planes, must
+/// give the same as each of them by itself.
+priv fn check_made(made: Made, data: [u8]) -> Encoded needs { std.tasks.Tasks } {
+    let faults: Vec<Fault> = []
+    let outcome = conceal_outcome(.Hevc, data, mut faults)
+    if !outcome.ends_with(" decoded") { faults.push(Fault { kind: "a good stream was refused", details: outcome.clone() }) }
+    let shown = frames_of(data)
+    let alone: Vec<std.bytes.Bytes> = []
+    for p in (if made.planes.is_empty() { made.sequences.view_of() } else { made.planes.view_of() }) {
+        for f in frames_of(joined(Units { codec: .Hevc, list: [n.clone() for n in p] }.parts())) { alone.push(f.clone()) }
+    }
+    if made.planes.is_empty() {
+        if [hash_bytes(0, f) for f in shown] != [hash_bytes(0, f) for f in alone] { faults.push(Fault { kind: "sequences depend on each other", details: "${shown.len()} pictures" }) }
+    } else {
+        let count = alone.len() / 3
+        let same = shown.len() == count
+        for i in 0..std.num.min(count, shown.len()) {
+            let whole = std.bytes.Bytes.new()
+            for c in 0..3u64 { whole.push_bytes(alone[c * count + i].view_of()) }
+            if whole.view_of() != shown[i].view_of() { same = false }
+        }
+        if !same { faults.push(Fault { kind: "separate planes differ from the same planes alone", details: "${shown.len()} pictures" }) }
+    }
+    // FFmpeg turns later formats into the first one, and doesn't know separate planes.
+    let plain = made.planes.is_empty() && made.sequences.len() == 1 && !made.beyond_ffmpeg
+    Encoded { outcome, stream: if plain { data.to_vec() } else { [] }, shown: move shown, faults: move faults, bits: 8, codec: .Hevc, grey: [], missed: 0 }
+}
+
+priv fn frames_of(data: [u8]) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } {
+    let out: Vec<std.bytes.Bytes> = []
+    let _ = decode_all(.Hevc, data) { raw => out.push(std.bytes.Bytes.from_vec(raw.to_vec())) }
+    out
+}
+
 /// Runs a case and reports on standard output: `start N` before, `wrong N KIND: DETAILS` for every fault,
 /// then `done N MILLISECONDS PEAK_KB OUTCOME`. A trap ends the process in between. Lets FFmpeg check an
-/// encoded stream if there is a path to put it for that. Returns the peak.
-pub fn run_case(number: u64, c: Case, for_ffmpeg: Option<str>) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+/// encoded stream if there is a path to put it for that, and has the two programs in `against` decode anything else.
+/// Returns the peak.
+pub fn run_case(number: u64, c: Case, for_ffmpeg: Option<str>, against: [str]) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("start $number\n")?
     let data = c.data()
     std.sys.write_text("/proc/self/clear_refs", "5") ?? ()
@@ -133,14 +186,35 @@ pub fn run_case(number: u64, c: Case, for_ffmpeg: Option<str>) -> u64 needs { st
             let outcome = if conceal { conceal_outcome(codec, data, mut faults) } else { decode_outcome(codec, data) }
             Encoded { outcome, stream: [], shown: [], faults: move faults, bits: 8, codec, grey: [], missed: 0 }
         },
+        .Check { made } => check_made(made, data),
         .Encode { recipe } => encode_clip(recipe, c.parts),
     }
     let ms = (std.sys.Clock.now() - from) / 1_000_000
     let kb = peak_kb()
     if for_ffmpeg is .Some(path) { result.check_ffmpeg(path)? }
+    if for_ffmpeg is .Some(path) && !against.is_empty() && !(c.job is .Encode { .. }) {
+        if compare(against, path, data, if c.job is .Decode { conceal, .. } { conceal } else { true })? is .Some(f) { result.faults.push(f) }
+    }
     for f in result.faults { std.sys.Stdio.write_out("wrong $number ${f.kind}: ${f.details.replace("\n", "; ")}\n")? }
     std.sys.Stdio.write_out("done $number $ms $kb ${result.outcome}\n")?
     kb
+}
+
+/// Whether two programs disagree on the frames or on whether they succeed. What they say may differ.
+priv fn compare(programs: [str], path: str, data: Vec<u8>, conceal: bool) -> Option<Fault> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, data)?
+    defer std.sys.Fs.remove(path) ?? ()
+    let results = [decoded_by(p, path, conceal)? for p in programs]
+    if results[0] == results[1] { return .None }
+    .Some(Fault { kind: "two programs disagree", details: "${programs[0]}: ${results[0]}, ${programs[1]}: ${results[1]}" })
+}
+
+priv fn decoded_by(program: str, path: str, conceal: bool) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in ["decode", path.clone(), "-f", "framemd5", "-o", "-"] { cmd.args.push(a.clone()) }
+    if !conceal { cmd.args.push("--strict") }
+    let run = std.sys.run_bytes(cmd, 0)?
+    "${std.text.show(run.status)} with ${std.text.from_utf8_lossy(run.stdout).lines().len()} lines, hash ${hash_bytes(0, run.stdout)}"
 }
 
 /// Peak resident memory since `clear_refs` was last written.
