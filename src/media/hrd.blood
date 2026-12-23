@@ -4,12 +4,31 @@ namespace transfuse.media
 /// units if given.
 @derive(Copy, Eq)
 pub struct Hrd {
-    pub bits_per_second: u64
-    pub bits: u64
+    pub bits_per_second: u64 = 0
+    pub bits: u64 = 0
     /// Lengths of the fields that give times, in SEI messages.
-    pub initial_delay_len: u32
-    pub removal_delay_len: u32
-    pub output_delay_len: u32
+    pub initial_delay_len: u32 = 0
+    pub removal_delay_len: u32 = 0
+    pub output_delay_len: u32 = 0
+}
+
+/// `initial_cpb_removal_delay_length_minus1` and the two fields after it.
+pub fn Hrd.parse_lengths(mut h: Hrd, mut r: transfuse.bits.Reader) fails { Error } {
+    h.initial_delay_len = r.u(5)? + 1
+    h.removal_delay_len = r.u(5)? + 1
+    h.output_delay_len = r.u(5)? + 1
+}
+
+/// Reads `count` schedules and keeps the first. The shifts are the scales, which are coded before them, plus 6
+/// and 4. With `sub_pictures`, each has a second pair of values.
+pub fn Hrd.parse_schedules(mut h: Hrd, mut r: transfuse.bits.Reader, count: u32, rate_shift: u64, size_shift: u64, sub_pictures: bool) fails { Error } {
+    for i in 0..count {
+        let rate = (r.ue()?.to_u64() + 1) << rate_shift
+        let size = (r.ue()?.to_u64() + 1) << size_shift
+        if sub_pictures { for _ in 0..2u32 { let _ = r.ue()? } }
+        let _ = r.flag()?
+        if i == 0 { h.bits_per_second = rate; h.bits = size }
+    }
 }
 
 /// The time that fills the buffer, in units of 1/90000 s.

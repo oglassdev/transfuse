@@ -14,49 +14,18 @@ priv const P_SUB_SHAPES: [SubPart; 4] = [.S8x8, .S8x4, .S4x8, .S4x4]
 /// macroblock may use the 8x8 transform.
 @overflow(wrap)
 fn SliceWalk.inter(mut w: SliceWalk, mut p: PictureSyntax, st: ParseState, mut mb: Mb, mut right: BorderSyntax, mut bottom: BorderSyntax, kind: u32) -> bool fails { transfuse.media.Error } {
-    // Lists used by each quadrant.
-    let lists: [u8; 4] = [1; 4]
-    let whole = true
-    let one_ref = false
-    if w.kind is .P {
-        mb.part = if kind == 0 { .P16x16 } else if kind == 1 { .P16x8 } else if kind == 2 { .P8x16 } else { .P8x8 }
-        one_ref = kind == 4
-    } else if kind == 0 {
+    if w.kind is .B && kind == 0 {
         set_direct(mut mb)
         right.direct = true
         bottom.direct = true
         return w.direct_8x8_inference
-    } else if kind < 4 {
-        lists = [kind.to_u8(); 4]
-    } else if kind < 22 {
-        let both = B_LISTS[((kind - 4) >> 1).to_u64()]
-        let first = both & 3
-        let second = both >> 2
-        let rows = (kind & 1) == 0
-        mb.part = if rows { .P16x8 } else { .P8x16 }
-        lists = if rows { [first, first, second, second] } else { [first, second, first, second] }
-    } else {
-        mb.part = .P8x8
     }
-    if mb.part is .P8x8 {
-        for q in 0..4u64 {
-            if w.kind is .P {
-                let sub = if w.cabac { w.s.sub_type_p() } else { w.ue() }
-                if sub > 3 { fail .Malformed { what: "sub_mb_type" } }
-                mb.sub[q] = P_SUB_SHAPES[(sub & 3).to_u64()]
-            } else {
-                let sub = if w.cabac { w.s.sub_type_b() } else { w.ue() }
-                if sub > 12 { fail .Malformed { what: "sub_mb_type" } }
-                mb.sub[q] = B_SUB_SHAPES[(sub & 15).to_u64()]
-                lists[q] = B_SUB_LISTS[(sub & 15).to_u64()]
-                if sub == 0 { mb.direct |= (1u32 << q.to_u32()).to_u8() }
-            }
-            let direct = lists[q] == 0
-            whole = whole && (if direct { w.direct_8x8_inference } else { mb.sub[q] is .S8x8 })
-        }
-    }
+    let lists = w.partitions(mut mb, kind)
+    let whole = if mb.part is .P8x8 { w.sub_types(mut mb, mut lists)? } else { true }
     let count = if w.kind is .B { 2u64 } else { 1 }
     if w.cabac { w.load_motion(p, st, count) }
+    // P_8x8ref0 has no indices.
+    let one_ref = w.kind is .P && kind == 4
     // Field macroblocks of MBAFF frames refer to the fields of each listed frame.
     let fields = one_if(w.mbaff && w.field)
     for l in 0..count {
@@ -70,33 +39,7 @@ fn SliceWalk.inter(mut w: SliceWalk, mut p: PictureSyntax, st: ParseState, mut m
         }
     }
     for l in 0..count {
-        for part in 0..part_count(mb.part) {
-            let q = first_quadrant(mb.part, part)
-            if ((lists[q & 3] >> l.to_u8()) & 1) == 0 { continue }
-            let cell = l * 64 + 9 + (q & 1) * 2 + (q >> 1) * 16
-            match mb.part {
-                .P16x16 => w.vector(mut p.mvds, cell, 4, 4)?,
-                .P16x8 => w.vector(mut p.mvds, cell, 4, 2)?,
-                .P8x16 => w.vector(mut p.mvds, cell, 2, 4)?,
-                .P8x8 => match mb.sub[q & 3] {
-                    .S8x8 => w.vector(mut p.mvds, cell, 2, 2)?,
-                    .S8x4 => {
-                        w.vector(mut p.mvds, cell, 2, 1)?
-                        w.vector(mut p.mvds, cell + 8, 2, 1)?
-                    },
-                    .S4x8 => {
-                        w.vector(mut p.mvds, cell, 1, 2)?
-                        w.vector(mut p.mvds, cell + 1, 1, 2)?
-                    },
-                    .S4x4 => {
-                        w.vector(mut p.mvds, cell, 1, 1)?
-                        w.vector(mut p.mvds, cell + 1, 1, 1)?
-                        w.vector(mut p.mvds, cell + 8, 1, 1)?
-                        w.vector(mut p.mvds, cell + 9, 1, 1)?
-                    },
-                },
-            }
-        }
+        w.vectors(mut p.mvds, mb, lists, l)?
         if w.cabac {
             for k in 0..4u64 {
                 right.mvd[l * 4 + k] = w.mvd[l * 64 + 12 + 8 * k]
@@ -105,6 +48,75 @@ fn SliceWalk.inter(mut w: SliceWalk, mut p: PictureSyntax, st: ParseState, mut m
         }
     }
     whole
+}
+
+/// Sets the partitions of `mb_type` `kind`, which isn't direct, and returns the lists used by each quadrant.
+@inline(always) @overflow(wrap)
+fn SliceWalk.partitions(w: SliceWalk, mut mb: Mb, kind: u32) -> [u8; 4] {
+    if w.kind is .P {
+        mb.part = if kind == 0 { .P16x16 } else if kind == 1 { .P16x8 } else if kind == 2 { .P8x16 } else { .P8x8 }
+        return [1; 4]
+    }
+    if kind < 4 { return [kind.to_u8(); 4] }
+    if kind >= 22 {
+        mb.part = .P8x8
+        return [1; 4]
+    }
+    let both = B_LISTS[((kind - 4) >> 1).to_u64()]
+    let first = both & 3
+    let second = both >> 2
+    let rows = (kind & 1) == 0
+    mb.part = if rows { .P16x8 } else { .P8x16 }
+    if rows { [first, first, second, second] } else { [first, second, first, second] }
+}
+
+/// Every `sub_mb_type`. Returns whether the macroblock may use the 8x8 transform.
+@inline(always) @overflow(wrap)
+fn SliceWalk.sub_types(mut w: SliceWalk, mut mb: Mb, mut lists: [u8; 4]) -> bool fails { transfuse.media.Error } {
+    let whole = true
+    for q in 0..4u64 {
+        if w.kind is .P {
+            let sub = if w.cabac { w.s.sub_type_p() } else { w.ue() }
+            if sub > 3 { fail .Malformed { what: "sub_mb_type" } }
+            mb.sub[q] = P_SUB_SHAPES[(sub & 3).to_u64()]
+        } else {
+            let sub = if w.cabac { w.s.sub_type_b() } else { w.ue() }
+            if sub > 12 { fail .Malformed { what: "sub_mb_type" } }
+            mb.sub[q] = B_SUB_SHAPES[(sub & 15).to_u64()]
+            lists[q] = B_SUB_LISTS[(sub & 15).to_u64()]
+            if sub == 0 { mb.direct |= (1u32 << q.to_u32()).to_u8() }
+        }
+        let direct = lists[q] == 0
+        whole = whole && (if direct { w.direct_8x8_inference } else { mb.sub[q] is .S8x8 })
+    }
+    whole
+}
+
+/// Every `mvd_lX` of list `l`.
+@inline(always) @overflow(wrap)
+fn SliceWalk.vectors(mut w: SliceWalk, mut mvds: Vec<Mv>, mb: Mb, lists: [u8; 4], l: u64) fails { transfuse.media.Error } {
+    for part in 0..part_count(mb.part) {
+        let q = first_quadrant(mb.part, part)
+        if ((lists[q & 3] >> l.to_u8()) & 1) == 0 { continue }
+        let cell = l * 64 + 9 + (q & 1) * 2 + (q >> 1) * 16
+        match mb.part {
+            .P16x16 => w.vector(mut mvds, cell, 4, 4)?,
+            .P16x8 => w.vector(mut mvds, cell, 4, 2)?,
+            .P8x16 => w.vector(mut mvds, cell, 2, 4)?,
+            .P8x8 => match mb.sub[q & 3] {
+                .S8x8 => w.vector(mut mvds, cell, 2, 2)?,
+                .S8x4 => {
+                    w.vector(mut mvds, cell, 2, 1)?
+                    w.vector(mut mvds, cell + 8, 2, 1)?
+                },
+                .S4x8 => {
+                    w.vector(mut mvds, cell, 1, 2)?
+                    w.vector(mut mvds, cell + 1, 1, 2)?
+                },
+                .S4x4 => { for at in [cell, cell + 1, cell + 8, cell + 9] { w.vector(mut mvds, at, 1, 1)? } },
+            },
+        }
+    }
 }
 
 @inline(always)

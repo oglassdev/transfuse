@@ -159,61 +159,83 @@ priv fn independent_header(mut r: transfuse.bits.Reader, nal_type: u32, sps: Sps
         h.colour_plane = r.u(2)?
         if h.colour_plane > 2 { fail .Malformed { what: "colour_plane_id" } }
     }
-    if !is_idr(nal_type) {
-        h.poc_lsb = r.u(sps.poc_lsb_bits)?
-        if !r.flag()? {
-            h.short_term = short_term_set(mut r, sps.short_term_sets, true)?
-        } else {
-            let sets = sps.short_term_sets.len()
-            let index = r.u(index_bits(sets.to_u32()))?.to_u64()
-            if index >= sets { fail .Malformed { what: "short_term_ref_pic_set_idx" } }
-            h.short_term = sps.short_term_sets[index].clone()
-        }
-        if sps.long_term_refs { h.long_term = long_term_set(mut r, sps, h.poc_lsb)? }
-        // Each picture that turns out to be missing takes memory.
-        let set = h.short_term.before.len() + h.short_term.after.len() + h.long_term.len()
-        if set >= max_dpb_size(sps.width * sps.height) { fail .Malformed { what: "more reference pictures than fit the decoded picture buffer" } }
-        if sps.temporal_mvp { h.temporal_mvp = r.flag()? }
-    }
+    if !is_idr(nal_type) { parse_reference_set(mut r, sps, mut h)? }
     if sps.sao {
         h.sao_luma = r.flag()?
         if !(sps.chroma is .Mono) { h.sao_chroma = r.flag()? }
     }
-    if !(kind is .I) {
-        let b = kind is .B
-        h.num_ref = [pps.num_ref[0], if b { pps.num_ref[1] } else { 0 }]
-        if r.flag()? {
-            h.num_ref[0] = 1 + r.ue_max(14, "num_ref_idx_l0_active_minus1")?
-            if b { h.num_ref[1] = 1 + r.ue_max(14, "num_ref_idx_l1_active_minus1")? }
+    if !(kind is .I) { parse_inter_fields(mut r, sps, pps, mut h)? }
+    parse_qp_fields(mut r, sps, pps, extended, mut h)?
+    if pps.deblocking_override && r.flag()? {
+        h.deblocking_disabled = r.flag()?
+        if !h.deblocking_disabled {
+            h.beta_offset = 2 * r.se_in(-6, 6, "slice_beta_offset_div2")?
+            h.tc_offset = 2 * r.se_in(-6, 6, "slice_tc_offset_div2")?
         }
-        let total = h.num_current_refs()
-        if total == 0 { fail .Malformed { what: "an inter slice has no reference pictures" } }
-        if is_irap(nal_type) && total > 1 { fail .Malformed { what: "a random access picture refers to others" } }
-        if pps.lists_modification && total > 1 {
-            for list in 0..(if b { 2u64 } else { 1 }) {
-                if r.flag()? {
-                    for _ in 0..h.num_ref[list] {
-                        let entry = r.u(index_bits(total))?
-                        if entry >= total { fail .Malformed { what: "list_entry" } }
-                        h.list_entries[list].push(entry)
-                    }
+    }
+    if pps.loop_filter_across_slices && (h.sao_luma || h.sao_chroma || !h.deblocking_disabled) {
+        h.loop_filter_across = r.flag()?
+    }
+    h
+}
+
+/// The picture order count and the reference picture sets.
+priv fn parse_reference_set(mut r: transfuse.bits.Reader, sps: Sps, mut h: SliceHeader) fails { transfuse.media.Error } {
+    h.poc_lsb = r.u(sps.poc_lsb_bits)?
+    if !r.flag()? {
+        h.short_term = short_term_set(mut r, sps.short_term_sets, true)?
+    } else {
+        let sets = sps.short_term_sets.len()
+        let index = r.u(index_bits(sets.to_u32()))?.to_u64()
+        if index >= sets { fail .Malformed { what: "short_term_ref_pic_set_idx" } }
+        h.short_term = sps.short_term_sets[index].clone()
+    }
+    if sps.long_term_refs { h.long_term = long_term_set(mut r, sps, h.poc_lsb)? }
+    // Each picture that turns out to be missing takes memory.
+    let set = h.short_term.before.len() + h.short_term.after.len() + h.long_term.len()
+    if set >= max_dpb_size(sps.width * sps.height) { fail .Malformed { what: "more reference pictures than fit the decoded picture buffer" } }
+    if sps.temporal_mvp { h.temporal_mvp = r.flag()? }
+}
+
+/// What only P and B slices have.
+priv fn parse_inter_fields(mut r: transfuse.bits.Reader, sps: Sps, pps: Pps, mut h: SliceHeader) fails { transfuse.media.Error } {
+    let b = h.kind is .B
+    h.num_ref = [pps.num_ref[0], if b { pps.num_ref[1] } else { 0 }]
+    if r.flag()? {
+        h.num_ref[0] = 1 + r.ue_max(14, "num_ref_idx_l0_active_minus1")?
+        if b { h.num_ref[1] = 1 + r.ue_max(14, "num_ref_idx_l1_active_minus1")? }
+    }
+    let total = h.num_current_refs()
+    if total == 0 { fail .Malformed { what: "an inter slice has no reference pictures" } }
+    if is_irap(h.nal_type) && total > 1 { fail .Malformed { what: "a random access picture refers to others" } }
+    if pps.lists_modification && total > 1 {
+        for list in 0..(if b { 2u64 } else { 1 }) {
+            if r.flag()? {
+                for _ in 0..h.num_ref[list] {
+                    let entry = r.u(index_bits(total))?
+                    if entry >= total { fail .Malformed { what: "list_entry" } }
+                    h.list_entries[list].push(entry)
                 }
             }
         }
-        if b { h.mvd_l1_zero = r.flag()? }
-        if pps.cabac_init_present { h.cabac_init = r.flag()? }
-        if h.temporal_mvp {
-            if b { h.collocated_from_l0 = r.flag()? }
-            let count = h.num_ref[if h.collocated_from_l0 { 0 } else { 1 }]
-            if count > 1 { h.collocated_ref = r.ue_max(count - 1, "collocated_ref_idx")? }
-            if h.is_current_ref(if h.collocated_from_l0 { 0 } else { 1 }, h.collocated_ref.to_u64()) {
-                fail .Malformed { what: "the collocated picture is the current one" }
-            }
-        }
-        if (if b { pps.weighted_bipred } else { pps.weighted_pred }) { h.weights = .Some(weight_table(mut r, sps, h)?) }
-        h.max_merge = 5 - r.ue_max(4, "five_minus_max_num_merge_cand")?
-        if sps.mv_resolution is .PerSlice { h.whole_mvs = r.flag()? }
     }
+    if b { h.mvd_l1_zero = r.flag()? }
+    if pps.cabac_init_present { h.cabac_init = r.flag()? }
+    if h.temporal_mvp {
+        if b { h.collocated_from_l0 = r.flag()? }
+        let count = h.num_ref[if h.collocated_from_l0 { 0 } else { 1 }]
+        if count > 1 { h.collocated_ref = r.ue_max(count - 1, "collocated_ref_idx")? }
+        if h.is_current_ref(if h.collocated_from_l0 { 0 } else { 1 }, h.collocated_ref.to_u64()) {
+            fail .Malformed { what: "the collocated picture is the current one" }
+        }
+    }
+    if (if b { pps.weighted_bipred } else { pps.weighted_pred }) { h.weights = .Some(weight_table(mut r, sps, h)?) }
+    h.max_merge = 5 - r.ue_max(4, "five_minus_max_num_merge_cand")?
+    if sps.mv_resolution is .PerSlice { h.whole_mvs = r.flag()? }
+}
+
+/// The luma QP and what this slice adds to the chroma ones. `extended` is whether the profile has extensions.
+priv fn parse_qp_fields(mut r: transfuse.bits.Reader, sps: Sps, pps: Pps, extended: bool, mut h: SliceHeader) fails { transfuse.media.Error } {
     h.qp = pps.qp + r.se_in(-100, 100, "slice_qp_delta")?
     if h.qp < -6 * (sps.luma_bits.to_i32() - 8) || h.qp > 51 { fail .Malformed { what: "slice_qp_delta" } }
     if pps.slice_chroma_qp_offsets {
@@ -233,15 +255,4 @@ priv fn independent_header(mut r: transfuse.bits.Reader, nal_type: u32, sps: Sps
         }
     }
     if extended && !pps.chroma_qp_offsets.is_empty() { h.cu_chroma_qp_offset = r.flag()? }
-    if pps.deblocking_override && r.flag()? {
-        h.deblocking_disabled = r.flag()?
-        if !h.deblocking_disabled {
-            h.beta_offset = 2 * r.se_in(-6, 6, "slice_beta_offset_div2")?
-            h.tc_offset = 2 * r.se_in(-6, 6, "slice_tc_offset_div2")?
-        }
-    }
-    if pps.loop_filter_across_slices && (h.sao_luma || h.sao_chroma || !h.deblocking_disabled) {
-        h.loop_filter_across = r.flag()?
-    }
-    h
 }

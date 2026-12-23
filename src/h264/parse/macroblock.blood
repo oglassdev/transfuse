@@ -19,21 +19,7 @@ fn SliceWalk.macroblock(mut w: SliceWalk, mut p: PictureSyntax, mut st: ParseSta
         kind -= intra_types
         if kind > 25 { fail .Malformed { what: "mb_type" } }
         if kind == 25 { return w.pcm(mut p, mut st, mb)? }
-        let usable = !w.constrained_intra
-        w.find_intra_left(p, mb)
-        w.intra_top = w.top && (usable || p.mbs[w.top_at].serves_constrained(mb))
-        w.find_intra_corner(p, mb)
-        if kind == 0 {
-            mb.transform8 = w.transform_8x8 && w.transform_flag(p)
-            mb.kind = if mb.transform8 { .I8x8 } else { .I4x4 }
-            w.intra_modes(p, mut mb)?
-        } else {
-            mb.kind = .I16x16
-            mb.luma16_mode = ((kind - 1) & 3).to_u8()
-            mb.cbp = ((((kind - 1) >> 2) % 3 << 4) | (if kind > 12 { 15 } else { 0 })).to_u8()
-            if !w.has_whole(PLANE_NEEDS[(3 & mb.luma16_mode).to_u64()]) { fail .Malformed { what: "Intra16x16PredMode" } }
-        }
-        if w.chroma_rows > 0 { mb.chroma_mode = w.chroma_mode(p)? }
+        w.intra(p, mut mb, kind)?
     } else {
         mb.kind = .Inter
         let whole = w.inter(mut p, st, mut mb, mut right, mut bottom, kind)?

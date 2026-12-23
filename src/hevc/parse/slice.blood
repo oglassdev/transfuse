@@ -162,6 +162,49 @@ priv fn SliceConfig.of(sps: Sps, pps: Pps, h: SliceHeader) -> SliceConfig {
     }
 }
 
+/// A coding tree block about to be parsed, and what lies beside it.
+@derive(Copy)
+priv struct CtbPlace {
+    /// Address in raster scan, column and row.
+    rs: u64
+    x: u64
+    y: u64
+    tile: u16
+    /// Whether the blocks to the left and above are in the same tile, and in the same slice.
+    left_tile: bool
+    top_tile: bool
+    left_ours: bool
+    top_ours: bool
+}
+
+/// `ts` is the address in tile scan, and `wide` the picture's width in blocks.
+priv fn CtbPlace.of(p: PictureSyntax, g: Geometry, ts: u64, wide: u64, slice: u16) -> CtbPlace {
+    let rs = g.ts_to_rs[ts].to_u64()
+    let x = rs % wide
+    let y = rs / wide
+    let tile = p.ctbs[rs].tile
+    CtbPlace {
+        rs, x, y, tile, left_tile: x > 0 && p.ctbs[rs - 1].tile == tile, top_tile: y > 0 && p.ctbs[rs - wide].tile == tile,
+        left_ours: x > 0 && p.ctbs[rs - 1].slice == slice, top_ours: y > 0 && p.ctbs[rs - wide].slice == slice,
+    }
+}
+
+/// Makes neighbours that aren't available read as depth 0, not skipped and DC.
+priv fn ParseState.clear_unavailable(mut st: ParseState, at: CtbPlace, log2_ctb: u64) {
+    let x8 = at.x << (log2_ctb - 3)
+    let n8 = 1u64 << (log2_ctb - 3)
+    if !(at.top_tile && at.top_ours) {
+        std.slice.fill(mut st.top_depth[x8..x8 + n8], 0)
+        std.slice.fill(mut st.top_skip[x8..x8 + n8], 0)
+    }
+    if !(at.left_tile && at.left_ours) {
+        st.left_depth = [0; 8]
+        st.left_skip = [0; 8]
+        st.left_mode = [1; 16]
+    }
+    st.top_mode = [1; 16]
+}
+
 /// Parses `slice_segment_data()` (7.3.8) into `p`. `slice` is the index later phases find the header
 /// under; dependent segments pass their slice's. Everything stored is in range, so the
 /// phases that read it can't fail. On an error the coding tree blocks before the damage stay valid.
@@ -194,62 +237,41 @@ pub fn parse_slice(
     let wide = sps.ctbs_wide
     let log2_ctb = k.log2_ctb.to_u64()
     loop {
-        let rs = g.ts_to_rs[ts].to_u64()
+        let at = CtbPlace.of(p, g, ts, wide, slice)
+        let rs = at.rs
+        let tile = at.tile
         if p.ctbs[rs].slice != NO_SLICE { fail .Malformed { what: "coding tree block coded twice" } }
-        let cx = rs % wide
-        let cy = rs / wide
-        let tile = p.ctbs[rs].tile
-        let has_left = cx > 0
-        let has_top = cy > 0
-        let left_tile = has_left && p.ctbs[rs - 1].tile == tile
-        let top_tile = has_top && p.ctbs[rs - wide].tile == tile
-        let left_ours = has_left && p.ctbs[rs - 1].slice == slice
-        let top_ours = has_top && p.ctbs[rs - wide].slice == slice
-
-        // 9.3.1 and the first quantization group rules of 8.6.1.
-        if !left_tile && !top_tile {
+        // What a tile or row starts with (9.3.1), and the QP its first quantization group predicts from (8.6.1).
+        if !at.left_tile && !at.top_tile {
             w.e.ctx = init
             w.palette.reset(sps, pps)
             w.qp_last = h.qp
-        } else if pps.wavefront && !left_tile {
-            let synced = cx + 1 < wide && p.ctbs[rs - wide + 1].slice == slice && p.ctbs[rs - wide + 1].tile == tile
+        } else if pps.wavefront && !at.left_tile {
+            let synced = at.x + 1 < wide && p.ctbs[rs - wide + 1].slice == slice && p.ctbs[rs - wide + 1].tile == tile
             w.e.ctx = if synced { st.row_contexts } else { init }
             if synced { w.palette.set(st.row_palette) } else { w.palette.reset(sps, pps) }
             w.qp_last = h.qp
         }
-
-        // Unavailable neighbours read as depth 0, not skipped, DC.
-        let x8 = cx << (log2_ctb - 3)
-        let n8 = 1u64 << (log2_ctb - 3)
-        if !(top_tile && top_ours) {
-            std.slice.fill(mut st.top_depth[x8..x8 + n8], 0)
-            std.slice.fill(mut st.top_skip[x8..x8 + n8], 0)
-        }
-        if !(left_tile && left_ours) {
-            st.left_depth = [0; 8]
-            st.left_skip = [0; 8]
-            st.left_mode = [1; 16]
-        }
-        st.top_mode = [1; 16]
-        w.edge_left = k.deblock && has_left && p.ctbs[rs - 1].slice != NO_SLICE
-            && (left_ours || h.loop_filter_across) && (left_tile || pps.loop_filter_across_tiles)
-        w.edge_top = k.deblock && has_top && p.ctbs[rs - wide].slice != NO_SLICE
-            && (top_ours || h.loop_filter_across) && (top_tile || pps.loop_filter_across_tiles)
+        st.clear_unavailable(at, log2_ctb)
+        w.edge_left = k.deblock && at.x > 0 && p.ctbs[rs - 1].slice != NO_SLICE
+            && (at.left_ours || h.loop_filter_across) && (at.left_tile || pps.loop_filter_across_tiles)
+        w.edge_top = k.deblock && at.y > 0 && p.ctbs[rs - wide].slice != NO_SLICE
+            && (at.top_ours || h.loop_filter_across) && (at.top_tile || pps.loop_filter_across_tiles)
 
         let room = st.levels_used + (k.level_entries * 3u64 << (2 * log2_ctb))
         if p.levels.len() < room { p.levels.append_copy(std.Vec.filled(std.num.max(room, 1u64 << 16), 0i32)) }
 
         let pus_at = p.pus.len()
         let tbs_at = p.tbs.len()
-        let sao = parse_sao(mut w, k, p, rs, wide, left_tile && left_ours, top_tile && top_ours)
-        parse_coding_quadtree(mut w, k, mut p, mut st, pps, cx << log2_ctb, cy << log2_ctb, k.log2_ctb, 0)?
+        let sao = parse_sao(mut w, k, p, rs, wide, at.left_tile && at.left_ours, at.top_tile && at.top_ours)
+        parse_coding_quadtree(mut w, k, mut p, mut st, pps, at.x << log2_ctb, at.y << log2_ctb, k.log2_ctb, 0)?
         if w.e.c.overrun() { fail .Truncated { what: "slice segment data" } }
         p.ctbs[rs] = Ctb {
             slice, ts_addr: ts.to_u32(), tile, pus_at: pus_at.to_u32(), pus_len: (p.pus.len() - pus_at).to_u32(),
             tbs_at: tbs_at.to_u32(), tbs_len: (p.tbs.len() - tbs_at).to_u32(), sao,
         }
 
-        if pps.wavefront && left_tile && (cx == 1 || p.ctbs[rs - 2].tile != tile) {
+        if pps.wavefront && at.left_tile && (at.x == 1 || p.ctbs[rs - 2].tile != tile) {
             st.row_contexts = w.e.ctx
             st.row_palette.set(w.palette)
         }
@@ -260,9 +282,9 @@ pub fn parse_slice(
         let new_tile = p.ctbs[next].tile != tile
         if new_tile || (pps.wavefront && (next % wide == 0 || p.ctbs[next - 1].tile != tile)) {
             if !w.e.c.terminate() { fail .Malformed { what: "end_of_subset_one_bit" } }
-            let at = (w.e.c.bit_pos() + 7) / 8
-            st.substreams.push(at)
-            w.e.c.restart(at)
+            let start = (w.e.c.bit_pos() + 7) / 8
+            st.substreams.push(start)
+            w.e.c.restart(start)
         }
     }
     st.segment_contexts = w.e.ctx

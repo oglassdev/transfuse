@@ -59,37 +59,17 @@ pub fn parse_sps(payload: [u8]) -> Sps fails { transfuse.media.Error } {
     let direct_8x8_inference = r.flag()?
     if !frame_mbs_only && !direct_8x8_inference { fail .Malformed { what: "direct_8x8_inference_flag" } }
 
-    let chroma: transfuse.media.Chroma = if separate_planes || format == 0 { .Mono } else if format == 1 { .C420 } else if format == 2 { .C422 } else { .C444 }
+    let chroma = transfuse.media.Chroma.of_idc(format, separate_planes)
     let width = wide.to_u64() * 16
     let height = high.to_u64() * 16
-    let crop = transfuse.media.Crop { left: 0, top: 0, width, height }
-    if r.flag()? {
-        let mono = chroma is .Mono
-        let unit_x = if mono { 1u64 } else { 1u64 << chroma.shift_x() }
-        let unit_y = (if mono { 1u64 } else { 1u64 << chroma.shift_y() }) * (if frame_mbs_only { 1 } else { 2 })
-        let left = r.ue()?.to_u64() * unit_x
-        let right = r.ue()?.to_u64() * unit_x
-        let top = r.ue()?.to_u64() * unit_y
-        let bottom = r.ue()?.to_u64() * unit_y
-        if left + right >= width || top + bottom >= height { fail .Malformed { what: "frame cropping" } }
-        crop = transfuse.media.Crop { left, top, width: width - left - right, height: height - top - bottom }
-    }
-
-    let reorder_frames: Option<u32> = .None
-    let max_dec_buffering: Option<u32> = .None
-    let frame_rate: Option<[u32; 2]> = .None
-    let signal = transfuse.media.Signal {}
-    let hrd: Option<transfuse.media.Hrd> = .None
-    if r.flag()? && parse_vui(mut r, mut frame_rate, mut signal, mut hrd)? {
-        reorder_frames = .Some(r.ue()?)
-        max_dec_buffering = .Some(r.ue()?)
-    }
+    let crop = transfuse.media.Crop.parse(mut r, width, height, chroma, if frame_mbs_only { 1 } else { 2 }, "frame cropping")?
+    let vui = if r.flag()? { parse_vui(mut r)? } else { Vui { signal: transfuse.media.Signal {} } }
 
     Sps {
         id, profile, constraints, level, chroma, separate_planes, luma_bits, chroma_bits, lossless, scaling, frame_num_bits,
         poc_type, poc_lsb_bits, delta_poc_always_zero, offset_non_ref, offset_top_to_bottom, poc_cycle, max_ref_frames,
         gaps_allowed, mbs_wide: wide.to_u64(), mbs_high: high.to_u64(), frame_mbs_only, mbaff, direct_8x8_inference, crop,
-        reorder_frames, max_dec_buffering, frame_rate, signal, hrd,
+        reorder_frames: vui.reorder_frames, max_dec_buffering: vui.max_dec_buffering, frame_rate: vui.frame_rate, signal: vui.signal, hrd: vui.hrd,
     }
 }
 
@@ -99,47 +79,51 @@ fn has_chroma_format(profile: u32) -> bool {
     high || profile == 83 || profile == 86 || profile == 118 || profile == 128 || profile == 134 || profile == 135 || profile == 138 || profile == 139
 }
 
-/// Reads `vui_parameters` (E.1.1) up to `max_num_reorder_frames`. Returns
-/// whether that element is present.
-priv fn parse_vui(mut r: transfuse.bits.Reader, mut frame_rate: Option<[u32; 2]>, mut signal: transfuse.media.Signal, mut hrd: Option<transfuse.media.Hrd>) -> bool fails { transfuse.media.Error } {
-    signal = transfuse.media.Signal.parse(mut r)?
+/// What the decoder and its users need of `vui_parameters` (E.1.1).
+priv struct Vui {
+    signal: transfuse.media.Signal
+    frame_rate: Option<[u32; 2]> = .None
+    hrd: Option<transfuse.media.Hrd> = .None
+    /// `max_num_reorder_frames` and `max_dec_frame_buffering`.
+    reorder_frames: Option<u32> = .None
+    max_dec_buffering: Option<u32> = .None
+}
+
+priv fn parse_vui(mut r: transfuse.bits.Reader) -> Vui fails { transfuse.media.Error } {
+    let v = Vui { signal: transfuse.media.Signal.parse(mut r)? }
     if r.flag()? {
         // A tick is one field.
         let field_ticks = r.u(32)?
         let scale = r.u(32)?
-        if field_ticks > 0 && scale > 0 && field_ticks < 1 << 31 { frame_rate = .Some([scale, 2 * field_ticks]) }
+        if field_ticks > 0 && scale > 0 && field_ticks < 1 << 31 { v.frame_rate = .Some([scale, 2 * field_ticks]) }
         r.flag()?
     }
     let nal_hrd = r.flag()?
-    if nal_hrd { hrd = .Some(parse_hrd(mut r)?) }
+    if nal_hrd { v.hrd = .Some(parse_hrd(mut r)?) }
     let vcl_hrd = r.flag()?
     if vcl_hrd {
         let h = parse_hrd(mut r)?
-        if !nal_hrd { hrd = .Some(h) }
+        if !nal_hrd { v.hrd = .Some(h) }
     }
     if nal_hrd || vcl_hrd { r.flag()? }
     r.flag()?
-    if !r.flag()? { return false }
-    r.flag()?
-    for _ in 0..4u32 { r.ue()? }
-    true
+    if r.flag()? {
+        r.flag()?
+        for _ in 0..4u32 { r.ue()? }
+        v.reorder_frames = .Some(r.ue()?)
+        v.max_dec_buffering = .Some(r.ue()?)
+    }
+    v
 }
 
 /// `hrd_parameters` (E.1.2).
 priv fn parse_hrd(mut r: transfuse.bits.Reader) -> transfuse.media.Hrd fails { transfuse.media.Error } {
+    let h = transfuse.media.Hrd {}
     let count = r.ue_max(31, "cpb_cnt_minus1")? + 1
     let rate_shift = 6 + r.u(4)?.to_u64()
     let size_shift = 4 + r.u(4)?.to_u64()
-    let h = transfuse.media.Hrd { bits_per_second: 0, bits: 0, initial_delay_len: 0, removal_delay_len: 0, output_delay_len: 0 }
-    for i in 0..count {
-        let rate = (r.ue()?.to_u64() + 1) << rate_shift
-        let size = (r.ue()?.to_u64() + 1) << size_shift
-        r.flag()?
-        if i == 0 { h.bits_per_second = rate; h.bits = size }
-    }
-    h.initial_delay_len = r.u(5)? + 1
-    h.removal_delay_len = r.u(5)? + 1
-    h.output_delay_len = r.u(5)? + 1
+    h.parse_schedules(mut r, count, rate_shift, size_shift, false)?
+    h.parse_lengths(mut r)?
     let _ = r.u(5)?
     h
 }

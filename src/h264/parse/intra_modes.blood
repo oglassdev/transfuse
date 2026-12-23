@@ -7,6 +7,25 @@ priv const PLANE_NEEDS: [u8; 4] = [2, 1, 0, 7]
 /// The same for chroma modes.
 priv const CHROMA_NEEDS: [u8; 4] = [0, 1, 2, 7]
 
+/// The prediction of an intra macroblock whose type is `kind` in table 7-11, except PCM.
+@inline(always) @overflow(wrap)
+fn SliceWalk.intra(mut w: SliceWalk, p: PictureSyntax, mut mb: Mb, kind: u32) fails { transfuse.media.Error } {
+    w.find_intra_left(p, mb)
+    w.intra_top = w.top && (!w.constrained_intra || p.mbs[w.top_at].serves_constrained(mb))
+    w.find_intra_corner(p, mb)
+    if kind == 0 {
+        mb.transform8 = w.transform_8x8 && w.transform_flag(p)
+        mb.kind = if mb.transform8 { .I8x8 } else { .I4x4 }
+        w.intra_modes(p, mut mb)?
+    } else {
+        mb.kind = .I16x16
+        mb.luma16_mode = ((kind - 1) & 3).to_u8()
+        mb.cbp = ((((kind - 1) >> 2) % 3 << 4) | (if kind > 12 { 15 } else { 0 })).to_u8()
+        if !w.has_whole(PLANE_NEEDS[(3 & mb.luma16_mode).to_u64()]) { fail .Malformed { what: "Intra16x16PredMode" } }
+    }
+    if w.chroma_rows > 0 { mb.chroma_mode = w.chroma_mode(p)? }
+}
+
 /// Whether the samples in `needs` are available to the whole macroblock.
 @inline
 fn SliceWalk.has_whole(w: SliceWalk, needs: u8) -> bool { w.has(needs, 0) && ((needs & 1) == 0 || w.intra_left[1]) }

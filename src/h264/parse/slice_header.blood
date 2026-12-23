@@ -34,30 +34,12 @@ pub fn parse_slice_header(payload: [u8], nal_type: u32, nal_ref_idc: u32, sps: [
     if first_mb >= pic_mbs { fail .Malformed { what: "first_mb_in_slice" } }
     let idr_pic_id = if idr { r.ue_max(65535, "idr_pic_id")? } else { 0 }
 
-    let poc_lsb = 0u32
-    let delta_poc_bottom = 0i32
-    let delta_poc: [i32; 2] = [0, 0]
-    if s.poc_type == 0 {
-        poc_lsb = r.u(s.poc_lsb_bits)?
-        if p.bottom_poc && is_frame { delta_poc_bottom = r.se()? }
-    } else if s.poc_type == 1 && !s.delta_poc_always_zero {
-        delta_poc[0] = r.se()?
-        if p.bottom_poc && is_frame { delta_poc[1] = r.se()? }
-    }
+    let (poc_lsb, delta_poc_bottom, delta_poc) = parse_order_count(mut r, s, p.bottom_poc && is_frame)?
     let redundant_pic_cnt = if p.redundant_pic_cnt { r.ue_max(127, "redundant_pic_cnt")? } else { 0 }
 
     let is_b = kind is .B
     let direct_spatial = if is_b { r.flag()? } else { false }
-    let num_ref: [u32; 2] = [0, 0]
-    if !(kind is .I) {
-        num_ref = [p.num_ref[0], if is_b { p.num_ref[1] } else { 0 }]
-        if r.flag()? {
-            num_ref[0] = 1 + r.ue_max(31, "num_ref_idx_l0_active_minus1")?
-            if is_b { num_ref[1] = 1 + r.ue_max(31, "num_ref_idx_l1_active_minus1")? }
-        }
-        let most = if is_frame { 16u32 } else { 32 }
-        if num_ref[0] > most || num_ref[1] > most { fail .Malformed { what: "active reference count" } }
-    }
+    let num_ref = parse_ref_counts(mut r, p, kind, if is_frame { 16 } else { 32 })?
     let ref_changes: [Vec<RefChange>; 2] = [[], []]
     if num_ref[0] > 0 { ref_changes[0] = parse_ref_changes(mut r, num_ref[0])? }
     if num_ref[1] > 0 { ref_changes[1] = parse_ref_changes(mut r, num_ref[1])? }
@@ -83,29 +65,55 @@ pub fn parse_slice_header(payload: [u8], nal_type: u32, nal_ref_idc: u32, sps: [
     let cabac_init_idc = if p.cabac && !(kind is .I) { r.ue_max(2, "cabac_init_idc")? } else { 0 }
     let qp = p.qp + r.se_in(-200, 200, "slice_qp_delta")?
     if qp < -6 * (s.luma_bits.to_i32() - 8) || qp > 51 { fail .Malformed { what: "slice_qp_delta" } }
-    let switching: Option<Switching> = .None
-    if is_switching {
-        let quantized = slice_type == 4 || r.flag()?
-        let qs = p.qs + r.se_in(-51, 51, "slice_qs_delta")?
-        if qs < 0 || qs > 51 { fail .Malformed { what: "slice_qs_delta" } }
-        switching = .Some(Switching { qs, quantized })
-    }
-    let deblock_mode = 0u32
-    let alpha_offset = 0i32
-    let beta_offset = 0i32
-    if p.deblocking_control {
-        deblock_mode = r.ue_max(2, "disable_deblocking_filter_idc")?
-        if deblock_mode != 1 {
-            alpha_offset = 2 * r.se_in(-6, 6, "slice_alpha_c0_offset_div2")?
-            beta_offset = 2 * r.se_in(-6, 6, "slice_beta_offset_div2")?
-        }
-    }
+    let switching: Option<Switching> = if is_switching { .Some(parse_switching(mut r, p, slice_type == 4)?) } else { .None }
+    let (deblock_mode, alpha_offset, beta_offset) = if p.deblocking_control { parse_deblocking(mut r)? } else { (0u32, 0i32, 0i32) }
     let group_change_cycle = parse_change_cycle(mut r, s, p)?
     SliceHeader {
         nal_ref_idc, idr, first_mb: first_mb.to_u32(), kind, switching, pps_id, colour_plane, frame_num, structure, mbaff, idr_pic_id, poc_lsb,
         delta_poc_bottom, delta_poc, redundant_pic_cnt, direct_spatial, num_ref, ref_changes, weights, no_output_of_prior_pics,
         long_term_idr, adaptive_marking, mmco, cabac_init_idc, qp, deblock_mode, alpha_offset, beta_offset, group_change_cycle, data_pos: r.pos,
     }
+}
+
+/// The fields picture order counts need: the least significant bits and `delta_pic_order_cnt_bottom`, or both of
+/// `delta_pic_order_cnt`. The ones for a frame's bottom field are only there if `has_bottom`.
+priv fn parse_order_count(mut r: transfuse.bits.Reader, s: Sps, has_bottom: bool) -> (u32, i32, [i32; 2]) fails { transfuse.media.Error } {
+    if s.poc_type == 0 {
+        let lsb = r.u(s.poc_lsb_bits)?
+        return (lsb, if has_bottom { r.se()? } else { 0 }, [0, 0])
+    }
+    if s.poc_type != 1 || s.delta_poc_always_zero { return (0, 0, [0, 0]) }
+    let first = r.se()?
+    (0, 0, [first, if has_bottom { r.se()? } else { 0 }])
+}
+
+/// The active reference counts of both lists, each at most `most`.
+priv fn parse_ref_counts(mut r: transfuse.bits.Reader, p: Pps, kind: SliceKind, most: u32) -> [u32; 2] fails { transfuse.media.Error } {
+    if kind is .I { return [0, 0] }
+    let is_b = kind is .B
+    let counts = [p.num_ref[0], if is_b { p.num_ref[1] } else { 0 }]
+    if r.flag()? {
+        counts[0] = 1 + r.ue_max(31, "num_ref_idx_l0_active_minus1")?
+        if is_b { counts[1] = 1 + r.ue_max(31, "num_ref_idx_l1_active_minus1")? }
+    }
+    if counts[0] > most || counts[1] > most { fail .Malformed { what: "active reference count" } }
+    counts
+}
+
+/// The fields of SP and SI slices.
+priv fn parse_switching(mut r: transfuse.bits.Reader, p: Pps, is_si: bool) -> Switching fails { transfuse.media.Error } {
+    let quantized = is_si || r.flag()?
+    let qs = p.qs + r.se_in(-51, 51, "slice_qs_delta")?
+    if qs < 0 || qs > 51 { fail .Malformed { what: "slice_qs_delta" } }
+    Switching { qs, quantized }
+}
+
+/// `disable_deblocking_filter_idc`, `FilterOffsetA` and `FilterOffsetB`.
+priv fn parse_deblocking(mut r: transfuse.bits.Reader) -> (u32, i32, i32) fails { transfuse.media.Error } {
+    let mode = r.ue_max(2, "disable_deblocking_filter_idc")?
+    if mode == 1 { return (mode, 0, 0) }
+    let alpha = 2 * r.se_in(-6, 6, "slice_alpha_c0_offset_div2")?
+    (mode, alpha, 2 * r.se_in(-6, 6, "slice_beta_offset_div2")?)
 }
 
 /// `ref_pic_list_modification` for one list (7.3.3.1).
