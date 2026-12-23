@@ -39,9 +39,9 @@ pub enum Cli {
         tune: transfuse.h264.encode.Tune,
         @cli.Command(value_name: "OUT", help: "Also write the pictures a decoder will show, as raw video")
         recon: Option<str>,
-        @cli.Command(default: "3", value_name: "FRAMES", help: "Reference frames, 1 to 16")
+        @cli.Command(default: "5", value_name: "FRAMES", help: "Reference frames, 1 to 16")
         refs: u64,
-        @cli.Command(default: "3", value_name: "N", help: "Longest run of B pictures, up to 16")
+        @cli.Command(default: "8", value_name: "N", help: "Longest run of B pictures, up to 16")
         b_frames: u64,
         @cli.Command(short: "e", default: "3", value_name: "LEVEL", help: "0 (fastest) to 5 (smallest files)")
         effort: u64,

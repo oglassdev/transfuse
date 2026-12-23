@@ -63,13 +63,13 @@ def main():
     parser.add_argument("--transfuse", type=Path, default=Path("out/transfuse"))
     parser.add_argument("--threads", type=lambda s: [int(n) for n in s.split(",")], default=[1, 4, 16])
     parser.add_argument("--runs", type=int, default=3)
-    parser.add_argument("--frames", type=int, default=150, help="length of the generated clips")
+    parser.add_argument("--frames", type=int, default=100, help="length of the generated clips")
     options = parser.parse_args()
 
     paths = options.clips or make_clips(options.shared / "out/bench", options.shared / "corpus", options.frames)
     print(f"load average {' '.join(f'{n:.1f}' for n in os.getloadavg())} on {os.cpu_count()} CPUs, best of {options.runs}")
-    print(f"{'':<24}{'frames/s':^30}   {'transfuse against':^20}  {'peak MiB':^16}")
-    print(f"{'clip':<16}{'threads':>7} {'transfuse':>10}{'ffmpeg':>9}{'ff no asm':>10}   {'ffmpeg':>9}{'no asm':>9}   {'transfuse':>9}{'ffmpeg':>7}")
+    print(f"{'':<26}{'frames/s':^30}   {'transfuse against':^20}  {'peak MiB':^16}")
+    print(f"{'clip':<18}{'threads':>7} {'transfuse':>10}{'ffmpeg':>9}{'ff no asm':>10}   {'ffmpeg':>9}{'no asm':>9}   {'transfuse':>9}{'ffmpeg':>7}")
     ratios = {}
     for path in paths:
         probe = ["ffprobe", "-v", "error", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path)]
@@ -86,12 +86,12 @@ def main():
                     best[i], peak[i] = min(best[i], seconds), max(peak[i], mib)
             speed = [frames / s for s in best]
             ratios.setdefault(n, []).append((speed[0] / speed[1], speed[0] / speed[2]))
-            print(f"{path.stem:<16}{n:>7} {speed[0]:>10.0f}{speed[1]:>9.0f}{speed[2]:>10.0f}   {speed[0] / speed[1]:>8.2f}x{speed[0] / speed[2]:>8.2f}x   {peak[0]:>9.0f}{peak[1]:>7.0f}", flush=True)
+            print(f"{path.stem:<18}{n:>7} {speed[0]:>10.0f}{speed[1]:>9.0f}{speed[2]:>10.0f}   {speed[0] / speed[1]:>8.2f}x{speed[0] / speed[2]:>8.2f}x   {peak[0]:>9.0f}{peak[1]:>7.0f}", flush=True)
     for n, pairs in ratios.items():
         mean = [1.0, 1.0]
         for pair in pairs:
             mean = [m * r ** (1 / len(pairs)) for m, r in zip(mean, pair)]
-        print(f"{'geometric mean':<16}{n:>7} {'':>29}   {mean[0]:>8.2f}x{mean[1]:>8.2f}x")
+        print(f"{'geometric mean':<18}{n:>7} {'':>29}   {mean[0]:>8.2f}x{mean[1]:>8.2f}x")
     print(f"load average after {' '.join(f'{n:.1f}' for n in os.getloadavg())}")
 
 

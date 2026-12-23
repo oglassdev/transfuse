@@ -3,7 +3,7 @@ namespace transfuse.h264.encode
 /// Bits spent on `n` pictures by a pretend encoder that needs `scale` times the usual bits, whose
 /// material gets `harder` times harder halfway and whose sizes are reported three pictures late.
 priv fn spend(bits_per_second: f64, n: u64, scale: f64, harder: f64) -> f64 {
-    let r = RateControl.new(.Bitrate { bits_per_second }, 25.0, false)
+    let r = RateControl.new(.Bitrate { bits_per_second }, 25.0, 0.0)
     let sizes: Vec<f64> = []
     let total = 0.0
     for i in 0..n {
@@ -34,7 +34,7 @@ test "an average bitrate is met whatever the material costs" {
 }
 
 test "constant quality adds only what the picture's difficulty asks" {
-    let r = RateControl.new(.Crf { crf: 20.0 }, 25.0, false)
+    let r = RateControl.new(.Crf { crf: 20.0 }, 25.0, 0.0)
     let ahead = RateWindow { costs: [1.0; 3], frames: 3.0 }
     assert r.base_qp(ahead, 0.0) == 20.0
     assert r.base_qp(ahead, 1.5) == 21.5

@@ -15,17 +15,17 @@ pub struct EncodeOptions {
     pub rate: RateMode = .Crf { crf: 23.0 }
     pub tune: Tune = .Ssim
     /// Reference frames.
-    pub refs: u32 = 3
+    pub refs: u32 = 5
     /// Longest run of B pictures.
-    pub max_b: u64 = 3
+    pub max_b: u64 = 8
     /// Pictures between IDR pictures, at most.
     pub max_key: u64 = 250
     /// From 0, the fastest, to 5, the smallest files.
     pub effort: u32 = 3
 }
 
-/// Levels of B pictures that others refer to.
-priv const PYRAMID: u64 = 1
+/// Levels of B pictures that others refer to, if there are references enough.
+priv const PYRAMID: u64 = 3
 
 fn EncodeOptions.planning(o: EncodeOptions) -> LookaheadOptions {
     let f = o.format
@@ -33,7 +33,7 @@ fn EncodeOptions.planning(o: EncodeOptions) -> LookaheadOptions {
     LookaheadOptions {
         mbs_wide: coded.width / 16, mbs_high: coded.height / 16, frame_rate: f.rate[0].to_f64() / f.rate[1].to_f64(), rate: o.rate,
         max_b: o.max_b, pyramid: PYRAMID, refs: o.refs.to_u64(), max_key: o.max_key, min_key: std.num.max(o.max_key / 10, 1),
-        texture: match o.tune { .Psnr => 0.0, .Ssim => 1.0 },
+        texture: match o.tune { .Psnr => 0.0, .Ssim => 1.7 }, tree: match o.tune { .Psnr => 1.2, .Ssim => 1.5 },
     }
 }
 

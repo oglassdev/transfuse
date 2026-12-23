@@ -79,10 +79,10 @@ priv fn Encoder.act<E>(e: Encoder, actions: [transfuse.h264.Action], emit: |tran
 /// Codes every picture that has a plan, except that the last ones may wait for others to be coded with.
 priv fn Encoder.advance<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails E {
     while e.lookahead.next() is .Some(plan) {
-        let reference = plan.reference
-        if reference || e.begun == AT_ONCE { e.code_begun<E>(mut out, emit)? }
+        let depends = false
+        for i in 0..e.begun { for list in plan.refs { depends = depends || list.contains(e.jobs[i].frame) } }
+        if depends || e.begun == AT_ONCE { e.code_begun<E>(mut out, emit)? }
         e.begin(move plan)
-        if reference { e.code_begun<E>(mut out, emit)? }
     }
 }
 
@@ -106,7 +106,7 @@ priv fn Encoder.begin(mut e: Encoder, move plan: Plan) {
 priv fn Encoder.code_begun<E>(mut e: Encoder, mut out: Vec<u8>, emit: |transfuse.media.Picture| -> () from {} fails E) needs { std.tasks.Tasks } fails E {
     let count = e.begun
     e.begun = 0
-    if count == 1 { e.apply_weights() }
+    for i in 0..count { e.apply_weights(i) }
     e.code_together(count)
     for i in 0..count {
         if e.jobs[i].slices[0].header.idr {
@@ -139,9 +139,10 @@ priv fn Encoder.keep(mut e: Encoder, i: u64) needs { std.tasks.Tasks } {
     e.planes[WEIGHTED + slot].build(e.pool[slot].picture)
 }
 
-/// Prepares weighted copies of the references of the only picture begun.
-priv fn Encoder.apply_weights(mut e: Encoder) needs { std.tasks.Tasks } {
-    let slice = e.jobs[0].slices[0]
+/// Prepares weighted copies of the references of job `i`. No two jobs have weights, because only P
+/// pictures do and each depends on the one before.
+priv fn Encoder.apply_weights(mut e: Encoder, i: u64) needs { std.tasks.Tasks } {
+    let slice = e.jobs[i].slices[0]
     let .Some(table) = slice.header.weights else { return }
     for r in 0..std.num.min(slice.refs.lists[0].len(), WEIGHTED) {
         let weight = table.lists[0][r]
@@ -149,7 +150,7 @@ priv fn Encoder.apply_weights(mut e: Encoder) needs { std.tasks.Tasks } {
         let picture = e.pool[slice.refs.lists[0][r].slot.to_u64()].picture
         if e.planes[r].width == 0 { e.planes[r] = RefPlanes.new(picture.layout.format) }
         e.planes[r].build(weigh(picture, weight))
-        e.jobs[0].plane_of[0][r] = r
+        e.jobs[i].plane_of[0][r] = r
     }
 }
 

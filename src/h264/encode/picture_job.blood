@@ -2,6 +2,8 @@ namespace transfuse.h264.encode
 
 /// One picture on its way through the encoder. Buffers stay for the next picture.
 struct PictureJob {
+    /// Display number.
+    frame: u64
     source: transfuse.media.Picture
     /// The only slice.
     slices: Vec<transfuse.h264.Slice>
@@ -24,7 +26,7 @@ struct PictureJob {
 
 fn PictureJob.new(rows: u64, move source: transfuse.media.Picture, target: transfuse.h264.Target) -> PictureJob {
     PictureJob {
-        source: move source, slices: [], target, qp_offsets: [], hints: [[], []], plane_of: [[0; 16]; 2], before: [], after: [],
+        frame: 0, source: move source, slices: [], target, qp_offsets: [], hints: [[], []], plane_of: [[0; 16]; 2], before: [], after: [],
         work: transfuse.h264.Frame.empty(), rows: [RowJob.new() for _ in 0..rows], syntax: transfuse.h264.PictureSyntax.new(),
         lines: transfuse.h264.DeblockLines.new(), stream: [],
     }
@@ -40,6 +42,7 @@ fn PictureJob.plan(
     j.slices.clear()
     j.slices.push(move slice)
     j.target = target
+    j.frame = plan.frame
     j.qp_offsets = move plan.qp_offsets
     j.hints = move plan.hints
     j.before = move before
