@@ -287,7 +287,11 @@ priv const RING_Y: [i32; 4] = [1, 2, 3, 4]
 /// UMHexagonS method, and a hexagon again.
 @overflow(wrap)
 priv fn Hunt.multi_hexagon(mut t: Hunt, src: [i16], r: RefPlanes, reach: i32) {
+    let start = (t.x, t.y)
     let settled = t.hexagon(src, r, reach)
+    // A smaller part starts from the best place for it that the whole macroblock's search tried, so only
+    // one that moves differently needs a wide search of its own.
+    if !t.track && t.x == start.0 && t.y == start.1 { return }
     // An error worth a bit per two samples leaves little to gain.
     if (t.cost << 9) < (t.w * t.h).to_u32() * t.goal.lambda { return }
     let (x, y) = (t.x, t.y)
@@ -393,7 +397,10 @@ priv fn run_search(
     seeds = t.seeds
     let f = Fine { src, part, goal, chroma: effort.chroma && part.w >= 8 && part.h >= 8, x: 0, y: 0, cost: 4294967295, error: 0 }
     f.offer(r, t.x * 4, t.y * 4)
-    for k in 0..n { f.offer(r, starts[k & 15].x.to_i32(), starts[k & 15].y.to_i32()) }
+    for k in 0..n {
+        let v = starts[k & 15]
+        if v != vector(t.x * 4, t.y * 4) { f.offer(r, v.x.to_i32(), v.y.to_i32()) }
+    }
     f.refine(r, 2, effort.half_steps, effort.square)
     f.refine(r, 1, effort.quarter_steps, effort.square)
     Found { mv: vector(f.x, f.y), cost: f.cost, error: f.error }

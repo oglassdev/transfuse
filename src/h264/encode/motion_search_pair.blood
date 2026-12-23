@@ -21,6 +21,7 @@ pub fn search_pair(
     let p = PairHunt {
         src, part, goals, weight: weight.second, chroma: effort.chroma && part.w >= 8 && part.h >= 8,
         mv: [goals[0].range.clamp(start[0]), goals[1].range.clamp(start[1])], cost: 4294967295, error: 0,
+        tried: [UNTRIED; 32],
     }
     let held = [0i16; 768]
     p.render(r1, p.mv[1], mut held)
@@ -48,7 +49,12 @@ priv struct PairHunt {
     mv: [transfuse.h264.Mv; 2]
     cost: u32
     error: u32
+    /// Some of the pairs tried so far, each in a slot of its own.
+    tried: [u64; 32]
 }
+
+/// No pair, as vectors stay above -8192.
+priv const UNTRIED: u64 = 0x8000_8000_8000_8000
 
 @overflow(wrap)
 priv fn PairHunt.render(p: PairHunt, r: RefPlanes, mv: transfuse.h264.Mv, mut out: [i16]) {
@@ -91,6 +97,12 @@ priv fn PairHunt.offer(mut p: PairHunt, r: RefPlanes, held: [i16], list: u64, v:
     let vx = v.x.to_i32()
     let vy = v.y.to_i32()
     if !p.goals[list].range.has(vx, vy) { return false }
+    let own = (v.x.to_u16().to_u64() << 16) | v.y.to_u16().to_u64()
+    let others = (other.x.to_u16().to_u64() << 16) | other.y.to_u16().to_u64()
+    let key = if list == 0 { (own << 32) | others } else { (others << 32) | own }
+    let slot = (key * 0x9e37_79b9_7f4a_7c15) >> 59
+    if p.tried[slot & 31] == key { return false }
+    p.tried[slot & 31] = key
     let extra = p.goals[list].vector_cost(vx, vy) + p.goals[1 - list].vector_cost(other.x.to_i32(), other.y.to_i32())
     if extra >= p.cost { return false }
     let x = p.src.x + p.part.x

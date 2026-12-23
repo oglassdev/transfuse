@@ -39,12 +39,23 @@ fn LevelCosts.build(ctx: [u8; 1024], cat: u32, count: u32) -> LevelCosts {
         zeros += zero
     }
     c.enter[(count - 1).to_u64()] = zeros
+    // Every magnitude from 3 takes one more bin of 1, and 15 leaves out the closing 0.
+    let step = [0.0f32; 8]
+    let row = [0.0f32; 8]
     for state in 0..8u32 {
+        let at = state.to_u64()
         let t = LevelState {
             one: if state > 3 { 0 } else { 1 + state }, more: std.num.min(if state > 3 { 2 + state } else { 5 }, if cat == 3 { 8 } else { 9 }),
         }
-        for m in 1..16u32 { c.level[(m * 8 + state).to_u64()] = from.level(t, m).to_f32() }
-        c.level[(120 + state).to_u64()] -= escape(15)
+        c.level[8 + at] = from.level(t, 1).to_f32()
+        row[at] = from.level(t, 2).to_f32()
+        step[at] = from.level(t, 3).to_f32() - row[at]
+        c.level[120 + at] = from.level(t, 15).to_f32() - escape(15)
+    }
+    let v = std.simd.f32x8.from_array(row)
+    for m in 2..15u64 {
+        std.simd.f32x8.store_slice(v, mut c.level, m * 8)
+        v = v + std.simd.f32x8.from_array(step)
     }
     if cat < 5 {
         let first = transfuse.h264.CODED_BLOCK_FLAG[cat.to_u64()].to_u32()
