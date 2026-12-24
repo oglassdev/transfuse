@@ -1,0 +1,18 @@
+namespace transfuse.h264.encode
+
+/// A macroblock to predict. `samples` holds it with rows `PRED_STRIDE` apart, plane `p` from `at[p]`,
+/// like the output of `predict_inter`.
+@derive(Copy)
+struct SearchSource {
+    samples: view [i16; 1632]
+    at: [u64; 3]
+    /// Its luma position in the picture.
+    x: u64
+    y: u64
+}
+
+/// A partition's place in its macroblock, in luma samples.
+@derive(Copy, Eq)
+struct SearchPart { x: u64, y: u64, w: u64, h: u64 }
+
+const WHOLE_PART: SearchPart = SearchPart { x: 0, y: 0, w: 16, h: 16 }

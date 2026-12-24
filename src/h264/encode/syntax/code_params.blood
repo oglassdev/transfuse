@@ -1,0 +1,26 @@
+namespace transfuse.h264.encode
+
+/// What the macroblock syntax depends on besides its neighbours. Streams always allow 8x8 transforms and derive
+/// direct vectors for whole quadrants, and intra may predict from inter.
+@derive(Copy)
+struct CodeParams {
+    kind: transfuse.h264.SliceKind
+    num_ref: [u32; 2]
+    chroma: transfuse.media.Chroma
+    luma_bits: u32
+    chroma_bits: u32
+}
+
+fn CodeParams.of(sps: transfuse.h264.Sps, h: transfuse.h264.SliceHeader) -> CodeParams {
+    CodeParams {
+        kind: h.kind, num_ref: h.num_ref, chroma: sps.chroma, luma_bits: sps.luma_bits, chroma_bits: sps.chroma_bits,
+    }
+}
+
+/// Whether chroma has a prediction mode and transforms of its own, which it lacks in 4:4:4.
+@inline(always)
+fn has_own_chroma(c: transfuse.media.Chroma) -> bool { c is .C420 | .C422 }
+
+/// Planes coded like luma.
+@inline(always)
+fn planes_like_luma(c: transfuse.media.Chroma) -> u64 { if c is .C444 { 3 } else { 1 } }

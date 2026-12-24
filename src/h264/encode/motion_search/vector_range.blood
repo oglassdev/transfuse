@@ -1,0 +1,39 @@
+namespace transfuse.h264.encode
+
+/// The vectors a macroblock may use, inclusive, in quarter samples.
+@derive(Copy, Eq)
+struct MvRange { min_x: i32, max_x: i32, min_y: i32, max_y: i32 }
+
+/// How far past the picture's edge a macroblock may lie, in full samples. Everything beyond the filters'
+/// reach repeats the edge, and `REF_PAD` leaves room for the filters.
+priv const OUTSIDE: i32 = 24
+
+/// Bounded by the level (table A-1; `level` is `level_idc`) and by the padding of `RefPlanes`.
+@overflow(wrap)
+fn MvRange.of(level: u32, r: RefPlanes, x: u64, y: u64) -> MvRange {
+    let down = if level <= 10 { 64i32 } else if level <= 20 { 128 } else if level <= 30 { 256 } else { 512 }
+    let px = x.to_i32()
+    let py = y.to_i32()
+    MvRange {
+        min_x: std.num.max(-(px + OUTSIDE) * 4, -8192), max_x: std.num.min((r.width.to_i32() - 16 + OUTSIDE - px) * 4, 8191),
+        min_y: std.num.max(-(py + OUTSIDE) * 4, -down * 4), max_y: std.num.min((r.height.to_i32() - 16 + OUTSIDE - py) * 4, down * 4 - 1),
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn MvRange.clamp(r: MvRange, v: transfuse.h264.Mv) -> transfuse.h264.Mv {
+    vector(std.num.clamp(v.x.to_i32(), r.min_x, r.max_x), std.num.clamp(v.y.to_i32(), r.min_y, r.max_y))
+}
+@inline(always)
+fn MvRange.has(r: MvRange, x: i32, y: i32) -> bool { x >= r.min_x && x <= r.max_x && y >= r.min_y && y <= r.max_y }
+
+/// The vector of the macroblock at luma position `(x, y)`, or one that shows the same but stays within the padding:
+/// far enough outside, everything repeats the edge.
+@inline @overflow(wrap)
+fn RefPlanes.nearest(r: RefPlanes, x: u64, y: u64, v: transfuse.h264.Mv) -> transfuse.h264.Mv {
+    let (px, py) = (x.to_i32(), y.to_i32())
+    vector(
+        std.num.clamp(v.x.to_i32(), -(px + OUTSIDE) * 4, (r.width.to_i32() - 16 + OUTSIDE - px) * 4),
+        std.num.clamp(v.y.to_i32(), -(py + OUTSIDE) * 4, (r.height.to_i32() - 16 + OUTSIDE - py) * 4),
+    )
+}

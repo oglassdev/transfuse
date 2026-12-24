@@ -92,10 +92,10 @@ priv fn windows(own: [simd<i16, 16>; 4], lines: [i16; 200], even: u64, odd: u64,
 }
 
 @inline(always) @overflow(wrap)
-priv fn two_windows(lines: [i16; 200], a: u64, b: u64) -> simd<i16, 16> { join(std.simd.i16x8.load_slice(lines, a), std.simd.i16x8.load_slice(lines, b)) }
+priv fn two_windows(lines: [i16; 200], a: u64, b: u64) -> simd<i16, 16> { transfuse.mc.join8(std.simd.i16x8.load_slice(lines, a), std.simd.i16x8.load_slice(lines, b)) }
 
 @inline(always)
-priv fn sides_of(a: i16, b: i16) -> simd<i16, 16> { join(std.simd.i16x8.splat(a), std.simd.i16x8.splat(b)) }
+priv fn sides_of(a: i16, b: i16) -> simd<i16, 16> { transfuse.mc.join8(std.simd.i16x8.splat(a), std.simd.i16x8.splat(b)) }
 
 /// Half the sum of absolute 4x4 Hadamard coefficients of an 8x8 block, with rows `y` and `y + 4` in vector `y`.
 @inline(always) @overflow(wrap)
@@ -128,17 +128,10 @@ priv fn block_errors(a: simd<i16, 16>, b: simd<i16, 16>, c: simd<i16, 16>, d: si
     // Rows 0 and 2, and rows 1 and 3, of two blocks each.
     let (ab02, ab13) = transfuse.encode.split_fours(a, b)
     let (cd02, cd13) = transfuse.encode.split_fours(c, d)
-    let (r0, r2) = halves_of(ab02, cd02)
-    let (r1, r3) = halves_of(ab13, cd13)
+    let r0 = transfuse.mc.join8(transfuse.mc.low8(ab02), transfuse.mc.low8(cd02))
+    let r1 = transfuse.mc.join8(transfuse.mc.low8(ab13), transfuse.mc.low8(cd13))
+    let r2 = transfuse.mc.join8(transfuse.mc.high8(ab02), transfuse.mc.high8(cd02))
+    let r3 = transfuse.mc.join8(transfuse.mc.high8(ab13), transfuse.mc.high8(cd13))
     let v = std.simd.i32x8.to_array(std.simd.i16x16.madd(transfuse.encode.transformed4(r0, r1, r2, r3), transfuse.mc.splat16(1)))
     [(v[0] + v[1]).to_u32(), (v[2] + v[3]).to_u32(), (v[4] + v[5]).to_u32(), (v[6] + v[7]).to_u32()]
-}
-
-/// The lower halves of two vectors, and their upper halves.
-@inline(always)
-priv fn halves_of(p: simd<i16, 16>, q: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>) {
-    let a = p.to_array()
-    let b = q.to_array()
-    (std.simd.i16x16.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-        std.simd.i16x16.from_array([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]))
 }

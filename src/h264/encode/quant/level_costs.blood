@@ -51,10 +51,11 @@ fn LevelCosts.set(mut c: LevelCosts, ctx: [u8; 1024], cat: u32, count: u32) {
         let t = LevelState {
             one: if state > 3 { 0 } else { 1 + state }, more: std.num.min(if state > 3 { 2 + state } else { 5 }, if cat == 3 || cat == DC_422 { 8 } else { 9 }),
         }
-        c.level[8 + at] = level_cost(ctx, base, t, 1).to_f32()
-        row[at] = level_cost(ctx, base, t, 2).to_f32()
-        step[at] = level_cost(ctx, base, t, 3).to_f32() - row[at]
-        c.level[120 + at] = level_cost(ctx, base, t, 15).to_f32() - escape(15)
+        c.level[8 + at] = (bin_cost(ctx, base + t.one, 0) + transfuse.bits.BYPASS_COST).to_f32()
+        let larger = (bin_cost(ctx, base + t.one, 1) + transfuse.bits.BYPASS_COST).to_f32()
+        row[at] = larger + bin_cost(ctx, base + t.more, 0).to_f32()
+        step[at] = bin_cost(ctx, base + t.more, 1).to_f32()
+        c.level[120 + at] = larger + 13.0 * step[at]
     }
     let v = std.simd.f32x8.from_array(row)
     for m in 2..15u64 {

@@ -1,5 +1,17 @@
 namespace transfuse.h264.encode
 
+/// What a vector costs besides its prediction's error.
+@derive(Copy)
+struct SearchGoal {
+    /// The predicted vector that `mvd` counts from.
+    pred: transfuse.h264.Mv
+    /// What a bit is worth in absolute differences, times 256.
+    lambda: u32
+    range: MvRange
+    /// If no full-sample vector costs less than this in absolute differences, the search ends there.
+    refine_below: u32 = 4294967295
+}
+
 /// Bits of one component of `mvd` with CABAC, in 1/256, by size: about `2 log2(d + 1) + 1.7`. The last 64
 /// entries are what `d / 64` adds for sizes over 191.
 priv const MVD_BITS: [u16; 256] = [
@@ -62,3 +74,6 @@ priv fn distance4(v: simd<i32, 4>, pred: i16) -> simd<i32, 4> {
     let d = v * std.simd.i32x4.splat(4) - std.simd.i32x4.splat(pred.to_i32())
     std.simd.i32x4.max(d, std.simd.i32x4.splat(0) - d)
 }
+
+@inline(always) @overflow(wrap)
+priv fn vector(x: i32, y: i32) -> transfuse.h264.Mv { transfuse.h264.Mv { x: x.to_i16(), y: y.to_i16() } }

@@ -108,18 +108,3 @@ fn Fine.found(f: Fine, r: RefPlanes, chroma: bool, rough: u32) -> Found {
     let more = if chroma && counts_chroma(r, f.part) { chroma_satd(f.src, r, f.part, f.x, f.y) } else { 0 }
     Found { mv: vector(f.x, f.y), cost: f.cost + more, error: f.error + more, rough }
 }
-
-@inline(always)
-fn counts_chroma(r: RefPlanes, part: SearchPart) -> bool { part.w >= 8 && part.h >= 8 && !(r.chroma is .Mono) }
-
-/// Error of both chroma planes. The part is at least 8x8.
-@overflow(wrap)
-priv fn chroma_satd(src: SearchSource, r: RefPlanes, part: SearchPart, x: i32, y: i32) -> u32 {
-    let from = r.chroma_offset(part)
-    if r.chroma is .C444 {
-        let s = r.spot(((src.x + part.x) * 4).to_i32() + x, ((src.y + part.y) * 4).to_i32() + y)
-        return block_satd(src.samples[..], src.at[1] + from, r.samples, s.in_plane(r, 1), r.row, part.w, part.h)
-            + block_satd(src.samples[..], src.at[2] + from, r.samples, s.in_plane(r, 2), r.row, part.w, part.h)
-    }
-    r.chroma_error(src.samples[..], src.at[1] + from, src.at[2] + from, r.chroma_spot(src.x, src.y, part, x, y), part.w >> 1)
-}

@@ -1,0 +1,41 @@
+namespace transfuse.h264.encode
+
+/// What analysing works with besides the macroblock itself.
+struct Workbench {
+    scratch: QuantScratch
+    /// The contexts as if the row were coded so far.
+    running: RunningContexts
+    /// Prices with the contexts before the current macroblock.
+    frozen: FrozenCost
+    costs: ResidualCosts
+    /// The cheapest inter prediction so far of the current macroblock.
+    inter_cost: u32
+}
+
+/// All that a row needs from its first macroblock to its last.
+struct Bench {
+    w: Workbench
+    cur: Current
+    contest: Contest
+    /// The edges above a span, with one more on either side, and those it leaves.
+    above: Vec<MbEdge>
+    below: Vec<MbEdge>
+}
+
+/// For a row whose contexts start as `ctx`.
+fn Bench.new(c: PictureContext, ctx: [u8; 1024], y: u64) -> Bench {
+    Bench {
+        w: Workbench {
+            scratch: QuantScratch.new(), running: RunningContexts { ctx }, frozen: FrozenCost { ctx }, costs: ResidualCosts.build(ctx, c.params.kind, c.params.chroma), inter_cost: 0,
+        },
+        cur: Current.new(c, y), contest: Contest.new(), above: [MbEdge.none() for _ in 0..MOST_SPAN + 2], below: [MbEdge.none() for _ in 0..MOST_SPAN],
+    }
+}
+
+/// The same for another row.
+fn Bench.restart(mut b: Bench, c: PictureContext, ctx: [u8; 1024], y: u64) {
+    b.w.running.ctx = ctx
+    b.w.frozen.ctx = ctx
+    b.w.costs.rebuild(ctx, c.params.kind, c.params.chroma)
+    b.cur = Current.new(c, y)
+}

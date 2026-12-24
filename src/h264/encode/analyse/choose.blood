@@ -1,5 +1,9 @@
 namespace transfuse.h264.encode
 
+// Choosing how to code a macroblock. Functions here take the same things by the same names: `cur` is the macroblock with its
+// source and neighbours, `c` what stays the same in a picture, `w` room to work and current prices, `m` the row's motion and `k`
+// the ways to code the macroblock that were tried.
+
 /// Finds the best way to code the macroblock. Leaves its motion in place `cur.x` of `m`.
 priv fn choose(c: PictureContext, cur: Current, mut m: transfuse.h264.Motion, mut w: Workbench, mut k: Contest) {
     let inter = !(c.params.kind is .I)

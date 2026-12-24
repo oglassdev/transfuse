@@ -1,75 +1,5 @@
 namespace transfuse.h264.encode
 
-/// A macroblock to predict. `samples` holds it with rows `PRED_STRIDE` apart, plane `p` from `at[p]`,
-/// like the output of `predict_inter`.
-@derive(Copy)
-struct SearchSource {
-    samples: view [i16; 1632]
-    at: [u64; 3]
-    /// Its luma position in the picture.
-    x: u64
-    y: u64
-}
-
-/// A partition's place in its macroblock, in luma samples.
-@derive(Copy, Eq)
-struct SearchPart { x: u64, y: u64, w: u64, h: u64 }
-
-const WHOLE_PART: SearchPart = SearchPart { x: 0, y: 0, w: 16, h: 16 }
-
-/// The vectors a macroblock may use, inclusive, in quarter samples.
-@derive(Copy, Eq)
-struct MvRange { min_x: i32, max_x: i32, min_y: i32, max_y: i32 }
-
-/// How far past the picture's edge a macroblock may lie, in full samples. Everything beyond the filters'
-/// reach repeats the edge, and `REF_PAD` leaves room for the filters.
-priv const OUTSIDE: i32 = 24
-
-/// Bounded by the level (table A-1; `level` is `level_idc`) and by the padding of `RefPlanes`.
-@overflow(wrap)
-fn MvRange.of(level: u32, r: RefPlanes, x: u64, y: u64) -> MvRange {
-    let down = if level <= 10 { 64i32 } else if level <= 20 { 128 } else if level <= 30 { 256 } else { 512 }
-    let px = x.to_i32()
-    let py = y.to_i32()
-    MvRange {
-        min_x: std.num.max(-(px + OUTSIDE) * 4, -8192), max_x: std.num.min((r.width.to_i32() - 16 + OUTSIDE - px) * 4, 8191),
-        min_y: std.num.max(-(py + OUTSIDE) * 4, -down * 4), max_y: std.num.min((r.height.to_i32() - 16 + OUTSIDE - py) * 4, down * 4 - 1),
-    }
-}
-
-@inline(always) @overflow(wrap)
-fn MvRange.clamp(r: MvRange, v: transfuse.h264.Mv) -> transfuse.h264.Mv {
-    vector(std.num.clamp(v.x.to_i32(), r.min_x, r.max_x), std.num.clamp(v.y.to_i32(), r.min_y, r.max_y))
-}
-@inline(always)
-fn MvRange.has(r: MvRange, x: i32, y: i32) -> bool { x >= r.min_x && x <= r.max_x && y >= r.min_y && y <= r.max_y }
-
-/// The vector of the macroblock at luma position `(x, y)`, or one that shows the same but stays within the padding:
-/// far enough outside, everything repeats the edge.
-@inline @overflow(wrap)
-fn RefPlanes.nearest(r: RefPlanes, x: u64, y: u64, v: transfuse.h264.Mv) -> transfuse.h264.Mv {
-    let (px, py) = (x.to_i32(), y.to_i32())
-    vector(
-        std.num.clamp(v.x.to_i32(), -(px + OUTSIDE) * 4, (r.width.to_i32() - 16 + OUTSIDE - px) * 4),
-        std.num.clamp(v.y.to_i32(), -(py + OUTSIDE) * 4, (r.height.to_i32() - 16 + OUTSIDE - py) * 4),
-    )
-}
-
-@inline(always) @overflow(wrap)
-priv fn vector(x: i32, y: i32) -> transfuse.h264.Mv { transfuse.h264.Mv { x: x.to_i16(), y: y.to_i16() } }
-
-/// What a vector costs besides its prediction's error.
-@derive(Copy)
-struct SearchGoal {
-    /// The predicted vector that `mvd` counts from.
-    pred: transfuse.h264.Mv
-    /// What a bit is worth in absolute differences, times 256.
-    lambda: u32
-    range: MvRange
-    /// If no full-sample vector costs less than this in absolute differences, the search ends there.
-    refine_below: u32 = 4294967295
-}
-
 /// How hard to look for a vector.
 @derive(Copy, Eq)
 struct SearchEffort {
@@ -119,15 +49,11 @@ struct Starts {
 @inline(always) @overflow(wrap)
 priv fn Starts.of(goal: SearchGoal, candidates: [transfuse.h264.Mv]) -> Starts {
     let s = Starts { mvs: [transfuse.h264.Mv { x: 0, y: 0 }; 16], count: 0, places: transfuse.encode.StartPlaces.new() }
-    // Each vector sets one of 64 bits, so that most new ones are known to be new at once.
-    let seen = 0u64
     for i in 0..std.num.min(candidates.len(), 14) + 2 {
         let v = goal.range.clamp(if i == 0 { goal.pred } else if i == 1 { transfuse.h264.Mv { x: 0, y: 0 } } else { candidates[i - 2] })
-        let bit = 1u64 << ((v.x.to_i32() + 9 * v.y.to_i32()) & 63).to_u64()
         let known = false
-        if seen & bit != 0 { for k in 0..s.count { if s.mvs[k & 15] == v { known = true } } }
+        for k in 0..s.count { if s.mvs[k & 15] == v { known = true } }
         if known { continue }
-        seen |= bit
         s.mvs[s.count & 15] = v
         s.count += 1
         s.places.add((v.x.to_i32() + 2) >> 2, (v.y.to_i32() + 2) >> 2)

@@ -26,7 +26,7 @@ priv fn RefPlanes.chroma_rows(r: RefPlanes, src: [i16], cb: u64, cr: u64, at: Ch
     let q = src[cr..cr + (h - 1) * transfuse.h264.PRED_STRIDE + 8]
     // Columns past a narrow part count as equal.
     let own = std.simd.i16x8.from_array(if w == 8 { [-1; 8] } else { [-1, -1, -1, -1, 0, 0, 0, 0] })
-    let mask = join(own, own)
+    let mask = transfuse.mc.join8(own, own)
     let near = transfuse.mc.splat16(8 - fx)
     let far = transfuse.mc.splat16(fx)
     let upper = transfuse.mc.splat16(8 - fy)
@@ -51,14 +51,22 @@ priv fn RefPlanes.chroma_rows(r: RefPlanes, src: [i16], cb: u64, cr: u64, at: Ch
     transfuse.encode.total_of(sum)
 }
 
-@inline(always)
-priv fn join(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 16> {
-    let x = a.to_array()
-    let y = b.to_array()
-    std.simd.i16x16.from_array([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]])
-}
-
 @inline(always) @overflow(wrap)
 priv fn both_rows(cb: [i16], cr: [i16], at: u64) -> simd<i16, 16> {
-    join(std.simd.i16x8.load_slice(cb[at..at + 8], 0), std.simd.i16x8.load_slice(cr[at..at + 8], 0))
+    transfuse.mc.join8(std.simd.i16x8.load_slice(cb[at..at + 8], 0), std.simd.i16x8.load_slice(cr[at..at + 8], 0))
+}
+
+@inline(always)
+fn counts_chroma(r: RefPlanes, part: SearchPart) -> bool { part.w >= 8 && part.h >= 8 && !(r.chroma is .Mono) }
+
+/// Error of both chroma planes. The part is at least 8x8.
+@overflow(wrap)
+priv fn chroma_satd(src: SearchSource, r: RefPlanes, part: SearchPart, x: i32, y: i32) -> u32 {
+    let from = r.chroma_offset(part)
+    if r.chroma is .C444 {
+        let s = r.spot(((src.x + part.x) * 4).to_i32() + x, ((src.y + part.y) * 4).to_i32() + y)
+        return block_satd(src.samples[..], src.at[1] + from, r.samples, s.in_plane(r, 1), r.row, part.w, part.h)
+            + block_satd(src.samples[..], src.at[2] + from, r.samples, s.in_plane(r, 2), r.row, part.w, part.h)
+    }
+    r.chroma_error(src.samples[..], src.at[1] + from, src.at[2] + from, r.chroma_spot(src.x, src.y, part, x, y), part.w >> 1)
 }

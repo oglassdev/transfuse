@@ -1,0 +1,28 @@
+namespace transfuse.h264.encode
+
+/// What analysing one macroblock row leaves. Rows keep their buffers from picture to picture.
+struct RowJob {
+    mbs: Vec<transfuse.h264.Mb>
+    levels: Vec<i32>
+    mvds: Vec<transfuse.h264.Mv>
+    /// By column; the macroblocks above the current one follow, for vector prediction.
+    motion: transfuse.h264.Motion
+    /// The reconstruction, laid out like the picture's rows.
+    samples: Vec<i16>
+}
+
+fn RowJob.new() -> RowJob { RowJob { mbs: [], levels: [], mvds: [], motion: transfuse.h264.Motion.new(), samples: [] } }
+
+/// Empties the job and sizes its buffers for `wide` macroblocks and rows of `row` samples.
+@overflow(wrap)
+fn RowJob.reset(mut job: RowJob, wide: u64, row: u64) {
+    job.mbs.clear()
+    job.levels.clear()
+    job.mvds.clear()
+    for l in 0..2u64 {
+        transfuse.h264.refill(mut job.motion.mvs[l], (wide + ABOVE_PLACES) * 16, STILL)
+        transfuse.h264.refill(mut job.motion.refs[l], (wide + ABOVE_PLACES) * 4, -1)
+        transfuse.h264.refill(mut job.motion.pics[l], (wide + ABOVE_PLACES) * 4, -1)
+    }
+    if job.samples.len() != 16 * row { job.samples = Vec.filled(16 * row, 0i16) }
+}

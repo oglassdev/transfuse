@@ -1,0 +1,28 @@
+namespace transfuse.h264.encode
+
+/// Buffers for quantising. What they hold between calls has no meaning, so reuse one per thread.
+struct QuantScratch {
+    /// Coefficients, then in units of steps. A 4x4 block takes 16 cells and an 8x8 block 64, in decoding order,
+    /// and a plane 256.
+    priv x: [f32; 1024]
+    /// Magnitudes of the levels, by cell: whole numbers.
+    priv l: [f32; 1024]
+}
+
+fn QuantScratch.new() -> QuantScratch { QuantScratch { x: [0.0; 1024], l: [0.0; 1024] } }
+
+/// Appends block `block` with the levels of `map`, which isn't 0, in the decoder's `levels` format. Its cells go
+/// down columns of `1 << size_log2`, or in raster order if that is 1.
+@inline(always) @overflow(wrap)
+fn QuantScratch.put(t: QuantScratch, mut l: Vec<i32>, block: u32, at: u64, size_log2: u64, cells: [u8], first: u64, map: u64) {
+    l.push(transfuse.h264.block_header(block, map.popcount().to_u32()))
+    let left = map
+    while left != 0 {
+        let k = 63 - left.leading_zeros()
+        left ^= 1u64 << k
+        let cell = cells[k + first].to_u64()
+        let m = t.l[(at + cell) & 1023].to_i32()
+        let raster = ((cell & ((1u64 << size_log2) - 1)) << size_log2) | (cell >> size_log2)
+        l.push(transfuse.h264.pack_level(if t.x[(at + cell) & 1023] < 0.0 { -m } else { m }, raster.to_u32()))
+    }
+}

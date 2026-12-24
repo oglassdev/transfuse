@@ -80,7 +80,8 @@ fn Current.search_list(
 ) -> PartFound {
     let best = NOT_FOUND
     for r in 0..s.refs[l] {
-        if if only is .Some(k) { r != k } else { s.falls_behind(l, r, part.index(), c.effort.part_gap) } { continue }
+        let skipped = match only { .Some(k) => r != k, .None => s.falls_behind(l, r, part.index(), c.effort.part_gap) }
+        if skipped { continue }
         let pred = grids[l].predicted(part.x >> 2, part.y >> 2, part.w >> 2, part.h >> 2, r.to_i32())
         let goal = SearchGoal { pred, lambda: cur.lambda.sad, range: s.range }
         let f = c.planes[c.plane_of[l][r].to_u64()].with { p => search(cur.search_source(), p, part, goal, c.effort.part_search, [s.seeds[l][r].of(part), s.whole[l][r], near]) }

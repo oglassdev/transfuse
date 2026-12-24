@@ -1,30 +1,5 @@
 namespace transfuse.h264.encode
 
-/// What the macroblock syntax depends on besides its neighbours. Streams always allow 8x8 transforms and derive
-/// direct vectors for whole quadrants, and intra may predict from inter.
-@derive(Copy)
-struct CodeParams {
-    kind: transfuse.h264.SliceKind
-    num_ref: [u32; 2]
-    chroma: transfuse.media.Chroma
-    luma_bits: u32
-    chroma_bits: u32
-}
-
-fn CodeParams.of(sps: transfuse.h264.Sps, h: transfuse.h264.SliceHeader) -> CodeParams {
-    CodeParams {
-        kind: h.kind, num_ref: h.num_ref, chroma: sps.chroma, luma_bits: sps.luma_bits, chroma_bits: sps.chroma_bits,
-    }
-}
-
-/// Whether chroma has a prediction mode and transforms of its own, which it lacks in 4:4:4.
-@inline(always)
-fn has_own_chroma(c: transfuse.media.Chroma) -> bool { c is .C420 | .C422 }
-
-/// Planes coded like luma.
-@inline(always)
-fn planes_like_luma(c: transfuse.media.Chroma) -> u64 { if c is .C444 { 3 } else { 1 } }
-
 /// The quantiser that `mb_qp_delta` counts from.
 @derive(Copy, Eq)
 struct QpRun {
@@ -37,8 +12,8 @@ struct QpRun {
 /// `end_of_slice_flag`. Returns its right and bottom borders, and moves `run` on.
 ///
 /// `levels` are the macroblock's own and `mvds` start with its first. Blocks come in decoding order as
-/// `parse_slice` leaves them. An 8x8 transform block whose `cbp` bit is set must have a nonzero level except in 4:4:4 video, because the syntax can't express anything
-/// else. `mb.qp` counts only if `cbp` isn't 0 or the macroblock is Intra 16x16.
+/// `parse_slice` leaves them. An 8x8 transform block whose `cbp` bit is set must
+/// have a nonzero level except in 4:4:4 video, because the syntax can't express anything else. `mb.qp` counts only if `cbp` isn't 0 or the macroblock is Intra 16x16.
 @overflow(wrap)
 fn put_macroblock<S: transfuse.bits.BinSink + SampleSink>(
     mut s: S, p: CodeParams, left: MbBorder, top: MbBorder, mb: transfuse.h264.Mb, levels: [i32], mvds: [transfuse.h264.Mv], mut run: QpRun
@@ -149,7 +124,7 @@ priv fn put_block_modes<S: transfuse.bits.BinSink>(mut s: S, left: MbBorder, top
 
 @inline
 priv fn put_pattern<S: transfuse.bits.BinSink>(mut s: S, p: CodeParams, left: MbBorder, top: MbBorder, cbp: u32) {
-    put_coded_block_pattern(mut s, if left.available { left.cbp.to_u32() } else { 15 }, if top.available { top.cbp.to_u32() } else { 15 }, cbp, has_own_chroma(p.chroma))
+    put_coded_block_pattern(mut s, pattern_of(left), pattern_of(top), cbp, has_own_chroma(p.chroma))
 }
 
 /// ctxIdxInc of `transform_size_8x8_flag`.

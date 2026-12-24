@@ -5,12 +5,18 @@ namespace transfuse.h264.encode
 
 /// Sum of absolute differences.
 fn block_sad(src: [i16], from: u64, ref: [i16], s: Spot, stride: u64, w: u64, h: u64) -> u32 {
-    measure_sized(src, from, ref, s, stride, w, h, .Sad)
+    measure_sized(src, from, ref, s, stride, w, h, .Sad, [])
 }
 
 /// Half the sum of absolute 4x4 Hadamard coefficients of the difference.
 fn block_satd(src: [i16], from: u64, ref: [i16], s: Spot, stride: u64, w: u64, h: u64) -> u32 {
-    measure_sized(src, from, ref, s, stride, w, h, .Satd)
+    measure_sized(src, from, ref, s, stride, w, h, .Satd, [])
+}
+
+/// `block_satd` against the average (8-273) of the reference and a prediction in `held` from `at`, rows `PRED_STRIDE` apart.
+@overflow(wrap)
+fn mean_satd(src: [i16], from: u64, ref: [i16], s: Spot, stride: u64, held: [i16], at: u64, w: u64, h: u64) -> u32 {
+    measure_sized(src, from, ref, s, stride, w, h, .MeanSatd, held[at..])
 }
 
 /// Sum of squared differences between blocks at the same place in two buffers of rows `PRED_STRIDE` apart, 8 or
@@ -36,35 +42,35 @@ fn block_ssd(a: [i16], b: [i16], at: u64, w: u64, h: u64) -> u32 {
     std.simd.i32x8.reduce_add(sum).to_u32()
 }
 
-/// A source block and what it is compared with. The reference is the average of `a` and `b`, which start
-/// at the block and are equally long.
-@derive(Copy)
-struct Compared { src: [i16], a: [i16], b: [i16], stride: u64 }
+/// A source block and what it is compared with: the average of `a` and `b`, which start at the block and are equally long,
+/// or in turn the average of that and `held`.
+priv struct Compared { src: [i16], a: [i16], b: [i16], stride: u64, held: [i16] }
 
 @inline(always) @overflow(wrap)
-fn Compared.at(src: [i16], from: u64, ref: [i16], s: Spot, distance: u64, w: u64, h: u64) -> Compared {
+priv fn Compared.at(src: [i16], from: u64, ref: [i16], s: Spot, distance: u64, w: u64, h: u64, m: Metric, held: [i16]) -> Compared {
     let stride = distance & 0xfffff
     let len = (h - 1) * stride + w
-    Compared { src: src[from..from + (h - 1) * transfuse.h264.PRED_STRIDE + w], a: ref[s.a..s.a + len], b: ref[s.b..s.b + len], stride }
+    let rows = (h - 1) * transfuse.h264.PRED_STRIDE + w
+    Compared { src: src[from..from + rows], a: ref[s.a..s.a + len], b: ref[s.b..s.b + len], stride, held: if m is .MeanSatd { held[0..rows] } else { held } }
 }
 
 @derive(Copy, Eq)
-priv enum Metric { Sad, Satd }
+priv enum Metric { Sad, Satd, MeanSatd }
 
 /// Gives every size its own kernel, where bounds of the source are known.
 @inline(always)
-priv fn measure_sized(src: [i16], from: u64, ref: [i16], s: Spot, stride: u64, w: u64, h: u64, m: Metric) -> u32 {
+priv fn measure_sized(src: [i16], from: u64, ref: [i16], s: Spot, stride: u64, w: u64, h: u64, m: Metric, held: [i16]) -> u32 {
     if w == 16 {
-        if h == 16 { return measure(Compared.at(src, from, ref, s, stride, 16, 16), 16, 16, m) }
-        return measure(Compared.at(src, from, ref, s, stride, 16, 8), 16, 8, m)
+        if h == 16 { return measure(Compared.at(src, from, ref, s, stride, 16, 16, m, held), 16, 16, m) }
+        return measure(Compared.at(src, from, ref, s, stride, 16, 8, m, held), 16, 8, m)
     }
     if w == 8 {
-        if h == 16 { return measure(Compared.at(src, from, ref, s, stride, 8, 16), 8, 16, m) }
-        if h == 8 { return measure(Compared.at(src, from, ref, s, stride, 8, 8), 8, 8, m) }
-        return measure(Compared.at(src, from, ref, s, stride, 8, 4), 8, 4, m)
+        if h == 16 { return measure(Compared.at(src, from, ref, s, stride, 8, 16, m, held), 8, 16, m) }
+        if h == 8 { return measure(Compared.at(src, from, ref, s, stride, 8, 8, m, held), 8, 8, m) }
+        return measure(Compared.at(src, from, ref, s, stride, 8, 4, m, held), 8, 4, m)
     }
-    if h == 8 { return measure(Compared.at(src, from, ref, s, stride, 4, 8), 4, 8, m) }
-    measure(Compared.at(src, from, ref, s, stride, 4, 4), 4, 4, m)
+    if h == 8 { return measure(Compared.at(src, from, ref, s, stride, 4, 8, m, held), 4, 8, m) }
+    measure(Compared.at(src, from, ref, s, stride, 4, 4, m, held), 4, 4, m)
 }
 
 /// Four 4x4 blocks at a time: a strip of 16x4, or an 8x8 block as its upper and lower halves side by side.
@@ -81,23 +87,21 @@ priv fn measure(c: Compared, w: u64, h: u64, m: Metric) -> u32 {
 
 @inline(always) @overflow(wrap)
 priv fn sizes_of(c: Compared, y: u64, w: u64, h: u64, m: Metric) -> simd<i16, 16> {
-    let d = c.strip(y, w, h)
+    let paired = w == 16 || h >= 8
+    let d = [c.difference(y, w, paired, m), c.difference(y + 1, w, paired, m), c.difference(y + 2, w, paired, m), c.difference(y + 3, w, paired, m)]
     if m is .Sad { return transfuse.encode.size16(d[0]) + transfuse.encode.size16(d[1]) + transfuse.encode.size16(d[2]) + transfuse.encode.size16(d[3]) }
     transfuse.encode.transformed4(d[0], d[1], d[2], d[3])
 }
 
-@inline(always) @overflow(wrap)
-priv fn Compared.strip(c: Compared, y: u64, w: u64, h: u64) -> [simd<i16, 16>; 4] {
-    let paired = w == 16 || h >= 8
-    [c.difference(y, w, paired), c.difference(y + 1, w, paired), c.difference(y + 2, w, paired), c.difference(y + 3, w, paired)]
-}
-
 /// Source less prediction for row `y`; for narrow blocks with row `y + 4` in the upper lanes if `paired`.
 @inline(always) @overflow(wrap)
-priv fn Compared.difference(c: Compared, y: u64, w: u64, paired: bool) -> simd<i16, 16> {
+priv fn Compared.difference(c: Compared, y: u64, w: u64, paired: bool, m: Metric) -> simd<i16, 16> {
     let i = y * transfuse.h264.PRED_STRIDE
     let k = y * c.stride
-    if w == 16 { return transfuse.encode.row16(c.src, i) - transfuse.mc.mean16(transfuse.encode.row16(c.a, k), transfuse.encode.row16(c.b, k)) }
-    let src = transfuse.encode.narrow_rows(c.src, i, 4 * transfuse.h264.PRED_STRIDE, w, paired)
-    src - transfuse.mc.mean16(transfuse.encode.narrow_rows(c.a, k, 4 * c.stride, w, paired), transfuse.encode.narrow_rows(c.b, k, 4 * c.stride, w, paired))
+    let pred = transfuse.mc.mean16(rows_of(c.a, k, 4 * c.stride, w, paired), rows_of(c.b, k, 4 * c.stride, w, paired))
+    if m is .MeanSatd { pred = transfuse.mc.mean16(pred, rows_of(c.held, i, 4 * transfuse.h264.PRED_STRIDE, w, paired)) }
+    rows_of(c.src, i, 4 * transfuse.h264.PRED_STRIDE, w, paired) - pred
 }
+
+@inline(always)
+priv fn rows_of(s: [i16], at: u64, step: u64, w: u64, paired: bool) -> simd<i16, 16> { if w == 16 { transfuse.encode.row16(s, at) } else { transfuse.encode.narrow_rows(s, at, step, w, paired) } }
