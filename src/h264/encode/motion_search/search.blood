@@ -84,8 +84,6 @@ struct SearchEffort {
     square: bool
     /// Count the chroma error of the vector found by luma.
     chroma: bool
-    /// How many candidates compete at their exact sub-sample position too, the predicted vector first.
-    exact: u64
     /// Down to half samples, compare by absolute differences of luma alone.
     plain_halves: bool
 }
@@ -95,9 +93,9 @@ struct SearchEffort {
 @derive(Copy, Eq)
 struct Found { mv: transfuse.h264.Mv, cost: u32, error: u32, rough: u32 }
 
-/// Finds a vector for one partition. Without `plain_halves`, the result costs no more than any of the vectors that count as
-/// `exact`: the predicted vector, the zero vector and then the `candidates`, of which at most 14 count, each moved into the
-/// goal's range.
+/// Finds a vector for one partition. Unless the effort has `plain_halves`, the result costs no more than any
+/// of the `candidates`, the predicted vector or the zero vector, each moved into the goal's range. At most 14
+/// candidates count.
 fn search(src: SearchSource, r: RefPlanes, part: SearchPart, goal: SearchGoal, effort: SearchEffort, candidates: [transfuse.h264.Mv]) -> Found {
     let seeds = PartSeeds.new()
     run_search(src, r, part, goal, effort, candidates, false, mut seeds)
@@ -155,7 +153,7 @@ priv fn run_search(
     let f = Fine { src, part, goal, x: 0, y: 0, cost: 4294967295, error: 0, sides: ALL_SIDES }
     if effort.plain_halves && t.cost < goal.refine_below {
         let rough = t.cost
-        let (v, sides) = t.halves(part, starts.mvs[0..std.num.min(starts.count, effort.exact)], effort.half_steps)
+        let (v, sides) = t.halves(part, starts.mvs[0..starts.count], effort.half_steps)
         f.offer(r, v.x.to_i32(), v.y.to_i32())
         f.sides = sides
         f.refine(r, 1, effort.quarter_steps, effort.square)
@@ -163,7 +161,7 @@ priv fn run_search(
     }
     f.offer(r, t.x * 4, t.y * 4)
     if t.cost < goal.refine_below {
-        for k in 0..std.num.min(starts.count, effort.exact) {
+        for k in 0..starts.count {
             let v = starts.mvs[k & 15]
             if v != vector(t.x * 4, t.y * 4) { f.offer(r, v.x.to_i32(), v.y.to_i32()) }
         }

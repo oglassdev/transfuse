@@ -1,7 +1,7 @@
 namespace transfuse.h264.encode
 
 @overflow(wrap)
-priv fn Current.search_b_halves(cur: Current, c: PictureContext, mut w: Workbench, s: Search, grids: [transfuse.h264.Grid; 2], wide: bool, masks: [u32; 2]) -> Division {
+priv fn Current.search_b_halves(cur: Current, c: PictureContext, mut w: Workbench, s: Search, grids: [transfuse.h264.Grid; 2], wide: bool) -> Division {
     let d = cur.division(if wide { .P16x8 } else { .P8x16 })
     d.cost = 0
     let inc = direct_inc(cur.left, cur.top)
@@ -19,7 +19,7 @@ priv fn Current.search_b_halves(cur: Current, c: PictureContext, mut w: Workbenc
     let extra = least
     for i in 0..2u64 {
         let part = half_part(wide, i)
-        let one = [cur.search_list(c, s, g, 0, part, masks[0], STILL), cur.search_list(c, s, g, 1, part, masks[1], STILL)]
+        let one = [cur.search_list(c, s, g, 0, part), cur.search_list(c, s, g, 1, part)]
         let f = cur.search_both(c, s, one, part, c.effort.part_search, extra)
         if i == 0 {
             let k = (f.lists() - 1).to_u64()
@@ -35,7 +35,7 @@ priv fn Current.search_b_halves(cur: Current, c: PictureContext, mut w: Workbenc
 /// B_8x8: each quadrant direct or searched. `errors` are those of direct prediction.
 @overflow(wrap)
 priv fn Current.search_b_quads(
-    cur: Current, c: PictureContext, mut w: Workbench, s: Search, grids: [transfuse.h264.Grid; 2], direct: transfuse.h264.Direct, errors: [u32; 4], masks: [u32; 2]
+    cur: Current, c: PictureContext, mut w: Workbench, s: Search, grids: [transfuse.h264.Grid; 2], direct: transfuse.h264.Direct, errors: [u32; 4]
 ) -> Division {
     let d = cur.division(.P8x8)
     d.cost = cur.bins_cost(mut w) { mut b => put_mb_type_b(mut b, direct_inc(cur.left, cur.top), 22) }
@@ -44,7 +44,7 @@ priv fn Current.search_b_quads(
     for k in 0..4u64 { types[k] = cur.bins_cost(mut w) { mut b => put_sub_type_b(mut b, k.to_u32()) } }
     for q in 0..4u64 {
         let part = quad_part(q)
-        let one = [cur.search_list(c, s, g, 0, part, masks[0], STILL), cur.search_list(c, s, g, 1, part, masks[1], STILL)]
+        let one = [cur.search_list(c, s, g, 0, part), cur.search_list(c, s, g, 1, part)]
         let f = cur.search_both(c, s, one, part, c.effort.part_search, [types[1], types[2], types[3]])
         if errors[q] + types[0] <= f.cost {
             d.cost += errors[q] + types[0]
@@ -68,6 +68,18 @@ priv fn Current.search_b_quads(
     d
 }
 
+/// The error of a prediction by quadrant, measured like the searches do.
+@overflow(wrap)
+priv fn quad_errors(cur: Current, s: [i16], shape: transfuse.h264.Shape, chroma: bool) -> [u32; 4] {
+    let out = [0u32; 4]
+    for p in 0..(if chroma { shape.planes } else { 1 }) {
+        let w = shape.width[p] >> 1
+        let h = shape.height[p] >> 1
+        for q in 0..4u64 { out[q] += cur.satd_of(s, transfuse.h264.PLANE_AT[p] + (q >> 1) * h * transfuse.h264.STRIDE + (q & 1) * w, w, h) }
+    }
+    out
+}
+
 /// Tries the macroblocks of a B slice that aren't intra. The first of `k` is still empty.
 @overflow(wrap)
 fn Current.try_b(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, mut k: Contest) {
@@ -85,7 +97,6 @@ fn Current.try_b(cur: Current, c: PictureContext, mut w: Workbench, mut m: trans
         cur.finish(c, mut w, mut k.first)
         if cur.is_cheap(k.first) { return }
         errors = quad_errors(cur, k.first.s, c.shape, c.effort.search.chroma)
-        if cur.settles(c, mut w, k.first, errors) { return }
     }
     let inc = direct_inc(cur.left, cur.top)
     direct.cost = errors[0] + errors[1] + errors[2] + errors[3] + cur.bins_cost(mut w) { mut b => put_mb_type_b(mut b, inc, 0) }
@@ -104,17 +115,8 @@ fn Current.try_b(cur: Current, c: PictureContext, mut w: Workbench, mut m: trans
     if cur.is_done(c, k.best()) { return }
 
     let grids = [transfuse.h264.Grid.around(m, cur.near, 0), transfuse.h264.Grid.around(m, cur.near, 1)]
-    let masks = [0xffffu32; 2]
-    if c.effort.part_gap == 0 { for l in 0..2u64 { masks[l] = 1u32 | (1u32 << std.num.max(one[l].ref[l], 0).to_u32()) } }
-    let quads = cur.division(.P8x8)
-    if s.promises(QUADS, c.effort.promise_b) {
-        quads = cur.search_b_quads(c, mut w, s, grids, d, errors, masks)
-        if quads.cost.to_u64() * 16 > least.to_u64() * c.effort.halves {
-            cur.try_divisions(c, mut w, mut m, [quads], least, mut k)
-            return
-        }
-    }
-    let across = if s.promises(HALVES_ACROSS, c.effort.promise_halves) { cur.search_b_halves(c, mut w, s, grids, true, masks) } else { cur.division(.P16x8) }
-    let down = if s.promises(HALVES_DOWN, c.effort.promise_halves) { cur.search_b_halves(c, mut w, s, grids, false, masks) } else { cur.division(.P8x16) }
+    let quads = if s.promises(QUADS, c.effort.promise) { cur.search_b_quads(c, mut w, s, grids, d, errors) } else { cur.division(.P8x8) }
+    let across = if s.promises(HALVES_ACROSS, c.effort.promise_halves) { cur.search_b_halves(c, mut w, s, grids, true) } else { cur.division(.P16x8) }
+    let down = if s.promises(HALVES_DOWN, c.effort.promise_halves) { cur.search_b_halves(c, mut w, s, grids, false) } else { cur.division(.P8x16) }
     cur.try_divisions(c, mut w, mut m, [across, down, quads], least, mut k)
 }

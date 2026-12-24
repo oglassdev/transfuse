@@ -72,16 +72,15 @@ fn settle(mut grids: [transfuse.h264.Grid; 2], part: SearchPart, f: PartFound) {
     for l in 0..2u64 { grids[l].fill(part.x >> 2, part.y >> 2, part.w >> 2, part.h >> 2, f.mv[l], f.ref[l]) }
 }
 
-/// The best vector for a part in list `l` over the references in `mask`. `near` is another candidate.
+/// The best vector for a part in list `l`, in the references where it promises something or only in reference `only`. `near`
+/// is another candidate.
 @overflow(wrap)
 fn Current.search_list(
-    cur: Current, c: PictureContext, s: Search, grids: [transfuse.h264.Grid; 2], l: u64, part: SearchPart, mask: u32, near: transfuse.h264.Mv
+    cur: Current, c: PictureContext, s: Search, grids: [transfuse.h264.Grid; 2], l: u64, part: SearchPart, near: transfuse.h264.Mv = STILL, only: Option<u64> = .None
 ) -> PartFound {
     let best = NOT_FOUND
-    let small = part.w * part.h < 64
-    let i = part.index()
     for r in 0..s.refs[l] {
-        if ((mask >> r.to_u32()) & 1) == 0 || (!small && c.effort.part_gap > 0 && s.falls_behind(l, r, i, c.effort.part_gap)) { continue }
+        if if only is .Some(k) { r != k } else { s.falls_behind(l, r, part.index(), c.effort.part_gap) } { continue }
         let pred = grids[l].predicted(part.x >> 2, part.y >> 2, part.w >> 2, part.h >> 2, r.to_i32())
         let goal = SearchGoal { pred, lambda: cur.lambda.sad, range: s.range }
         let f = c.planes[c.plane_of[l][r].to_u64()].with { p => search(cur.search_source(), p, part, goal, c.effort.part_search, [s.seeds[l][r].of(part), s.whole[l][r], near]) }
@@ -142,11 +141,8 @@ fn half_part(wide: bool, i: u64) -> SearchPart {
 @overflow(wrap)
 fn quad_part(q: u64) -> SearchPart { SearchPart { x: (q & 1) * 8, y: (q & 2) * 4, w: 8, h: 8 } }
 
-/// Predict from both lists only if neither costs more than this many 16ths of the other.
-priv const PAIR_GAP: u64 = 24
-
-/// The best of one part predicted from list 0, list 1 or both. `types` is what saying which costs, by
-/// `PartFound.lists() - 1`.
+/// The best of one part predicted from list 0, list 1 or both, whose vectors are only refined together if their average
+/// already costs least. `types` is what saying which costs, by `PartFound.lists() - 1`.
 @overflow(wrap)
 fn Current.search_both(cur: Current, c: PictureContext, s: Search, one: [PartFound; 2], part: SearchPart, effort: SearchEffort, types: [u32; 3]) -> PartFound {
     let best = one[0]
@@ -156,16 +152,13 @@ fn Current.search_both(cur: Current, c: PictureContext, s: Search, one: [PartFou
         best.cost += types[1]
     }
     if one[0].ref[0] < 0 || one[1].ref[1] < 0 { return best }
-    if std.num.max(one[0].cost, one[1].cost).to_u64() * 16 > std.num.min(one[0].cost, one[1].cost).to_u64() * PAIR_GAP { return best }
     let at = [one[0].ref[0].to_u64() & 15, one[1].ref[1].to_u64() & 15]
     let extra = s.ref_cost[0][at[0]] + s.ref_cost[1][at[1]] + types[2]
     let goals = [
         SearchGoal { pred: one[0].pred[0], lambda: cur.lambda.sad, range: s.range }, SearchGoal { pred: one[1].pred[1], lambda: cur.lambda.sad, range: s.range },
     ]
-    let below = std.num.min(best.cost.to_u64() * c.effort.pair_lead / 16, 0xffff_ffff).to_u32()
-    let refine_below = if below > extra { below - extra } else { 0 }
     let f = c.planes[c.plane_of[0][at[0]].to_u64()].with { a => c.planes[c.plane_of[1][at[1]].to_u64()].with { b =>
-        search_pair(cur.search_source(), a, b, part, goals, effort, [one[0].mv[0], one[1].mv[1]], refine_below)
+        search_pair(cur.search_source(), a, b, part, goals, effort, [one[0].mv[0], one[1].mv[1]], best.cost.saturating_sub(extra))
     } }
     if f.cost + extra >= best.cost { return best }
     PartFound { mv: f.mv, pred: [one[0].pred[0], one[1].pred[1]], ref: [one[0].ref[0], one[1].ref[1]], cost: f.cost + extra }

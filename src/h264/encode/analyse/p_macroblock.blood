@@ -2,13 +2,13 @@ namespace transfuse.h264.encode
 
 /// P_L0_L0_16x8 or P_L0_L0_8x16.
 @overflow(wrap)
-priv fn Current.search_halves(cur: Current, c: PictureContext, mut w: Workbench, s: Search, grids: [transfuse.h264.Grid; 2], wide: bool, mask: u32) -> Division {
+priv fn Current.search_halves(cur: Current, c: PictureContext, mut w: Workbench, s: Search, grids: [transfuse.h264.Grid; 2], wide: bool) -> Division {
     let d = cur.division(if wide { .P16x8 } else { .P8x16 })
     d.cost = cur.bins_cost(mut w) { mut b => put_mb_type_p(mut b, if wide { 1 } else { 2 }) }
     let g = grids.clone()
     for i in 0..2u64 {
         let part = half_part(wide, i)
-        let f = cur.search_list(c, s, g, 0, part, mask, STILL)
+        let f = cur.search_list(c, s, g, 0, part)
         settle(mut g, part, f)
         d.add(part, f)
         d.cost += f.cost
@@ -18,7 +18,7 @@ priv fn Current.search_halves(cur: Current, c: PictureContext, mut w: Workbench,
 
 /// P_8x8, with smaller parts if the effort allows.
 @overflow(wrap)
-priv fn Current.search_quads(cur: Current, c: PictureContext, mut w: Workbench, s: Search, grids: [transfuse.h264.Grid; 2], mask: u32) -> Division {
+priv fn Current.search_quads(cur: Current, c: PictureContext, mut w: Workbench, s: Search, grids: [transfuse.h264.Grid; 2]) -> Division {
     let d = cur.division(.P8x8)
     d.cost = cur.bins_cost(mut w) { mut b => put_mb_type_p(mut b, 3) }
     let g = grids.clone()
@@ -26,7 +26,7 @@ priv fn Current.search_quads(cur: Current, c: PictureContext, mut w: Workbench, 
     for k in 0..4u64 { types[k] = cur.bins_cost(mut w) { mut b => put_sub_type_p(mut b, k.to_u32()) } }
     for q in 0..4u64 {
         let quad = quad_part(q)
-        let f = cur.search_list(c, s, g, 0, quad, mask, STILL)
+        let f = cur.search_list(c, s, g, 0, quad)
         let (shape, chosen, cost) = if c.effort.small_parts { cur.divide_quad(c, s, g, quad, f, types) } else { (0u64, [f; 4], f.cost + types[0]) }
         d.mb.sub[q] = match shape { 0 => .S8x8, 1 => .S8x4, 2 => .S4x8, _ => .S4x4 }
         for n in 0..SMALL_PARTS[shape] {
@@ -56,7 +56,7 @@ priv fn Current.divide_quad(
         let cost = more + types[k].to_i64()
         for n in 0..SMALL_PARTS[k] {
             let part = small_part(quad, k, n)
-            let p = cur.search_list(c, s, g, 0, part, 1u32 << f.ref[0].to_u32(), if n == 0 { f.mv[0] } else { found[n - 1].mv[0] })
+            let p = cur.search_list(c, s, g, 0, part, if n == 0 { f.mv[0] } else { found[n - 1].mv[0] }, .Some(f.ref[0].to_u64()))
             p.cost -= s.ref_cost[0][p.ref[0].to_u64() & 15]
             cost += p.cost.to_i64()
             settle(mut g, part, p)
@@ -119,7 +119,6 @@ priv fn Current.try_skip(cur: Current, c: PictureContext, mut w: Workbench, mut 
 fn Current.try_p(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, mut k: Contest) {
     cur.try_skip(c, mut w, mut m, mut k.first)
     if cur.is_cheap(k.first) { return }
-    if k.first.cost != NO_COST && cur.settles(c, mut w, k.first, quad_errors(cur, k.first.s, c.shape, true)) { return }
     let at = (cur.y * c.sps.mbs_wide + cur.x) * 16
     let then = c.planes[0].with { r => [r.motion.mvs[0][at + 5], r.motion.mvs[0][at + 15]] }
     let s = Search.none()
@@ -131,19 +130,9 @@ fn Current.try_p(cur: Current, c: PictureContext, mut w: Workbench, mut m: trans
     cur.try_divisions(c, mut w, mut m, [move whole], least, mut k)
     if cur.is_done(c, k.best()) { return }
 
-    // Parts look at the best references of the whole macroblock's search.
     let grids = [transfuse.h264.Grid.around(m, cur.near, 0), transfuse.h264.Grid.around(m, cur.near, 1)]
-    let mask = if c.effort.part_gap > 0 { 0xffffu32 } else { 1u32 | (1u32 << found[0].ref[0].to_u32()) }
-    let quads = cur.division(.P8x8)
-    if s.promises(QUADS, c.effort.promise_p) {
-        quads = cur.search_quads(c, mut w, s, grids, mask)
-        if quads.cost.to_u64() * 16 > least.to_u64() * c.effort.halves {
-            cur.try_divisions(c, mut w, mut m, [quads], least, mut k)
-            return
-        }
-        for q in 0..4u64 { mask |= 1u32 << quads.mb.refs[0][q].to_u32() }
-    }
-    let across = if s.promises(HALVES_ACROSS, c.effort.promise_halves) { cur.search_halves(c, mut w, s, grids, true, mask) } else { cur.division(.P16x8) }
-    let down = if s.promises(HALVES_DOWN, c.effort.promise_halves) { cur.search_halves(c, mut w, s, grids, false, mask) } else { cur.division(.P8x16) }
+    let quads = if s.promises(QUADS, c.effort.promise) { cur.search_quads(c, mut w, s, grids) } else { cur.division(.P8x8) }
+    let across = if s.promises(HALVES_ACROSS, c.effort.promise_halves) { cur.search_halves(c, mut w, s, grids, true) } else { cur.division(.P16x8) }
+    let down = if s.promises(HALVES_DOWN, c.effort.promise_halves) { cur.search_halves(c, mut w, s, grids, false) } else { cur.division(.P8x16) }
     cur.try_divisions(c, mut w, mut m, [across, down, quads], least, mut k)
 }

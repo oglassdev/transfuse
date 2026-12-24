@@ -53,6 +53,10 @@ priv fn Current.fill_samples(cur: Current, c: PictureContext, mut w: Workbench, 
 priv const INTRA_GAP_P: u64 = 24
 priv const INTRA_GAP_B: u64 = 16
 
+/// Give up Intra 4x4 and 8x8 in P and B pictures when after a quadrant they cost this many 16ths of a proportional share of
+/// the best.
+priv const INTRA_LEAD: u64 = 22
+
 /// Modes tried in full for each Intra 4x4 and 8x8 block of an I picture.
 priv const STILL_TRIES: u64 = 4
 
@@ -68,7 +72,7 @@ priv fn Current.try_intra(cur: Current, c: PictureContext, mut w: Workbench, int
     let chroma = cur.finish_whole(c, mut w, limit, mut k.others[i])
     k.judge()
     let tries = if inter { c.effort.intra_tries } else { STILL_TRIES }
-    let lead = if inter { c.effort.intra_lead } else { ANY }
+    let lead = if inter { INTRA_LEAD } else { ANY }
     for eight in [true, false] {
         let limit = k.best().cost
         cur.try_blocks(c, mut w, eight, limit, chroma, lead, tries, mut k.others[k.next()])

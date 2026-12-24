@@ -91,24 +91,7 @@ priv fn Quantizer.add4(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16
     let q = c.steps4(plane)
     let lambda = c.lambda_of(plane)
     let grid = FlagGrid.of(c.left, c.top, plane, c.absent(), false)
-    let skip = false
-    let costs: view LevelCosts = c.costs.blocks[CATS[plane][2].to_u64()]
     for pair in 0..8u64 {
-        if !plain && pair & 1 == 0 {
-            let error = left_out(source, s, block_at(plane, 2 * pair), 8, 8, lambda)
-            if error <= HOPELESS {
-                let bits = 0.0f32
-                for n in 2 * pair..2 * pair + 4 {
-                    bits += costs.flag[grid.inc(n) & 3][0]
-                    grid.set(n, false)
-                }
-                l.add(plane, 2 * pair, Picked { map: 0, bits, error, energy: error })
-                skip = true
-                continue
-            }
-            skip = false
-        }
-        if skip { continue }
         forward4x2(source, s, block_at(plane, 2 * pair), plain, mut t.x, 256 * plane + 32 * pair)
         for n in 2 * pair..2 * pair + 2 {
             let p = c.pick4(mut t, lambda, q, CATS[plane][2].to_u64(), 256 * plane + 16 * n, 0, grid.inc(n))
@@ -182,6 +165,3 @@ fn Quantizer.luma8(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], m
     }
     l.residual
 }
-
-/// What `luma8` would return, without keeping any levels.
-fn Quantizer.estimate8(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16]) -> Residual { c.choose8(mut t, source, s).residual }

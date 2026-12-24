@@ -160,7 +160,7 @@ test "a search reports its true cost, stays in range and in luma never loses to 
         let candidates = [vector_within(range, mut r), vector_within(range, mut r), vector_within(range, mut r), vector(-32768, 32767), goal.pred]
         for size in PART_SIZES {
             let part = SearchPart { x: r.below(16 / size[0]) * size[0], y: r.below(16 / size[1]) * size[1], w: size[0], h: size[1] }
-            let effort = SearchEffort { exact: 16, plain_halves: false, ..effort_for(level, size) }
+            let effort = SearchEffort { plain_halves: false, ..effort_for(level, size) }
             let f = search(src, planes, part, goal, effort, candidates)
             assert range.clamp(f.mv) == f.mv
             let pred = decoder_prediction(mut c, [.Some(f.mv), .None])

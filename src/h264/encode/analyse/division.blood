@@ -121,29 +121,3 @@ fn Current.is_done(cur: Current, c: PictureContext, whole: Trial) -> bool {
     let bits = c.effort.settle
     cur.costs_up_to(whole, if whole.mb.cbp == 0 { bits + bits / 2 } else { bits })
 }
-
-/// A skipped macroblock is only good enough if its whole error is worth fewer bits than this.
-priv const SKIP_BITS: u64 = 32
-
-/// Whether a skipped macroblock is good enough: `errors`, those of its prediction, are small and none of its
-/// residual is worth coding.
-@overflow(wrap)
-fn Current.settles(cur: Current, c: PictureContext, mut w: Workbench, skip: Trial, errors: [u32; 4]) -> bool {
-    if (errors[0] + errors[1] + errors[2] + errors[3]).to_u64() * 256 >= cur.lambda.sad.to_u64() * SKIP_BITS { return false }
-    let q = cur.quantizer(c, w.costs, true)
-    if q.estimate8(mut w.scratch, cur.source, skip.s).cbp != 0 { return false }
-    let levels: Vec<i32> = []
-    !has_own_chroma(c.sps.chroma) || q.chroma_planes(mut w.scratch, cur.source, skip.s, mut levels).cbp == 0
-}
-
-/// The error of a prediction by quadrant, measured like the searches do.
-@overflow(wrap)
-priv fn quad_errors(cur: Current, s: [i16], shape: transfuse.h264.Shape, chroma: bool) -> [u32; 4] {
-    let out = [0u32; 4]
-    for p in 0..(if chroma { shape.planes } else { 1 }) {
-        let w = shape.width[p] >> 1
-        let h = shape.height[p] >> 1
-        for q in 0..4u64 { out[q] += cur.satd_of(s, transfuse.h264.PLANE_AT[p] + (q >> 1) * h * transfuse.h264.STRIDE + (q & 1) * w, w, h) }
-    }
-    out
-}

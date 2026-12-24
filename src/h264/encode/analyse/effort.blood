@@ -12,31 +12,23 @@ struct Effort {
     enough: u64
     /// Refine a reference's vector only if its full-sample cost is at most this many 16ths of the best before.
     ref_gap: u64
-    /// Search parts in all references where the whole macroblock's search came past a place for them that costs at most
-    /// this many 16ths of the best. If 0, only in the nearest one and the whole macroblock's best.
+    /// Search a part in a reference only if the whole macroblock's search came past a place for it there that costs at most
+    /// this many 16ths of the best.
     part_gap: u64
     /// Divide inter macroblocks down to less than 8x8.
     small_parts: bool
     /// Settle for a whole macroblock that costs at most this many bits, or half as many again if it needs no residual.
     /// An inter macroblock without a residual and at most half the bits leaves no hope for intra.
     settle: u64
-    /// Search quadrants in P and in B pictures only if the whole macroblock's search came past places for them that
-    /// together cost at most this many 16ths of the best place for the whole.
-    promise_p: u64
-    promise_b: u64
+    /// Search quadrants only if the whole macroblock's search came past places for them that together cost at most this
+    /// many 16ths of the best place for the whole.
+    promise: u64
     /// The same for halves in either direction.
     promise_halves: u64
-    /// Search halves only if quadrants, where searched, cost at most this many 16ths of the whole macroblock.
-    halves: u64
-    /// Refine both vectors together only if their average costs at most this many 16ths of the best list.
-    pair_lead: u64
     /// Divisions whose prediction costs up to this many 16ths more than the best are tried in full.
     margin: u64
     /// Modes tried in full for each Intra 4x4 and 8x8 block in P and B pictures, 1 to 4.
     intra_tries: u64
-    /// Give up Intra 4x4 and 8x8 in P and B pictures when after a quadrant they cost this many 16ths of a
-    /// proportional share of the best.
-    intra_lead: u64
 }
 
 const ANY: u64 = 0xffff
@@ -46,29 +38,22 @@ const ANY: u64 = 0xffff
 fn Effort.of(level: u32) -> Effort {
     // One good vector for each macroblock, found by luma alone, and its parts only where that search came past good places
     // for them. A block gets the one intra mode that looks best.
-    let quick = SearchEffort { wide: false, reach: 16, half_steps: 1, quarter_steps: 1, square: false, chroma: false, exact: 3, plain_halves: true }
+    let quick = SearchEffort { wide: false, reach: 16, half_steps: 1, quarter_steps: 1, square: false, chroma: false, plain_halves: true }
     let e = Effort {
-        search: quick, part_search: SearchEffort { reach: 8, exact: 16, ..quick }, ref_frames: 5, pair_refs: 1, enough: 64, ref_gap: 16, part_gap: 0,
-        small_parts: false, settle: 96, promise_p: 14, promise_b: 13, promise_halves: 16, halves: 16, pair_lead: 15, margin: 0, intra_tries: 1, intra_lead: 18,
+        search: quick, part_search: SearchEffort { reach: 8, ..quick }, ref_frames: 5, pair_refs: 1, enough: 64, ref_gap: 16, part_gap: 20,
+        small_parts: false, settle: 96, promise: 14, promise_halves: 16, margin: 0, intra_tries: 1,
     }
     if level > 0 {
         // Motion that the neighbours don't share, finer vectors, and colours that move apart from luma.
-        e.search = SearchEffort { wide: true, reach: 16, half_steps: 2, quarter_steps: 3, square: false, chroma: true, exact: 16, plain_halves: true }
+        e.search = SearchEffort { wide: true, reach: 16, half_steps: 2, quarter_steps: 3, square: false, chroma: true, plain_halves: true }
         e.settle = 80
-        e.promise_p = 16
-        e.promise_b = 15
-        e.pair_lead = 16
-        e.intra_lead = 22
+        e.promise = 15
     }
     if level > 1 {
-        // More parts, each in other references too, and a second candidate for what estimates often get wrong.
+        // More parts, looked for further away, and a second candidate for what estimates often get wrong.
         e.part_search.reach = 16
-        e.part_gap = 20
         e.settle = 64
-        e.promise_p = 14
-        e.promise_b = 14
         e.promise_halves = ANY
-        e.halves = 17
         e.margin = 1
         e.intra_tries = 2
     }
@@ -78,8 +63,6 @@ fn Effort.of(level: u32) -> Effort {
         e.part_search = SearchEffort { half_steps: 2, quarter_steps: 2, chroma: true, ..e.part_search }
         e.ref_frames = 6
         e.ref_gap = 32
-        e.promise_p = 15
-        e.halves = 18
         e.margin = 2
         e.intra_tries = 3
     }
@@ -89,12 +72,9 @@ fn Effort.of(level: u32) -> Effort {
         e.search.plain_halves = false
         e.ref_frames = 8
         e.enough = 32
-        e.ref_gap = 24
         e.part_gap = 22
         e.settle = 48
-        e.promise_p = 18
-        e.promise_b = 17
-        e.halves = 17
+        e.promise = 17
         e.margin = 4
     }
     if level > 4 {
@@ -104,8 +84,6 @@ fn Effort.of(level: u32) -> Effort {
         e.pair_refs = 2
         e.enough = 0
         e.settle = 40
-        e.halves = 18
-        e.pair_lead = 18
         e.intra_tries = 4
     }
     e
