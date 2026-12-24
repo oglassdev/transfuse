@@ -127,6 +127,9 @@ fn RefPlanes.predict(r: RefPlanes, x: u64, y: u64, part: SearchPart, mv: transfu
     r.chroma_to(x, y, part, mv.x.to_i32(), mv.y.to_i32(), mut out, SCRATCH_AT[1] + to, SCRATCH_AT[2] + to)
 }
 
+/// What a level searches parts of a size with.
+priv fn effort_for(level: u32, size: [u64; 2]) -> SearchEffort { if size == [16, 16] { Effort.of(level).search } else { Effort.of(level).part_search } }
+
 /// Direct cost of a macroblock's prediction, with or without chroma.
 fn direct_error(src: [i16], pred: [i16], part: SearchPart, f: transfuse.media.Chroma, chroma: bool) -> u32 {
     let total = 0u32
@@ -146,9 +149,7 @@ test "a search reports its true cost, stays in range and in luma never loses to 
     let format = FORMATS[seed % 4]
     let c = frames_scene(format, if r.below(3) == 0 { 10 } else { 8 }, mut r)
     let planes = planes_of(c, 0)
-    for level in 0..5u32 {
-        let effort = SearchEffort.of(level)
-        effort.reach = std.num.min(effort.reach, 8)
+    for level in 0..6u32 {
         c.mb_x = r.below(3)
         c.mb_y = r.below(4)
         let range = MvRange.of(40, planes, c.mb_x * 16, c.mb_y * 16)
@@ -159,6 +160,7 @@ test "a search reports its true cost, stays in range and in luma never loses to 
         let candidates = [vector_within(range, mut r), vector_within(range, mut r), vector_within(range, mut r), vector(-32768, 32767), goal.pred]
         for size in PART_SIZES {
             let part = SearchPart { x: r.below(16 / size[0]) * size[0], y: r.below(16 / size[1]) * size[1], w: size[0], h: size[1] }
+            let effort = SearchEffort { exact: 16, plain_halves: false, ..effort_for(level, size) }
             let f = search(src, planes, part, goal, effort, candidates)
             assert range.clamp(f.mv) == f.mv
             let pred = decoder_prediction(mut c, [.Some(f.mv), .None])
@@ -182,7 +184,7 @@ test "a pair search reports the true cost of the mean and in luma never loses to
     let c = frames_scene(format, if r.below(3) == 0 { 10 } else { 8 }, mut r)
     c.pps.weighted_bipred = 0
     let planes = [planes_of(c, 0), planes_of(c, 1)]
-    for level in 0..5u32 {
+    for level in 0..6u32 {
         c.mb_x = r.below(3)
         c.mb_y = r.below(4)
         let range = MvRange.of(40, planes[0], c.mb_x * 16, c.mb_y * 16)
@@ -193,7 +195,7 @@ test "a pair search reports the true cost of the mean and in luma never loses to
         let start = [range.clamp(vector(truth[0].x.to_i32() + 2, truth[0].y.to_i32() - 1)), range.clamp(vector(truth[1].x.to_i32(), truth[1].y.to_i32() + 3))]
         for size in PART_SIZES {
             let part = SearchPart { x: r.below(16 / size[0]) * size[0], y: r.below(16 / size[1]) * size[1], w: size[0], h: size[1] }
-            let effort = SearchEffort.of(level)
+            let effort = effort_for(level, size)
             let f = search_pair(src, planes[0], planes[1], part, [goal, goal], effort, start)
             let pred = decoder_prediction(mut c, [.Some(f.mv[0]), .Some(f.mv[1])])
             let error = direct_error(source, pred, part, format, effort.chroma)
@@ -215,10 +217,10 @@ test "every effort finds a whole-sample shift of a textured picture, and the tho
     let planes = RefPlanes.new(p.layout.format)
     planes.extend(p, 0, p.layout.format.height)
     let r = std.rand.seeded(12)
-    for level in 0..5u32 {
+    for level in 0..6u32 {
         for i in 0..24u64 {
-            let effort = SearchEffort.of(level)
-            let reach = if level == 0 { 2i32 } else if level < 3 { 4 } else { 7 }
+            let effort = Effort.of(level).search
+            let reach = if effort.wide { 7i32 } else { 2 }
             let truth = vector(4 * r.range_i32(-reach, reach), 4 * r.range_i32(-reach, reach))
             let whole = !effort.square || i % 2 == 0
             if !whole { truth = vector(r.range_i32(-28, 28), r.range_i32(-28, 28)) }
@@ -229,7 +231,7 @@ test "every effort finds a whole-sample shift of a textured picture, and the tho
             let seeds = PartSeeds.new()
             let f = search_whole(src, planes, goal, effort, [], mut seeds)
             assert f.mv == truth && f.error == 0
-            if whole && level >= 3 {
+            if whole && effort.wide {
                 for part in [SearchPart { x: 0, y: 8, w: 16, h: 8 }, SearchPart { x: 8, y: 0, w: 8, h: 16 }, SearchPart { x: 8, y: 8, w: 8, h: 8 }] {
                     assert seeds.of(part) == truth
                 }
@@ -259,9 +261,9 @@ test "searches see nothing of a reference below the lowest place vectors may lea
     let range = MvRange.of(40, whole, 64, 48)
     range.max_y = 4 * lines_below(4)
     let goals = [SearchGoal { pred: vector(0, 150 + r.below(80).to_i32()), lambda: 64, range }, SearchGoal { pred: vector(0, 200), lambda: 64, range }]
-    for level in 0..5u32 {
-        let effort = SearchEffort.of(level)
+    for level in 0..6u32 {
         for size in PART_SIZES {
+            let effort = effort_for(level, size)
             let at = SearchPart { x: 16 - size[0], y: 16 - size[1], w: size[0], h: size[1] }
             let a = search(src, part, at, goals[0], effort, [vector(0, 200)])
             assert a == search(src, whole, at, goals[0], effort, [vector(0, 200)])

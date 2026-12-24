@@ -70,13 +70,11 @@ struct SearchGoal {
     refine_below: u32 = 4294967295
 }
 
-/// How full-sample positions are searched, after the candidates.
-@derive(Copy, Eq)
-enum SearchPattern { Diamond, Hexagon, MultiHexagon }
-
+/// How hard to look for a vector.
 @derive(Copy, Eq)
 struct SearchEffort {
-    pattern: SearchPattern
+    /// After the candidates, look around the best one with hexagons, an unsymmetrical cross and rings, not only with diamonds.
+    wide: bool
     /// Farthest a pattern looks from the best candidate, in full samples.
     reach: i32
     /// Most steps of the half and the quarter sample refinement.
@@ -87,20 +85,9 @@ struct SearchEffort {
     /// Count the chroma error of the vector found by luma.
     chroma: bool
     /// How many candidates compete at their exact sub-sample position too, the predicted vector first.
-    exact: u64 = 16
+    exact: u64
     /// Down to half samples, compare by absolute differences of luma alone.
-    plain_halves: bool = false
-}
-
-/// `level` from 0, the fastest, to 4.
-fn SearchEffort.of(level: u32) -> SearchEffort {
-    match level {
-        0 => SearchEffort { pattern: .Diamond, reach: 8, half_steps: 1, quarter_steps: 1, square: false, chroma: false },
-        1 => SearchEffort { pattern: .Hexagon, reach: 16, half_steps: 1, quarter_steps: 1, square: false, chroma: false },
-        2 => SearchEffort { pattern: .Hexagon, reach: 16, half_steps: 2, quarter_steps: 2, square: false, chroma: true },
-        3 => SearchEffort { pattern: .MultiHexagon, reach: 16, half_steps: 2, quarter_steps: 3, square: false, chroma: true },
-        _ => SearchEffort { pattern: .MultiHexagon, reach: 24, half_steps: 3, quarter_steps: 4, square: true, chroma: true },
-    }
+    plain_halves: bool
 }
 
 /// A vector with its cost: half the 4x4 Hadamard magnitudes of the error, `error`, plus the vector's bits
@@ -108,9 +95,9 @@ fn SearchEffort.of(level: u32) -> SearchEffort {
 @derive(Copy, Eq)
 struct Found { mv: transfuse.h264.Mv, cost: u32, error: u32, rough: u32 }
 
-/// Finds a vector for one partition. Unless the effort has `plain_halves`, the result costs no more than any
-/// of the `candidates`, the predicted vector or the zero vector, each moved into the goal's range. At most 14
-/// candidates count.
+/// Finds a vector for one partition. Without `plain_halves`, the result costs no more than any of the vectors that count as
+/// `exact`: the predicted vector, the zero vector and then the `candidates`, of which at most 14 count, each moved into the
+/// goal's range.
 fn search(src: SearchSource, r: RefPlanes, part: SearchPart, goal: SearchGoal, effort: SearchEffort, candidates: [transfuse.h264.Mv]) -> Found {
     let seeds = PartSeeds.new()
     run_search(src, r, part, goal, effort, candidates, false, mut seeds)
@@ -163,11 +150,7 @@ priv fn run_search(
         from: src.at[0] + part.y * transfuse.h264.PRED_STRIDE + part.x, w: part.w, h: part.h, goal, track, seeds, wide: false,
     }
     transfuse.encode.visit(mut t, starts.places)
-    match effort.pattern {
-        .Diamond => transfuse.encode.diamond(mut t, effort.reach),
-        .Hexagon => { let _ = transfuse.encode.hexagon(mut t, effort.reach) }
-        .MultiHexagon => t.multi_hexagon(effort.reach),
-    }
+    if effort.wide { t.multi_hexagon(effort.reach) } else { transfuse.encode.diamond(mut t, effort.reach) }
     seeds = t.seeds
     let f = Fine { src, part, goal, x: 0, y: 0, cost: 4294967295, error: 0, sides: ALL_SIDES }
     if effort.plain_halves && t.cost < goal.refine_below {

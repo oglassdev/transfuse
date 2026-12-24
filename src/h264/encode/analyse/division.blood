@@ -35,10 +35,9 @@ fn Division.add(mut d: Division, part: SearchPart, f: PartFound) {
     }
 }
 
-/// Codes a division with the better transform. If it moves like `skip`, its prediction is the same. Gives up once
-/// luma alone costs more than `limit`.
+/// Codes a division with the better transform. If it moves like `skip`, its prediction is the same.
 @overflow(wrap)
-priv fn Current.try_division(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, d: Division, skip: Trial, limit: u64, mut t: Trial) {
+priv fn Current.try_division(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, d: Division, skip: Trial, mut t: Trial) {
     cur.restart(c.shape, .Inter, mut t)
     t.mb = d.mb
     for l in 0..2u64 {
@@ -54,7 +53,6 @@ priv fn Current.try_division(cur: Current, c: PictureContext, mut w: Workbench, 
     let large = true
     for i in 0..4u64 { if !(d.mb.sub[i] is .S8x8) && ((d.mb.direct >> i.to_u8()) & 1) == 0 { large = false } }
     if large { cur.code_luma(q, w.frozen.ctx, mut w.scratch, mut t) } else { t.take(q.luma4(mut w.scratch, cur.source, t.s, mut t.levels)) }
-    if cur.residual_cost(t) >= limit { return }
     cur.code_chroma(c, q, mut w.scratch, mut t)
     cur.finish(c, mut w, mut t)
 }
@@ -102,8 +100,7 @@ fn Current.try_divisions(cur: Current, c: PictureContext, mut w: Workbench, mut 
     w.inter_cost = floor
     for d in ways {
         if d.cost.to_u64() * 16 > floor.to_u64() * (16 + c.effort.margin) { continue }
-        let limit = k.best().cost
-        cur.try_division(c, mut w, mut m, d, k.first, limit, mut k.others[k.next()])
+        cur.try_division(c, mut w, mut m, d, k.first, mut k.others[k.next()])
         k.judge()
     }
 }

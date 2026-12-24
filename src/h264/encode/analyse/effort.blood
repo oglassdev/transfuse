@@ -41,33 +41,72 @@ struct Effort {
 
 const ANY: u64 = 0xffff
 
-/// The settings of a level from 0, the fastest, to 5, the smallest output.
+/// The settings of a level from 0, the fastest, to 5, the smallest output. Each level adds to the one before what saves most for
+/// its time.
 fn Effort.of(level: u32) -> Effort {
-    let i = std.num.min(level, 5).to_u64()
-    let search = SearchEffort { plain_halves: i < 4, ..SearchEffort.of([0u32, 3, 3, 4, 4, 4][i]) }
-    if i == 0 {
-        search.reach = 16
-        search.exact = 3
+    // One good vector for each macroblock, found by luma alone, and its parts only where that search came past good places
+    // for them. A block gets the one intra mode that looks best.
+    let quick = SearchEffort { wide: false, reach: 16, half_steps: 1, quarter_steps: 1, square: false, chroma: false, exact: 3, plain_halves: true }
+    let e = Effort {
+        search: quick, part_search: SearchEffort { reach: 8, exact: 16, ..quick }, ref_frames: 5, pair_refs: 1, enough: 64, ref_gap: 16, part_gap: 0,
+        small_parts: false, settle: 96, promise_p: 14, promise_b: 13, promise_halves: 16, halves: 16, pair_lead: 15, margin: 0, intra_tries: 1, intra_lead: 18,
     }
-    let part_search = SearchEffort { plain_halves: true, ..SearchEffort.of([0u32, 0, 1, 2, 2, 3][i]) }
-    // The whole macroblock's search leaves good places to start from.
-    if i < 5 { part_search.pattern = .Diamond }
-    Effort {
-        search, part_search,
-        ref_frames: [5u32, 5, 5, 6, 8, 8][i],
-        pair_refs: [1u64, 1, 1, 1, 1, 2][i],
-        enough: [64u64, 64, 64, 64, 32, 0][i],
-        ref_gap: [16u64, 16, 16, 32, 24, 24][i],
-        part_gap: [0u64, 0, 20, 20, 22, 22][i],
-        small_parts: i >= 4,
-        settle: [96u64, 80, 64, 64, 48, 40][i],
-        promise_p: [14u64, 16, 14, 15, 18, 18][i],
-        promise_b: [13u64, 15, 14, 14, 17, 17][i],
-        promise_halves: [16u64, 16, ANY, ANY, ANY, ANY][i],
-        halves: [16u64, 16, 17, 18, 17, 18][i],
-        pair_lead: [15u64, 16, 16, 16, 16, 18][i],
-        margin: [0u64, 0, 1, 2, 4, 4][i],
-        intra_tries: [1u64, 1, 2, 3, 3, 4][i],
-        intra_lead: [18u64, 22, 22, 22, 22, 22][i],
+    if level > 0 {
+        // Motion that the neighbours don't share, finer vectors, and colours that move apart from luma.
+        e.search = SearchEffort { wide: true, reach: 16, half_steps: 2, quarter_steps: 3, square: false, chroma: true, exact: 16, plain_halves: true }
+        e.settle = 80
+        e.promise_p = 16
+        e.promise_b = 15
+        e.pair_lead = 16
+        e.intra_lead = 22
     }
+    if level > 1 {
+        // More parts, each in other references too, and a second candidate for what estimates often get wrong.
+        e.part_search.reach = 16
+        e.part_gap = 20
+        e.settle = 64
+        e.promise_p = 14
+        e.promise_b = 14
+        e.promise_halves = ANY
+        e.halves = 17
+        e.margin = 1
+        e.intra_tries = 2
+    }
+    if level > 2 {
+        // Vectors around the best one in all directions, more of them for parts, and more references.
+        e.search = SearchEffort { reach: 24, half_steps: 3, quarter_steps: 4, square: true, ..e.search }
+        e.part_search = SearchEffort { half_steps: 2, quarter_steps: 2, chroma: true, ..e.part_search }
+        e.ref_frames = 6
+        e.ref_gap = 32
+        e.promise_p = 15
+        e.halves = 18
+        e.margin = 2
+        e.intra_tries = 3
+    }
+    if level > 3 {
+        // Parts below 8x8, half samples compared like quarter ones, and coding in full what estimates put further behind.
+        e.small_parts = true
+        e.search.plain_halves = false
+        e.ref_frames = 8
+        e.enough = 32
+        e.ref_gap = 24
+        e.part_gap = 22
+        e.settle = 48
+        e.promise_p = 18
+        e.promise_b = 17
+        e.halves = 17
+        e.margin = 4
+    }
+    if level > 4 {
+        // Wide searches for parts, and two references of each list in B pictures.
+        e.part_search.wide = true
+        e.part_search.quarter_steps = 3
+        e.pair_refs = 2
+        e.enough = 0
+        e.settle = 40
+        e.halves = 18
+        e.pair_lead = 18
+        e.intra_tries = 4
+    }
+    e
 }
