@@ -41,7 +41,7 @@ fn Effort.of(level: u32) -> Effort {
     let quick = SearchEffort { wide: false, reach: 16, half_steps: 1, quarter_steps: 1, square: false, chroma: false, plain_halves: true }
     let e = Effort {
         search: quick, part_search: SearchEffort { reach: 8, ..quick }, ref_frames: 5, pair_refs: 1, enough: 64, ref_gap: 16, part_gap: 20,
-        small_parts: false, settle: 96, promise: 14, promise_halves: 16, margin: 0, intra_tries: 1,
+        small_parts: false, settle: 104, promise: 13, promise_halves: 16, margin: 0, intra_tries: 1,
     }
     if level > 0 {
         // Motion that the neighbours don't share, finer vectors, and colours that move apart from luma.
