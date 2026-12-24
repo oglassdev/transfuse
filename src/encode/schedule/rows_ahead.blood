@@ -16,5 +16,5 @@ fn rows_ahead(hints: [Vec<Shift>; 2], high: u64, least: u64) -> u64 {
     most
 }
 
-/// How much of these rows is no use: 8 lines that aren't there yet, and room to search.
+/// How many of the lines that these further rows add are no use: 8 that aren't there yet, and room to search.
 priv const AROUND_HINT: i32 = 16

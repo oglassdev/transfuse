@@ -14,7 +14,7 @@ pub struct Encoder {
     seen: u64
     /// Reconstructed pictures by slot, as after the last one written.
     pool: Vec<transfuse.media.Picture>
-    shelves: Shelves
+    shelves: transfuse.encode.Shelves<RefPlanes>
     /// Planned pictures that aren't written yet, in coding order. The first is number `written`.
     jobs: Vec<PictureJob>
     written: u64
@@ -73,7 +73,7 @@ pub fn Encoder.new(options: transfuse.encode.EncodeOptions) -> Encoder {
     Encoder {
         lookahead: transfuse.encode.Lookahead.new(planning(options)), order: SliceOrder.new(ref_frames(options), !effort.late_refs),
         setup: Setup { sps: move sps, pps: [move pps, move weighted], geometry: move geometry, effort: move effort, prices: table },
-        dpb: transfuse.hevc.Dpb.new(), sources: [], pushed: 0, seen: 0, pool: [], shelves: Shelves.new(), jobs: [], written: 0, spare: [], spare_rows: SpareRows { benches: [], jobs: [] },
+        dpb: transfuse.hevc.Dpb.new(), sources: [], pushed: 0, seen: 0, pool: [], shelves: transfuse.encode.Shelves.new(), jobs: [], written: 0, spare: [], spare_rows: SpareRows { benches: [], jobs: [] },
         pace: if options.kept_limit() is .Some(_) { .Limited } else if options.rate is .Bitrate { .. } { .Steered } else { .Free }, clock: move clock,
     }
 }
@@ -188,15 +188,15 @@ priv fn Encoder.begin(mut e: Encoder, move plan: transfuse.encode.Plan) {
     let Source { picture: source, .. } = e.sources.try_remove(at) ?? return
     let header = e.order.header(e.setup.sps, plan)
     header.deblocking_disabled = e.setup.pps[0].deblocking_disabled
-    let (place, refs) = e.place(header)
-    let sheet = Sheet.of(move plan, move source, transfuse.hevc.Slice { header: move header, refs: move refs }, move place)
-    for _ in e.shelves.copies.len()..sheet.weighed.len() { e.shelves.copies.push(RefPlanes.new(e.setup.sps.format())) }
-    let progress = Progress.of(sheet, e.setup.sps, e.shelves.writers)
+    let (place, shelf, refs) = e.place(header)
+    let sheet = Sheet.of(move plan, move source, transfuse.hevc.Slice { header: move header, refs: move refs }, move place, shelf)
+    for _ in e.shelves.copies.len()..sheet.route.weighed.len() { e.shelves.copies.push(RefPlanes.new(e.setup.sps.format())) }
+    let progress = transfuse.encode.Progress.of(sheet.route, e.setup.sps.ctbs_wide, e.setup.sps.ctbs_high, e.shelves.writers)
     e.jobs.push(PictureJob { sheet: move sheet, buffers: e.spare.try_pop() ?? JobBuffers.new(e.setup), progress: move progress })
 }
 
-/// Finds a place for the next picture, and its references, named by shelf.
-priv fn Encoder.place(mut e: Encoder, header: transfuse.hevc.SliceHeader) -> (Placement, transfuse.hevc.SliceRefs) {
+/// Finds a place for the next picture, its shelf if others refer to it, and its references, named by shelf.
+priv fn Encoder.place(mut e: Encoder, header: transfuse.hevc.SliceHeader) -> (Placement, Option<u64>, transfuse.hevc.SliceRefs) {
     let before: Vec<transfuse.hevc.Action> = []
     let after: Vec<transfuse.hevc.Action> = []
     // Pictures are written in order, so each can take a slot that the one before has left.
@@ -209,9 +209,10 @@ priv fn Encoder.place(mut e: Encoder, header: transfuse.hevc.SliceHeader) -> (Pl
     let slot = target.slot.to_u64()
     for _ in e.shelves.of_slot.len()..slot + 1 { e.shelves.of_slot.push(.None) }
     let left = e.shelves.of_slot[slot]
-    let shelf: Option<u64> = if header.nal_type == 0 { .None } else { .Some(e.shelves.take(e.setup.sps.format(), e.written + e.jobs.len())) }
+    let format = e.setup.sps.format()
+    let shelf: Option<u64> = if header.nal_type == 0 { .None } else { .Some(e.shelves.take(e.written + e.jobs.len()) { RefPlanes.new(format) }) }
     e.shelves.of_slot[slot] = shelf
-    (Placement { target, shelf, left, before: move before, after: move after }, move refs)
+    (Placement { target, left, before: move before, after: move after }, shelf, move refs)
 }
 
 /// Finishes at least the first `count` jobs and adds them to the stream, and so all that are finished then unless plans

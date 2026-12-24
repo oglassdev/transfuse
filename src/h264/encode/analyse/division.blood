@@ -125,11 +125,14 @@ fn Current.is_done(cur: Current, c: PictureContext, whole: Trial) -> bool {
     cur.costs_up_to(whole, if whole.mb.cbp == 0 { bits + bits / 2 } else { bits })
 }
 
+/// A skipped macroblock is only good enough if its whole error is worth fewer bits than this.
+priv const SKIP_BITS: u64 = 32
+
 /// Whether a skipped macroblock is good enough: `errors`, those of its prediction, are small and none of its
 /// residual is worth coding.
 @overflow(wrap)
 fn Current.settles(cur: Current, c: PictureContext, mut w: Workbench, skip: Trial, errors: [u32; 4]) -> bool {
-    if (errors[0] + errors[1] + errors[2] + errors[3]).to_u64() * 256 >= cur.lambda.sad.to_u64() * c.effort.skip_worth { return false }
+    if (errors[0] + errors[1] + errors[2] + errors[3]).to_u64() * 256 >= cur.lambda.sad.to_u64() * SKIP_BITS { return false }
     let q = cur.quantizer(c, w.costs, true)
     if q.estimate8(mut w.scratch, cur.source, skip.s).cbp != 0 { return false }
     let levels: Vec<i32> = []

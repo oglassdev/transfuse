@@ -1,7 +1,7 @@
 namespace transfuse.hevc.encode
 
 /// One picture on its way through the encoder.
-struct PictureJob { sheet: Sheet, buffers: JobBuffers, progress: Progress }
+struct PictureJob { sheet: Sheet, buffers: JobBuffers, progress: transfuse.encode.Progress }
 
 /// What becomes of a picture's blocks. Memory that the next picture can use again.
 struct JobBuffers { rows: Vec<RowWork>, edges: Vec<RowEdge>, tail: Tail }
@@ -17,81 +17,53 @@ struct Sheet {
     source: transfuse.media.Picture
     qp_offsets: Vec<i8>
     hints: [Vec<transfuse.encode.Shift>; 2]
-    /// The only slice. Its references are named by shelf.
+    /// The only slice.
     slices: Vec<transfuse.hevc.Slice>
     place: Placement
-    /// The shelves of all references, and those to make weighted copies of, by their place in `refs`. The copies count after
-    /// the references.
-    refs: Vec<u64>
-    weighed: Vec<WeighedRef>
-    /// The place of each reference, by list and `ref_idx`, and that of its weighted copy if there is one.
+    route: transfuse.encode.Route
+    /// The place of each reference in `route.refs`, by list and `ref_idx`, and that of its weighted copy if there is one.
     frame_of: [[u8; 16]; 2]
     plane_of: [[u8; 16]; 2]
-    /// How many rows of coding tree blocks further than its own a row needs of the references.
-    ahead: u64
 }
 
 /// Where a picture goes.
 struct Placement {
     target: transfuse.hevc.Target
-    /// Where other pictures find it, if any refer to it, and the shelf that nobody needs after it.
-    shelf: Option<u64>
+    /// The shelf that nobody needs after it.
     left: Option<u64>
     /// What the decoder's picture buffer does before and after this picture.
     before: Vec<transfuse.hevc.Action>
     after: Vec<transfuse.hevc.Action>
 }
 
-@derive(Copy)
-struct WeighedRef { of: u64, weights: [transfuse.encode.PlaneWeight; 3] }
-
-fn Sheet.of(move plan: transfuse.encode.Plan, move source: transfuse.media.Picture, move slice: transfuse.hevc.Slice, move place: Placement) -> Sheet {
+/// `shelf` is where other pictures find it. The references of `slice` are named by shelf too.
+fn Sheet.of(move plan: transfuse.encode.Plan, move source: transfuse.media.Picture, move slice: transfuse.hevc.Slice, move place: Placement, shelf: Option<u64>) -> Sheet {
     let refs: Vec<u64> = []
     let frame_of = [[0u8; 16]; 2]
     for l in 0..2u64 {
         for r in 0..std.num.min(slice.refs.lists[l].len(), 16) {
-            let shelf = slice.refs.lists[l][r].slot.to_u64()
-            let at = refs.find_index { x => x == shelf } ?? refs.len()
-            if at == refs.len() { refs.push(shelf) }
+            let from = slice.refs.lists[l][r].slot.to_u64()
+            let at = refs.find_index { x => x == from } ?? refs.len()
+            if at == refs.len() { refs.push(from) }
             frame_of[l][r] = at.to_u8()
         }
     }
     let plane_of = frame_of
-    let weighed: Vec<WeighedRef> = []
+    let weighed: Vec<transfuse.encode.WeighedRef> = []
     if plan.weights is .Some(weights) {
         for r in 0..std.num.min(weights.len(), slice.refs.lists[0].len()) {
             if weights[r] == [transfuse.encode.UNWEIGHTED; 3] { continue }
             plane_of[0][r] = (refs.len() + weighed.len()).to_u8()
-            weighed.push(WeighedRef { of: frame_of[0][r].to_u64(), weights: weights[r] })
+            weighed.push(transfuse.encode.WeighedRef { of: frame_of[0][r].to_u64(), weights: weights[r] })
         }
     }
-    let ahead = rows_ahead(plan.hints)
+    let route = transfuse.encode.Route { refs: move refs, weighed: move weighed, ahead: transfuse.encode.rows_ahead(plan.hints, 64, 1), shelf }
     let slices: Vec<transfuse.hevc.Slice> = []
     slices.push(move slice)
     Sheet {
-        frame: plan.frame, source: move source, qp_offsets: move plan.qp_offsets, hints: move plan.hints, slices: move slices, place: move place, refs: move refs, weighed: move weighed,
-        frame_of, plane_of, ahead,
+        frame: plan.frame, source: move source, qp_offsets: move plan.qp_offsets, hints: move plan.hints, slices: move slices, place: move place, route: move route, frame_of, plane_of,
     }
 }
-
-/// How many rows further than its own to let a row refer to: fewer let more pictures be coded at once, but all but a few
-/// blocks should reach the places that `hints` lead to. That decides while pages scroll.
-priv fn rows_ahead(hints: [Vec<transfuse.encode.Shift>; 2]) -> u64 {
-    let most = 1u64
-    for list in hints {
-        let n = most
-        loop {
-            let reach = (64 * n).to_i32() - AROUND_HINT
-            if list.count({ v => v.y > reach }) <= list.len() / 64 { break }
-            n += 1
-        }
-        most = n
-    }
-    most
-}
-
-/// How much of `rows_ahead` is no use: 8 lines that aren't there yet, and room to search.
-priv const AROUND_HINT: i32 = 16
 
 fn Setup.pps_of(s: Setup, h: transfuse.hevc.SliceHeader) -> view transfuse.hevc.Pps { s.pps[(h.pps_id & 1).to_u64()] }
 
@@ -105,12 +77,82 @@ fn Sheet.context(j: Sheet, s: Setup, planes: [std.sync.Shared<RefPlanes>], col: 
     PictureContext {
         sps: s.sps, pps, slice: j.slices[0], planes, col, motion: transfuse.hevc.slice_motion(j.slices[0], pps, j.place.target.poc, mut pocs), source: j.source, params: CodeParams.of(s.sps, pps, h),
         shape: PlaneShape.of(s.sps.chroma), frame_of: j.frame_of, plane_of: j.plane_of, prices: s.prices, qp: h.qp, qp_offsets: j.qp_offsets, hints: [j.hints[0], j.hints[1]],
-        contexts: initial_states(h), ahead: j.ahead, mirrored: h.kind is .B && !lists[1].is_empty() && lists[1][0].slot == lists[0][0].slot, effort: s.effort,
+        contexts: initial_states(h), ahead: j.route.ahead, mirrored: h.kind is .B && !lists[1].is_empty() && lists[1][0].slot == lists[0][0].slot, effort: s.effort,
     }
 }
 
 /// Which of the references has the motion that vectors are predicted from.
 fn Sheet.col(j: Sheet) -> Option<u64> {
     let r = j.slices[0].collocated() ?? return .None
-    j.refs.find_index { x => x == r.slot.to_u64() }
+    j.route.refs.find_index { x => x == r.slot.to_u64() }
+}
+
+/// Jobs while workers share them.
+@derive(Copy)
+struct Flights {
+    sheets: [Sheet]
+    rows: [Vec<std.sync.Mutex<RowWork>>]
+    edges: [Vec<std.sync.Mutex<RowEdge>>]
+    tails: [std.sync.Mutex<Tail>]
+}
+
+impl transfuse.encode.Flights<Setup, RefPlanes, SpareRows> for Flights {
+    fn route(f: Flights, job: u64) -> view transfuse.encode.Route { f.sheets[job].route }
+
+    fn code_block(f: Flights, job: u64, s: Setup, planes: [std.sync.Shared<RefPlanes>], spare: std.sync.Mutex<SpareRows>, x: u64, y: u64) {
+        if f.sheets[job].col() is .Some(at) { planes[at].with { r => f.code_with(job, f.sheets[job].context(s, planes, r.motion.stored()), spare, x, y) } }
+        else { f.code_with(job, f.sheets[job].context(s, planes, transfuse.hevc.StoredMotion { units: [], pocs: [] }), spare, x, y) }
+    }
+
+    fn filter_row(f: Flights, job: u64, s: Setup, spare: std.sync.Mutex<SpareRows>, y: u64) {
+        let row = RowJob.new()
+        f.rows[job][y].with { mut r => std.mem.swap(mut r.job, mut row) }
+        f.tails[job].with { mut t => t.take_row(s, f.sheets[job], row, y) }
+        spare.with { mut k => k.jobs.push(std.mem.replace(mut row, RowJob.new())) }
+    }
+
+    fn reveal(f: Flights, job: u64, s: Setup, mut p: RefPlanes, from: u64, to: u64) { f.tails[job].with { mut t => t.extend(s, mut p, from, to) } }
+    fn weigh(f: Flights, s: Setup, mut p: RefPlanes, of: RefPlanes, weights: [transfuse.encode.PlaneWeight; 3]) { p.weigh(of, weights) }
+    fn write(f: Flights, job: u64, s: Setup) { f.tails[job].with { mut t => t.write(s, f.sheets[job]) } }
+}
+
+priv fn Flights.code_with(f: Flights, job: u64, c: PictureContext, spare: std.sync.Mutex<SpareRows>, x: u64, y: u64) {
+    f.rows[job][y].with { mut r => r.code_block(c, x, y, f.edges[job], spare) }
+}
+
+/// Works on all jobs at once until the first `goal` are finished. The others stay as far as they are.
+fn run_jobs(mut jobs: Vec<PictureJob>, first: u64, goal: u64, s: Setup, mut shelves: transfuse.encode.Shelves<RefPlanes>, mut spare: SpareRows) needs { std.tasks.Tasks } {
+    if jobs[..goal].all({ j => j.progress.written }) { return }
+    let sheets: Vec<Sheet> = []
+    let row_locks: Vec<Vec<std.sync.Mutex<RowWork>>> = Vec.new_linear()
+    let edge_locks: Vec<Vec<std.sync.Mutex<RowEdge>>> = Vec.new_linear()
+    let tails: Vec<std.sync.Mutex<Tail>> = Vec.new_linear()
+    let progress: Vec<transfuse.encode.Progress> = []
+    let own_jobs = std.mem.take(mut jobs)
+    for job in move own_jobs {
+        let PictureJob { sheet, buffers, progress: state } = move job
+        let JobBuffers { rows, edges, tail } = move buffers
+        sheets.push(move sheet)
+        progress.push(move state)
+        row_locks.push_linear(transfuse.encode.lock_each<RowWork>(move rows))
+        edge_locks.push_linear(transfuse.encode.lock_each<RowEdge>(move edges))
+        tails.push_linear(std.sync.Mutex.new(move tail))
+    }
+    let spare_lock = std.sync.Mutex.new(std.mem.replace(mut spare, SpareRows { benches: [], jobs: [] }))
+    transfuse.encode.run_flights<Flights, Setup, RefPlanes, SpareRows>(Flights { sheets, rows: row_locks, edges: edge_locks, tails }, mut progress, first, goal, s, mut shelves, spare_lock)
+    spare = std.sync.Mutex.into_inner(move spare_lock)
+    let own_tails = transfuse.encode.unlock_each<Tail>(move tails)
+    let own_rows: Vec<Vec<RowWork>> = []
+    for r in move row_locks { own_rows.push(transfuse.encode.unlock_each<RowWork>(move r)) }
+    let own_edges: Vec<Vec<RowEdge>> = []
+    for r in move edge_locks { own_edges.push(transfuse.encode.unlock_each<RowEdge>(move r)) }
+    // From the last to the first.
+    while sheets.try_pop() is .Some(sheet) {
+        let .Some(rows) = own_rows.try_pop() else { break }
+        let .Some(edges) = own_edges.try_pop() else { break }
+        let .Some(tail) = own_tails.try_pop() else { break }
+        let .Some(state) = progress.try_pop() else { break }
+        jobs.push(PictureJob { sheet: move sheet, buffers: JobBuffers { rows: move rows, edges: move edges, tail: move tail }, progress: move state })
+    }
+    jobs.reverse()
 }

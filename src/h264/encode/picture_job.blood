@@ -29,23 +29,22 @@ struct Sheet {
 /// Where a picture goes.
 struct Placement {
     target: transfuse.h264.Target
-    /// Where other pictures find it, if any refer to it, and the shelf that nobody needs after it.
-    shelf: Option<u64>
+    /// The shelf that nobody needs after it.
     left: Option<u64>
     /// What the decoder's picture buffer does before and after this picture.
     before: Vec<transfuse.h264.Action>
     after: Vec<transfuse.h264.Action>
 }
 
-/// The references of `slice` are named by shelf.
-fn Sheet.of(move plan: transfuse.encode.Plan, move source: transfuse.media.Picture, move slice: transfuse.h264.Slice, move place: Placement) -> Sheet {
+/// `shelf` is where other pictures find it. The references of `slice` are named by shelf too.
+fn Sheet.of(move plan: transfuse.encode.Plan, move source: transfuse.media.Picture, move slice: transfuse.h264.Slice, move place: Placement, shelf: Option<u64>) -> Sheet {
     let refs: Vec<u64> = []
     let frame_of = [[0u8; 16]; 2]
     for l in 0..2u64 {
         for r in 0..std.num.min(slice.refs.lists[l].len(), 16) {
-            let shelf = slice.refs.lists[l][r].slot.to_u64()
-            let at = refs.find_index { x => x == shelf } ?? refs.len()
-            if at == refs.len() { refs.push(shelf) }
+            let from = slice.refs.lists[l][r].slot.to_u64()
+            let at = refs.find_index { x => x == from } ?? refs.len()
+            if at == refs.len() { refs.push(from) }
             frame_of[l][r] = at.to_u8()
         }
     }
@@ -58,7 +57,7 @@ fn Sheet.of(move plan: transfuse.encode.Plan, move source: transfuse.media.Pictu
             weighed.push(transfuse.encode.WeighedRef { of: frame_of[0][r].to_u64(), weights: weights[r] })
         }
     }
-    let route = transfuse.encode.Route { refs: move refs, weighed: move weighed, ahead: transfuse.encode.rows_ahead(plan.hints, 16, LEAST_AHEAD), shelf: place.shelf }
+    let route = transfuse.encode.Route { refs: move refs, weighed: move weighed, ahead: transfuse.encode.rows_ahead(plan.hints, 16, LEAST_AHEAD), shelf }
     let slices: Vec<transfuse.h264.Slice> = []
     slices.push(move slice)
     Sheet {
@@ -144,8 +143,11 @@ fn run_jobs(mut jobs: Vec<PictureJob>, first: u64, goal: u64, s: Setup, mut shel
     for r in move edge_locks { own_edges.push(transfuse.encode.unlock_each<RowEdge>(move r)) }
     // From the last to the first.
     while sheets.try_pop() is .Some(sheet) {
-        let buffers = JobBuffers { rows: own_rows.try_pop() ?? [], edges: own_edges.try_pop() ?? [], tail: own_tails.try_pop() ?? Tail.new(s.format, s.sps.crop) }
-        jobs.push(PictureJob { sheet: move sheet, buffers: move buffers, progress: progress.try_pop() ?? transfuse.encode.Progress.of(sheet.route, 0, 0, []) })
+        let .Some(rows) = own_rows.try_pop() else { break }
+        let .Some(edges) = own_edges.try_pop() else { break }
+        let .Some(tail) = own_tails.try_pop() else { break }
+        let .Some(state) = progress.try_pop() else { break }
+        jobs.push(PictureJob { sheet: move sheet, buffers: JobBuffers { rows: move rows, edges: move edges, tail: move tail }, progress: move state })
     }
     jobs.reverse()
 }

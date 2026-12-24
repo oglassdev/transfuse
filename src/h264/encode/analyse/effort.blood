@@ -17,9 +17,6 @@ struct Effort {
     part_gap: u64
     /// Divide inter macroblocks down to less than 8x8.
     small_parts: bool
-    /// Settle for a skipped macroblock when its whole error is worth fewer than this many bits and no
-    /// residual is worth coding.
-    skip_worth: u64
     /// Settle for a whole macroblock that costs at most this many bits, or half as many again if it needs no residual.
     /// An inter macroblock without a residual and at most half the bits leaves no hope for intra.
     settle: u64
@@ -60,10 +57,9 @@ fn Effort.of(level: u32) -> Effort {
         ref_frames: [5u32, 5, 5, 6, 8, 8][i],
         pair_refs: [1u64, 1, 1, 1, 1, 2][i],
         enough: [64u64, 64, 64, 64, 32, 0][i],
-        ref_gap: [16u64, 16, 16, 24, 24, 24][i],
+        ref_gap: [16u64, 16, 16, 32, 24, 24][i],
         part_gap: [0u64, 0, 20, 20, 22, 22][i],
         small_parts: i >= 4,
-        skip_worth: [64u64, 64, 64, 64, 32, 32][i],
         settle: [96u64, 80, 64, 64, 48, 40][i],
         promise_p: [14u64, 16, 14, 15, 18, 18][i],
         promise_b: [13u64, 15, 14, 14, 17, 17][i],
