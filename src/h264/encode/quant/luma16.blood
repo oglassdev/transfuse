@@ -6,7 +6,7 @@ priv const DC_AT: u64 = 768
 /// Codes the residual of an Intra 16x16 macroblock, as far as it is coded like luma. `bits` has the luma bin
 /// of `mb_type`.
 @overflow(wrap)
-pub fn Quantizer.luma16(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], mut out: Vec<i32>) -> Residual {
+fn Quantizer.luma16(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], mut out: Vec<i32>) -> Residual {
     let planes = planes_like_luma(c.chroma)
     let maps = [[0u64; 16]; 3]
     let ac = NOTHING

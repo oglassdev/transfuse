@@ -29,11 +29,11 @@ impl SampleSink for RunningContexts { fn samples(mut s: Self, values: [i32], bit
 
 /// Adds up what syntax elements cost, with contexts that stay as they are, so one value serves any number of estimates:
 /// `bits` can be set back to 0 between them. Good enough to compare ways to code one block or macroblock.
-pub struct FrozenCost {
+struct FrozenCost {
     /// By ctxIdx.
-    pub ctx: [u8; 1024]
+    ctx: [u8; 1024]
     /// In 1/256 bit.
-    pub bits: u64 = 0
+    bits: u64 = 0
 }
 
 impl transfuse.bits.BinSink for FrozenCost {
@@ -55,6 +55,6 @@ impl transfuse.bits.BinSink for FrozenCost {
 
 /// The cost of one bin with the contexts as they are.
 @inline(always) @overflow(wrap)
-pub fn bin_cost(ctx: [u8; 1024], idx: u32, bin: u32) -> u32 {
+fn bin_cost(ctx: [u8; 1024], idx: u32, bin: u32) -> u32 {
     transfuse.bits.COST[((ctx[(idx & 1023).to_u64()].to_u32() ^ bin) & 127).to_u64()].to_u32()
 }

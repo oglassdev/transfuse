@@ -3,9 +3,8 @@ namespace transfuse.h264.encode
 /// Highest level list index of a block by ctxBlockCat.
 priv const LAST_INDEX: [u8; 14] = [15, 14, 15, 3, 14, 63, 15, 14, 15, 63, 15, 14, 15, 63]
 
-/// What residuals cost with some state of a slice's contexts. Building one takes about a microsecond, so
-/// one per slice or per macroblock row will do.
-pub struct ResidualCosts {
+/// What residuals cost with contexts as they are, in 1/256 bit.
+struct ResidualCosts {
     /// By ctxBlockCat, from 6 only for 4:4:4. Number 3 is that of chroma DC blocks in 4:2:2 as well.
     priv blocks: Vec<LevelCosts>
     /// By context (from 73) and value: `coded_block_pattern`.
@@ -14,7 +13,7 @@ pub struct ResidualCosts {
     luma16: [f32; 2]
 }
 
-pub fn ResidualCosts.build(ctx: [u8; 1024], kind: transfuse.h264.SliceKind, chroma: transfuse.media.Chroma) -> ResidualCosts {
+fn ResidualCosts.build(ctx: [u8; 1024], kind: transfuse.h264.SliceKind, chroma: transfuse.media.Chroma) -> ResidualCosts {
     let c = ResidualCosts { blocks: [LevelCosts.new() for _ in 0..(if chroma is .C444 { 14u64 } else { 6 })], pattern: [[0.0; 2]; 12], luma16: [0.0; 2] }
     c.rebuild(ctx, kind, chroma)
     c
@@ -22,7 +21,7 @@ pub fn ResidualCosts.build(ctx: [u8; 1024], kind: transfuse.h264.SliceKind, chro
 
 /// Makes `c` what `build` would return for the same kind of video.
 @overflow(wrap)
-pub fn ResidualCosts.rebuild(mut c: ResidualCosts, ctx: [u8; 1024], kind: transfuse.h264.SliceKind, chroma: transfuse.media.Chroma) {
+fn ResidualCosts.rebuild(mut c: ResidualCosts, ctx: [u8; 1024], kind: transfuse.h264.SliceKind, chroma: transfuse.media.Chroma) {
     for cat in 0..c.blocks.len() {
         if cat == 3 && chroma is .C422 { c.blocks[cat].set(ctx, DC_422, 8) } else { c.blocks[cat].set(ctx, cat.to_u32(), LAST_INDEX[cat].to_u32() + 1) }
     }

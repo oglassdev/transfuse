@@ -3,30 +3,30 @@ namespace transfuse.h264.encode
 /// What the coding of the macroblocks to the right or below needs to know of a macroblock: that of its
 /// right column or bottom row.
 @derive(Copy, Eq)
-pub struct MbBorder {
+struct MbBorder {
     /// False outside the slice; nothing else counts then.
-    pub available: bool = false
-    pub skip: bool = false
-    pub inter: bool = false
+    available: bool = false
+    skip: bool = false
+    inter: bool = false
     /// Intra 4x4 or 8x8.
-    pub blocks: bool = false
+    blocks: bool = false
     /// B_Skip or B_Direct_16x16.
-    pub direct: bool = false
-    pub transform8: bool = false
+    direct: bool = false
+    transform8: bool = false
     /// `intra_chroma_pred_mode` isn't 0.
-    pub chroma_mode: bool = false
-    pub cbp: u8 = 0
+    chroma_mode: bool = false
+    cbp: u8 = 0
     /// `coded_block_flag` of the DC blocks of Y, Cb and Cr, from bit 0.
-    pub dc: u8 = 0
+    dc: u8 = 0
     /// `coded_block_flag` of the bordering 4x4 blocks, four for each plane. 4:2:0 only uses the first two of
     /// chroma, and 4:2:2 all four in a column but two in a row.
-    pub flags: [u8; 12] = [0; 12]
+    flags: [u8; 12] = [0; 12]
     /// Intra 4x4 prediction modes; 2 in macroblocks that have none.
-    pub modes: [i8; 4] = [2; 4]
+    modes: [i8; 4] = [2; 4]
     /// `ref_idx > 0` by `list * 2 + half`.
-    pub refs: [u8; 4] = [0; 4]
+    refs: [u8; 4] = [0; 4]
     /// `[list * 4 + block]`: absolute `mvd`, capped at 255, as `x | y << 16`.
-    pub mvd: [u32; 8] = [0; 8]
+    mvd: [u32; 8] = [0; 8]
 }
 
 /// The flags along the border as neighbours of plane `p`'s blocks, `absent` outside the slice (9.3.3.1.1.9).

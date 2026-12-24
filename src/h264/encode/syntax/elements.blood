@@ -6,12 +6,12 @@ namespace transfuse.h264.encode
 @inline(always)
 priv fn one_if(c: bool) -> u32 { if c { 1 } else { 0 } }
 
-pub fn put_skip<S: transfuse.bits.BinSink>(mut s: S, kind: transfuse.h264.SliceKind, inc: u32, skip: bool) {
+fn put_skip<S: transfuse.bits.BinSink>(mut s: S, kind: transfuse.h264.SliceKind, inc: u32, skip: bool) {
     s.bin((if kind == .B { 24 } else { 11 }) + inc, one_if(skip))
 }
 
 /// `mb_type` in I slices: table 7-11, 25 for PCM.
-pub fn put_mb_type_i<S: transfuse.bits.BinSink>(mut s: S, inc: u32, v: u32) {
+fn put_mb_type_i<S: transfuse.bits.BinSink>(mut s: S, inc: u32, v: u32) {
     s.bin(3 + inc, one_if(v > 0))
     if v > 0 { put_intra_16x16(mut s, v, 6, 7, 8, 9, 10) }
 }
@@ -37,7 +37,7 @@ priv fn put_intra_suffix<S: transfuse.bits.BinSink>(mut s: S, offset: u32, v: u3
 
 /// `mb_type` in P slices: 0 to 3 from table 7-13, then intra types from 5.
 @overflow(wrap)
-pub fn put_mb_type_p<S: transfuse.bits.BinSink>(mut s: S, v: u32) {
+fn put_mb_type_p<S: transfuse.bits.BinSink>(mut s: S, v: u32) {
     s.bin(14, one_if(v >= 5))
     if v >= 5 { return put_intra_suffix(mut s, 17, v - 5) }
     let split = v == 1 || v == 2
@@ -47,7 +47,7 @@ pub fn put_mb_type_p<S: transfuse.bits.BinSink>(mut s: S, v: u32) {
 
 /// `mb_type` in B slices: 0 to 22 from table 7-14, then intra types from 23.
 @overflow(wrap)
-pub fn put_mb_type_b<S: transfuse.bits.BinSink>(mut s: S, inc: u32, v: u32) {
+fn put_mb_type_b<S: transfuse.bits.BinSink>(mut s: S, inc: u32, v: u32) {
     s.bin(27 + inc, one_if(v > 0))
     if v == 0 { return }
     s.bin(30, one_if(v > 2))
@@ -62,7 +62,7 @@ pub fn put_mb_type_b<S: transfuse.bits.BinSink>(mut s: S, inc: u32, v: u32) {
 
 /// `sub_mb_type` in P slices (table 7-17).
 @overflow(wrap)
-pub fn put_sub_type_p<S: transfuse.bits.BinSink>(mut s: S, v: u32) {
+fn put_sub_type_p<S: transfuse.bits.BinSink>(mut s: S, v: u32) {
     s.bin(21, one_if(v == 0))
     if v == 0 { return }
     s.bin(22, one_if(v > 1))
@@ -71,7 +71,7 @@ pub fn put_sub_type_p<S: transfuse.bits.BinSink>(mut s: S, v: u32) {
 
 /// `sub_mb_type` in B slices (table 7-18).
 @overflow(wrap)
-pub fn put_sub_type_b<S: transfuse.bits.BinSink>(mut s: S, v: u32) {
+fn put_sub_type_b<S: transfuse.bits.BinSink>(mut s: S, v: u32) {
     s.bin(36, one_if(v > 0))
     if v == 0 { return }
     s.bin(37, one_if(v > 2))
@@ -84,9 +84,9 @@ pub fn put_sub_type_b<S: transfuse.bits.BinSink>(mut s: S, v: u32) {
     s.bin(39, low & 1)
 }
 
-pub fn put_transform8<S: transfuse.bits.BinSink>(mut s: S, inc: u32, v: bool) { s.bin(399 + inc, one_if(v)) }
+fn put_transform8<S: transfuse.bits.BinSink>(mut s: S, inc: u32, v: bool) { s.bin(399 + inc, one_if(v)) }
 
-pub fn put_chroma_mode<S: transfuse.bits.BinSink>(mut s: S, inc: u32, v: u32) {
+fn put_chroma_mode<S: transfuse.bits.BinSink>(mut s: S, inc: u32, v: u32) {
     s.bin(64 + inc, one_if(v > 0))
     if v == 0 { return }
     s.bin(67, one_if(v > 1))
@@ -95,7 +95,7 @@ pub fn put_chroma_mode<S: transfuse.bits.BinSink>(mut s: S, inc: u32, v: u32) {
 
 /// An Intra 4x4 or 8x8 prediction mode, given the predicted one.
 @overflow(wrap)
-pub fn put_intra4_mode<S: transfuse.bits.BinSink>(mut s: S, predicted: u32, mode: u32) {
+fn put_intra4_mode<S: transfuse.bits.BinSink>(mut s: S, predicted: u32, mode: u32) {
     s.bin(68, one_if(mode == predicted))
     if mode == predicted { return }
     let rem = if mode < predicted { mode } else { mode - 1 }
@@ -107,7 +107,7 @@ pub fn put_intra4_mode<S: transfuse.bits.BinSink>(mut s: S, predicted: u32, mode
 /// `left` and `top` are the neighbours' coded block patterns: 0x0f if unavailable, 0x2f for PCM and
 /// 0 if skipped. Only 4:2:0 and 4:2:2 have the part for chroma.
 @overflow(wrap)
-pub fn put_coded_block_pattern<S: transfuse.bits.BinSink>(mut s: S, left: u32, top: u32, v: u32, chroma: bool) {
+fn put_coded_block_pattern<S: transfuse.bits.BinSink>(mut s: S, left: u32, top: u32, v: u32, chroma: bool) {
     let l = left ^ 15
     let t = top ^ 15
     let own = v ^ 15
@@ -124,7 +124,7 @@ pub fn put_coded_block_pattern<S: transfuse.bits.BinSink>(mut s: S, left: u32, t
 }
 
 @overflow(wrap)
-pub fn put_qp_delta<S: transfuse.bits.BinSink>(mut s: S, inc: u32, v: i32) {
+fn put_qp_delta<S: transfuse.bits.BinSink>(mut s: S, inc: u32, v: i32) {
     s.bin(60 + inc, one_if(v != 0))
     if v == 0 { return }
     let mapped = if v > 0 { 2 * v.to_u32() - 1 } else { 2 * (-v).to_u32() }
@@ -133,7 +133,7 @@ pub fn put_qp_delta<S: transfuse.bits.BinSink>(mut s: S, inc: u32, v: i32) {
 }
 
 @overflow(wrap)
-pub fn put_ref_idx<S: transfuse.bits.BinSink>(mut s: S, inc: u32, v: u32) {
+fn put_ref_idx<S: transfuse.bits.BinSink>(mut s: S, inc: u32, v: u32) {
     s.bin(54 + inc, one_if(v > 0))
     if v == 0 { return }
     s.bin(58, one_if(v > 1))
@@ -142,7 +142,7 @@ pub fn put_ref_idx<S: transfuse.bits.BinSink>(mut s: S, inc: u32, v: u32) {
 
 /// One component of `mvd_l0` or `mvd_l1`. `abs_sum` is absMvdCompA + absMvdCompB (9.3.3.1.1.7).
 @overflow(wrap)
-pub fn put_mvd<S: transfuse.bits.BinSink>(mut s: S, vertical: bool, abs_sum: u32, v: i32) {
+fn put_mvd<S: transfuse.bits.BinSink>(mut s: S, vertical: bool, abs_sum: u32, v: i32) {
     let base = if vertical { 47u32 } else { 40u32 }
     s.bin(base + (if abs_sum > 32 { 2 } else if abs_sum > 2 { 1 } else { 0 }), one_if(v != 0))
     if v == 0 { return }

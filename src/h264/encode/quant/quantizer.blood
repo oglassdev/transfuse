@@ -2,36 +2,36 @@ namespace transfuse.h264.encode
 
 /// What quantising the residuals of a macroblock depends on. Source and prediction are scratch buffers
 /// like the decoder's: `STRIDE` samples to a row, planes from `PLANE_AT`.
-pub struct Quantizer {
-    pub quants: view Quants
-    pub costs: view ResidualCosts
+struct Quantizer {
+    quants: view Quants
+    costs: view ResidualCosts
     /// Squared error worth one bit, in luma and in chroma.
-    pub lambda: f32
-    pub chroma_lambda: f32
-    pub chroma: transfuse.media.Chroma
+    lambda: f32
+    chroma_lambda: f32
+    chroma: transfuse.media.Chroma
     /// `QP'Y` and `QP'c` by plane.
-    pub qp: [u64; 3]
+    qp: [u64; 3]
     /// Lossless: levels are the residual itself.
-    pub plain: bool
-    pub inter: bool
-    pub left: MbBorder
-    pub top: MbBorder
+    plain: bool
+    inter: bool
+    left: MbBorder
+    top: MbBorder
 }
 
 /// What a way to code a residual costs. Errors are measured on coefficients, which leaves out only
 /// the rounding and clipping of samples.
 @derive(Copy)
-pub struct Residual {
+struct Residual {
     /// As in `Mb`; for chroma only `cbp`.
-    pub coded: u16
-    pub cbp: u8
+    coded: u16
+    cbp: u8
     /// Squared error. That of chroma counts as much as luma's that is worth as many bits.
-    pub error: f32
+    error: f32
     /// In 1/256 bit: levels, coded block flags and the part of `coded_block_pattern`. Off by a bit or so
     /// when an 8x8 block with levels is dropped, since that changes the contexts of flags after it.
-    pub bits: f32
+    bits: f32
     /// The planes with levels as bits, Y in bit 0. Only for single blocks.
-    pub planes: u8 = 0
+    planes: u8 = 0
 }
 
 /// Where block `n` in decoding order starts in the scratch buffers, in a plane coded like luma.

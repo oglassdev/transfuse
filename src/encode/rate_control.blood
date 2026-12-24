@@ -4,7 +4,7 @@ namespace transfuse.encode
 pub enum RateMode {
     /// The same QP for all P pictures, without per-macroblock offsets.
     Constant { qp: i32 },
-    /// H.264 only: decoders show exactly the source, however many bits that takes.
+    /// Decoders show exactly the source, however many bits that takes.
     Lossless,
     /// Constant quality on libx264's scale.
     Crf { crf: f64 },

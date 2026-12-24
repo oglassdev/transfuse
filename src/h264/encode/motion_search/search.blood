@@ -3,23 +3,23 @@ namespace transfuse.h264.encode
 /// A macroblock to predict. `samples` holds it with rows `PRED_STRIDE` apart, plane `p` from `at[p]`,
 /// like the output of `predict_inter`.
 @derive(Copy)
-pub struct SearchSource {
-    pub samples: view [i16; 1632]
-    pub at: [u64; 3]
+struct SearchSource {
+    samples: view [i16; 1632]
+    at: [u64; 3]
     /// Its luma position in the picture.
-    pub x: u64
-    pub y: u64
+    x: u64
+    y: u64
 }
 
 /// A partition's place in its macroblock, in luma samples.
 @derive(Copy, Eq)
-pub struct SearchPart { pub x: u64, pub y: u64, pub w: u64, pub h: u64 }
+struct SearchPart { x: u64, y: u64, w: u64, h: u64 }
 
-pub const WHOLE_PART: SearchPart = SearchPart { x: 0, y: 0, w: 16, h: 16 }
+const WHOLE_PART: SearchPart = SearchPart { x: 0, y: 0, w: 16, h: 16 }
 
 /// The vectors a macroblock may use, inclusive, in quarter samples.
 @derive(Copy, Eq)
-pub struct MvRange { pub min_x: i32, pub max_x: i32, pub min_y: i32, pub max_y: i32 }
+struct MvRange { min_x: i32, max_x: i32, min_y: i32, max_y: i32 }
 
 /// How far past the picture's edge a macroblock may lie, in full samples. Everything beyond the filters'
 /// reach repeats the edge, and `REF_PAD` leaves room for the filters.
@@ -27,7 +27,7 @@ priv const OUTSIDE: i32 = 24
 
 /// Bounded by the level (table A-1; `level` is `level_idc`) and by the padding of `RefPlanes`.
 @overflow(wrap)
-pub fn MvRange.of(level: u32, r: RefPlanes, x: u64, y: u64) -> MvRange {
+fn MvRange.of(level: u32, r: RefPlanes, x: u64, y: u64) -> MvRange {
     let down = if level <= 10 { 64i32 } else if level <= 20 { 128 } else if level <= 30 { 256 } else { 512 }
     let px = x.to_i32()
     let py = y.to_i32()
@@ -38,7 +38,7 @@ pub fn MvRange.of(level: u32, r: RefPlanes, x: u64, y: u64) -> MvRange {
 }
 
 @inline(always) @overflow(wrap)
-pub fn MvRange.clamp(r: MvRange, v: transfuse.h264.Mv) -> transfuse.h264.Mv {
+fn MvRange.clamp(r: MvRange, v: transfuse.h264.Mv) -> transfuse.h264.Mv {
     vector(std.num.clamp(v.x.to_i32(), r.min_x, r.max_x), std.num.clamp(v.y.to_i32(), r.min_y, r.max_y))
 }
 @inline(always)
@@ -60,40 +60,40 @@ priv fn vector(x: i32, y: i32) -> transfuse.h264.Mv { transfuse.h264.Mv { x: x.t
 
 /// What a vector costs besides its prediction's error.
 @derive(Copy)
-pub struct SearchGoal {
+struct SearchGoal {
     /// The predicted vector that `mvd` counts from.
-    pub pred: transfuse.h264.Mv
+    pred: transfuse.h264.Mv
     /// What a bit is worth in absolute differences, times 256.
-    pub lambda: u32
-    pub range: MvRange
+    lambda: u32
+    range: MvRange
     /// If no full-sample vector costs less than this in absolute differences, the search ends there.
-    pub refine_below: u32 = 4294967295
+    refine_below: u32 = 4294967295
 }
 
 /// How full-sample positions are searched, after the candidates.
 @derive(Copy, Eq)
-pub enum SearchPattern { Diamond, Hexagon, MultiHexagon }
+enum SearchPattern { Diamond, Hexagon, MultiHexagon }
 
 @derive(Copy, Eq)
-pub struct SearchEffort {
-    pub pattern: SearchPattern
+struct SearchEffort {
+    pattern: SearchPattern
     /// Farthest a pattern looks from the best candidate, in full samples.
-    pub reach: i32
+    reach: i32
     /// Most steps of the half and the quarter sample refinement.
-    pub half_steps: u32
-    pub quarter_steps: u32
+    half_steps: u32
+    quarter_steps: u32
     /// Refine with corners too, not only the 4 neighbours across and down.
-    pub square: bool
+    square: bool
     /// Count the chroma error of the vector found by luma.
-    pub chroma: bool
+    chroma: bool
     /// How many candidates compete at their exact sub-sample position too, the predicted vector first.
-    pub exact: u64 = 16
+    exact: u64 = 16
     /// Down to half samples, compare by absolute differences of luma alone.
-    pub plain_halves: bool = false
+    plain_halves: bool = false
 }
 
 /// `level` from 0, the fastest, to 4.
-pub fn SearchEffort.of(level: u32) -> SearchEffort {
+fn SearchEffort.of(level: u32) -> SearchEffort {
     match level {
         0 => SearchEffort { pattern: .Diamond, reach: 8, half_steps: 1, quarter_steps: 1, square: false, chroma: false },
         1 => SearchEffort { pattern: .Hexagon, reach: 16, half_steps: 1, quarter_steps: 1, square: false, chroma: false },
@@ -106,18 +106,18 @@ pub fn SearchEffort.of(level: u32) -> SearchEffort {
 /// A vector with its cost: half the 4x4 Hadamard magnitudes of the error, `error`, plus the vector's bits
 /// times lambda. `rough` is the best full-sample cost in absolute differences.
 @derive(Copy, Eq)
-pub struct Found { pub mv: transfuse.h264.Mv, pub cost: u32, pub error: u32, pub rough: u32 }
+struct Found { mv: transfuse.h264.Mv, cost: u32, error: u32, rough: u32 }
 
 /// Finds a vector for one partition. Unless the effort has `plain_halves`, the result costs no more than any
 /// of the `candidates`, the predicted vector or the zero vector, each moved into the goal's range. At most 14
 /// candidates count.
-pub fn search(src: SearchSource, r: RefPlanes, part: SearchPart, goal: SearchGoal, effort: SearchEffort, candidates: [transfuse.h264.Mv]) -> Found {
+fn search(src: SearchSource, r: RefPlanes, part: SearchPart, goal: SearchGoal, effort: SearchEffort, candidates: [transfuse.h264.Mv]) -> Found {
     let seeds = PartSeeds.new()
     run_search(src, r, part, goal, effort, candidates, false, mut seeds)
 }
 
 /// `search` for a whole macroblock, which also notes the best vectors for its parts on the way.
-pub fn search_whole(src: SearchSource, r: RefPlanes, goal: SearchGoal, effort: SearchEffort, candidates: [transfuse.h264.Mv], mut seeds: PartSeeds) -> Found {
+fn search_whole(src: SearchSource, r: RefPlanes, goal: SearchGoal, effort: SearchEffort, candidates: [transfuse.h264.Mv], mut seeds: PartSeeds) -> Found {
     seeds = PartSeeds.new()
     run_search(src, r, WHOLE_PART, goal, effort, candidates, true, mut seeds)
 }

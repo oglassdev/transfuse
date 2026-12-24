@@ -6,7 +6,7 @@ priv const CELL_INDEX_DC4: [u8; 8] = [0, 1, 2, 3, 3, 3, 3, 3]
 priv const DC_CELLS_422: [u8; 8] = [0, 2, 1, 4, 6, 3, 5, 7]
 
 /// Codes the residual of both chroma planes in 4:2:0 and 4:2:2.
-pub fn Quantizer.chroma_planes(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], mut out: Vec<i32>) -> Residual {
+fn Quantizer.chroma_planes(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], mut out: Vec<i32>) -> Residual {
     if c.plain || c.chroma is .C422 { c.chroma_any(mut t, source, s, mut out) } else { c.chroma_in(mut t, source, s, false, false, mut out) }
 }
 

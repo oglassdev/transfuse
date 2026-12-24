@@ -1,10 +1,10 @@
 namespace transfuse.h264.encode
 
 /// Writes the slice data of one slice. The running contexts and arithmetic encoder are 9.3's.
-pub struct SliceWriter {
-    pub c: transfuse.bits.CabacEncoder
+struct SliceWriter {
+    c: transfuse.bits.CabacEncoder
     /// By ctxIdx.
-    pub ctx: [u8; 1024]
+    ctx: [u8; 1024]
 }
 
 impl transfuse.bits.BinSink for SliceWriter {

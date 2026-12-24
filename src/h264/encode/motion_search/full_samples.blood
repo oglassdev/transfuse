@@ -3,19 +3,19 @@ namespace transfuse.h264.encode
 /// The best full-sample vector so far for each larger part of a macroblock, which a 16x16 search leaves for
 /// the searches of the parts.
 @derive(Copy)
-pub struct PartSeeds {
+struct PartSeeds {
     /// Quadrants 0 to 3, upper and lower half, left and right half; the last lanes repeat.
     cost: simd<i32, 8>
     /// The horizontal component is in the lower half.
     mv: simd<i32, 8>
 }
 
-pub fn PartSeeds.new() -> PartSeeds {
+fn PartSeeds.new() -> PartSeeds {
     PartSeeds { cost: std.simd.i32x8.splat(1073741823), mv: std.simd.i32x8.splat(0) }
 }
 
 /// What the best place found for each part costs, in the order of `cost`.
-pub fn PartSeeds.costs(s: PartSeeds) -> [i32; 8] { s.cost.to_array() }
+fn PartSeeds.costs(s: PartSeeds) -> [i32; 8] { s.cost.to_array() }
 
 /// The place of `part` in that order. Parts under 8x8 have their quadrant's.
 @inline(always)
@@ -25,7 +25,7 @@ fn SearchPart.index(part: SearchPart) -> u64 {
 
 /// A candidate for `part`.
 @inline
-pub fn PartSeeds.of(s: PartSeeds, part: SearchPart) -> transfuse.h264.Mv {
+fn PartSeeds.of(s: PartSeeds, part: SearchPart) -> transfuse.h264.Mv {
     let v = s.mv.to_array()[part.index()]
     transfuse.h264.Mv { x: v.to_i16(), y: (v >> 16).to_i16() }
 }

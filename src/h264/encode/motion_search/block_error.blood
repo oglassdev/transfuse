@@ -4,19 +4,19 @@ namespace transfuse.h264.encode
 // apart. Blocks have the size of a partition, 16x16 to 4x4. Samples have up to 10 bits.
 
 /// Sum of absolute differences.
-pub fn block_sad(src: [i16], from: u64, ref: [i16], s: Spot, stride: u64, w: u64, h: u64) -> u32 {
+fn block_sad(src: [i16], from: u64, ref: [i16], s: Spot, stride: u64, w: u64, h: u64) -> u32 {
     measure_sized(src, from, ref, s, stride, w, h, .Sad)
 }
 
 /// Half the sum of absolute 4x4 Hadamard coefficients of the difference.
-pub fn block_satd(src: [i16], from: u64, ref: [i16], s: Spot, stride: u64, w: u64, h: u64) -> u32 {
+fn block_satd(src: [i16], from: u64, ref: [i16], s: Spot, stride: u64, w: u64, h: u64) -> u32 {
     measure_sized(src, from, ref, s, stride, w, h, .Satd)
 }
 
 /// Sum of squared differences between blocks at the same place in two buffers of rows `PRED_STRIDE` apart, 8 or
 /// 16 samples wide and a multiple of 4 high.
 @overflow(wrap)
-pub fn block_ssd(a: [i16], b: [i16], at: u64, w: u64, h: u64) -> u32 {
+fn block_ssd(a: [i16], b: [i16], at: u64, w: u64, h: u64) -> u32 {
     let len = (h - 1) * transfuse.h264.PRED_STRIDE + w
     let p = a[at..at + len]
     let q = b[at..at + len]

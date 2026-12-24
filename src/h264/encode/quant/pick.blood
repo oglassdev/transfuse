@@ -1,7 +1,7 @@
 namespace transfuse.h264.encode
 
 /// Buffers for quantising. What they hold between calls has no meaning, so reuse one per thread.
-pub struct QuantScratch {
+struct QuantScratch {
     /// Coefficients, then in units of steps. A 4x4 block takes 16 cells and an 8x8 block 64, in decoding order,
     /// and a plane 256.
     priv x: [f32; 1024]
@@ -9,7 +9,7 @@ pub struct QuantScratch {
     priv l: [f32; 1024]
 }
 
-pub fn QuantScratch.new() -> QuantScratch { QuantScratch { x: [0.0; 1024], l: [0.0; 1024] } }
+fn QuantScratch.new() -> QuantScratch { QuantScratch { x: [0.0; 1024], l: [0.0; 1024] } }
 
 /// The levels chosen for one block. Errors are in 1/256 bit too, at the rate of `lambda`.
 @derive(Copy)

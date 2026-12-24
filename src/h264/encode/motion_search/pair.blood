@@ -2,7 +2,7 @@ namespace transfuse.h264.encode
 
 /// Two vectors whose predictions are averaged. `cost` covers the bits of both.
 @derive(Copy, Eq)
-pub struct FoundPair { pub mv: [transfuse.h264.Mv; 2], pub cost: u32, pub error: u32 }
+struct FoundPair { mv: [transfuse.h264.Mv; 2], cost: u32, error: u32 }
 
 /// Where a prediction rendered for the average has Cb. Luma starts at 0, and Cr 16 samples after Cb.
 priv const PAIR_CB: u64 = 512
@@ -11,7 +11,7 @@ priv const PAIR_CB: u64 = 512
 /// more than `start`, moved into range, and it is just that if that doesn't cost less than `refine_below`.
 /// `goals` and the references are by list.
 @overflow(wrap)
-pub fn search_pair(
+fn search_pair(
     src: SearchSource, r0: RefPlanes, r1: RefPlanes, part: SearchPart, goals: [SearchGoal; 2],
     effort: SearchEffort, start: [transfuse.h264.Mv; 2], refine_below: u32 = 4294967295,
 ) -> FoundPair {

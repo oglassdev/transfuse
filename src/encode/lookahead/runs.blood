@@ -144,8 +144,8 @@ priv fn Lookahead.arrange_scene(la: Lookahead, from: u64, last: u64, mut out: Ve
     }
 }
 
-/// B pictures code less of what prediction leaves, because their quantiser is coarser. Forcing the
-/// resulting picture types on libx264 at constant QP was most efficient between 80 and 90.
+/// How much of its estimate a B picture counts for: it codes less of what prediction leaves, because its quantiser is
+/// coarser.
 priv const B_PERCENT: u64 = 85
 
 /// The estimated SATD of a picture coded as `s`.

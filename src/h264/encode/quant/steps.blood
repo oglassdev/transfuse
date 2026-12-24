@@ -3,7 +3,7 @@ namespace transfuse.h264.encode
 /// Quantiser steps by list, `qP % 6` and cell, laid out like `Scales`. With them a coefficient of the
 /// forward transform divides into steps, and an error in steps turns into squared error of samples,
 /// because the transforms are orthogonal: `step = LevelScale * 2^(qP / 6) * basis norm`.
-pub struct Quants {
+struct Quants {
     /// Steps per unit of coefficient at `qP / 6 == 0`.
     priv per4: Vec<f32>
     priv per8: Vec<f32>
@@ -24,7 +24,7 @@ priv fn norm8(i: u64) -> f32 { if i % 2 == 1 { 9.03125 } else if i % 4 == 0 { 8.
 /// transform both directions have the same rows.
 priv fn inverse_norm4(i: u64) -> f32 { if i % 2 == 0 { 4.0 } else { 2.5 } }
 
-pub fn Quants.build(s: transfuse.h264.Scales) -> Quants {
+fn Quants.build(s: transfuse.h264.Scales) -> Quants {
     let q = Quants { per4: [], per8: [], square4: [], square8: [], per_dc: [], square_dc: [], ones: Vec.filled(64, 1.0f32) }
     for table in 0..36u64 {
         // Level scales have 4 fractional bits from the lists and 6 from the inverse transform.

@@ -1,7 +1,7 @@
 namespace transfuse.h264.encode
 
 /// Samples each luma plane extends past the coded picture on every side; chroma has half of it.
-pub const REF_PAD: u64 = 32
+const REF_PAD: u64 = 32
 
 /// A reference picture made ready for motion search and prediction (frames of up to 10 bits).
 /// Four luma planes hold the full, `b`, `h` and `j` samples of 8.4.2.2.1; every other quarter position is
@@ -10,9 +10,9 @@ pub const REF_PAD: u64 = 32
 /// Buffer row `REF_PAD + y` holds luma row `y` of all four planes side by side, then chroma. In 4:2:0 that is
 /// one row: Cb row `c` with luma row `2c`, Cr row `c` with luma row `2c + 1`. In 4:2:2 it is row `y` of Cb, then
 /// of Cr, and in 4:4:4 four planes of each as for luma.
-pub struct RefPlanes {
-    pub width: u64
-    pub height: u64
+struct RefPlanes {
+    width: u64
+    height: u64
     samples: Vec<i16>
     /// Samples from one buffer row to the next, and from one luma plane to the next within a row.
     row: u64
@@ -24,7 +24,7 @@ pub struct RefPlanes {
     motion: transfuse.h264.Motion
 }
 
-pub fn RefPlanes.new(f: transfuse.media.Format) -> RefPlanes {
+fn RefPlanes.new(f: transfuse.media.Format) -> RefPlanes {
     let plane = f.width + 2 * REF_PAD
     let row = 4 * plane + (match f.chroma { .Mono => 0, .C420 => plane / 2, .C422 => plane, .C444 => 8 * plane })
     // Rows a multiple of 4096 bytes apart would share cache sets.
@@ -41,7 +41,7 @@ priv const REACH_DOWN: u64 = 3
 /// Fills in what follows from the luma lines `from..to` of a picture of the format given to `new`, after those from the lines
 /// before. The last few have to wait for the next lines.
 @overflow(wrap)
-pub fn RefPlanes.extend(mut r: RefPlanes, p: transfuse.media.Picture, from: u64, to: u64) {
+fn RefPlanes.extend(mut r: RefPlanes, p: transfuse.media.Picture, from: u64, to: u64) {
     // Room for a padded row with the filter's reach on both sides.
     let line: Vec<i16> = Vec.filled(r.plane + 2 * LINE_LEAD, 0i16)
     for row in r.rows_before(from)..r.rows_before(to) { build_row(p, row, r.plane, r.deep, mut line, mut r.samples[row * r.row..(row + 1) * r.row]) }

@@ -14,44 +14,31 @@ priv fn intra_costs(luma: [i16], size: LowSize) -> Vec<u16> {
 priv fn intra_cost(s: [i16], size: LowSize, bx: u64, by: u64) -> i32 {
     let w = size.stride
     let at = size.at + by * 8 * w + bx * 8
-    let top = load8(s, at - w)
     let left = [0i16; 8]
     let left_sum = 0i32
+    let top_sum = 0i32
     for i in 0..8u64 {
         left[i] = s[at + i * w - 1]
         left_sum += left[i].to_i32()
+        top_sum += s[at - w + i].to_i32()
     }
-    let top_sum = total8(top)
-    let dc = if bx > 0 && by > 0 {
-        (left_sum + top_sum + 8) >> 4
-    } else if bx > 0 {
-        (left_sum + 4) >> 3
-    } else if by > 0 {
-        (top_sum + 4) >> 3
-    } else {
-        128
-    }
-    let zero = splat8(0)
-    let best = intra_satd(s, at, w, splat8(dc.to_i16()), left, 0, 0)
-    if by > 0 { best = std.num.min(best, intra_satd(s, at, w, top, left, 0, 0)) }
-    if bx > 0 { best = std.num.min(best, intra_satd(s, at, w, zero, left, 1, 0)) }
-    if bx > 0 && by > 0 { best = std.num.min(best, intra_satd(s, at, w, top, left, 1, s[at - w - 1])) }
+    let dc = if bx > 0 && by > 0 { (left_sum + top_sum + 8) >> 4 } else if bx > 0 { (left_sum + 4) >> 3 } else if by > 0 { (top_sum + 4) >> 3 } else { 128 }
+    let block = block_of(s, size, bx * 8, by * 8)
+    let best = satd_of(block, [transfuse.mc.splat16(dc.to_i16()); 4])
+    let above = [two_rows(s, at - w, 0); 4]
+    if by > 0 { best = std.num.min(best, satd_of(block, above)) }
+    if bx > 0 { best = std.num.min(best, satd_of(block, continued([transfuse.mc.splat16(0); 4], left, 0))) }
+    if bx > 0 && by > 0 { best = std.num.min(best, satd_of(block, continued(above, left, s[at - w - 1]))) }
     best
 }
 
-/// SATD against rows `base + use_left * (left[y] - corner)`.
+/// Adds to each row of a block, laid out like `rows8`, what the sample left of it has above `corner`.
 @inline(always) @overflow(wrap)
-priv fn intra_satd(s: [i16], at: u64, w: u64, base: simd<i16, 8>, left: [i16; 8], use_left: i16, corner: i16) -> i32 {
-    let sum = splat8(0)
-    for half in 0..2u64 {
-        let i = 4 * half
-        let a = at + i * w
-        sum = sum + satd8x4(
-            load8(s, a) - base - splat8(use_left * (left[i] - corner)),
-            load8(s, a + w) - base - splat8(use_left * (left[i + 1] - corner)),
-            load8(s, a + 2 * w) - base - splat8(use_left * (left[i + 2] - corner)),
-            load8(s, a + 3 * w) - base - splat8(use_left * (left[i + 3] - corner)),
-        )
+priv fn continued(rows: [simd<i16, 16>; 4], left: [i16; 8], corner: i16) -> [simd<i16, 16>; 4] {
+    let out = rows
+    for i in 0..4u64 {
+        let (a, b) = (left[i] - corner, left[i + 4] - corner)
+        out[i] = rows[i] + std.simd.i16x16.from_array([a, a, a, a, a, a, a, a, b, b, b, b, b, b, b, b])
     }
-    total8(sum)
+    out
 }

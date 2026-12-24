@@ -2,7 +2,7 @@ namespace transfuse.h264.encode
 
 /// A NAL unit in the byte stream format: a four-byte start code, the header byte and `rbsp` with
 /// emulation prevention bytes (7.4.1, annex B).
-pub fn nal(kind: u32, ref_idc: u32, rbsp: [u8]) -> Vec<u8> {
+fn nal(kind: u32, ref_idc: u32, rbsp: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
     out.reserve(rbsp.len() + rbsp.len() / 64 + 8)
     out.push_bytes([0, 0, 0, 1])

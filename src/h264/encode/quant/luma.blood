@@ -165,7 +165,7 @@ priv fn coded_of(cbp: u8) -> u16 {
 /// Codes the residual of an inter macroblock with 4x4 transforms, as far as it is coded like luma. Leaves out
 /// 8x8 blocks and whole macroblocks whose levels aren't worth their bits.
 @overflow(wrap)
-pub fn Quantizer.luma4(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], mut out: Vec<i32>) -> Residual {
+fn Quantizer.luma4(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], mut out: Vec<i32>) -> Residual {
     let l = c.choose4(mut t, source, s)
     for p in 0..planes_like_luma(c.chroma) {
         for n in 0..16u64 { if l.maps[p][n] != 0 { t.put(mut out, (32 * p + n).to_u32(), 256 * p + 16 * n, 2, CELLS_4, 0, l.maps[p][n]) } }
@@ -175,7 +175,7 @@ pub fn Quantizer.luma4(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16
 
 /// The same with 8x8 transforms.
 @overflow(wrap)
-pub fn Quantizer.luma8(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], mut out: Vec<i32>) -> Residual {
+fn Quantizer.luma8(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], mut out: Vec<i32>) -> Residual {
     let l = c.choose8(mut t, source, s)
     for p in 0..planes_like_luma(c.chroma) {
         for i in 0..4u64 { if l.maps[p][4 * i] != 0 { t.put(mut out, (32 * p + 4 * i).to_u32(), 256 * p + 64 * i, 3, CELLS_8, 0, l.maps[p][4 * i]) } }
@@ -184,4 +184,4 @@ pub fn Quantizer.luma8(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16
 }
 
 /// What `luma8` would return, without keeping any levels.
-pub fn Quantizer.estimate8(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16]) -> Residual { c.choose8(mut t, source, s).residual }
+fn Quantizer.estimate8(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16]) -> Residual { c.choose8(mut t, source, s).residual }

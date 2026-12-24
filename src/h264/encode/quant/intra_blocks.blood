@@ -25,16 +25,16 @@ priv fn copy_square(from: [i16], mut to: [i16], at: u64, size: u64) {
 /// One way to code an Intra 4x4 or 8x8 block, in all planes coded like luma. Its levels stay in the scratch until the next
 /// one with the same `slot`.
 @derive(Copy)
-pub struct BlockChoice {
+struct BlockChoice {
     /// `bits` leaves out `coded_block_pattern` for a 4x4 block and includes the block's own bit of it for an 8x8 one.
     /// `coded` and `cbp` have the block's own bits.
-    pub residual: Residual
+    residual: Residual
     priv maps: [u64; 3]
     priv slot: u64
 }
 
 /// How many choices the scratch can hold.
-pub const BLOCK_SLOTS: u64 = 4
+const BLOCK_SLOTS: u64 = 4
 
 /// Where in the scratch the levels of a plane are.
 @inline(always) @overflow(wrap)
@@ -42,7 +42,7 @@ priv fn slot_at(slot: u64, plane: u64) -> u64 { 64 * (3 * (slot & 3) + plane) }
 
 /// Quantises 4x4 block `n` of an Intra 4x4 macroblock, whose prediction is in `s`. `incs` are those of `FlagGrid` by plane.
 @overflow(wrap)
-pub fn Quantizer.choose_block4(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], n: u64, incs: [u64; 3], slot: u64) -> BlockChoice {
+fn Quantizer.choose_block4(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], n: u64, incs: [u64; 3], slot: u64) -> BlockChoice {
     let r = Residual { coded: 0, cbp: 0, error: 0.0, bits: 0.0 }
     let maps = [0u64; 3]
     for plane in 0..planes_like_luma(c.chroma) {
@@ -62,7 +62,7 @@ pub fn Quantizer.choose_block4(c: Quantizer, mut t: QuantScratch, source: [i16],
 
 /// Appends the levels chosen for a 4x4 block and reconstructs it over its prediction in `s`.
 @overflow(wrap)
-pub fn Quantizer.keep_block4(c: Quantizer, t: QuantScratch, scales: transfuse.h264.Scales, source: [i16], mut s: [i16], n: u64, b: BlockChoice, max: i32, mut out: Vec<i32>) {
+fn Quantizer.keep_block4(c: Quantizer, t: QuantScratch, scales: transfuse.h264.Scales, source: [i16], mut s: [i16], n: u64, b: BlockChoice, max: i32, mut out: Vec<i32>) {
     let list = if c.inter { 3u64 } else { 0 }
     for plane in 0..planes_like_luma(c.chroma) {
         if b.maps[plane] == 0 { continue }
@@ -75,7 +75,7 @@ pub fn Quantizer.keep_block4(c: Quantizer, t: QuantScratch, scales: transfuse.h2
 
 /// `choose_block4` for 8x8 block `i` of an Intra 8x8 macroblock. `cbp` has the bits of the blocks before it.
 @overflow(wrap)
-pub fn Quantizer.choose_block8(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], i: u64, incs: [u64; 3], cbp: u8, slot: u64) -> BlockChoice {
+fn Quantizer.choose_block8(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], i: u64, incs: [u64; 3], cbp: u8, slot: u64) -> BlockChoice {
     let flag = c.costs.luma_bit(pattern_of(c.left), pattern_of(c.top), cbp.to_u32(), i.to_u32() & 3)
     let maps = [0u64; 3]
     let all = NOTHING
@@ -99,7 +99,7 @@ pub fn Quantizer.choose_block8(c: Quantizer, mut t: QuantScratch, source: [i16],
 
 /// `keep_block4` for an 8x8 block.
 @overflow(wrap)
-pub fn Quantizer.keep_block8(c: Quantizer, t: QuantScratch, scales: transfuse.h264.Scales, source: [i16], mut s: [i16], i: u64, b: BlockChoice, max: i32, mut out: Vec<i32>) {
+fn Quantizer.keep_block8(c: Quantizer, t: QuantScratch, scales: transfuse.h264.Scales, source: [i16], mut s: [i16], i: u64, b: BlockChoice, max: i32, mut out: Vec<i32>) {
     for plane in 0..planes_like_luma(c.chroma) {
         if b.maps[plane] == 0 { continue }
         let at = block_at(plane, 4 * i)

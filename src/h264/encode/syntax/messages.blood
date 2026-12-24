@@ -2,7 +2,7 @@ namespace transfuse.h264.encode
 
 /// The supplemental enhancement information with a picture's times: a buffering period message (D.1.2) if
 /// one starts, with `delay` from `initial_delay`, and a picture timing message (D.1.3).
-pub fn write_timing(h: transfuse.media.Hrd, t: transfuse.encode.PictureTimes, delay: u64) -> Vec<u8> {
+fn write_timing(h: transfuse.media.Hrd, t: transfuse.encode.PictureTimes, delay: u64) -> Vec<u8> {
     let rbsp: Vec<u8> = []
     if t.starts_period {
         let w = transfuse.bits.BitWriter.new()

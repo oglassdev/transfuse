@@ -33,21 +33,24 @@ priv fn units_of(stream: [u8]) -> (transfuse.media.Hrd, Vec<transfuse.encode.Tim
     (h, units)
 }
 
-test "the times in the stream keep the buffer from running empty" {
+test "every picture reaches the decoder's buffer in time" {
     provide { std.tasks.PoolTasks } {
         let format = transfuse.encode.VideoFormat { width: 150, height: 86, rate: [30000, 1001] }
         let pictures = [transfuse.encode.moving_scene(format, t) for t in 0..40u64]
+        // Room for much of the first picture, and for little more than one picture.
         for bits in [60_000.0f64, 16_000.0] {
             let limit = transfuse.encode.BufferLimit { bits_per_second: 300_000.0, bits }
-            let e = Encoder.new(transfuse.encode.EncodeOptions { format, rate: .Crf { crf: 14.0 }, limit: .Some(limit), hrd: true, effort: 1, max_key: 15 })
-            let stream: Vec<u8> = []
-            for p in pictures { e.push<std.tasks.NoError>(p.clone(), mut stream) { _ => {} } }
-            e.finish<std.tasks.NoError>(mut stream) { _ => {} }
-            assert e.missed() == 0
-            let (h, units) = units_of(stream)?
-            assert h.bits_per_second <= 300_000 && h.bits_per_second > 299_900 && h.bits.to_f64() == bits
-            assert units.len() == 40
-            transfuse.encode.check_times(h, units, 1001.0 / 60000.0, 1001.0 / 30000.0)
+            for rate in [transfuse.encode.RateMode.Crf { crf: 14.0 }, .Bitrate { bits_per_second: 250_000.0 }] {
+                let e = Encoder.new(transfuse.encode.EncodeOptions { format, rate, limit: .Some(limit), hrd: true, effort: 1, max_key: 15 })
+                let stream: Vec<u8> = []
+                for p in pictures { e.push<std.tasks.NoError>(p.clone(), mut stream) { _ => {} } }
+                e.finish<std.tasks.NoError>(mut stream) { _ => {} }
+                assert e.missed() == 0
+                let (h, units) = units_of(stream)?
+                assert h.bits_per_second <= 300_000 && h.bits_per_second > 299_900 && h.bits.to_f64() == bits
+                assert units.len() == 40
+                transfuse.encode.check_times(h, units, 1001.0 / 60000.0, 1001.0 / 30000.0)
+            }
         }
     }
 }
