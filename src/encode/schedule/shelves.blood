@@ -1,0 +1,38 @@
+namespace transfuse.encode
+
+/// Pictures as references. They are coded out of order, so the decoder's slots can't say where they are, and each has a shelf.
+pub struct Shelves<P> {
+    pub planes: Vec<P>
+    /// Weighted copies for the picture that uses weights now.
+    pub copies: Vec<P>
+    /// By slot, the shelf of the picture that the last one planned finds there.
+    pub of_slot: Vec<Option<u64>>
+    pub free: Vec<u64>
+    /// By shelf, 1 plus the number of the job that fills it.
+    pub writers: Vec<u64>
+}
+
+pub fn Shelves.new<P>() -> Shelves<P> { Shelves { planes: [], copies: [], of_slot: [], free: [], writers: [] } }
+
+/// A shelf for the picture that job `number` codes.
+pub fn Shelves.take<P>(mut s: Shelves<P>, number: u64, make: || -> P from {}) -> u64 {
+    if s.free.try_pop() is .Some(at) { s.writers[at] = number + 1; return at }
+    s.planes.push(make())
+    s.writers.push(number + 1)
+    s.writers.len() - 1
+}
+
+/// What a picture refers to and where others find it.
+pub struct Route {
+    /// The shelves of all references, and those to make weighted copies of. The copies count after the references.
+    pub refs: Vec<u64>
+    pub weighed: Vec<WeighedRef>
+    /// How many rows further than its own a row needs of the references.
+    pub ahead: u64
+    /// None if no picture refers to it.
+    pub shelf: Option<u64>
+}
+
+/// A place in `Route.refs`.
+@derive(Copy)
+pub struct WeighedRef { pub of: u64, pub weights: [PlaneWeight; 3] }

@@ -29,7 +29,7 @@ priv fn Trial.new() -> Trial {
         mb: transfuse.h264.Mb {}, mvds: [STILL; 32], mvd_count: 0, motion: NO_MOTION, levels: Vec.with_capacity(MOST_LEVELS), s: [0; 1632], error: 0.0, bits: 0.0, cost: NO_COST,
     }
 }
-priv const NO_COST: u64 = 0xffff_ffff_ffff_ffff
+const NO_COST: u64 = 0xffff_ffff_ffff_ffff
 
 /// The trials of a macroblock that are still of use. They keep their memory from macroblock to macroblock.
 struct Contest {

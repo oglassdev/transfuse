@@ -1,0 +1,84 @@
+namespace transfuse.h264.encode
+
+/// What becomes of a picture's rows once their macroblocks are coded.
+struct Tail {
+    /// The reconstruction.
+    picture: transfuse.media.Picture
+    motion: transfuse.h264.Motion
+    syntax: transfuse.h264.PictureSyntax
+    /// `QPY` of the last macroblock.
+    qp: i8
+    lines: transfuse.h264.DeblockLines
+    /// The coded slice.
+    stream: Vec<u8>
+}
+
+fn Tail.new(f: transfuse.media.Format, crop: transfuse.media.Crop) -> Tail {
+    Tail {
+        picture: transfuse.media.Picture.new(f, crop), motion: transfuse.h264.Motion.new(), syntax: transfuse.h264.PictureSyntax.new(), qp: 0,
+        lines: transfuse.h264.DeblockLines.new(), stream: [],
+    }
+}
+
+/// Adds row `y` to the picture, and deblocks it.
+fn Tail.take_row(mut t: Tail, s: Setup, j: Sheet, row: RowJob, y: u64) {
+    if y == 0 {
+        t.motion.reset(s.sps)
+        t.syntax.mbs_wide = s.sps.mbs_wide
+        t.syntax.mbs_high = s.sps.mbs_high
+        t.syntax.mbs.clear()
+        t.syntax.levels.clear()
+        t.syntax.mvds.clear()
+        t.qp = j.slices[0].header.qp.to_i8()
+    }
+    t.gather(row, y)
+    let layout = t.picture.layout.clone()
+    let c = transfuse.h264.DeblockContext { layout, target: j.place.target.pic, pps: s.pps, slices: j.slices, syntax: t.syntax, motion: t.motion }
+    c.filter_row(mut t.lines, y, row.samples, mut t.picture.samples)
+}
+
+/// Appends the row's syntax to that of the rows above and puts its motion in place. A macroblock without residual takes the
+/// QP of the one before it in coding order, which only now is known.
+@overflow(wrap)
+priv fn Tail.gather(mut t: Tail, row: RowJob, y: u64) {
+    let levels_at = t.syntax.levels.len().to_u32()
+    let mvds_at = t.syntax.mvds.len().to_u32()
+    t.syntax.levels.append_copy(row.levels)
+    t.syntax.mvds.append_copy(row.mvds)
+    for mb in row.mbs {
+        let m = mb
+        m.levels_at += levels_at
+        m.mvds_at += mvds_at
+        if m.kind is .Pcm { m.qp = 0 } else if m.cbp == 0 && !(m.kind is .I16x16) { m.qp = t.qp } else { t.qp = m.qp }
+        t.syntax.mbs.push(m)
+    }
+    let wide = row.mbs.len()
+    for l in 0..2u64 {
+        transfuse.encode.copy_into(mut t.motion.mvs[l], y * wide * 16, row.motion.mvs[l][0..wide * 16])
+        transfuse.encode.copy_into(mut t.motion.refs[l], y * wide * 4, row.motion.refs[l][0..wide * 4])
+        transfuse.encode.copy_into(mut t.motion.pics[l], y * wide * 4, row.motion.pics[l][0..wide * 4])
+    }
+}
+
+/// Writes the slice of a finished picture to `stream`.
+fn Tail.write(mut t: Tail, s: Setup, j: Sheet) {
+    let h = j.slices[0].header
+    if s.pps[h.pps_id.to_u64()] is .Some(pps) { t.stream = write_slice(t.syntax, s.sps, pps, h) }
+}
+
+/// Adds what follows from the filtered macroblock rows `from..to` to `r`.
+@overflow(wrap)
+fn Tail.extend(t: Tail, s: Setup, mut r: RefPlanes, from: u64, to: u64) {
+    r.extend(t.picture, s.final_lines(from), s.final_lines(to))
+    let (first, end) = (from * s.sps.mbs_wide, to * s.sps.mbs_wide)
+    if from == 0 { r.motion.reset(s.sps) }
+    for l in 0..2u64 {
+        transfuse.encode.copy_into(mut r.motion.mvs[l], first * 16, t.motion.mvs[l][first * 16..end * 16])
+        transfuse.encode.copy_into(mut r.motion.refs[l], first * 4, t.motion.refs[l][first * 4..end * 4])
+        transfuse.encode.copy_into(mut r.motion.pics[l], first * 4, t.motion.pics[l][first * 4..end * 4])
+    }
+}
+
+/// How many luma lines are final after `rows` filtered rows of macroblocks.
+@overflow(wrap)
+priv fn Setup.final_lines(s: Setup, rows: u64) -> u64 { if rows == 0 { 0 } else if rows == s.sps.mbs_high { 16 * rows } else { 16 * rows - transfuse.h264.held_lines(false) } }

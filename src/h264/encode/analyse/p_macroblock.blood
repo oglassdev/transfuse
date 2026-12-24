@@ -92,9 +92,9 @@ priv const SMALL_PARTS: [u64; 4] = [1, 2, 2, 4]
 /// Luma error alone, by which parts too small for chroma compare with larger ones.
 @overflow(wrap)
 priv fn Current.luma_error(cur: Current, c: PictureContext, part: SearchPart, f: PartFound) -> u32 {
-    let r = c.planes[c.plane_of[0][f.ref[0].to_u64() & 15]]
-    let to = r.spot(((cur.x * 16 + part.x) * 4).to_i32() + f.mv[0].x.to_i32(), ((cur.y * 16 + part.y) * 4).to_i32() + f.mv[0].y.to_i32())
-    block_satd(cur.source, transfuse.h264.PLANE_AT[0] + part.y * transfuse.h264.PRED_STRIDE + part.x, r.samples, to, r.row, part.w, part.h)
+    let (x, y) = (((cur.x * 16 + part.x) * 4).to_i32() + f.mv[0].x.to_i32(), ((cur.y * 16 + part.y) * 4).to_i32() + f.mv[0].y.to_i32())
+    let at = transfuse.h264.PLANE_AT[0] + part.y * transfuse.h264.PRED_STRIDE + part.x
+    c.planes[c.plane_of[0][f.ref[0].to_u64() & 15].to_u64()].with { r => block_satd(cur.source, at, r.samples, r.spot(x, y), r.row, part.w, part.h) }
 }
 
 /// P_Skip, into an empty trial.
@@ -105,6 +105,10 @@ priv fn Current.try_skip(cur: Current, c: PictureContext, mut w: Workbench, mut 
     let mv = if transfuse.h264.skips_still(n.a, n.b) { STILL } else { transfuse.h264.median(n.a, n.b, n.c, 0) }
     t.motion.mvs[0] = [mv; 16]
     t.motion.refs[0] = [0; 4]
+    if !c.allows(cur.y, t.motion) {
+        t.motion = NO_MOTION
+        return
+    }
     cur.predict(c, mut m, mut t)
     cur.leave(c.shape, mut t)
     cur.finish(c, mut w, mut t)
@@ -115,10 +119,9 @@ priv fn Current.try_skip(cur: Current, c: PictureContext, mut w: Workbench, mut 
 fn Current.try_p(cur: Current, c: PictureContext, mut w: Workbench, mut m: transfuse.h264.Motion, mut k: Contest) {
     cur.try_skip(c, mut w, mut m, mut k.first)
     if cur.is_cheap(k.first) { return }
-    if cur.settles(c, mut w, k.first, quad_errors(cur, k.first.s, c.shape, true)) { return }
-    let before: [transfuse.h264.Mv] = c.before.mvs[0]
+    if k.first.cost != NO_COST && cur.settles(c, mut w, k.first, quad_errors(cur, k.first.s, c.shape, true)) { return }
     let at = (cur.y * c.sps.mbs_wide + cur.x) * 16
-    let then = if at + 16 <= before.len() { [before[at + 5], before[at + 15]] } else { [STILL; 2] }
+    let then = c.planes[0].with { r => [r.motion.mvs[0][at + 5], r.motion.mvs[0][at + 15]] }
     let s = Search.none()
     let found = cur.search_lists(c, m, mut w, [then, [STILL; 2]], mut s)
     let whole = cur.division(.P16x16)

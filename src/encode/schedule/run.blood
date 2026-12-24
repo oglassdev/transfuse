@@ -1,0 +1,121 @@
+namespace transfuse.encode
+
+/// Pictures on their way that workers share, by job. `S` is what all of them have in common, `P` a picture as a reference and
+/// `K` memory for whoever needs it. Nothing here waits for another worker: `Board` only hands out what can be done, and whoever
+/// has something locked is the only one who wants it.
+pub trait Flights<S, P, K> {
+    fn route(f: Self, job: u64) -> view Route from { f }
+    /// Codes block `x` of row `y`, given `Route.refs` and then the weighted copies.
+    fn code_block(f: Self, job: u64, s: S, planes: [std.sync.Shared<P>], spare: std.sync.Mutex<K>, x: u64, y: u64)
+    /// Filters row `y`, for which all above it are.
+    fn filter_row(f: Self, job: u64, s: S, spare: std.sync.Mutex<K>, y: u64)
+    /// Adds what follows from the filtered rows `from..to` to `p`.
+    fn reveal(f: Self, job: u64, s: S, mut p: P, from: u64, to: u64)
+    fn weigh(f: Self, s: S, mut p: P, of: P, weights: [PlaneWeight; 3])
+    fn write(f: Self, job: u64, s: S)
+}
+
+/// Works on all pictures at once until the first `goal` are finished. The others stay as far as they are. `progress` has the state
+/// of each, and `first` is the number of the first one.
+pub fn run_flights<F: Flights<S, P, K> + std.Shareable, S: std.Shareable, P: std.Storable + std.Portable + std.Shareable, K: std.Portable>(
+    flights: F, mut progress: Vec<Progress>, first: u64, goal: u64, s: S, mut shelves: Shelves<P>, spare: std.sync.Mutex<K>
+) needs { std.tasks.Tasks } {
+    let planes = lend<P>(std.mem.take(mut shelves.planes))
+    let copies = lend<P>(std.mem.take(mut shelves.copies))
+    let board = std.sync.Mutex.new(Board { jobs: std.mem.take(mut progress), first, goal, idle: 0, quit: false })
+    // Workers without work sleep here.
+    let gate = std.sync.Semaphore.new(0)
+    let _ = std.tasks.run_workers(std.tasks.Tasks.width()) { _ => work<F, S, P, K>(board, gate, flights, planes, copies, spare, s) }
+    shelves.planes = take_back<P>(move planes)
+    shelves.copies = take_back<P>(move copies)
+    let own = std.sync.Mutex.into_inner(move board)
+    progress = move own.jobs
+}
+
+fn work<F: Flights<S, P, K> + std.Shareable, S: std.Shareable, P: std.Storable + std.Portable + std.Shareable, K: std.Portable>(
+    board: std.sync.Mutex<Board>, gate: std.sync.Semaphore, flights: F, planes: [std.sync.Mutex<Option<std.sync.Shared<P>>>], copies: [std.sync.Mutex<Option<std.sync.Shared<P>>>], spare: std.sync.Mutex<K>, s: S
+) {
+    let work = Work.Idle
+    loop {
+        let (next, wake) = board.with { mut b => b.turn(work) }
+        work = next
+        if wake > 0 { std.sync.Semaphore.release(gate, wake) }
+        match work {
+            .Block { job, y, x } => {
+                let refs = references<P>(planes, copies, flights.route(job))
+                flights.code_block(job, s, refs, spare, x, y)
+                refs.drain_with { move r => std.sync.Shared.release(move r) }
+            },
+            .Filter { job, y } => flights.filter_row(job, s, spare, y),
+            .Show { job, from, to } => {
+                let at = flights.route(job).shelf ?? continue
+                let .Some(own) = take<P>(planes[at]) else { continue }
+                flights.reveal(job, s, mut own, from, to)
+                put<P>(planes[at], move own)
+            },
+            .Copy { job, k } => {
+                let r = flights.route(job)
+                let .Some(own) = take<P>(copies[k]) else { continue }
+                if share<P>(planes[r.refs[r.weighed[k].of]]) is .Some(p) {
+                    std.sync.Shared.with(p) { of => flights.weigh(s, mut own, of, r.weighed[k].weights) }
+                    std.sync.Shared.release(move p)
+                }
+                put<P>(copies[k], move own)
+            },
+            .Write { job } => flights.write(job, s),
+            .Idle => std.sync.Semaphore.acquire(gate, 1),
+            .Quit => { return },
+        }
+    }
+}
+
+/// The planes that the blocks of a picture refer to.
+priv fn references<P: std.Storable + std.Portable + std.Shareable>(planes: [std.sync.Mutex<Option<std.sync.Shared<P>>>], copies: [std.sync.Mutex<Option<std.sync.Shared<P>>>], r: Route) -> Vec<std.sync.Shared<P>> from {} {
+    let out: Vec<std.sync.Shared<P>> = Vec.new_linear()
+    for at in r.refs { if share<P>(planes[at]) is .Some(p) { out.push_linear(move p) } }
+    for k in 0..r.weighed.len() { if share<P>(copies[k]) is .Some(p) { out.push_linear(move p) } }
+    out
+}
+
+priv fn lend<P: std.Storable + std.Portable + std.Shareable>(move planes: Vec<P>) -> Vec<std.sync.Mutex<Option<std.sync.Shared<P>>>> {
+    let out: Vec<std.sync.Mutex<Option<std.sync.Shared<P>>>> = Vec.new_linear()
+    for r in move planes { out.push_linear(std.sync.Mutex.new(.Some(std.sync.Shared.new<P>(move r)))) }
+    out
+}
+
+priv fn take_back<P: std.Storable + std.Portable + std.Shareable>(move lent: Vec<std.sync.Mutex<Option<std.sync.Shared<P>>>>) -> Vec<P> {
+    let out: Vec<P> = []
+    for l in move lent {
+        let .Some(shared) = std.sync.Mutex.into_inner(move l) else { continue }
+        if transfuse.pipeline.sole<P>(move shared) is .Some(own) { out.push(own) }
+    }
+    out
+}
+
+priv fn share<P: std.Storable + std.Portable + std.Shareable>(l: std.sync.Mutex<Option<std.sync.Shared<P>>>) -> Option<std.sync.Shared<P>> { l.with { s => share_of<P>(s) } }
+priv fn share_of<P: std.Storable + std.Portable + std.Shareable>(s: Option<std.sync.Shared<P>>) -> Option<std.sync.Shared<P>> from {} { if s is .Some(r) { .Some(r.share()) } else { .None } }
+
+/// Takes out planes to change them. The board sees to it that nobody has a share then.
+priv fn take<P: std.Storable + std.Portable + std.Shareable>(l: std.sync.Mutex<Option<std.sync.Shared<P>>>) -> Option<P> {
+    let taken = l.with { mut p => std.mem.replace(mut p, .None) }
+    let .Some(shared) = move taken else { return .None }
+    transfuse.pipeline.sole<P>(move shared)
+}
+
+priv fn put<P: std.Storable + std.Portable + std.Shareable>(l: std.sync.Mutex<Option<std.sync.Shared<P>>>, move own: P) {
+    let back: Option<std.sync.Shared<P>> = .Some(std.sync.Shared.new<P>(move own))
+    let empty = l.with { mut p => std.mem.replace(mut p, move back) }
+    if move empty is .Some(r) { std.sync.Shared.release(move r) }
+}
+
+pub fn lock_each<T: std.Storable + std.Portable>(move items: Vec<T>) -> Vec<std.sync.Mutex<T>> {
+    let out: Vec<std.sync.Mutex<T>> = Vec.new_linear()
+    for x in move items { out.push_linear(std.sync.Mutex.new<T>(move x)) }
+    out
+}
+
+pub fn unlock_each<T: std.Storable + std.Portable>(move locks: Vec<std.sync.Mutex<T>>) -> Vec<T> {
+    let out: Vec<T> = []
+    for l in move locks { out.push(std.sync.Mutex.into_inner(move l)) }
+    out
+}

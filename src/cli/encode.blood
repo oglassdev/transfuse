@@ -24,7 +24,7 @@ priv fn encode_file(r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys
                 first_pass(r) { move picture, mut out => code_h264(mut first, move picture, mut out) { _ => {} } }?
                 encoder.follow(first.learned())
             }
-            last_pass(r, mut input, file, fd) { move picture, mut out => code_h264(mut encoder, move picture, mut out) { p => sink.put_or_exit(p, shown) } }?
+            last_pass(r, move input, file, fd) { move picture, mut out => code_h264(mut encoder, move picture, mut out) { p => sink.put_or_exit(p, shown) } }?
             encoder.missed()
         },
         .Hevc => {
@@ -34,7 +34,7 @@ priv fn encode_file(r: EncodeRequest) needs { std.sys.Fs, std.sys.Stdio, std.sys
                 first_pass(r) { move picture, mut out => code_hevc(mut first, move picture, mut out) { _ => {} } }?
                 encoder.follow(first.learned())
             }
-            last_pass(r, mut input, file, fd) { move picture, mut out => code_hevc(mut encoder, move picture, mut out) { p => sink.put_or_exit(p, shown) } }?
+            last_pass(r, move input, file, fd) { move picture, mut out => code_hevc(mut encoder, move picture, mut out) { p => sink.put_or_exit(p, shown) } }?
             encoder.missed()
         },
     }
@@ -62,7 +62,7 @@ priv fn first_pass(
     defer std.sys.Fs.close_quiet(move file)
     let input = Input.open(file, r.raw_format()?, r.frame_rate()?)?
     let out: Vec<u8> = []
-    every_picture(mut input, file) { move picture =>
+    every_picture(move input, file) { move picture =>
         code(.Some(move picture), mut out)
         out.clear()
     }
@@ -71,10 +71,10 @@ priv fn first_pass(
 
 /// The same, writing what `code` appends.
 priv fn last_pass(
-    r: EncodeRequest, mut input: Input, file: std.os.Fd, fd: std.os.Fd, code: |move Option<transfuse.media.Picture>, mut Vec<u8>| -> () from {}
+    r: EncodeRequest, move input: Input, file: std.os.Fd, fd: std.os.Fd, code: |move Option<transfuse.media.Picture>, mut Vec<u8>| -> () from {}
 ) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, transfuse.media.Error } {
     let out: Vec<u8> = []
-    let interruption = every_picture(mut input, file) { move picture =>
+    let interruption = every_picture(move input, file) { move picture =>
         code(.Some(move picture), mut out)
         write_or_exit(fd, out, r.output)
         out.clear()
@@ -96,8 +96,36 @@ priv fn Interruption.check(i: Interruption) fails { std.sys.IoError, transfuse.m
     }
 }
 
-/// `Input.pictures`, for callers that first have something to finish.
-priv fn every_picture(mut input: Input, file: std.os.Fd, each: |move transfuse.media.Picture| -> () from {}) -> Interruption needs { std.sys.Fs, std.tasks.Tasks } {
+/// How many pictures are read while others are coded.
+priv const READ_AHEAD: u64 = 8
+
+/// `Input.pictures`, for callers that first have something to finish. With several threads one of them reads ahead.
+priv fn every_picture(move input: Input, file: std.os.Fd, each: |move transfuse.media.Picture| -> () from {}) -> Interruption needs { std.sys.Fs, std.tasks.Tasks } {
+    if std.tasks.Tasks.width() < 2 { return read_pictures(mut input, file, each) }
+    let ready: std.sync.Channel<transfuse.media.Picture> = std.sync.Channel.new(READ_AHEAD)
+    defer std.sync.Channel.release(move ready)
+    // A task can't borrow the input to change it.
+    let held = std.sync.Mutex.new(move input)
+    let end = scope {
+        let reading = fork { read_ahead(held, file, ready) }
+        loop {
+            let next = try ready.recv()
+            let .Ok(p) = move next else { break }
+            each(move p)
+        }
+        std.tasks.Task.join_ok(move reading)
+    }
+    let _ = std.sync.Mutex.into_inner(move held)
+    end
+}
+
+priv fn read_ahead(held: std.sync.Mutex<Input>, file: std.os.Fd, ready: std.sync.Channel<transfuse.media.Picture>) -> Interruption needs { std.sys.Fs, std.tasks.Tasks } {
+    let end = held.with { mut input => read_pictures(mut input, file) { move p => let _ = ready.send(move p) } }
+    std.sync.Channel.close(ready)
+    end
+}
+
+priv fn read_pictures(mut input: Input, file: std.os.Fd, each: |move transfuse.media.Picture| -> () from {}) -> Interruption needs { std.sys.Fs, std.tasks.Tasks } {
     try { input.pictures(file, each)? } catch {
         std.sys.IoError { kind, path } => return .Read { error: std.sys.IoError { kind, path: path.clone() } },
         e => return .Stream { error: move e },

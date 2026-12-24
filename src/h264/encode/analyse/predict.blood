@@ -53,22 +53,30 @@ priv fn quads_alike(d: transfuse.h264.Direct, a: u64, b: u64) -> bool {
 @overflow(wrap)
 priv fn predict_part(cur: Current, c: PictureContext, d: transfuse.h264.Direct, part: SearchPart, mut out: [i16]) {
     let quad = (part.y >> 3) * 2 + (part.x >> 3)
-    let block = part.y + (part.x >> 2)
+    let mv = part.y + (part.x >> 2)
     let mixed = false
     for l in 0..2u64 {
         if d.refs[l][quad] < 0 { continue }
         let i = d.refs[l][quad].to_u64()
-        // `plane_of` may name a copy that was weighted before interpolation, which is only near enough for searching.
-        let r: view RefPlanes = c.planes[WEIGHTED + c.slice.refs.lists[l][i].slot.to_u64()]
-        let (x, y) = (cur.x * 16, cur.y * 16)
-        let mv = r.nearest(x, y, d.mvs[l][block])
-        let luma = transfuse.h264.PLANE_AT[0] + part.y * transfuse.h264.PRED_STRIDE + part.x
-        let (px, py) = ((x + part.x).to_i32(), (y + part.y).to_i32())
-        r.luma_to(r.spot(px * 4 + mv.x.to_i32(), py * 4 + mv.y.to_i32()), part.w, part.h, mut out, luma, mixed)
-        let o = r.chroma_offset(part)
-        r.chroma_to(x, y, part, mv.x.to_i32(), mv.y.to_i32(), mut out, transfuse.h264.PLANE_AT[1] + o, transfuse.h264.PLANE_AT[2] + o, mixed)
+        c.planes[c.frame_of[l][i].to_u64()].with { r => predict_from(cur, r, part, d.mvs[l][mv], mixed, mut out) }
         // Only P slices have weights.
-        if l == 0 && c.pps.weighted_pred { transfuse.h264.weight_alone(mut out, c.slice.header, i, c.source.layout.format, [luma, transfuse.h264.PLANE_AT[1] + o, transfuse.h264.PLANE_AT[2] + o], part.w, part.h) }
+        if l == 0 && c.pps.weighted_pred {
+            let format = c.source.layout.format
+            let o = chroma_start(format.chroma, part)
+            let luma = transfuse.h264.PLANE_AT[0] + part.y * transfuse.h264.PRED_STRIDE + part.x
+            transfuse.h264.weight_alone(mut out, c.slice.header, i, format, [luma, transfuse.h264.PLANE_AT[1] + o, transfuse.h264.PLANE_AT[2] + o], part.w, part.h)
+        }
         mixed = true
     }
+}
+
+/// Predicts a part from one picture, or if `mix` the mean of that and what is there.
+@overflow(wrap)
+priv fn predict_from(cur: Current, r: RefPlanes, part: SearchPart, v: transfuse.h264.Mv, mix: bool, mut out: [i16]) {
+    let (x, y) = (cur.x * 16, cur.y * 16)
+    let mv = r.nearest(x, y, v)
+    let (px, py) = ((x + part.x).to_i32(), (y + part.y).to_i32())
+    r.luma_to(r.spot(px * 4 + mv.x.to_i32(), py * 4 + mv.y.to_i32()), part.w, part.h, mut out, transfuse.h264.PLANE_AT[0] + part.y * transfuse.h264.PRED_STRIDE + part.x, mix)
+    let o = r.chroma_offset(part)
+    r.chroma_to(x, y, part, mv.x.to_i32(), mv.y.to_i32(), mut out, transfuse.h264.PLANE_AT[1] + o, transfuse.h264.PLANE_AT[2] + o, mix)
 }

@@ -7,11 +7,27 @@ struct RowJob {
     mvds: Vec<transfuse.h264.Mv>
     /// By column; the macroblocks above the current one follow, for vector prediction.
     motion: transfuse.h264.Motion
+    /// The reconstruction, laid out like the picture's rows.
+    samples: Vec<i16>
 }
 
-fn RowJob.new() -> RowJob { RowJob { mbs: [], levels: [], mvds: [], motion: transfuse.h264.Motion.new() } }
+fn RowJob.new() -> RowJob { RowJob { mbs: [], levels: [], mvds: [], motion: transfuse.h264.Motion.new(), samples: [] } }
 
-/// What analysing a row works with besides the macroblock itself.
+/// Empties the job and sizes its buffers for `wide` macroblocks and rows of `row` samples.
+@overflow(wrap)
+priv fn RowJob.reset(mut job: RowJob, wide: u64, row: u64) {
+    job.mbs.clear()
+    job.levels.clear()
+    job.mvds.clear()
+    for l in 0..2u64 {
+        transfuse.h264.refill(mut job.motion.mvs[l], (wide + ABOVE_PLACES) * 16, STILL)
+        transfuse.h264.refill(mut job.motion.refs[l], (wide + ABOVE_PLACES) * 4, -1)
+        transfuse.h264.refill(mut job.motion.pics[l], (wide + ABOVE_PLACES) * 4, -1)
+    }
+    if job.samples.len() != 16 * row { job.samples = Vec.filled(16 * row, 0i16) }
+}
+
+/// What analysing works with besides the macroblock itself.
 struct Workbench {
     scratch: QuantScratch
     /// The contexts as if the row were coded so far.
@@ -23,53 +39,99 @@ struct Workbench {
     inter_cost: u32
 }
 
-/// Empties the job and sizes its buffers.
-@overflow(wrap)
-priv fn RowJob.reset(mut job: RowJob, wide: u64) {
-    job.mbs.clear()
-    job.levels.clear()
-    job.mvds.clear()
-    for l in 0..2u64 {
-        transfuse.h264.refill(mut job.motion.mvs[l], (wide + ABOVE_PLACES) * 16, STILL)
-        transfuse.h264.refill(mut job.motion.refs[l], (wide + ABOVE_PLACES) * 4, -1)
-        transfuse.h264.refill(mut job.motion.pics[l], (wide + ABOVE_PLACES) * 4, -1)
+/// All that a row needs from its first macroblock to its last.
+struct Bench {
+    w: Workbench
+    cur: Current
+    contest: Contest
+    /// The edges above a span, with one more on either side, and those it leaves.
+    above: Vec<MbEdge>
+    below: Vec<MbEdge>
+}
+
+/// For a row whose contexts start as `ctx`.
+fn Bench.new(c: PictureContext, ctx: [u8; 1024], y: u64) -> Bench {
+    Bench {
+        w: Workbench {
+            scratch: QuantScratch.new(), running: AdaptiveCost { ctx }, frozen: FrozenCost { ctx }, costs: ResidualCosts.build(ctx, c.params.kind, c.params.chroma), inter_cost: 0,
+        },
+        cur: Current.new(c, y), contest: Contest.new(), above: [MbEdge.none() for _ in 0..MOST_SPAN + 2], below: [MbEdge.none() for _ in 0..MOST_SPAN],
     }
 }
 
-/// Chooses modes for macroblock row `y`, codes it and reconstructs it into `samples`, its part of the picture.
-@overflow(wrap)
-fn analyse_row(c: PictureContext, front: Wavefront, y: u64, mut job: RowJob, mut samples: [i16]) {
+/// The same for another row.
+fn Bench.restart(mut b: Bench, c: PictureContext, ctx: [u8; 1024], y: u64) {
+    b.w.running.ctx = ctx
+    b.w.frozen.ctx = ctx
+    b.w.costs.rebuild(ctx, c.params.kind, c.params.chroma)
+    b.cur = Current.new(c, y)
+}
+
+/// Rows are coded this many macroblocks at a time, or fewer in narrow pictures.
+const MOST_SPAN: u64 = 8
+
+/// A macroblock row on its way. It can stop after every span and go on in another thread.
+struct RowWork {
+    job: RowJob
+    /// One from the first span to the last, none otherwise.
+    bench: Vec<Bench>
+}
+
+fn RowWork.new() -> RowWork { RowWork { job: RowJob.new(), bench: [] } }
+
+/// Buffers that no row is using.
+struct SpareRows { benches: Vec<Vec<Bench>>, jobs: Vec<RowJob> }
+
+/// Chooses modes for macroblocks `from..to` of row `y`, codes and reconstructs them. The spans of a row come one after another,
+/// each once the row above has done the macroblock above to the right.
+fn RowWork.code_span(mut r: RowWork, c: PictureContext, y: u64, from: u64, to: u64, edges: [std.sync.Mutex<RowEdge>], spare: std.sync.Mutex<SpareRows>) {
     let wide = c.sps.mbs_wide
-    let layout = c.source.layout
-    let rows = transfuse.h264.RowGeometry.of(layout, .Frame, false)
-    job.reset(wide)
-    let cur = Current.new(c, y)
-    let start = if y > 0 { front.contexts_of(y - 1) } else { c.contexts }
-    let kind = c.slice.header.kind
-    let w = Workbench {
-        scratch: QuantScratch.new(), running: AdaptiveCost { ctx: start }, frozen: FrozenCost { ctx: start }, costs: ResidualCosts.build(start, kind, c.params.chroma), inter_cost: 0,
+    if from == 0 {
+        let h = c.slice.header
+        let ctx = if y > 0 { edges[y - 1].with { mut e => e.contexts } } else { transfuse.h264.initial_contexts(h.kind, h.cabac_init_idc, h.qp) }
+        let (bench, job) = spare.with { mut s => (s.benches.try_pop() ?? [], s.jobs.try_pop() ?? RowJob.new()) }
+        r.bench = move bench
+        r.job = move job
+        if r.bench.is_empty() { r.bench.push(Bench.new(c, ctx, y)) } else { r.bench[0].restart(c, ctx, y) }
+        r.job.reset(wide, c.source.layout.row)
     }
-    let above_left = MbEdge.none()
-    let k = Contest.new()
-    let above = if y > 0 { front.take(0, y - 1) } else { MbEdge.none() }
-    for x in 0..wide {
-        let above_right = if y > 0 && x + 1 < wide { front.take(x + 1, y - 1) } else { MbEdge.none() }
-        cur.enter(c, x, above_left, above, above_right)
-        put_above(mut job.motion, wide, above)
-        put_above(mut job.motion, wide + 1, above_right)
-        put_above(mut job.motion, wide + 2, above_left)
-        choose(c, cur, mut job.motion, mut w, mut k)
-        let best: view Trial = k.best()
-        let run = cur.run
-        let (right, bottom) = put_macroblock(mut w.running, c.params, cur.left, cur.top, best.mb, best.levels.view_of(), best.mvds, mut run)
-        w.frozen.ctx = w.running.ctx
-        if best.levels.len() > 0 { w.costs.rebuild(w.running.ctx, kind, c.params.chroma) }
-        if x == std.num.min(1, wide - 1) { front.leave_contexts(y, w.running.ctx) }
-        cur.commit(c.shape, best, mut job, mut samples, rows)
-        cur.left = right
-        cur.run = run
-        front.put(x, y, edge_of(c.shape, best, bottom, job.motion, x))
-        above_left = move above
-        above = move above_right
+    if y > 0 { edges[y - 1].with { mut e => take_edges(e.mbs, from, to, mut r.bench[0].above) } } else { for e in mut r.bench[0].above { e = MbEdge.none() } }
+    let rows = transfuse.h264.RowGeometry.of(c.source.layout, .Frame, false)
+    for x in from..to {
+        r.bench[0].code_mb(c, mut r.job, rows, x, x - from)
+        if x == std.num.min(1, wide - 1) {
+            let ctx = r.bench[0].w.running.ctx
+            edges[y].with { mut e => e.contexts = ctx }
+        }
     }
+    edges[y].with { mut e => for x in from..to { e.mbs[x] = r.bench[0].below[x - from].clone() } }
+    if to < wide { return }
+    let bench = std.mem.take(mut r.bench)
+    spare.with { mut s => s.benches.push(std.mem.take(mut bench)) }
+}
+
+/// Fetches the edges above macroblocks `from..to` and one more on either side.
+@overflow(wrap)
+priv fn take_edges(row: [MbEdge], from: u64, to: u64, mut out: Vec<MbEdge>) {
+    for x in from..to + 2 { out[x - from] = if x >= 1 && x <= row.len() { row[x - 1].clone() } else { MbEdge.none() } }
+}
+
+/// Codes macroblock `x`, which is number `i` of its span.
+@overflow(wrap)
+priv fn Bench.code_mb(mut b: Bench, c: PictureContext, mut job: RowJob, rows: transfuse.h264.RowGeometry, x: u64, i: u64) {
+    let wide = c.sps.mbs_wide
+    b.cur.enter(c, x, b.above[i], b.above[i + 1], b.above[i + 2])
+    put_above(mut job.motion, wide, b.above[i + 1])
+    put_above(mut job.motion, wide + 1, b.above[i + 2])
+    put_above(mut job.motion, wide + 2, b.above[i])
+    choose(c, b.cur, mut job.motion, mut b.w, mut b.contest)
+    let best: view Trial = b.contest.best()
+    let run = b.cur.run
+    let (right, bottom) = put_macroblock(mut b.w.running, c.params, b.cur.left, b.cur.top, best.mb, best.levels.view_of(), best.mvds, mut run)
+    b.w.frozen.ctx = b.w.running.ctx
+    if best.levels.len() > 0 { b.w.costs.rebuild(b.w.running.ctx, c.params.kind, c.params.chroma) }
+    b.cur.commit(c.shape, best, mut job, rows)
+    b.cur.left = right
+    b.cur.run = run
+    b.below[i] = edge_of(c.shape, best, bottom, job.motion, x)
 }

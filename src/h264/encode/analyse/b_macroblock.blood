@@ -74,16 +74,19 @@ fn Current.try_b(cur: Current, c: PictureContext, mut w: Workbench, mut m: trans
     let direct = cur.division(.P8x8)
     direct.mb.sub = [.S4x4; 4]
     direct.mb.direct = 15
-    transfuse.h264.direct_motion(m, cur.near, c.motion, c.sps, c.colocated, cur.y * c.sps.mbs_wide + cur.x, 15, mut direct.motion)
+    c.planes[c.frame_of[1][0].to_u64()].with { r => transfuse.h264.direct_motion(m, cur.near, c.motion, c.sps, r.motion, cur.y * c.sps.mbs_wide + cur.x, 15, mut direct.motion) }
     k.first.mb = direct.mb
     k.first.mb.skip = true
-    k.first.motion = direct.motion.clone()
-    cur.predict(c, mut m, mut k.first)
-    cur.leave(c.shape, mut k.first)
-    cur.finish(c, mut w, mut k.first)
-    if cur.is_cheap(k.first) { return }
-    let errors = quad_errors(cur, k.first.s, c.shape, c.effort.search.chroma)
-    if cur.settles(c, mut w, k.first, errors) { return }
+    let errors = [UNSEARCHED / 4; 4]
+    if c.allows(cur.y, direct.motion) {
+        k.first.motion = direct.motion.clone()
+        cur.predict(c, mut m, mut k.first)
+        cur.leave(c.shape, mut k.first)
+        cur.finish(c, mut w, mut k.first)
+        if cur.is_cheap(k.first) { return }
+        errors = quad_errors(cur, k.first.s, c.shape, c.effort.search.chroma)
+        if cur.settles(c, mut w, k.first, errors) { return }
+    }
     let inc = direct_inc(cur.left, cur.top)
     direct.cost = errors[0] + errors[1] + errors[2] + errors[3] + cur.bins_cost(mut w) { mut b => put_mb_type_b(mut b, inc, 0) }
 

@@ -1,0 +1,20 @@
+namespace transfuse.encode
+
+/// How many rows further than its own to let a row refer to, at least `least`: fewer let more pictures be coded at once, but
+/// all but a few blocks should reach the places that `hints` lead to. That decides while pages scroll. Rows have `high` lines.
+fn rows_ahead(hints: [Vec<Shift>; 2], high: u64, least: u64) -> u64 {
+    let most = least
+    for list in hints {
+        let n = most
+        loop {
+            let reach = (high * n).to_i32() - AROUND_HINT
+            if list.count({ v => v.y > reach }) <= list.len() / 64 { break }
+            n += 1
+        }
+        most = n
+    }
+    most
+}
+
+/// How much of these rows is no use: 8 lines that aren't there yet, and room to search.
+priv const AROUND_HINT: i32 = 16

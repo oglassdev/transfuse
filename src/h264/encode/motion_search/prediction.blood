@@ -57,8 +57,10 @@ priv fn store_part(v: simd<i16, 16>, mut d: [i16], w: u64) {
 
 /// Where a part's chroma starts in a macroblock's plane of rows `PRED_STRIDE` apart.
 @inline(always) @overflow(wrap)
-fn RefPlanes.chroma_offset(r: RefPlanes, part: SearchPart) -> u64 {
-    match r.chroma {
+fn RefPlanes.chroma_offset(r: RefPlanes, part: SearchPart) -> u64 { chroma_start(r.chroma, part) }
+@inline(always) @overflow(wrap)
+fn chroma_start(chroma: transfuse.media.Chroma, part: SearchPart) -> u64 {
+    match chroma {
         .C444 => part.y * transfuse.h264.PRED_STRIDE + part.x,
         .C422 => part.y * transfuse.h264.PRED_STRIDE + (part.x >> 1),
         _ => (part.y >> 1) * transfuse.h264.PRED_STRIDE + (part.x >> 1),

@@ -4,6 +4,8 @@ namespace transfuse.h264.encode
 priv fn choose(c: PictureContext, cur: Current, mut m: transfuse.h264.Motion, mut w: Workbench, mut k: Contest) {
     let inter = !(c.params.kind is .I)
     k.leader = 0
+    // Unless inter prediction gets searched, intra has nothing to gain.
+    w.inter_cost = 0
     cur.restart(c.shape, if inter { .Inter } else { .I16x16 }, mut k.first)
     if inter { cur.try_inter(c, mut w, mut m, mut k) }
     if !inter || k.best().mb.cbp != 0 || !cur.costs_up_to(k.best(), c.effort.settle / 2) { cur.try_intra(c, mut w, inter, mut k) }

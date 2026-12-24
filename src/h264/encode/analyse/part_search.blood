@@ -84,7 +84,7 @@ fn Current.search_list(
         if ((mask >> r.to_u32()) & 1) == 0 || (!small && c.effort.part_gap > 0 && s.falls_behind(l, r, i, c.effort.part_gap)) { continue }
         let pred = grids[l].predicted(part.x >> 2, part.y >> 2, part.w >> 2, part.h >> 2, r.to_i32())
         let goal = SearchGoal { pred, lambda: cur.lambda.sad, range: s.range }
-        let f = search(cur.search_source(), c.planes[c.plane_of[l][r]], part, goal, c.effort.part_search, [s.seeds[l][r].of(part), s.whole[l][r], near])
+        let f = c.planes[c.plane_of[l][r].to_u64()].with { p => search(cur.search_source(), p, part, goal, c.effort.part_search, [s.seeds[l][r].of(part), s.whole[l][r], near]) }
         best.offer(l, r, f.mv, pred, f.cost + s.ref_cost[l][r])
     }
     best
@@ -98,7 +98,8 @@ fn Current.search_lists(
 ) -> [PartFound; 2] {
     let from = cur.search_source()
     let refs = if c.params.kind is .B { std.num.min(c.effort.pair_refs, MAX_REFS) } else { MAX_REFS }
-    s.range = MvRange.of(c.sps.level, c.planes[c.plane_of[0][0]], from.x, from.y)
+    s.range = c.planes[0].with { p => MvRange.of(c.sps.level, p, from.x, from.y) }
+    s.range.max_y = std.num.min(s.range.max_y, c.lowest(cur.y))
     s.refs = [std.num.min(c.params.num_ref[0].to_u64(), refs), if c.params.kind is .B { std.num.min(c.params.num_ref[1].to_u64(), refs) } else { 0 }]
     let addr = cur.y * c.sps.mbs_wide + cur.x
     let found = [NOT_FOUND; 2]
@@ -121,7 +122,7 @@ fn Current.search_lists(
             let below = std.num.min(rough.to_u64() * c.effort.ref_gap / 16, 0xffff_ffff).to_u32()
             let goal = SearchGoal { pred, lambda: cur.lambda.sad, range: s.range, refine_below: below }
             let near = [n.a.mv, n.b.mv, n.c.mv, more[l][0], more[l][1], hint, found[l].mv[l]]
-            let f = search_whole(from, c.planes[c.plane_of[l][r]], goal, c.effort.search, near, mut s.seeds[l][r])
+            let f = c.planes[c.plane_of[l][r].to_u64()].with { p => search_whole(from, p, goal, c.effort.search, near, mut s.seeds[l][r]) }
             s.whole[l][r] = f.mv
             rough = std.num.min(rough, f.rough)
             s.rough = std.num.min(s.rough, f.rough + s.ref_cost[l][r])
@@ -162,7 +163,17 @@ fn Current.search_both(cur: Current, c: PictureContext, s: Search, one: [PartFou
         SearchGoal { pred: one[0].pred[0], lambda: cur.lambda.sad, range: s.range }, SearchGoal { pred: one[1].pred[1], lambda: cur.lambda.sad, range: s.range },
     ]
     let below = std.num.min(best.cost.to_u64() * c.effort.pair_lead / 16, 0xffff_ffff).to_u32()
-    let f = search_pair(cur.search_source(), c.planes[c.plane_of[0][at[0]]], c.planes[c.plane_of[1][at[1]]], part, goals, PairWeight { second: 32 }, effort, [one[0].mv[0], one[1].mv[1]], if below > extra { below - extra } else { 0 })
+    let f = search_in_pair(cur.search_source(), c.planes[c.plane_of[0][at[0]].to_u64()], c.planes[c.plane_of[1][at[1]].to_u64()], part, goals, PairWeight { second: 32 }, effort, [one[0].mv[0], one[1].mv[1]], if below > extra { below - extra } else { 0 })
     if f.cost + extra >= best.cost { return best }
     PartFound { mv: f.mv, pred: [one[0].pred[0], one[1].pred[1]], ref: [one[0].ref[0], one[1].ref[1]], cost: f.cost + extra }
 }
+
+/// `search_pair` in two references that others share.
+priv fn search_in_pair(
+    src: SearchSource, a: std.sync.Shared<RefPlanes>, b: std.sync.Shared<RefPlanes>, part: SearchPart, goals: [SearchGoal; 2], weight: PairWeight, effort: SearchEffort,
+    start: [transfuse.h264.Mv; 2], refine_below: u32,
+) -> FoundPair { a.with { r => search_with_second(src, r, b, part, goals, weight, effort, start, refine_below) } }
+priv fn search_with_second(
+    src: SearchSource, r: RefPlanes, b: std.sync.Shared<RefPlanes>, part: SearchPart, goals: [SearchGoal; 2], weight: PairWeight, effort: SearchEffort,
+    start: [transfuse.h264.Mv; 2], refine_below: u32,
+) -> FoundPair { b.with { q => search_pair(src, r, q, part, goals, weight, effort, start, refine_below) } }

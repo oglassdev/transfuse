@@ -9,7 +9,7 @@ pub const REF_PAD: u64 = 32
 ///
 /// Buffer row `REF_PAD + y` holds luma row `y` of all four planes side by side, then chroma. In 4:2:0 that is
 /// one row: Cb row `c` with luma row `2c`, Cr row `c` with luma row `2c + 1`. In 4:2:2 it is row `y` of Cb, then
-/// of Cr, and in 4:4:4 four planes of each as for luma. So threads can build runs of whole rows.
+/// of Cr, and in 4:4:4 four planes of each as for luma.
 pub struct RefPlanes {
     pub width: u64
     pub height: u64
@@ -20,6 +20,8 @@ pub struct RefPlanes {
     /// More than 8 bits.
     deep: bool
     chroma: transfuse.media.Chroma
+    /// The picture's motion, for vectors that are predicted from it.
+    motion: transfuse.h264.Motion
 }
 
 pub fn RefPlanes.new(f: transfuse.media.Format) -> RefPlanes {
@@ -29,21 +31,52 @@ pub fn RefPlanes.new(f: transfuse.media.Format) -> RefPlanes {
     let apart = row % 2048
     if apart < 128 || apart > 1920 { row += 272 }
     RefPlanes {
-        width: f.width, height: f.height, samples: Vec.filled((f.height + 2 * REF_PAD) * row, 0i16), row, plane, deep: f.luma_bits > 8, chroma: f.chroma,
+        width: f.width, height: f.height, samples: Vec.filled((f.height + 2 * REF_PAD) * row, 0i16), row, plane, deep: f.luma_bits > 8, chroma: f.chroma, motion: transfuse.h264.Motion.new(),
     }
 }
 
-/// Fills all planes from a finished picture of the format given to `new`.
-pub fn RefPlanes.build(mut r: RefPlanes, p: transfuse.media.Picture) needs { std.tasks.Tasks } {
-    let row = r.row
-    let plane = r.plane
-    let deep = r.deep
-    std.tasks.par_for_chunks_mut(mut r.samples, 16 * row) { n, mut part =>
-        // Room for a padded row with the filter's reach on both sides.
-        let line: Vec<i16> = Vec.filled(plane + 2 * LINE_LEAD, 0i16)
-        for i in 0..part.len() / row {
-            build_row(p, n * 16 + i, plane, deep, mut line, mut part[i * row..(i + 1) * row])
+/// Rows below a half sample that its filter reads.
+priv const REACH_DOWN: u64 = 3
+
+/// Fills in what follows from the luma lines `from..to` of a picture of the format given to `new`, after those from the lines
+/// before. The last few have to wait for the next lines.
+@overflow(wrap)
+pub fn RefPlanes.extend(mut r: RefPlanes, p: transfuse.media.Picture, from: u64, to: u64) {
+    // Room for a padded row with the filter's reach on both sides.
+    let line: Vec<i16> = Vec.filled(r.plane + 2 * LINE_LEAD, 0i16)
+    for row in r.rows_before(from)..r.rows_before(to) { build_row(p, row, r.plane, r.deep, mut line, mut r.samples[row * r.row..(row + 1) * r.row]) }
+}
+
+/// How many buffer rows follow from the first `lines` luma lines.
+@overflow(wrap)
+priv fn RefPlanes.rows_before(r: RefPlanes, lines: u64) -> u64 {
+    if lines == 0 { 0 } else if lines == r.height { r.height + 2 * REF_PAD } else { REF_PAD + lines - REACH_DOWN }
+}
+
+/// How far below its own lines a macroblock may look in a reference of which `rows` macroblock rows further than its own are
+/// filtered, in luma lines.
+@overflow(wrap)
+fn lines_below(rows: u64) -> i32 { (16 * rows - transfuse.h264.held_lines(false) - REACH_DOWN - 1).to_i32() }
+
+/// Makes these planes of others as weighted prediction sees them. What lies between samples is weighted like the
+/// samples, which is near enough for searching.
+@overflow(wrap)
+fn RefPlanes.weigh(mut r: RefPlanes, of: RefPlanes, weights: [transfuse.encode.PlaneWeight; 3]) {
+    let bits = if r.deep { 10u32 } else { 8 }
+    let luma = 4 * r.plane
+    for row in 0..r.height + 2 * REF_PAD {
+        let at = row * r.row
+        weights[0].apply(of.samples[at..at + luma], bits, mut r.samples[at..at + luma])
+        let half = r.plane / 2
+        let (cb, cr, len) = match r.chroma {
+            .Mono => (0u64, 0u64, 0u64),
+            .C420 => (luma, luma, half),
+            .C422 => (luma, luma + half, half),
+            .C444 => (luma, 2 * luma, luma),
         }
+        // In 4:2:0, Cb and Cr take turns.
+        if !(r.chroma is .C420) || row % 2 == 0 { weights[1].apply(of.samples[at + cb..at + cb + len], bits, mut r.samples[at + cb..at + cb + len]) }
+        if !(r.chroma is .C420) || row % 2 == 1 { weights[2].apply(of.samples[at + cr..at + cr + len], bits, mut r.samples[at + cr..at + cr + len]) }
     }
 }
 

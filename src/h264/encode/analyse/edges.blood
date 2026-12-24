@@ -13,38 +13,15 @@ struct MbEdge {
 priv const STILL: transfuse.h264.Mv = transfuse.h264.Mv { x: 0, y: 0 }
 fn MbEdge.none() -> MbEdge { MbEdge { border: MbBorder {}, samples: [128; 48], mvs: [[STILL; 4]; 2], refs: [[-1; 2]; 2] } }
 
-/// How the rows of a picture hand edges down. Rows run on different threads; row `r` publishes its
-/// progress after its edges, so a lock is never contended.
-@derive(Copy)
-struct Wavefront {
-    edges: [std.sync.Mutex<MbEdge>]
-    /// By row: CABAC contexts after its second macroblock, where the row below starts from.
-    contexts: [std.sync.Mutex<[u8; 1024]>]
-    progress: [std.sync.Atomic<u64>]
-    wide: u64
+/// What a macroblock row leaves for the one below.
+struct RowEdge {
+    /// By column.
+    mbs: Vec<MbEdge>
+    /// CABAC contexts after its second macroblock, where the row below starts from.
+    contexts: [u8; 1024]
 }
 
-/// The contexts that row `y` left for the next, once the row's first two macroblocks are done.
-fn Wavefront.contexts_of(w: Wavefront, y: u64) -> [u8; 1024] {
-    transfuse.h264.wait_for(w.progress, y, std.num.min(2, w.wide))
-    w.contexts[y].with { mut ctx => ctx }
-}
-
-/// Call this before the edge of the row's second macroblock is put.
-fn Wavefront.leave_contexts(w: Wavefront, y: u64, now: [u8; 1024]) { w.contexts[y].with { mut ctx => ctx = now } }
-
-/// The edge of macroblock `x` of row `y`, once it is there.
-@inline
-fn Wavefront.take(w: Wavefront, x: u64, y: u64) -> MbEdge {
-    transfuse.h264.wait_for(w.progress, y, x + 1)
-    w.edges[y * w.wide + x].with { mut e => e.clone() }
-}
-
-@inline
-fn Wavefront.put(w: Wavefront, x: u64, y: u64, move edge: MbEdge) {
-    w.edges[y * w.wide + x].with { mut e => e = move edge }
-    w.progress[y * transfuse.h264.PROGRESS_STEP].store(x + 1, .Release)
-}
+fn RowEdge.new(wide: u64) -> RowEdge { RowEdge { mbs: [MbEdge.none() for _ in 0..wide], contexts: [0; 1024] } }
 
 /// The macroblocks around the current one in a row's `Motion`, which has three places after its own.
 priv const ABOVE_PLACES: u64 = 3

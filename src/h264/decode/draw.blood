@@ -14,7 +14,7 @@ fn Flight.new() -> Flight { Flight { filters: false, grid: .None, rules: [], lin
 
 fn Flight.reset(mut f: Flight, c: DeblockContext) {
     let g = FilterGrid.of(c)
-    f.filters = has_work(c, g)
+    f.filters = has_work(c, g, g.wide * g.high)
     f.rules = rules_of(c)
     reset_progress(mut f.filtered, g.high)
     f.lines.reset(c.syntax.mbs_wide, c.syntax.mbs_high, c.layout.format.chroma)

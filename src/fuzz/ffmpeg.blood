@@ -3,7 +3,7 @@ namespace transfuse.fuzz
 /// FFmpeg must show what `r` says, and have no complaints. Uses the file `path` for a moment.
 fn check_with_ffmpeg(r: Reference, path: str) -> Vec<Fault> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let faults = ask_ffmpeg(r, path, "all")?
-    // Its code for the newest processors sometimes differs from the rest.
+    // Some of its vector code gives other samples than the rest.
     if faults.is_empty() { [] } else { ask_ffmpeg(r, path, "0")? }
 }
 

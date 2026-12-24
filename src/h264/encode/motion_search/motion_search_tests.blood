@@ -117,10 +117,10 @@ const FORMATS: [transfuse.media.Chroma; 4] = [.C420, .C422, .C444, .Mono]
 fn frames_scene(chroma: transfuse.media.Chroma, bits: u32, mut r: std.rand.Rng) -> transfuse.h264.Scene {
     transfuse.h264.a_scene(transfuse.h264.a_format(chroma, bits), .B, .Frame, mut r)
 }
-fn planes_of(c: transfuse.h264.Scene, list: u64) -> RefPlanes needs { std.tasks.Tasks } {
+fn planes_of(c: transfuse.h264.Scene, list: u64) -> RefPlanes {
     let p = c.frames[c.slice.refs.lists[list][0].slot.to_u64()]
     let out = RefPlanes.new(p.layout.format)
-    out.build(p)
+    out.extend(p, 0, p.layout.format.height)
     out
 }
 
@@ -135,27 +135,25 @@ fn RefPlanes.predict(r: RefPlanes, x: u64, y: u64, part: SearchPart, mv: transfu
 }
 
 test "planes give the decoder's prediction at every fraction, inside and across the edges" {
-    provide { std.tasks.PoolTasks } {
-        let r = std.rand.seeded(3)
-        for i in 0..8u64 {
-            let c = frames_scene(FORMATS[i & 3], if i < 4 { 8 } else { 10 }, mut r)
-            let planes = planes_of(c, 0)
-            for i in 0..160u64 {
-                c.mb_x = r.below(3)
-                c.mb_y = r.below(4)
-                let range = MvRange.of(40, planes, c.mb_x * 16, c.mb_y * 16)
-                let mv = vector_within(range, mut r)
-                mv = range.clamp(vector((mv.x.to_i32() & -4) + (i % 4).to_i32(), (mv.y.to_i32() & -4) + (i / 4 % 4).to_i32()))
-                let want = decoder_prediction(mut c, [.Some(mv), .None])
-                for size in PART_SIZES {
-                    let got = [0i16; 1632]
-                    for y in 0..16 / size[1] {
-                        for x in 0..16 / size[0] {
-                            planes.predict(c.mb_x * 16, c.mb_y * 16, SearchPart { x: x * size[0], y: y * size[1], w: size[0], h: size[1] }, mv, mut got)
-                        }
+    let r = std.rand.seeded(3)
+    for i in 0..8u64 {
+        let c = frames_scene(FORMATS[i & 3], if i < 4 { 8 } else { 10 }, mut r)
+        let planes = planes_of(c, 0)
+        for i in 0..160u64 {
+            c.mb_x = r.below(3)
+            c.mb_y = r.below(4)
+            let range = MvRange.of(40, planes, c.mb_x * 16, c.mb_y * 16)
+            let mv = vector_within(range, mut r)
+            mv = range.clamp(vector((mv.x.to_i32() & -4) + (i % 4).to_i32(), (mv.y.to_i32() & -4) + (i / 4 % 4).to_i32()))
+            let want = decoder_prediction(mut c, [.Some(mv), .None])
+            for size in PART_SIZES {
+                let got = [0i16; 1632]
+                for y in 0..16 / size[1] {
+                    for x in 0..16 / size[0] {
+                        planes.predict(c.mb_x * 16, c.mb_y * 16, SearchPart { x: x * size[0], y: y * size[1], w: size[0], h: size[1] }, mv, mut got)
                     }
-                    assert got == want
                 }
+                assert got == want
             }
         }
     }
@@ -176,109 +174,138 @@ fn direct_error(src: [i16], pred: [i16], part: SearchPart, f: transfuse.media.Ch
 }
 
 test "a search reports its true cost, stays in range and in luma never loses to its candidates" (seed: u64) {
-    provide { std.tasks.PoolTasks } {
-        let r = std.rand.seeded(seed + 9)
-        let format = FORMATS[seed % 4]
-        let c = frames_scene(format, if r.below(3) == 0 { 10 } else { 8 }, mut r)
-        let planes = planes_of(c, 0)
-        for level in 0..5u32 {
-            let effort = SearchEffort.of(level)
-            effort.reach = std.num.min(effort.reach, 8)
-            c.mb_x = r.below(3)
-            c.mb_y = r.below(4)
-            let range = MvRange.of(40, planes, c.mb_x * 16, c.mb_y * 16)
-            let source = decoder_prediction(mut c, [.Some(vector_within(range, mut r)), .None])
-            for i in 0..source.len() { source[i] = std.num.clamp(source[i].to_i32() + r.range_i32(-9, 9), 0, 255).to_i16() }
-            let src = SearchSource { samples: source, at: SCRATCH_AT, x: c.mb_x * 16, y: c.mb_y * 16 }
-            let goal = SearchGoal { pred: vector(r.range_i32(-400, 400), r.range_i32(-400, 400)), lambda: r.below(4000).to_u32(), range }
-            let candidates = [vector_within(range, mut r), vector_within(range, mut r), vector_within(range, mut r), vector(-32768, 32767), goal.pred]
-            for size in PART_SIZES {
-                let part = SearchPart { x: r.below(16 / size[0]) * size[0], y: r.below(16 / size[1]) * size[1], w: size[0], h: size[1] }
-                let f = search(src, planes, part, goal, effort, candidates)
-                assert range.clamp(f.mv) == f.mv
-                let pred = decoder_prediction(mut c, [.Some(f.mv), .None])
-                let bits = goal.vector_cost(f.mv.x.to_i32(), f.mv.y.to_i32())
-                let error = direct_error(source, pred, part, format, effort.chroma)
-                assert f.error == error
-                assert f.cost == error + bits
-                let luma = direct_error(source, pred, part, format, false) + bits
-                for v in candidates {
-                    let start = range.clamp(v)
-                    let other = direct_error(source, decoder_prediction(mut c, [.Some(start), .None]), part, format, false)
-                    assert luma <= other + goal.vector_cost(start.x.to_i32(), start.y.to_i32())
-                }
+    let r = std.rand.seeded(seed + 9)
+    let format = FORMATS[seed % 4]
+    let c = frames_scene(format, if r.below(3) == 0 { 10 } else { 8 }, mut r)
+    let planes = planes_of(c, 0)
+    for level in 0..5u32 {
+        let effort = SearchEffort.of(level)
+        effort.reach = std.num.min(effort.reach, 8)
+        c.mb_x = r.below(3)
+        c.mb_y = r.below(4)
+        let range = MvRange.of(40, planes, c.mb_x * 16, c.mb_y * 16)
+        let source = decoder_prediction(mut c, [.Some(vector_within(range, mut r)), .None])
+        for i in 0..source.len() { source[i] = std.num.clamp(source[i].to_i32() + r.range_i32(-9, 9), 0, 255).to_i16() }
+        let src = SearchSource { samples: source, at: SCRATCH_AT, x: c.mb_x * 16, y: c.mb_y * 16 }
+        let goal = SearchGoal { pred: vector(r.range_i32(-400, 400), r.range_i32(-400, 400)), lambda: r.below(4000).to_u32(), range }
+        let candidates = [vector_within(range, mut r), vector_within(range, mut r), vector_within(range, mut r), vector(-32768, 32767), goal.pred]
+        for size in PART_SIZES {
+            let part = SearchPart { x: r.below(16 / size[0]) * size[0], y: r.below(16 / size[1]) * size[1], w: size[0], h: size[1] }
+            let f = search(src, planes, part, goal, effort, candidates)
+            assert range.clamp(f.mv) == f.mv
+            let pred = decoder_prediction(mut c, [.Some(f.mv), .None])
+            let bits = goal.vector_cost(f.mv.x.to_i32(), f.mv.y.to_i32())
+            let error = direct_error(source, pred, part, format, effort.chroma)
+            assert f.error == error
+            assert f.cost == error + bits
+            let luma = direct_error(source, pred, part, format, false) + bits
+            for v in candidates {
+                let start = range.clamp(v)
+                let other = direct_error(source, decoder_prediction(mut c, [.Some(start), .None]), part, format, false)
+                assert luma <= other + goal.vector_cost(start.x.to_i32(), start.y.to_i32())
             }
         }
     }
 }
 
 test "a pair search reports the true cost of both predictions blended and in luma never loses to its start" (seed: u64) {
-    provide { std.tasks.PoolTasks } {
-        let r = std.rand.seeded(seed + 31)
-        let format = FORMATS[seed % 4]
-        let c = frames_scene(format, if r.below(3) == 0 { 10 } else { 8 }, mut r)
-        for l in 0..2u64 { c.slice.refs.lists[l][0].long_term = false }
-        c.slice.refs.lists[0][0].poc = 0
-        c.slice.refs.lists[1][0].poc = 8
-        c.pps.weighted_bipred = 2
-        let planes = [planes_of(c, 0), planes_of(c, 1)]
-        for poc in 0..9i32 {
-            // Implicit weights for these distances are exactly `8 * poc`.
-            c.target.poc = poc
-            c.mb_x = r.below(3)
-            c.mb_y = r.below(4)
-            let range = MvRange.of(40, planes[0], c.mb_x * 16, c.mb_y * 16)
-            let truth = [vector_within(range, mut r), vector_within(range, mut r)]
-            let source = decoder_prediction(mut c, [.Some(truth[0]), .Some(truth[1])])
-            let src = SearchSource { samples: source, at: SCRATCH_AT, x: c.mb_x * 16, y: c.mb_y * 16 }
-            let goal = SearchGoal { pred: vector(8, -5), lambda: r.below(2000).to_u32(), range }
-            let start = [range.clamp(vector(truth[0].x.to_i32() + 2, truth[0].y.to_i32() - 1)), range.clamp(vector(truth[1].x.to_i32(), truth[1].y.to_i32() + 3))]
-            for size in PART_SIZES {
-                let part = SearchPart { x: r.below(16 / size[0]) * size[0], y: r.below(16 / size[1]) * size[1], w: size[0], h: size[1] }
-                let effort = SearchEffort.of((poc % 5).to_u32())
-                let f = search_pair(src, planes[0], planes[1], part, [goal, goal], PairWeight { second: poc * 8 }, effort, start)
-                let pred = decoder_prediction(mut c, [.Some(f.mv[0]), .Some(f.mv[1])])
-                let error = direct_error(source, pred, part, format, effort.chroma)
-                assert f.error == error
-                let bits = 0u32
-                let before = direct_error(source, decoder_prediction(mut c, [.Some(start[0]), .Some(start[1])]), part, format, false)
-                for l in 0..2u64 {
-                    bits += goal.vector_cost(f.mv[l].x.to_i32(), f.mv[l].y.to_i32())
-                    before += goal.vector_cost(start[l].x.to_i32(), start[l].y.to_i32())
-                }
-                assert f.cost == error + bits
-                assert direct_error(source, pred, part, format, false) + bits <= before
+    let r = std.rand.seeded(seed + 31)
+    let format = FORMATS[seed % 4]
+    let c = frames_scene(format, if r.below(3) == 0 { 10 } else { 8 }, mut r)
+    for l in 0..2u64 { c.slice.refs.lists[l][0].long_term = false }
+    c.slice.refs.lists[0][0].poc = 0
+    c.slice.refs.lists[1][0].poc = 8
+    c.pps.weighted_bipred = 2
+    let planes = [planes_of(c, 0), planes_of(c, 1)]
+    for poc in 0..9i32 {
+        // Implicit weights for these distances are exactly `8 * poc`.
+        c.target.poc = poc
+        c.mb_x = r.below(3)
+        c.mb_y = r.below(4)
+        let range = MvRange.of(40, planes[0], c.mb_x * 16, c.mb_y * 16)
+        let truth = [vector_within(range, mut r), vector_within(range, mut r)]
+        let source = decoder_prediction(mut c, [.Some(truth[0]), .Some(truth[1])])
+        let src = SearchSource { samples: source, at: SCRATCH_AT, x: c.mb_x * 16, y: c.mb_y * 16 }
+        let goal = SearchGoal { pred: vector(8, -5), lambda: r.below(2000).to_u32(), range }
+        let start = [range.clamp(vector(truth[0].x.to_i32() + 2, truth[0].y.to_i32() - 1)), range.clamp(vector(truth[1].x.to_i32(), truth[1].y.to_i32() + 3))]
+        for size in PART_SIZES {
+            let part = SearchPart { x: r.below(16 / size[0]) * size[0], y: r.below(16 / size[1]) * size[1], w: size[0], h: size[1] }
+            let effort = SearchEffort.of((poc % 5).to_u32())
+            let f = search_pair(src, planes[0], planes[1], part, [goal, goal], PairWeight { second: poc * 8 }, effort, start)
+            let pred = decoder_prediction(mut c, [.Some(f.mv[0]), .Some(f.mv[1])])
+            let error = direct_error(source, pred, part, format, effort.chroma)
+            assert f.error == error
+            let bits = 0u32
+            let before = direct_error(source, decoder_prediction(mut c, [.Some(start[0]), .Some(start[1])]), part, format, false)
+            for l in 0..2u64 {
+                bits += goal.vector_cost(f.mv[l].x.to_i32(), f.mv[l].y.to_i32())
+                before += goal.vector_cost(start[l].x.to_i32(), start[l].y.to_i32())
             }
+            assert f.cost == error + bits
+            assert direct_error(source, pred, part, format, false) + bits <= before
         }
     }
 }
 
 test "every effort finds a whole-sample shift of a textured picture, and the thorough ones any shift" {
-    provide { std.tasks.PoolTasks } {
-        let p = transfuse.encode.textured_picture(128, 128)
-        let planes = RefPlanes.new(p.layout.format)
-        planes.build(p)
-        let r = std.rand.seeded(12)
-        for level in 0..5u32 {
-            for i in 0..24u64 {
-                let effort = SearchEffort.of(level)
-                let reach = if level == 0 { 2i32 } else if level < 3 { 4 } else { 7 }
-                let truth = vector(4 * r.range_i32(-reach, reach), 4 * r.range_i32(-reach, reach))
-                let whole = !effort.square || i % 2 == 0
-                if !whole { truth = vector(r.range_i32(-28, 28), r.range_i32(-28, 28)) }
-                let source = [0i16; 1632]
-                planes.predict(48, 48, WHOLE_PART, truth, mut source)
-                let src = SearchSource { samples: source, at: SCRATCH_AT, x: 48, y: 48 }
-                let goal = SearchGoal { pred: vector(0, 0), lambda: 16, range: MvRange.of(31, planes, 48, 48) }
-                let seeds = PartSeeds.new()
-                let f = search_whole(src, planes, goal, effort, [], mut seeds)
-                assert f.mv == truth && f.error == 0
-                if whole && level >= 3 {
-                    for part in [SearchPart { x: 0, y: 8, w: 16, h: 8 }, SearchPart { x: 8, y: 0, w: 8, h: 16 }, SearchPart { x: 8, y: 8, w: 8, h: 8 }] {
-                        assert seeds.of(part) == truth
-                    }
+    let p = transfuse.encode.textured_picture(128, 128)
+    let planes = RefPlanes.new(p.layout.format)
+    planes.extend(p, 0, p.layout.format.height)
+    let r = std.rand.seeded(12)
+    for level in 0..5u32 {
+        for i in 0..24u64 {
+            let effort = SearchEffort.of(level)
+            let reach = if level == 0 { 2i32 } else if level < 3 { 4 } else { 7 }
+            let truth = vector(4 * r.range_i32(-reach, reach), 4 * r.range_i32(-reach, reach))
+            let whole = !effort.square || i % 2 == 0
+            if !whole { truth = vector(r.range_i32(-28, 28), r.range_i32(-28, 28)) }
+            let source = [0i16; 1632]
+            planes.predict(48, 48, WHOLE_PART, truth, mut source)
+            let src = SearchSource { samples: source, at: SCRATCH_AT, x: 48, y: 48 }
+            let goal = SearchGoal { pred: vector(0, 0), lambda: 16, range: MvRange.of(31, planes, 48, 48) }
+            let seeds = PartSeeds.new()
+            let f = search_whole(src, planes, goal, effort, [], mut seeds)
+            assert f.mv == truth && f.error == 0
+            if whole && level >= 3 {
+                for part in [SearchPart { x: 0, y: 8, w: 16, h: 8 }, SearchPart { x: 8, y: 0, w: 8, h: 16 }, SearchPart { x: 8, y: 8, w: 8, h: 8 }] {
+                    assert seeds.of(part) == truth
                 }
             }
+        }
+    }
+}
+
+test "searches see nothing of a reference below the lowest place vectors may lead to" (seed: u64) {
+    let r = std.rand.seeded(seed + 77)
+    let p = transfuse.encode.textured_picture(192, 256)
+    // Eight rows are filtered, four of them below the macroblock's.
+    let other = p.clone()
+    let final = 128 - transfuse.h264.held_lines(false)
+    for plane in p.layout.planes {
+        for y in final * plane.height / 256..plane.height { for x in 0..plane.width { other.samples[plane.at + y * plane.stride + x] = r.below(256).to_i16() } }
+    }
+    let part = RefPlanes.new(p.layout.format)
+    part.extend(other, 0, 60)
+    part.extend(other, 60, final)
+    let whole = RefPlanes.new(p.layout.format)
+    whole.extend(p, 0, 256)
+    // It moves up, so that better places are lower.
+    let source = [0i16; 1632]
+    whole.predict(64, 48, WHOLE_PART, vector(4 * r.range_i32(-6, 6), 4 * r.range_i32(50, 66)), mut source)
+    let src = SearchSource { samples: source, at: SCRATCH_AT, x: 64, y: 48 }
+    let range = MvRange.of(40, whole, 64, 48)
+    range.max_y = 4 * lines_below(4)
+    let goals = [SearchGoal { pred: vector(0, 150 + r.below(80).to_i32()), lambda: 64, range }, SearchGoal { pred: vector(0, 200), lambda: 64, range }]
+    for level in 0..5u32 {
+        let effort = SearchEffort.of(level)
+        for size in PART_SIZES {
+            let at = SearchPart { x: 16 - size[0], y: 16 - size[1], w: size[0], h: size[1] }
+            let a = search(src, part, at, goals[0], effort, [vector(0, 200)])
+            assert a == search(src, whole, at, goals[0], effort, [vector(0, 200)])
+            let start = [a.mv, vector(3, range.max_y)]
+            let b = search_pair(src, part, part, at, goals, PairWeight { second: 32 }, effort, start, 4294967295)
+            let c = search_pair(src, whole, whole, at, goals, PairWeight { second: 32 }, effort, start, 4294967295)
+            assert b.mv == c.mv && b.cost == c.cost
         }
     }
 }
