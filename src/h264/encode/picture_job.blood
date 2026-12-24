@@ -1,9 +1,37 @@
 namespace transfuse.h264.encode
 
-/// One picture on its way through the encoder.
-struct PictureJob { sheet: Sheet, buffers: JobBuffers, progress: transfuse.encode.Progress }
+/// Planned pictures that aren't written yet, in coding order.
+struct Jobs {
+    sheets: Vec<Sheet>
+    progress: Vec<transfuse.encode.Progress>
+    /// What becomes of their macroblocks, as in `JobBuffers`.
+    rows: Vec<Vec<RowWork>>
+    edges: Vec<Vec<RowEdge>>
+    tails: Vec<Tail>
+}
 
-/// What becomes of a picture's macroblocks. Memory that the next picture can use again.
+fn Jobs.new() -> Jobs { Jobs { sheets: [], progress: [], rows: [], edges: [], tails: [] } }
+
+fn Jobs.push(mut j: Jobs, move sheet: Sheet, move progress: transfuse.encode.Progress, move buffers: JobBuffers) {
+    let JobBuffers { rows, edges, tail } = move buffers
+    j.sheets.push(move sheet)
+    j.progress.push(move progress)
+    j.rows.push(move rows)
+    j.edges.push(move edges)
+    j.tails.push(move tail)
+}
+
+/// Takes out the first job.
+fn Jobs.pop(mut j: Jobs) -> Option<(Sheet, JobBuffers)> {
+    let sheet = j.sheets.try_remove(0) ?? return .None
+    let _ = j.progress.try_remove(0)
+    let rows = j.rows.try_remove(0) ?? return .None
+    let edges = j.edges.try_remove(0) ?? return .None
+    let tail = j.tails.try_remove(0) ?? return .None
+    .Some((move sheet, JobBuffers { rows: move rows, edges: move edges, tail: move tail }))
+}
+
+/// Memory for a picture that the next one can use again.
 struct JobBuffers { rows: Vec<RowWork>, edges: Vec<RowEdge>, tail: Tail }
 
 fn JobBuffers.new(s: Setup) -> JobBuffers {
@@ -21,9 +49,6 @@ struct Sheet {
     slices: Vec<transfuse.h264.Slice>
     place: Placement
     route: transfuse.encode.Route
-    /// The place of each reference in `route.refs`, by list and `ref_idx`, and that of its weighted copy if there is one.
-    frame_of: [[u8; 16]; 2]
-    plane_of: [[u8; 16]; 2]
 }
 
 /// Where a picture goes.
@@ -38,41 +63,23 @@ struct Placement {
 
 /// `shelf` is where other pictures find it. The references of `slice` are named by shelf too.
 fn Sheet.of(move plan: transfuse.encode.Plan, move source: transfuse.media.Picture, move slice: transfuse.h264.Slice, move place: Placement, shelf: Option<u64>) -> Sheet {
-    let refs: Vec<u64> = []
-    let frame_of = [[0u8; 16]; 2]
-    for l in 0..2u64 {
-        for r in 0..std.num.min(slice.refs.lists[l].len(), 16) {
-            let from = slice.refs.lists[l][r].slot.to_u64()
-            let at = refs.find_index { x => x == from } ?? refs.len()
-            if at == refs.len() { refs.push(from) }
-            frame_of[l][r] = at.to_u8()
-        }
-    }
-    let plane_of = frame_of
-    let weighed: Vec<transfuse.encode.WeighedRef> = []
-    if plan.weights is .Some(weights) {
-        for r in 0..std.num.min(weights.len(), slice.refs.lists[0].len()) {
-            if weights[r] == [transfuse.encode.UNWEIGHTED; 3] { continue }
-            plane_of[0][r] = (refs.len() + weighed.len()).to_u8()
-            weighed.push(transfuse.encode.WeighedRef { of: frame_of[0][r].to_u64(), weights: weights[r] })
-        }
-    }
-    let route = transfuse.encode.Route { refs: move refs, weighed: move weighed, ahead: transfuse.encode.rows_ahead(plan.hints, 16, LEAST_AHEAD), shelf }
+    let slots = [[r.slot.to_u64() for r in slice.refs.lists[0]], [r.slot.to_u64() for r in slice.refs.lists[1]]]
+    let route = transfuse.encode.Route.of(plan, slots, transfuse.encode.rows_ahead(plan.hints, 16, LEAST_AHEAD), shelf)
     let slices: Vec<transfuse.h264.Slice> = []
     slices.push(move slice)
     Sheet {
-        frame: plan.frame, source: move source, qp_offsets: move plan.qp_offsets, hints: move plan.hints, slices: move slices, place: move place, route: move route, frame_of, plane_of,
+        frame: plan.frame, source: move source, qp_offsets: move plan.qp_offsets, hints: move plan.hints, slices: move slices, place: move place, route: move route,
     }
 }
 
-/// How many macroblock rows further than its own a row needs of references. One less makes streams 3% larger.
+/// How many macroblock rows further than its own a row needs of references. Fewer would hold back many vectors.
 priv const LEAST_AHEAD: u64 = 3
 
 /// What coding macroblocks needs to know. `planes` are the references, then their weighted copies.
 fn Sheet.context(j: Sheet, s: Setup, pps: transfuse.h264.Pps, planes: [std.sync.Shared<RefPlanes>]) -> PictureContext {
     let h: view transfuse.h264.SliceHeader = j.slices[0].header
     PictureContext {
-        sps: s.sps, pps, slice: j.slices[0], planes, frame_of: j.frame_of, plane_of: j.plane_of, hints: [j.hints[0], j.hints[1]],
+        sps: s.sps, pps, slice: j.slices[0], planes, frame_of: j.route.frame_of, plane_of: j.route.plane_of, hints: [j.hints[0], j.hints[1]],
         source: j.source, scales: s.scales, quants: s.quants, lambdas: s.lambdas, effort: s.effort, params: CodeParams.of(s.sps, h), shape: transfuse.h264.Shape.of(s.format),
         motion: j.motion(s, planes), qp_lead: qp_lead(s.sps.luma_bits), qp: h.qp, qp_offsets: j.qp_offsets, ahead: j.route.ahead,
     }
@@ -81,7 +88,7 @@ fn Sheet.context(j: Sheet, s: Setup, pps: transfuse.h264.Pps, planes: [std.sync.
 priv fn Sheet.motion(j: Sheet, s: Setup, planes: [std.sync.Shared<RefPlanes>]) -> transfuse.h264.SliceMotion {
     let none = transfuse.h264.Motion.new()
     if j.slices[0].refs.lists[1].is_empty() { return transfuse.h264.slice_motion(j.slices[0], .All, s.sps, j.place.target.pic, none, none) }
-    planes[j.frame_of[1][0].to_u64()].with { r => transfuse.h264.slice_motion(j.slices[0], .All, s.sps, j.place.target.pic, r.motion, none) }
+    planes[j.route.frame_of[1][0].to_u64()].with { r => transfuse.h264.slice_motion(j.slices[0], .All, s.sps, j.place.target.pic, r.motion, none) }
 }
 
 /// Jobs while workers share them.
@@ -115,39 +122,16 @@ impl transfuse.encode.Flights<Setup, RefPlanes, SpareRows> for Flights {
     fn write(f: Flights, job: u64, s: Setup) { f.tails[job].with { mut t => t.write(s, f.sheets[job]) } }
 }
 
-/// Works on all jobs at once until the first `goal` are finished. The others stay as far as they are.
-fn run_jobs(mut jobs: Vec<PictureJob>, first: u64, goal: u64, s: Setup, mut shelves: transfuse.encode.Shelves<RefPlanes>, mut spare: SpareRows) needs { std.tasks.Tasks } {
-    if jobs[..goal].all({ j => j.progress.written }) { return }
-    let sheets: Vec<Sheet> = []
-    let row_locks: Vec<Vec<std.sync.Mutex<RowWork>>> = Vec.new_linear()
-    let edge_locks: Vec<Vec<std.sync.Mutex<RowEdge>>> = Vec.new_linear()
-    let tails: Vec<std.sync.Mutex<Tail>> = Vec.new_linear()
-    let progress: Vec<transfuse.encode.Progress> = []
-    let own_jobs = std.mem.take(mut jobs)
-    for job in move own_jobs {
-        let PictureJob { sheet, buffers, progress: state } = move job
-        let JobBuffers { rows, edges, tail } = move buffers
-        sheets.push(move sheet)
-        progress.push(move state)
-        row_locks.push_linear(transfuse.encode.lock_each<RowWork>(move rows))
-        edge_locks.push_linear(transfuse.encode.lock_each<RowEdge>(move edges))
-        tails.push_linear(std.sync.Mutex.new(move tail))
-    }
-    let spare_lock = std.sync.Mutex.new(std.mem.replace(mut spare, SpareRows { benches: [], jobs: [] }))
-    transfuse.encode.run_flights<Flights, Setup, RefPlanes, SpareRows>(Flights { sheets, rows: row_locks, edges: edge_locks, tails }, mut progress, first, goal, s, mut shelves, spare_lock)
+/// Works on all jobs at once until the first `goal` are finished. The others stay as far as they are. `first` is the number of the first one.
+fn Jobs.run(mut j: Jobs, first: u64, goal: u64, s: Setup, mut shelves: transfuse.encode.Shelves<RefPlanes>, mut spare: SpareRows) needs { std.tasks.Tasks } {
+    if j.progress[..goal].all({ p => p.written }) { return }
+    let rows = transfuse.encode.lock_rows<RowWork>(std.mem.take(mut j.rows))
+    let edges = transfuse.encode.lock_rows<RowEdge>(std.mem.take(mut j.edges))
+    let tails = transfuse.encode.lock_each<Tail>(std.mem.take(mut j.tails))
+    let spare_lock = std.sync.Mutex.new(std.mem.replace(mut spare, SpareRows.new()))
+    transfuse.encode.run_flights<Flights, Setup, RefPlanes, SpareRows>(Flights { sheets: j.sheets, rows, edges, tails }, mut j.progress, first, goal, s, mut shelves, spare_lock)
+    j.rows = transfuse.encode.unlock_rows<RowWork>(move rows)
+    j.edges = transfuse.encode.unlock_rows<RowEdge>(move edges)
+    j.tails = transfuse.encode.unlock_each<Tail>(move tails)
     spare = std.sync.Mutex.into_inner(move spare_lock)
-    let own_tails = transfuse.encode.unlock_each<Tail>(move tails)
-    let own_rows: Vec<Vec<RowWork>> = []
-    for r in move row_locks { own_rows.push(transfuse.encode.unlock_each<RowWork>(move r)) }
-    let own_edges: Vec<Vec<RowEdge>> = []
-    for r in move edge_locks { own_edges.push(transfuse.encode.unlock_each<RowEdge>(move r)) }
-    // From the last to the first.
-    while sheets.try_pop() is .Some(sheet) {
-        let .Some(rows) = own_rows.try_pop() else { break }
-        let .Some(edges) = own_edges.try_pop() else { break }
-        let .Some(tail) = own_tails.try_pop() else { break }
-        let .Some(state) = progress.try_pop() else { break }
-        jobs.push(PictureJob { sheet: move sheet, buffers: JobBuffers { rows: move rows, edges: move edges, tail: move tail }, progress: move state })
-    }
-    jobs.reverse()
 }

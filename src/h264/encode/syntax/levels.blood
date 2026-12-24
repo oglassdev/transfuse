@@ -62,11 +62,9 @@ pub fn put_level<S: transfuse.bits.BinSink + ?Discard>(mut s: S, cat: u32, t: Le
     if m < 15 { s.bypass(sign.to_u32() & 1, 1) } else { transfuse.bits.put_golomb_sign(mut s, 0, m - 15, level < 0) }
 }
 
-/// What macroblocks put into sinks besides bins.
-pub trait LevelSink {
-    /// `put_levels` into `Self`, some of which have a faster way.
-    fn levels(mut s: Self, cat: u32, end: u32, map: u64, list: [i32; 64])
-    /// Raw PCM samples of `bits` each, whole bytes together, after a terminating bin of 1.
+/// What takes macroblocks, whose raw samples aren't bins.
+trait SampleSink {
+    /// PCM samples of `bits` each, whole bytes together, after a terminating bin of 1.
     fn samples(mut s: Self, values: [i32], bits: u32)
 }
 

@@ -31,7 +31,7 @@ priv fn RowJob.reset(mut job: RowJob, wide: u64, row: u64) {
 struct Workbench {
     scratch: QuantScratch
     /// The contexts as if the row were coded so far.
-    running: AdaptiveCost
+    running: RunningContexts
     /// Prices with the contexts before the current macroblock.
     frozen: FrozenCost
     costs: ResidualCosts
@@ -53,7 +53,7 @@ struct Bench {
 fn Bench.new(c: PictureContext, ctx: [u8; 1024], y: u64) -> Bench {
     Bench {
         w: Workbench {
-            scratch: QuantScratch.new(), running: AdaptiveCost { ctx }, frozen: FrozenCost { ctx }, costs: ResidualCosts.build(ctx, c.params.kind, c.params.chroma), inter_cost: 0,
+            scratch: QuantScratch.new(), running: RunningContexts { ctx }, frozen: FrozenCost { ctx }, costs: ResidualCosts.build(ctx, c.params.kind, c.params.chroma), inter_cost: 0,
         },
         cur: Current.new(c, y), contest: Contest.new(), above: [MbEdge.none() for _ in 0..MOST_SPAN + 2], below: [MbEdge.none() for _ in 0..MOST_SPAN],
     }
@@ -81,6 +81,8 @@ fn RowWork.new() -> RowWork { RowWork { job: RowJob.new(), bench: [] } }
 
 /// Buffers that no row is using.
 struct SpareRows { benches: Vec<Vec<Bench>>, jobs: Vec<RowJob> }
+
+fn SpareRows.new() -> SpareRows { SpareRows { benches: [], jobs: [] } }
 
 /// Chooses modes for macroblocks `from..to` of row `y`, codes and reconstructs them. The spans of a row come one after another,
 /// each once the row above has done the macroblock above to the right.

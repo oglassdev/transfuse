@@ -1,21 +1,16 @@
 namespace transfuse.h264.encode
 
-/// Adds up what syntax elements cost without coding them. Contexts adapt as in the slice itself, so a
-/// copy of the running contexts goes from element to element.
-pub struct AdaptiveCost {
+/// Follows the contexts through syntax elements without coding them.
+struct RunningContexts {
     /// By ctxIdx.
-    pub ctx: [u8; 1024]
-    /// In 1/256 bit.
-    pub bits: u64 = 0
+    ctx: [u8; 1024]
 }
 
-impl transfuse.bits.BinSink for AdaptiveCost {
+impl transfuse.bits.BinSink for RunningContexts {
     @inline(always) @overflow(wrap)
     fn bin(mut s: Self, ctx: u32, bin: u32) {
         let at = (ctx & 1023).to_u64()
-        let state = s.ctx[at]
-        s.bits += transfuse.bits.COST[((state.to_u32() ^ bin) & 127).to_u64()].to_u64()
-        s.ctx[at] = transfuse.bits.adapted_state(state, bin)
+        s.ctx[at] = transfuse.bits.adapted_state(s.ctx[at], bin)
     }
 
     @inline(always) @overflow(wrap)
@@ -24,22 +19,16 @@ impl transfuse.bits.BinSink for AdaptiveCost {
         if stop { s.bin(ctx, 0) }
     }
 
-    @inline(always) @overflow(wrap)
-    fn bypass(mut s: Self, bins: u32, count: u32) { s.bits += (count * transfuse.bits.BYPASS_COST).to_u64() }
-
-    @inline(always) @overflow(wrap)
-    fn terminate(mut s: Self, bin: bool) { s.bits += (if bin { transfuse.bits.STOP_COST } else { transfuse.bits.CONTINUE_COST }).to_u64() }
+    @inline(always)
+    fn bypass(mut s: Self, bins: u32, count: u32) {}
+    @inline(always)
+    fn terminate(mut s: Self, bin: bool) {}
 }
 
-impl LevelSink for AdaptiveCost {
-    fn levels(mut s: Self, cat: u32, end: u32, map: u64, list: [i32; 64]) { put_levels(mut s, cat, end, map, list) }
+impl SampleSink for RunningContexts { fn samples(mut s: Self, values: [i32], bits: u32) {} }
 
-    @overflow(wrap)
-    fn samples(mut s: Self, values: [i32], bits: u32) { s.bits += 256 * values.len() * bits.to_u64() }
-}
-
-/// The same with contexts that stay as they are, so one value serves any number of estimates: `bits`
-/// can be set back to 0 between them. Good enough to compare ways to code one block or macroblock.
+/// Adds up what syntax elements cost, with contexts that stay as they are, so one value serves any number of estimates:
+/// `bits` can be set back to 0 between them. Good enough to compare ways to code one block or macroblock.
 pub struct FrozenCost {
     /// By ctxIdx.
     pub ctx: [u8; 1024]
@@ -62,14 +51,6 @@ impl transfuse.bits.BinSink for FrozenCost {
 
     @inline(always) @overflow(wrap)
     fn terminate(mut s: Self, bin: bool) { s.bits += (if bin { transfuse.bits.STOP_COST } else { transfuse.bits.CONTINUE_COST }).to_u64() }
-}
-
-impl LevelSink for FrozenCost {
-    @overflow(wrap)
-    fn levels(mut s: Self, cat: u32, end: u32, map: u64, list: [i32; 64]) { s.bits += frozen_levels(s.ctx, cat, end, map, list).to_u64() }
-
-    @overflow(wrap)
-    fn samples(mut s: Self, values: [i32], bits: u32) { s.bits += 256 * values.len() * bits.to_u64() }
 }
 
 /// The cost of one bin with the contexts as they are.

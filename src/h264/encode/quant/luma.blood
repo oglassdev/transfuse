@@ -89,13 +89,13 @@ priv fn Quantizer.add4_any(c: Quantizer, mut t: QuantScratch, source: [i16], s: 
 @inline(always) @overflow(wrap)
 priv fn Quantizer.add4(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], plane: u64, plain: bool, mut l: LumaChoice) {
     let q = c.steps4(plane)
-    let rule = c.rule_of(plane)
+    let lambda = c.lambda_of(plane)
     let grid = FlagGrid.of(c.left, c.top, plane, c.absent(), false)
     let skip = false
     let costs: view LevelCosts = c.costs.blocks[CATS[plane][2].to_u64()]
     for pair in 0..8u64 {
         if !plain && pair & 1 == 0 {
-            let error = left_out(source, s, block_at(plane, 2 * pair), 8, 8, rule.lambda)
+            let error = left_out(source, s, block_at(plane, 2 * pair), 8, 8, lambda)
             if error <= HOPELESS {
                 let bits = 0.0f32
                 for n in 2 * pair..2 * pair + 4 {
@@ -111,7 +111,7 @@ priv fn Quantizer.add4(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16
         if skip { continue }
         forward4x2(source, s, block_at(plane, 2 * pair), plain, mut t.x, 256 * plane + 32 * pair)
         for n in 2 * pair..2 * pair + 2 {
-            let p = c.pick4(mut t, rule, q, CATS[plane][2].to_u64(), 256 * plane + 16 * n, 0, grid.inc(n))
+            let p = c.pick4(mut t, lambda, q, CATS[plane][2].to_u64(), 256 * plane + 16 * n, 0, grid.inc(n))
             grid.set(n, p.map != 0)
             l.add(plane, n, p)
         }
@@ -141,15 +141,15 @@ priv fn Quantizer.add8(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16
     for i in 0..4u64 {
         let at = 256 * plane + 64 * i
         if !plain && !flagged {
-            let error = left_out(source, s, block_at(plane, 4 * i), 8, 8, c.rule.lambda)
+            let error = left_out(source, s, block_at(plane, 4 * i), 8, 8, c.lambda)
             if error <= HOPELESS {
                 l.add(plane, 4 * i, Picked { map: 0, bits: 0.0, error, energy: error })
                 continue
             }
         }
         forward8(source, s, block_at(plane, 4 * i), plain, mut t.x, at)
-        let p = if flagged { c.pick_flagged(mut t, c.rule_of(plane), q, CATS[plane][3].to_u64(), at, 64, CELL_INDEX_8, CELLS_8, 0, grid.inc(4 * i)) }
-            else { t.pick(c.rule, c.costs.blocks[5], q, at, 64, CELL_INDEX_8, CELLS_8, 0) }
+        let p = if flagged { c.pick_flagged(mut t, c.lambda_of(plane), q, CATS[plane][3].to_u64(), at, 64, CELL_INDEX_8, CELLS_8, 0, grid.inc(4 * i)) }
+            else { t.pick(c.lambda, c.costs.blocks[5], q, at, 64, CELL_INDEX_8, CELLS_8, 0) }
         if flagged { grid.set8(i, p.map != 0) }
         l.add(plane, 4 * i, p)
     }

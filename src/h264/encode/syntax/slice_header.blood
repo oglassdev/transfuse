@@ -1,20 +1,15 @@
 namespace transfuse.h264.encode
 
-/// `slice_header()` (7.3.3), up to where the slice data starts. `h.data_pos` is ignored.
-pub fn write_slice_header(mut w: transfuse.bits.BitWriter, h: transfuse.h264.SliceHeader, sps: transfuse.h264.Sps, pps: transfuse.h264.Pps) {
-    w.ue(if h.mbaff { h.first_mb / 2 } else { h.first_mb })
+/// `slice_header()` (7.3.3) of the only slice of a picture, up to where the slice data starts. The parameter sets are like
+/// those of `parameter_sets`.
+fn write_slice_header(mut w: transfuse.bits.BitWriter, h: transfuse.h264.SliceHeader, sps: transfuse.h264.Sps, pps: transfuse.h264.Pps) {
+    // `first_mb_in_slice`.
+    w.ue(0)
     w.ue(match h.kind { .P => 0, .B => 1, .I => 2 })
     w.ue(h.pps_id)
     w.u(sps.frame_num_bits, h.frame_num)
-    let is_frame = h.structure is .Frame
-    if !sps.frame_mbs_only {
-        w.flag(!is_frame)
-        if !is_frame { w.flag(h.structure is .Bottom) }
-    }
     if h.idr { w.ue(h.idr_pic_id) }
-    put_order_count(mut w, h, sps, pps.bottom_poc && is_frame)
-    if pps.redundant_pic_cnt { w.ue(h.redundant_pic_cnt) }
-
+    w.u(sps.poc_lsb_bits, h.poc_lsb)
     let lists = match h.kind { .I => 0u64, .P => 1, .B => 2 }
     if h.kind is .B { w.flag(h.direct_spatial) }
     if lists > 0 {
@@ -24,31 +19,17 @@ pub fn write_slice_header(mut w: transfuse.bits.BitWriter, h: transfuse.h264.Sli
     }
     for l in 0..lists { put_ref_changes(mut w, h.ref_changes[l]) }
     if h.weights is .Some(weights) { put_weights(mut w, weights, !(sps.chroma is .Mono)) }
-
     if h.nal_ref_idc != 0 { put_marking(mut w, h) }
-    if pps.cabac && lists > 0 { w.ue(h.cabac_init_idc) }
+    if lists > 0 { w.ue(h.cabac_init_idc) }
     w.se(h.qp - pps.qp)
-    if pps.deblocking_control {
-        w.ue(h.deblock_mode)
-        if h.deblock_mode != 1 {
-            w.se(h.alpha_offset / 2)
-            w.se(h.beta_offset / 2)
-        }
+    w.ue(h.deblock_mode)
+    if h.deblock_mode != 1 {
+        w.se(h.alpha_offset / 2)
+        w.se(h.beta_offset / 2)
     }
 }
 
-/// The picture's order count, with a second difference for the bottom field if `both`.
-priv fn put_order_count(mut w: transfuse.bits.BitWriter, h: transfuse.h264.SliceHeader, sps: transfuse.h264.Sps, both: bool) {
-    if sps.poc_type == 0 {
-        w.u(sps.poc_lsb_bits, h.poc_lsb)
-        if both { w.se(h.delta_poc_bottom) }
-    } else if sps.poc_type == 1 && !sps.delta_poc_always_zero {
-        w.se(h.delta_poc[0])
-        if both { w.se(h.delta_poc[1]) }
-    }
-}
-
-/// `ref_pic_list_modification()` for one list (7.3.3.1).
+/// `ref_pic_list_modification()` for one list (7.3.3.1), without long-term references.
 priv fn put_ref_changes(mut w: transfuse.bits.BitWriter, changes: [transfuse.h264.RefChange]) {
     w.flag(!changes.is_empty())
     if changes.is_empty() { return }
@@ -56,7 +37,7 @@ priv fn put_ref_changes(mut w: transfuse.bits.BitWriter, changes: [transfuse.h26
         match c {
             .Sub { diff } => { w.ue(0); w.ue(diff - 1) },
             .Add { diff } => { w.ue(1); w.ue(diff - 1) },
-            .LongTerm { pic_num } => { w.ue(2); w.ue(pic_num) },
+            .LongTerm { .. } => { assert false },
         }
     }
     w.ue(3)
@@ -81,27 +62,19 @@ priv fn put_weights(mut w: transfuse.bits.BitWriter, t: transfuse.h264.WeightTab
     }
 }
 
-/// `dec_ref_pic_marking()` (7.3.3.3).
+/// `dec_ref_pic_marking()` (7.3.3.3), where the only command is to forget a picture early.
 priv fn put_marking(mut w: transfuse.bits.BitWriter, h: transfuse.h264.SliceHeader) {
     if h.idr {
-        w.flag(h.no_output_of_prior_pics)
-        w.flag(h.long_term_idr)
-    } else {
-        w.flag(h.adaptive_marking)
-        if h.adaptive_marking { put_mmco(mut w, h.mmco) }
+        // Earlier pictures are still shown, and this one is no long-term reference.
+        w.u(2, 0)
+        return
     }
-}
-
-priv fn put_mmco(mut w: transfuse.bits.BitWriter, ops: [transfuse.h264.Mmco]) {
-    for op in ops {
-        match op {
-            .UnmarkShort { diff } => { w.ue(1); w.ue(diff - 1) },
-            .UnmarkLong { pic_num } => { w.ue(2); w.ue(pic_num) },
-            .ShortToLong { diff, idx } => { w.ue(3); w.ue(diff - 1); w.ue(idx) },
-            .MaxLongIdx { plus1 } => { w.ue(4); w.ue(plus1) },
-            .UnmarkAll => w.ue(5),
-            .CurrentToLong { idx } => { w.ue(6); w.ue(idx) },
-        }
+    w.flag(h.adaptive_marking)
+    if !h.adaptive_marking { return }
+    for op in h.mmco {
+        let .UnmarkShort { diff } = op else { assert false; return }
+        w.ue(1)
+        w.ue(diff - 1)
     }
     w.ue(0)
 }

@@ -56,10 +56,7 @@ impl transfuse.bits.BinSink for ResidualBits {
     fn terminate(mut s: Self, bin: bool) {}
 }
 
-impl LevelSink for ResidualBits {
-    fn levels(mut s: Self, cat: u32, end: u32, map: u64, list: [i32; 64]) { put_levels(mut s, cat, end, map, list) }
-    fn samples(mut s: Self, values: [i32], bits: u32) {}
-}
+impl SampleSink for ResidualBits { fn samples(mut s: Self, values: [i32], bits: u32) {} }
 
 fn a_border(mut r: std.rand.Rng) -> MbBorder {
     let b = MbBorder { available: r.below(4) != 0, inter: true, cbp: (r.below(16) + 16 * r.below(3)).to_u8(), dc: r.below(8).to_u8() }
@@ -71,7 +68,7 @@ fn close(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) <= by }
 
 /// Quantises and reconstructs random macroblocks of every kind, and compares errors and bits with
 /// those of the decoder's reconstruction and of the slice writer.
-priv fn check_macroblocks(seed: u64, choice: LevelChoice, flat: bool, format: transfuse.media.Chroma) {
+priv fn check_macroblocks(seed: u64, flat: bool, format: transfuse.media.Chroma) {
     let r = std.rand.seeded(seed)
     let scales = transfuse.h264.Scales.build(some_lists(mut r, flat))
     let quants = Quants.build(scales)
@@ -90,7 +87,7 @@ priv fn check_macroblocks(seed: u64, choice: LevelChoice, flat: bool, format: tr
             let lambda = 0.85 * std.f32.exp2((qp - 12).to_f32() / 3.0)
             let own = transfuse.h264.chroma_qp(qp, -2, 8)
             let c = Quantizer {
-                quants, costs, rule: QuantRule { lambda, choice, keep: 0.3 }, chroma_lambda: lambda, chroma: format,
+                quants, costs, lambda, chroma_lambda: lambda, chroma: format,
                 qp: [qp.to_u64(), own, own], plain: false, inter: way != 2, left, top,
             }
             let levels: Vec<i32> = []
@@ -137,47 +134,27 @@ priv fn check_macroblocks(seed: u64, choice: LevelChoice, flat: bool, format: tr
     }
 }
 
-test "dead-zone levels reconstruct and cost what the quantiser says" {
-    for i in 0..4u64 { check_macroblocks(1 + i, .Round, i % 2 == 0, FORMATS[i]) }
-}
-
 test "searched levels reconstruct and cost what the quantiser says" {
-    for i in 0..4u64 { check_macroblocks(9 + i, .Follow, i % 2 != 0, FORMATS[i]) }
+    for i in 0..4u64 { check_macroblocks(9 + i, i % 2 != 0, FORMATS[i]) }
 }
 
-test "a fine quantiser keeps every sample, and a plain one keeps it exactly" {
-    let r = std.rand.seeded(5)
-    let scales = transfuse.h264.Scales.build(some_lists(mut r, true))
-    let quants = Quants.build(scales)
-    for i in 0..100u64 {
-        let format = FORMATS[i % 4]
-        let shape = shape_of(format)
-        let costs = ResidualCosts.build(transfuse.h264.initial_contexts(.P, 0, 0), .P, format)
-        let t = QuantScratch.new()
-        let plain = i >= 60
-        let rule = if plain { KEEP_ALL } else { QuantRule { lambda: 0.0, choice: .Round, keep: 0.5 } }
-        let c = Quantizer { quants, costs, rule, chroma_lambda: rule.lambda, chroma: format, qp: [0; 3], plain, inter: true, left: MbBorder {}, top: MbBorder {} }
-        let most = if plain { 0.0 } else { 40.0 }
-        let source = a_source(mut r, 127)
-        let s = [128i16; 1632]
-        let grids = [FlagGrid.of(c.left, c.top, 0, 0, false); 3]
-        let levels: Vec<i32> = []
-        for n in 0..16u64 {
-            let b = c.choose_block4(mut t, source, s, n, [grids[0].inc(n), grids[1].inc(n), grids[2].inc(n)], n % BLOCK_SLOTS)
-            c.keep_block4(t, scales, source, mut s, n, b, 255, mut levels)
-            for p in 0..3u64 { grids[p].set(n, ((b.residual.planes >> p.to_u8()) & 1) != 0) }
-        }
-        for p in 0..planes_like_luma(format) { assert squared_error(source, s, p, shape) <= most }
-        s = [128; 1632]
-        levels.clear()
-        let cbp = 0u8
-        for i in 0..4u64 {
-            let b = c.choose_block8(mut t, source, s, i, [0; 3], cbp, i)
-            c.keep_block8(t, scales, source, mut s, i, b, 255, mut levels)
-            cbp |= b.residual.cbp
-        }
-        for p in 0..planes_like_luma(format) { assert squared_error(source, s, p, shape) <= most }
+/// Bits and errors of the levels in `t.l`, by definition.
+fn LevelCosts.measure(c: LevelCosts, t: QuantScratch, square: [f32], scale: f32, map: u64) -> Picked {
+    let p = NOTHING
+    let state = LevelState {}
+    for i in 0..16u64 {
+        let k = 15 - i
+        if ((map >> k) & 1) == 0 { continue }
+        let cell = CELLS_4[k].to_u64()
+        let m = t.l[cell].to_i32()
+        let d = std.f32.abs(t.x[cell]) - m.to_f32()
+        p.error += scale * square[cell] * d * d
+        let at = if state.one == 0 { state.more - 2 } else { state.one - 1 }
+        p.bits += (if p.map == 0 { c.enter[k] } else { c.also[k] }) + c.level_bits(m, at.to_u64())
+        p.map |= 1u64 << k
+        state = state.after(2, m.to_u32())
     }
+    p
 }
 
 /// The least cost of any choice among the trellis' candidates for the coefficients of `map` in `t.x`.
@@ -186,7 +163,7 @@ fn least_cost(costs: LevelCosts, mut t: QuantScratch, square: [f32], scale: f32,
         let kept = 0u64
         for k in 0..16u64 { if ((map >> k) & 1) != 0 && t.l[CELLS_4[k].to_u64()] != 0.0 { kept |= 1u64 << k } }
         if kept == 0 { return std.f32.INFINITY }
-        let p = costs.measure(t, 0, CELLS_4, 0, square, scale, kept)
+        let p = costs.measure(t, square, scale, kept)
         let lost = 0.0f32
         for k in 0..16u64 {
             let cell = CELLS_4[k].to_u64()
@@ -206,12 +183,11 @@ fn least_cost(costs: LevelCosts, mut t: QuantScratch, square: [f32], scale: f32,
     least
 }
 
-test "searched levels cost little more than the cheapest there are, and less than a dead zone's" {
+test "searched levels cost little more than the cheapest there are" {
     let r = std.rand.seeded(9)
     let quants = Quants.build(transfuse.h264.Scales.build(some_lists(mut r, false)))
     let total = 0.0f32
     let possible = 0.0f32
-    let rounded = [0.0f32; 3]
     for round in 0..400u64 {
         let qp = r.below(52)
         let cat = if round % 4 == 0 { 0u32 } else { 2 }
@@ -225,12 +201,11 @@ test "searched levels cost little more than the cheapest there are, and less tha
             let size = if round % 8 == 0 { 2400 } else if round % 4 == 1 { 149 } else { 260 }
             x[r.below(16)] = around(mut r, size).to_f32() / 101.0
         }
-        let rule = QuantRule { lambda: 0.85 * std.f32.exp2((qp.to_f32() - 12.0) / 3.0), choice: .Follow, keep: 0.0 }
+        let lambda = 0.85 * std.f32.exp2((qp.to_f32() - 12.0) / 3.0)
         for i in 0..16u64 { t.x[i] = x[i] / (q.per[i] * q.down) }
-        let raw = t.x
-        let p = t.pick(rule, costs, q, 0, 16, CELL_INDEX_4, CELLS_4, 0)
+        let p = t.pick(lambda, costs, q, 0, 16, CELL_INDEX_4, CELLS_4, 0)
 
-        let scale = q.up * 256.0 / rule.lambda
+        let scale = q.up * 256.0 / lambda
         let map = 0u64
         let rest = 0.0f32
         for k in 0..16u64 {
@@ -242,12 +217,6 @@ test "searched levels cost little more than the cheapest there are, and less tha
         assert p.bits + p.error > least * 0.9999 - 0.01
         total += p.bits + p.error
         possible += least
-        for i in 0..3u64 {
-            t.x = raw
-            let d = t.pick(QuantRule { choice: .Round, keep: [0.16f32, 0.33, 0.5][i], ..rule }, costs, q, 0, 16, CELL_INDEX_4, CELLS_4, 0)
-            rounded[i] += if d.map != 0 { d.bits + d.error } else { p.bits + p.error }
-        }
     }
     assert total < possible * 1.01
-    for i in 0..3u64 { assert total < rounded[i] }
 }

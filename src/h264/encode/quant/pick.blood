@@ -1,19 +1,5 @@
 namespace transfuse.h264.encode
 
-/// Ways to choose levels: rounding, or a search for the least `squared error + lambda * bits` that follows the most
-/// promising path.
-@derive(Copy, Eq)
-pub enum LevelChoice { Round, Follow }
-
-@derive(Copy)
-pub struct QuantRule {
-    /// Squared error worth one bit.
-    pub lambda: f32
-    pub choice: LevelChoice
-    /// To round, this much of a step is added before rounding down: 0.5 rounds to nearest, less widens the dead zone.
-    pub keep: f32
-}
-
 /// Buffers for quantising. What they hold between calls has no meaning, so reuse one per thread.
 pub struct QuantScratch {
     /// Coefficients, then in units of steps. A 4x4 block takes 16 cells and an 8x8 block 64, in decoding order,
@@ -48,14 +34,13 @@ fn Picked.add(mut p: Picked, b: Picked) {
     p.energy += b.energy
 }
 
-/// Quantises the `size` cells from `at`. `index` maps cells to list indices, and `cells` back.
+/// Quantises the `size` cells from `at`. `lambda` is the squared error worth one bit. `index` maps cells to list indices, and `cells` back.
 @inline(always) @overflow(wrap)
-fn QuantScratch.pick(mut t: QuantScratch, rule: QuantRule, costs: LevelCosts, q: Steps, at: u64, size: u64, index: [u8], cells: [u8], first: u64) -> Picked {
-    let scale = q.up * 256.0 / std.num.max(rule.lambda, 0.001)
+fn QuantScratch.pick(mut t: QuantScratch, lambda: f32, costs: LevelCosts, q: Steps, at: u64, size: u64, index: [u8], cells: [u8], first: u64) -> Picked {
+    let scale = q.up * 256.0 / lambda
     let down = std.simd.f32x8.splat(q.down)
-    // Adding and subtracting this rounds to nearest, which with half a step less rounds down.
+    // Adding and subtracting this rounds to nearest.
     let whole = std.simd.f32x8.splat(12582912.0)
-    let keep = std.simd.f32x8.splat(if rule.choice is .Round { rule.keep - 0.5 } else { 0.0 })
     let none = std.simd.f32x8.splat(0.0)
     let rest = none
     let map = 0u64
@@ -63,7 +48,7 @@ fn QuantScratch.pick(mut t: QuantScratch, rule: QuantRule, costs: LevelCosts, q:
     while i < size {
         let x = std.simd.f32x8.load_slice(t.x, at + i) * std.simd.f32x8.load_slice(q.per, i) * down
         let u = std.simd.f32x8.abs(x)
-        let l = std.simd.f32x8.abs((u + keep + whole) - whole)
+        let l = (u + whole) - whole
         std.simd.f32x8.store_slice(x, mut t.x, at + i)
         std.simd.f32x8.store_slice(l, mut t.l, at + i)
         let zero = l == none
@@ -77,36 +62,8 @@ fn QuantScratch.pick(mut t: QuantScratch, rule: QuantRule, costs: LevelCosts, q:
     }
     let left = std.simd.f32x8.reduce_add(rest) * scale
     if map == 0 { return Picked { map, bits: 0.0, error: left, energy: left } }
-    let p = match rule.choice {
-        .Round => costs.measure(t, at, cells, first, q.square, scale, map >> first),
-        .Follow => costs.follow(mut t, at, cells, first, q.square, scale, map >> first),
-    }
+    let p = costs.follow(mut t, at, cells, first, q.square, scale, map >> first)
     Picked { map: p.map, bits: p.bits, error: p.error + left, energy: p.energy + left }
-}
-
-/// Bits and errors of the levels in `t.l`.
-@inline(never) @overflow(wrap)
-fn LevelCosts.measure(c: LevelCosts, t: QuantScratch, at: u64, cells: [u8], first: u64, square: [f32], scale: f32, map: u64) -> Picked {
-    let bits = 0.0f32
-    let error = 0.0f32
-    let energy = 0.0f32
-    let state = 0u64
-    let left = map
-    while left != 0 {
-        let k = 63 - left.leading_zeros()
-        left ^= 1u64 << k
-        let cell = cells[k + first].to_u64()
-        let u = std.f32.abs(t.x[(at + cell) & 1023])
-        let m = t.l[(at + cell) & 1023].to_i32()
-        let w = square[cell]
-        let d = u - m.to_f32()
-        error += w * d * d
-        energy += w * u * u
-        bits += (if state == 0 { c.enter[k & 63] } else { c.also[k & 63] }) + c.level[(std.num.min(m, 15).to_u64() * 8 + state) & 127]
-        if m >= 15 { bits += escape(m) }
-        state = (if m == 1 { AFTER_ONE[state & 7] } else { AFTER_MORE[state & 7] }).to_u64()
-    }
-    Picked { map, bits, error: error * scale, energy: energy * scale }
 }
 
 /// Appends block `block` with the levels of `map`, which isn't 0, in the decoder's `levels` format. Its cells go

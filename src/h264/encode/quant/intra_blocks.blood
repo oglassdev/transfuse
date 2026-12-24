@@ -48,7 +48,7 @@ pub fn Quantizer.choose_block4(c: Quantizer, mut t: QuantScratch, source: [i16],
     for plane in 0..planes_like_luma(c.chroma) {
         let at = slot_at(slot, plane)
         forward4x2(source, s, block_at(plane, n), c.plain, mut t.x, at)
-        let p = c.pick4(mut t, c.rule_of(plane), c.steps4(plane), CATS[plane][2].to_u64(), at, 0, incs[plane])
+        let p = c.pick4(mut t, c.lambda_of(plane), c.steps4(plane), CATS[plane][2].to_u64(), at, 0, incs[plane])
         r.error += c.error_of(p.error)
         r.bits += p.bits
         maps[plane] = p.map
@@ -83,8 +83,8 @@ pub fn Quantizer.choose_block8(c: Quantizer, mut t: QuantScratch, source: [i16],
         let at = slot_at(slot, plane)
         forward8(source, s, block_at(plane, 4 * i), c.plain, mut t.x, at)
         // Only in 4:4:4 does an 8x8 block have a `coded_block_flag`.
-        let p = if c.chroma is .C444 { c.pick_flagged(mut t, c.rule_of(plane), c.steps8(plane), CATS[plane][3].to_u64(), at, 64, CELL_INDEX_8, CELLS_8, 0, incs[plane]) }
-            else { t.pick(c.rule, c.costs.blocks[5], c.steps8(0), at, 64, CELL_INDEX_8, CELLS_8, 0) }
+        let p = if c.chroma is .C444 { c.pick_flagged(mut t, c.lambda_of(plane), c.steps8(plane), CATS[plane][3].to_u64(), at, 64, CELL_INDEX_8, CELLS_8, 0, incs[plane]) }
+            else { t.pick(c.lambda, c.costs.blocks[5], c.steps8(0), at, 64, CELL_INDEX_8, CELLS_8, 0) }
         maps[plane] = p.map
         all.add(p)
     }

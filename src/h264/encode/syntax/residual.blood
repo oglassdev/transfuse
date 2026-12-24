@@ -44,7 +44,7 @@ priv const CATS: [[u8; 4]; 3] = [[0, 1, 2, 5], [6, 7, 8, 9], [10, 11, 12, 13]]
 
 /// `residual()` (7.3.5.3).
 @overflow(wrap)
-priv fn put_residual<S: transfuse.bits.BinSink + LevelSink>(
+priv fn put_residual<S: transfuse.bits.BinSink>(
     mut s: S, p: CodeParams, left: MbBorder, top: MbBorder, mb: transfuse.h264.Mb, transform8: bool, levels: [i32], mut right: MbBorder, mut bottom: MbBorder
 ) {
     // Neighbours outside the slice count as coded for intra macroblocks (9.3.3.1.1.9).
@@ -62,18 +62,18 @@ priv fn put_residual<S: transfuse.bits.BinSink + LevelSink>(
 
 /// The DC block of a chroma plane that isn't coded like luma, `tall` in 4:2:2. Sets bit `plane` of `dc` if it has levels.
 @inline(always) @overflow(wrap)
-priv fn put_chroma_dc<S: transfuse.bits.BinSink + LevelSink>(mut s: S, left: MbBorder, top: MbBorder, plane: u64, absent: u8, tall: bool, levels: [i32], mut c: BlockCursor, mut dc: u8) {
+priv fn put_chroma_dc<S: transfuse.bits.BinSink>(mut s: S, left: MbBorder, top: MbBorder, plane: u64, absent: u8, tall: bool, levels: [i32], mut c: BlockCursor, mut dc: u8) {
     let index: [u8] = if tall { DC_INDEX_422[0..8] } else { DC_INDEX_420[0..4] }
     let coded = c.take(levels, (plane * 32).to_u32() + transfuse.h264.DC_BLOCK, index, 0)
     put_coded_block_flag(mut s, 3, dc_flag_inc(left, top, plane, absent), coded)
     if !coded { return }
     dc |= 1u8 << plane.to_u8()
-    if tall { s.levels(DC_422, 7, c.map, c.list) } else { s.levels(3, 3, c.map, c.list) }
+    if tall { put_levels(mut s, DC_422, 7, c.map, c.list) } else { put_levels(mut s, 3, 3, c.map, c.list) }
 }
 
 /// The AC blocks of such a plane, which are two wide and `rows` high.
 @inline(always) @overflow(wrap)
-priv fn put_chroma_ac<S: transfuse.bits.BinSink + LevelSink>(
+priv fn put_chroma_ac<S: transfuse.bits.BinSink>(
     mut s: S, left: MbBorder, top: MbBorder, plane: u64, absent: u8, rows: u64, levels: [i32], mut c: BlockCursor, mut right: MbBorder, mut bottom: MbBorder
 ) {
     let l = left.near_flags(plane, absent, false)
@@ -85,7 +85,7 @@ priv fn put_chroma_ac<S: transfuse.bits.BinSink + LevelSink>(
         let coded = c.take(levels, (plane * 32 + n).to_u32(), LIST_INDEX_4, 1)
         put_coded_block_flag(mut s, 4, a + 2 * b, coded)
         f[n] = one_if(coded)
-        if coded { s.levels(4, 14, c.map, c.list) }
+        if coded { put_levels(mut s, 4, 14, c.map, c.list) }
     }
     for k in 0..rows { right.flags[4 * plane + k] = f[2 * k + 1].to_u8() }
     for k in 0..2u64 { bottom.flags[4 * plane + k] = f[2 * rows - 2 + k].to_u8() }
@@ -93,7 +93,7 @@ priv fn put_chroma_ac<S: transfuse.bits.BinSink + LevelSink>(
 
 /// `residual_luma()` of luma or a 4:4:4 chroma plane. Sets bit `plane` of `dc` if it has a DC block.
 @inline(always) @overflow(wrap)
-priv fn put_like_luma<S: transfuse.bits.BinSink + LevelSink>(
+priv fn put_like_luma<S: transfuse.bits.BinSink>(
     mut s: S, p: CodeParams, left: MbBorder, top: MbBorder, mb: transfuse.h264.Mb, transform8: bool, plane: u64, levels: [i32],
     mut c: BlockCursor, mut dc: u8, mut right: MbBorder, mut bottom: MbBorder
 ) {
@@ -107,7 +107,7 @@ priv fn put_like_luma<S: transfuse.bits.BinSink + LevelSink>(
     if mb.kind is .I16x16 {
         let coded = c.take(levels, block + transfuse.h264.DC_BLOCK, LIST_INDEX_4, 0)
         put_coded_block_flag(mut s, cats[0].to_u32(), dc_flag_inc(left, top, plane, absent), coded)
-        if coded { s.levels(cats[0].to_u32(), 15, c.map, c.list) }
+        if coded { put_levels(mut s, cats[0].to_u32(), 15, c.map, c.list) }
         dc |= one_if(coded).to_u8() << plane.to_u8()
         cat = cats[1].to_u32()
         first = 1
@@ -119,7 +119,7 @@ priv fn put_like_luma<S: transfuse.bits.BinSink + LevelSink>(
             // Other formats have no flag to say that the block is empty.
             if all { put_coded_block_flag(mut s, cats[3].to_u32(), grid.inc(q * 4).to_u32(), coded) } else { assert coded }
             if !coded { continue }
-            s.levels(cats[3].to_u32(), 63, c.map, c.list)
+            put_levels(mut s, cats[3].to_u32(), 63, c.map, c.list)
             grid.set8(q, true)
             continue
         }
@@ -127,7 +127,7 @@ priv fn put_like_luma<S: transfuse.bits.BinSink + LevelSink>(
             let coded = c.take(levels, block + n.to_u32(), LIST_INDEX_4, first)
             put_coded_block_flag(mut s, cat, grid.inc(n).to_u32(), coded)
             grid.set(n, coded)
-            if coded { s.levels(cat, 15 - first.to_u32(), c.map, c.list) }
+            if coded { put_levels(mut s, cat, 15 - first.to_u32(), c.map, c.list) }
         }
     }
     for k in 0..4u64 {

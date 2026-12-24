@@ -163,17 +163,10 @@ fn Current.search_both(cur: Current, c: PictureContext, s: Search, one: [PartFou
         SearchGoal { pred: one[0].pred[0], lambda: cur.lambda.sad, range: s.range }, SearchGoal { pred: one[1].pred[1], lambda: cur.lambda.sad, range: s.range },
     ]
     let below = std.num.min(best.cost.to_u64() * c.effort.pair_lead / 16, 0xffff_ffff).to_u32()
-    let f = search_in_pair(cur.search_source(), c.planes[c.plane_of[0][at[0]].to_u64()], c.planes[c.plane_of[1][at[1]].to_u64()], part, goals, PairWeight { second: 32 }, effort, [one[0].mv[0], one[1].mv[1]], if below > extra { below - extra } else { 0 })
+    let refine_below = if below > extra { below - extra } else { 0 }
+    let f = c.planes[c.plane_of[0][at[0]].to_u64()].with { a => c.planes[c.plane_of[1][at[1]].to_u64()].with { b =>
+        search_pair(cur.search_source(), a, b, part, goals, effort, [one[0].mv[0], one[1].mv[1]], refine_below)
+    } }
     if f.cost + extra >= best.cost { return best }
     PartFound { mv: f.mv, pred: [one[0].pred[0], one[1].pred[1]], ref: [one[0].ref[0], one[1].ref[1]], cost: f.cost + extra }
 }
-
-/// `search_pair` in two references that others share.
-priv fn search_in_pair(
-    src: SearchSource, a: std.sync.Shared<RefPlanes>, b: std.sync.Shared<RefPlanes>, part: SearchPart, goals: [SearchGoal; 2], weight: PairWeight, effort: SearchEffort,
-    start: [transfuse.h264.Mv; 2], refine_below: u32,
-) -> FoundPair { a.with { r => search_with_second(src, r, b, part, goals, weight, effort, start, refine_below) } }
-priv fn search_with_second(
-    src: SearchSource, r: RefPlanes, b: std.sync.Shared<RefPlanes>, part: SearchPart, goals: [SearchGoal; 2], weight: PairWeight, effort: SearchEffort,
-    start: [transfuse.h264.Mv; 2], refine_below: u32,
-) -> FoundPair { b.with { q => search_pair(src, r, q, part, goals, weight, effort, start, refine_below) } }

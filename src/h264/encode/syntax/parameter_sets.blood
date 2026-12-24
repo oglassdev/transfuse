@@ -1,23 +1,32 @@
 namespace transfuse.h264.encode
 
-/// A sequence parameter set NAL unit (7.3.2.1.1). VUI parameters follow if `sps` has a frame rate or a
-/// bitstream restriction.
-pub fn write_sps(sps: transfuse.h264.Sps) -> Vec<u8> {
+/// A sequence parameter set NAL unit (7.3.2.1.1) for progressive frames whose order counts are sent in full, without
+/// scaling lists. VUI parameters follow if `sps` has a frame rate or a bitstream restriction.
+fn write_sps(sps: transfuse.h264.Sps) -> Vec<u8> {
+    assert sps.poc_type == 0 && sps.frame_mbs_only && !sps.gaps_allowed && sps.scaling.is_empty() && transfuse.h264.has_chroma_format(sps.profile)
     let w = transfuse.bits.BitWriter.new()
     w.u(8, sps.profile)
-    for i in 0..6u32 { w.u(1, (sps.constraints >> i) & 1) }
-    w.u(2, 0)
+    // No constraint flags.
+    w.u(8, 0)
     w.u(8, sps.level)
     w.ue(sps.id)
-    if transfuse.h264.has_chroma_format(sps.profile) { put_sample_format(mut w, sps) }
+    w.ue(if sps.separate_planes { 3 } else { match sps.chroma { .Mono => 0, .C420 => 1, .C422 => 2, .C444 => 3 } })
+    if sps.separate_planes || sps.chroma is .C444 { w.flag(sps.separate_planes) }
+    w.ue(sps.luma_bits - 8)
+    w.ue(sps.chroma_bits - 8)
+    w.flag(sps.lossless)
+    // No scaling lists.
+    w.flag(false)
     w.ue(sps.frame_num_bits - 4)
-    put_order_count_type(mut w, sps)
+    w.ue(0)
+    w.ue(sps.poc_lsb_bits - 4)
     w.ue(sps.max_ref_frames)
-    w.flag(sps.gaps_allowed)
+    // No gaps in `frame_num`.
+    w.flag(false)
     w.ue((sps.mbs_wide - 1).to_u32())
-    w.ue((if sps.frame_mbs_only { sps.mbs_high } else { sps.mbs_high / 2 } - 1).to_u32())
-    w.flag(sps.frame_mbs_only)
-    if !sps.frame_mbs_only { w.flag(sps.mbaff) }
+    w.ue((sps.mbs_high - 1).to_u32())
+    // Only frames.
+    w.flag(true)
     w.flag(sps.direct_8x8_inference)
     put_cropping(mut w, sps)
     let restricted = !sps.reorder_frames.is_none() || !sps.max_dec_buffering.is_none()
@@ -25,32 +34,6 @@ pub fn write_sps(sps: transfuse.h264.Sps) -> Vec<u8> {
     w.flag(vui)
     if vui { put_vui(mut w, sps, restricted) }
     nal(7, 3, w.finish())
-}
-
-/// What only high profiles have: chroma format, sample bits and scaling lists.
-priv fn put_sample_format(mut w: transfuse.bits.BitWriter, sps: transfuse.h264.Sps) {
-    w.ue(if sps.separate_planes { 3 } else {
-        match sps.chroma { .Mono => 0, .C420 => 1, .C422 => 2, .C444 => 3 }
-    })
-    if sps.separate_planes || sps.chroma is .C444 { w.flag(sps.separate_planes) }
-    w.ue(sps.luma_bits - 8)
-    w.ue(sps.chroma_bits - 8)
-    w.flag(sps.lossless)
-    put_scaling_lists(mut w, sps.scaling)
-}
-
-/// `pic_order_cnt_type` and what belongs to it.
-priv fn put_order_count_type(mut w: transfuse.bits.BitWriter, sps: transfuse.h264.Sps) {
-    w.ue(sps.poc_type)
-    if sps.poc_type == 0 {
-        w.ue(sps.poc_lsb_bits - 4)
-    } else if sps.poc_type == 1 {
-        w.flag(sps.delta_poc_always_zero)
-        w.se(sps.offset_non_ref)
-        w.se(sps.offset_top_to_bottom)
-        w.ue(sps.poc_cycle.len().to_u32())
-        for offset in sps.poc_cycle { w.se(offset) }
-    }
 }
 
 /// `frame_cropping_flag` and the offsets, in units that depend on the format.
@@ -62,9 +45,8 @@ priv fn put_cropping(mut w: transfuse.bits.BitWriter, sps: transfuse.h264.Sps) {
     w.flag(cropped)
     if cropped {
         let mono = sps.chroma is .Mono
-        let unit_x = if mono { 1u64 } else { 1u64 << sps.chroma.shift_x() }
-        let unit_y = (if mono { 1u64 } else { 1u64 << sps.chroma.shift_y() }) * (if sps.frame_mbs_only { 1 } else { 2 })
-        for edge in [crop.left / unit_x, right / unit_x, crop.top / unit_y, bottom / unit_y] { w.ue(edge.to_u32()) }
+        let (x, y) = if mono { (0u64, 0u64) } else { (sps.chroma.shift_x(), sps.chroma.shift_y()) }
+        for edge in [crop.left >> x, right >> x, crop.top >> y, bottom >> y] { w.ue(edge.to_u32()) }
     }
 }
 
@@ -112,37 +94,16 @@ priv fn put_hrd(mut w: transfuse.bits.BitWriter, h: transfuse.media.Hrd) {
     w.u(5, 0)
 }
 
-/// Whether there are any scaling lists, and then all of them.
-priv fn put_scaling_lists(mut w: transfuse.bits.BitWriter, lists: [transfuse.h264.ListSyntax]) {
-    w.flag(!lists.is_empty())
-    for i in 0..lists.len() { put_scaling_list(mut w, lists[i], if i < 6 { 16 } else { 64 }) }
-}
-
-/// A presence flag and `scaling_list()` (7.3.2.1.1.1).
-priv fn put_scaling_list(mut w: transfuse.bits.BitWriter, list: transfuse.h264.ListSyntax, size: u64) {
-    w.flag(!(list is .Absent))
-    match list {
-        .Absent => {},
-        .Default => w.se(-8),
-        .Coded { values } => {
-            let last = 8i32
-            for i in 0..size {
-                let v = values[i].to_i32()
-                let delta = v - last
-                w.se(if delta > 127 { delta - 256 } else if delta < -128 { delta + 256 } else { delta })
-                last = v
-            }
-        },
-    }
-}
-
-/// A picture parameter set NAL unit (7.3.2.2) with one slice group.
-pub fn write_pps(pps: transfuse.h264.Pps) -> Vec<u8> {
+/// A picture parameter set NAL unit (7.3.2.2) for CABAC and 8x8 transforms, with one slice group and no scaling lists.
+fn write_pps(pps: transfuse.h264.Pps) -> Vec<u8> {
+    assert pps.cabac && pps.transform_8x8 && pps.deblocking_control && pps.scaling.is_empty()
+    assert !pps.bottom_poc && !pps.constrained_intra && !pps.redundant_pic_cnt
     let w = transfuse.bits.BitWriter.new()
     w.ue(pps.id)
     w.ue(pps.sps_id)
-    w.flag(pps.cabac)
-    w.flag(pps.bottom_poc)
+    w.flag(true)
+    // No order count of the bottom field, and one slice group.
+    w.flag(false)
     w.ue(0)
     w.ue(pps.num_ref[0] - 1)
     w.ue(pps.num_ref[1] - 1)
@@ -151,13 +112,8 @@ pub fn write_pps(pps: transfuse.h264.Pps) -> Vec<u8> {
     w.se(pps.qp - 26)
     w.se(0)
     w.se(pps.chroma_qp_offset[0])
-    w.flag(pps.deblocking_control)
-    w.flag(pps.constrained_intra)
-    w.flag(pps.redundant_pic_cnt)
-    if pps.transform_8x8 || !pps.scaling.is_empty() || pps.chroma_qp_offset[0] != pps.chroma_qp_offset[1] {
-        w.flag(pps.transform_8x8)
-        put_scaling_lists(mut w, pps.scaling)
-        w.se(pps.chroma_qp_offset[1])
-    }
+    // Deblocking control, neither constrained intra prediction nor redundant slices, 8x8 transforms, and no scaling lists.
+    w.u(5, 0b10010)
+    w.se(pps.chroma_qp_offset[1])
     nal(8, 3, w.finish())
 }

@@ -70,15 +70,8 @@ test "distances match their definitions for every size and depth" (seed: u64) {
                 assert block_ssd(src, held, from, w, h) == sum.to_u32()
             }
 
-            for weight in [32i32, 21, -64, 128] {
-                for y in 0..h {
-                    for x in 0..w {
-                        let p = direct_reference(ref, s, stride, x, y) * weight + held[7 + y * 32 + x].to_i32() * (64 - weight)
-                        d[y * 16 + x] = src[from + y * 32 + x].to_i32() - std.num.clamp((p + 32) >> 6, 0, max.to_i32())
-                    }
-                }
-                assert blended_satd(src, from, ref, s, stride, held, 7, weight, max.to_i16(), w, h) == direct_distances(d, w, h)[1]
-            }
+            for y in 0..h { for x in 0..w { d[y * 16 + x] = src[from + y * 32 + x].to_i32() - ((direct_reference(ref, s, stride, x, y) + held[7 + y * 32 + x].to_i32() + 1) >> 1) } }
+            assert mean_satd(src, from, ref, s, stride, held, 7, w, h) == direct_distances(d, w, h)[1]
 
             let at = [r.below(1000), r.below(1000), r.below(1000), r.below(1000)]
             let four = block_sad4(src, from, ref, at, stride, w, h)
@@ -134,31 +127,6 @@ fn RefPlanes.predict(r: RefPlanes, x: u64, y: u64, part: SearchPart, mv: transfu
     r.chroma_to(x, y, part, mv.x.to_i32(), mv.y.to_i32(), mut out, SCRATCH_AT[1] + to, SCRATCH_AT[2] + to)
 }
 
-test "planes give the decoder's prediction at every fraction, inside and across the edges" {
-    let r = std.rand.seeded(3)
-    for i in 0..8u64 {
-        let c = frames_scene(FORMATS[i & 3], if i < 4 { 8 } else { 10 }, mut r)
-        let planes = planes_of(c, 0)
-        for i in 0..160u64 {
-            c.mb_x = r.below(3)
-            c.mb_y = r.below(4)
-            let range = MvRange.of(40, planes, c.mb_x * 16, c.mb_y * 16)
-            let mv = vector_within(range, mut r)
-            mv = range.clamp(vector((mv.x.to_i32() & -4) + (i % 4).to_i32(), (mv.y.to_i32() & -4) + (i / 4 % 4).to_i32()))
-            let want = decoder_prediction(mut c, [.Some(mv), .None])
-            for size in PART_SIZES {
-                let got = [0i16; 1632]
-                for y in 0..16 / size[1] {
-                    for x in 0..16 / size[0] {
-                        planes.predict(c.mb_x * 16, c.mb_y * 16, SearchPart { x: x * size[0], y: y * size[1], w: size[0], h: size[1] }, mv, mut got)
-                    }
-                }
-                assert got == want
-            }
-        }
-    }
-}
-
 /// Direct cost of a macroblock's prediction, with or without chroma.
 fn direct_error(src: [i16], pred: [i16], part: SearchPart, f: transfuse.media.Chroma, chroma: bool) -> u32 {
     let total = 0u32
@@ -208,18 +176,13 @@ test "a search reports its true cost, stays in range and in luma never loses to 
     }
 }
 
-test "a pair search reports the true cost of both predictions blended and in luma never loses to its start" (seed: u64) {
+test "a pair search reports the true cost of the mean and in luma never loses to its start" (seed: u64) {
     let r = std.rand.seeded(seed + 31)
     let format = FORMATS[seed % 4]
     let c = frames_scene(format, if r.below(3) == 0 { 10 } else { 8 }, mut r)
-    for l in 0..2u64 { c.slice.refs.lists[l][0].long_term = false }
-    c.slice.refs.lists[0][0].poc = 0
-    c.slice.refs.lists[1][0].poc = 8
-    c.pps.weighted_bipred = 2
+    c.pps.weighted_bipred = 0
     let planes = [planes_of(c, 0), planes_of(c, 1)]
-    for poc in 0..9i32 {
-        // Implicit weights for these distances are exactly `8 * poc`.
-        c.target.poc = poc
+    for level in 0..5u32 {
         c.mb_x = r.below(3)
         c.mb_y = r.below(4)
         let range = MvRange.of(40, planes[0], c.mb_x * 16, c.mb_y * 16)
@@ -230,8 +193,8 @@ test "a pair search reports the true cost of both predictions blended and in lum
         let start = [range.clamp(vector(truth[0].x.to_i32() + 2, truth[0].y.to_i32() - 1)), range.clamp(vector(truth[1].x.to_i32(), truth[1].y.to_i32() + 3))]
         for size in PART_SIZES {
             let part = SearchPart { x: r.below(16 / size[0]) * size[0], y: r.below(16 / size[1]) * size[1], w: size[0], h: size[1] }
-            let effort = SearchEffort.of((poc % 5).to_u32())
-            let f = search_pair(src, planes[0], planes[1], part, [goal, goal], PairWeight { second: poc * 8 }, effort, start)
+            let effort = SearchEffort.of(level)
+            let f = search_pair(src, planes[0], planes[1], part, [goal, goal], effort, start)
             let pred = decoder_prediction(mut c, [.Some(f.mv[0]), .Some(f.mv[1])])
             let error = direct_error(source, pred, part, format, effort.chroma)
             assert f.error == error
@@ -303,8 +266,8 @@ test "searches see nothing of a reference below the lowest place vectors may lea
             let a = search(src, part, at, goals[0], effort, [vector(0, 200)])
             assert a == search(src, whole, at, goals[0], effort, [vector(0, 200)])
             let start = [a.mv, vector(3, range.max_y)]
-            let b = search_pair(src, part, part, at, goals, PairWeight { second: 32 }, effort, start, 4294967295)
-            let c = search_pair(src, whole, whole, at, goals, PairWeight { second: 32 }, effort, start, 4294967295)
+            let b = search_pair(src, part, part, at, goals, effort, start, 4294967295)
+            let c = search_pair(src, whole, whole, at, goals, effort, start, 4294967295)
             assert b.mv == c.mv && b.cost == c.cost
         }
     }

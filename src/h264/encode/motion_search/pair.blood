@@ -4,11 +4,7 @@ namespace transfuse.h264.encode
 @derive(Copy, Eq)
 pub struct FoundPair { pub mv: [transfuse.h264.Mv; 2], pub cost: u32, pub error: u32 }
 
-/// Weights of the two predictions, in 64ths: `w1C` of implicit weighting (8.4.2.3), or 32 for the average.
-@derive(Copy, Eq)
-pub struct PairWeight { pub second: i32 }
-
-/// Where a prediction rendered for blending has Cb. Luma starts at 0, and Cr 16 samples after Cb.
+/// Where a prediction rendered for the average has Cb. Luma starts at 0, and Cr 16 samples after Cb.
 priv const PAIR_CB: u64 = 512
 
 /// Improves both vectors of a bi-predicted part together, from the best of each list. In luma the result costs no
@@ -16,11 +12,11 @@ priv const PAIR_CB: u64 = 512
 /// `goals` and the references are by list.
 @overflow(wrap)
 pub fn search_pair(
-    src: SearchSource, r0: RefPlanes, r1: RefPlanes, part: SearchPart, goals: [SearchGoal; 2], weight: PairWeight,
+    src: SearchSource, r0: RefPlanes, r1: RefPlanes, part: SearchPart, goals: [SearchGoal; 2],
     effort: SearchEffort, start: [transfuse.h264.Mv; 2], refine_below: u32 = 4294967295,
 ) -> FoundPair {
     let p = PairHunt {
-        src, part, goals, weight: weight.second,
+        src, part, goals,
         mv: [goals[0].range.clamp(start[0]), goals[1].range.clamp(start[1])], cost: 4294967295, error: 0,
         tried: [UNTRIED; 32],
     }
@@ -50,7 +46,6 @@ priv struct PairHunt {
     src: SearchSource
     part: SearchPart
     goals: [SearchGoal; 2]
-    weight: i32
     mv: [transfuse.h264.Mv; 2]
     cost: u32
     error: u32
@@ -100,19 +95,16 @@ priv fn PairHunt.together(mut p: PairHunt, r0: RefPlanes, r1: RefPlanes, mut hel
 priv fn PairHunt.chroma_error(p: PairHunt, r0: RefPlanes, r1: RefPlanes, mut held: [i16]) -> u32 {
     let (a, b) = (p.mv[0], p.mv[1])
     r1.chroma_to(p.src.x, p.src.y, p.part, b.x.to_i32(), b.y.to_i32(), mut held, PAIR_CB, PAIR_CB + 16)
-    let weight = 64 - p.weight
-    let max = if r0.deep { 1023i16 } else { 255 }
     let c = r0.chroma_offset(p.part)
     if r0.chroma is .C444 {
         let at = r0.spot(((p.src.x + p.part.x) * 4).to_i32() + a.x.to_i32(), ((p.src.y + p.part.y) * 4).to_i32() + a.y.to_i32())
         let error = 0u32
         for k in 1..3u64 {
-            error += blended_satd(p.src.samples[..], p.src.at[k] + c, r0.samples, at.in_plane(r0, k), r0.row, held, PAIR_CB + 16 * (k - 1), weight, max, p.part.w, p.part.h)
+            error += mean_satd(p.src.samples[..], p.src.at[k] + c, r0.samples, at.in_plane(r0, k), r0.row, held, PAIR_CB + 16 * (k - 1), p.part.w, p.part.h)
         }
         return error
     }
-    let blended = ChromaBlend { samples: held, at: PAIR_CB, weight, max }
-    r0.blended_chroma_error(p.src.samples[..], p.src.at[1] + c, p.src.at[2] + c, r0.chroma_spot(p.src.x, p.src.y, p.part, a.x.to_i32(), a.y.to_i32()), p.part.w >> 1, blended)
+    r0.mean_chroma_error(p.src.samples[..], p.src.at[1] + c, p.src.at[2] + c, r0.chroma_spot(p.src.x, p.src.y, p.part, a.x.to_i32(), a.y.to_i32()), p.part.w >> 1, held, PAIR_CB)
 }
 
 /// Tries vector `v` of `list` with the other list's `other`, whose prediction is `held`.
@@ -132,10 +124,8 @@ priv fn PairHunt.offer(mut p: PairHunt, r: RefPlanes, held: [i16], list: u64, v:
     let x = p.src.x + p.part.x
     let y = p.src.y + p.part.y
     let from = p.src.at[0] + p.part.y * transfuse.h264.PRED_STRIDE + p.part.x
-    let blend = if list == 1 { p.weight } else { 64 - p.weight }
-    let max = if r.deep { 1023i16 } else { 255 }
     let at = r.spot((x * 4).to_i32() + vx, (y * 4).to_i32() + vy)
-    let error = blended_satd(p.src.samples[..], from, r.samples, at, r.row, held, 0, blend, max, p.part.w, p.part.h)
+    let error = mean_satd(p.src.samples[..], from, r.samples, at, r.row, held, 0, p.part.w, p.part.h)
     if error + extra >= p.cost { return false }
     p.mv[list] = v
     p.mv[1 - list] = other

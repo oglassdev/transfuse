@@ -31,6 +31,30 @@ pub struct Route {
     pub ahead: u64
     /// None if no picture refers to it.
     pub shelf: Option<u64>
+    /// The place of each reference in `refs`, by list and `ref_idx`, and that of its weighted copy if there is one.
+    pub frame_of: [[u8; 16]; 2]
+    pub plane_of: [[u8; 16]; 2]
+}
+
+/// For a picture that refers to `slots`, by list and `ref_idx`, whose shelves they name.
+pub fn Route.of(plan: Plan, slots: [Vec<u64>; 2], ahead: u64, shelf: Option<u64>) -> Route {
+    let r = Route { refs: [], weighed: [], ahead, shelf, frame_of: [[0; 16]; 2], plane_of: [[0; 16]; 2] }
+    for l in 0..2u64 {
+        for i in 0..std.num.min(slots[l].len(), 16) {
+            let from = slots[l][i]
+            let at = r.refs.find_index { x => x == from } ?? r.refs.len()
+            if at == r.refs.len() { r.refs.push(from) }
+            r.frame_of[l][i] = at.to_u8()
+        }
+    }
+    r.plane_of = r.frame_of
+    let .Some(weights) = plan.weights else { return r }
+    for i in 0..std.num.min(weights.len(), slots[0].len()) {
+        if weights[i] == [UNWEIGHTED; 3] { continue }
+        r.plane_of[0][i] = (r.refs.len() + r.weighed.len()).to_u8()
+        r.weighed.push(WeighedRef { of: r.frame_of[0][i].to_u64(), weights: weights[i] })
+    }
+    r
 }
 
 /// A place in `Route.refs`.

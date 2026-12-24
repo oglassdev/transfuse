@@ -7,11 +7,6 @@ pub struct SliceWriter {
     pub ctx: [u8; 1024]
 }
 
-/// Starts slice data after `head`, which ends on a byte boundary.
-pub fn SliceWriter.start(move head: Vec<u8>, kind: transfuse.h264.SliceKind, init_idc: u32, qp: i32) -> SliceWriter {
-    SliceWriter { c: transfuse.bits.CabacEncoder.start(move head), ctx: transfuse.h264.initial_contexts(kind, init_idc, qp) }
-}
-
 impl transfuse.bits.BinSink for SliceWriter {
     @inline(always)
     fn bin(mut s: Self, ctx: u32, bin: u32) { s.c.bin(mut s.ctx[(ctx & 1023).to_u64()], bin) }
@@ -29,33 +24,25 @@ impl transfuse.bits.BinSink for SliceWriter {
     fn terminate(mut s: Self, bin: bool) { s.c.terminate(bin) }
 }
 
-impl LevelSink for SliceWriter {
-    fn levels(mut s: Self, cat: u32, end: u32, map: u64, list: [i32; 64]) { put_levels(mut s, cat, end, map, list) }
+impl SampleSink for SliceWriter {
     fn samples(mut s: Self, values: [i32], bits: u32) { transfuse.bits.push_samples(mut s.c.bytes, values, bits) }
 }
 
-/// One slice as a complete NAL unit with its start code: the slice of `syn` that starts at `h.first_mb` and goes
-/// on for as long as `Mb.slice` stays the same. The parameter sets must have what `Encoder` uses: see the asserts, and
-/// `put_macroblock` for what the syntax has to respect.
-pub fn write_slice(syn: transfuse.h264.PictureSyntax, sps: transfuse.h264.Sps, pps: transfuse.h264.Pps, h: transfuse.h264.SliceHeader) -> Vec<u8> {
-    assert pps.cabac && !sps.separate_planes && h.structure is .Frame && !h.mbaff
-    assert pps.transform_8x8 && sps.direct_8x8_inference && !pps.constrained_intra
+/// The only slice of a picture as a complete NAL unit with its start code. `put_macroblock` says what the syntax has to respect.
+fn write_slice(syn: transfuse.h264.PictureSyntax, sps: transfuse.h264.Sps, pps: transfuse.h264.Pps, h: transfuse.h264.SliceHeader) -> Vec<u8> {
     let head = transfuse.bits.BitWriter.new()
     write_slice_header(mut head, h, sps, pps)
-    let w = SliceWriter.start(head.into_aligned(1), h.kind, h.cabac_init_idc, h.qp)
-    let _ = put_slice(mut w, syn, CodeParams.of(sps, h), h.first_mb.to_u64(), h.qp)
+    let w = SliceWriter { c: transfuse.bits.CabacEncoder.start(head.into_aligned(1)), ctx: transfuse.h264.initial_contexts(h.kind, h.cabac_init_idc, h.qp) }
+    put_slice(mut w, syn, CodeParams.of(sps, h), h.qp)
     nal(if h.idr { 5 } else { 1 }, h.nal_ref_idc, w.c.bytes)
 }
 
-/// `slice_data()` (7.3.4) from macroblock `first` on. Returns the address after the last macroblock.
-pub fn put_slice<S: transfuse.bits.BinSink + LevelSink>(mut s: S, syn: transfuse.h264.PictureSyntax, p: CodeParams, first: u64, qp: i32) -> u64 {
+/// `slice_data()` (7.3.4) of a whole picture.
+priv fn put_slice(mut s: SliceWriter, syn: transfuse.h264.PictureSyntax, p: CodeParams, qp: i32) {
     let above = [MbBorder {} for _ in 0..syn.mbs_wide]
     let left = MbBorder {}
     let run = QpRun { qp }
-    let slice = syn.mbs[first].slice
-    let addr = first
-    let more = true
-    while more {
+    for addr in 0..syn.mbs.len() {
         let x = addr % syn.mbs_wide
         if x == 0 { left = MbBorder {} }
         let mb = syn.mbs[addr]
@@ -65,9 +52,6 @@ pub fn put_slice<S: transfuse.bits.BinSink + LevelSink>(mut s: S, syn: transfuse
         )
         left = right
         above[x] = bottom
-        addr += 1
-        more = addr < syn.mbs.len() && syn.mbs[addr].slice == slice && !(syn.mbs[addr].kind is .Missing)
-        s.terminate(!more)
+        s.c.terminate(addr + 1 == syn.mbs.len())
     }
-    addr
 }

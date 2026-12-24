@@ -5,8 +5,8 @@ namespace transfuse.h264.encode
 pub struct Quantizer {
     pub quants: view Quants
     pub costs: view ResidualCosts
-    pub rule: QuantRule
-    /// `rule.lambda` for the squared error of chroma.
+    /// Squared error worth one bit, in luma and in chroma.
+    pub lambda: f32
     pub chroma_lambda: f32
     pub chroma: transfuse.media.Chroma
     /// `QP'Y` and `QP'c` by plane.
@@ -43,10 +43,10 @@ priv fn block_at(plane: u64, n: u64) -> u64 {
 
 /// Squared error in 1/256 bit, and back.
 @inline(always)
-fn Quantizer.error_of(c: Quantizer, cost: f32) -> f32 { cost * std.num.max(c.rule.lambda, 0.001) / 256.0 }
+fn Quantizer.error_of(c: Quantizer, cost: f32) -> f32 { cost * c.lambda / 256.0 }
 
 @inline(always)
-fn Quantizer.rule_of(c: Quantizer, plane: u64) -> QuantRule { if plane == 0 { c.rule } else { QuantRule { lambda: c.chroma_lambda, ..c.rule } } }
+fn Quantizer.lambda_of(c: Quantizer, plane: u64) -> f32 { if plane == 0 { c.lambda } else { c.chroma_lambda } }
 
 /// An error worth this many bits, in 1/256 bit, isn't worth coding levels for.
 priv const HOPELESS: f32 = 7.0 * 256.0
@@ -54,17 +54,17 @@ priv const HOPELESS: f32 = 7.0 * 256.0
 /// The error of leaving the residual of a block out, in 1/256 bit.
 @inline(always)
 priv fn left_out(source: [i16], s: [i16], at: u64, w: u64, h: u64, lambda: f32) -> f32 {
-    block_ssd(source, s, at, w, h).to_f32() * 256.0 / std.num.max(lambda, 0.001)
+    block_ssd(source, s, at, w, h).to_f32() * 256.0 / lambda
 }
 
 /// Quantises one block that has a `coded_block_flag` and compares it with coding none of it. Returns bits
 /// with the flag.
 @inline(always) @overflow(wrap)
 fn Quantizer.pick_flagged(
-    c: Quantizer, mut t: QuantScratch, rule: QuantRule, q: Steps, cat: u64, at: u64, size: u64, index: [u8], cells: [u8], first: u64, inc: u64
+    c: Quantizer, mut t: QuantScratch, lambda: f32, q: Steps, cat: u64, at: u64, size: u64, index: [u8], cells: [u8], first: u64, inc: u64
 ) -> Picked {
     let flag = c.costs.blocks[cat].flag[inc & 3]
-    let p = t.pick(rule, c.costs.blocks[cat], q, at, size, index, cells, first)
+    let p = t.pick(lambda, c.costs.blocks[cat], q, at, size, index, cells, first)
     if p.map == 0 || p.error + p.bits + flag[1] >= p.energy + flag[0] {
         return Picked { map: 0, bits: flag[0], error: p.energy, energy: p.energy }
     }
@@ -73,8 +73,8 @@ fn Quantizer.pick_flagged(
 }
 
 @inline(always) @overflow(wrap)
-fn Quantizer.pick4(c: Quantizer, mut t: QuantScratch, rule: QuantRule, q: Steps, cat: u64, at: u64, first: u64, inc: u64) -> Picked {
-    c.pick_flagged(mut t, rule, q, cat, at, 16, CELL_INDEX_4, CELLS_4, first, inc)
+fn Quantizer.pick4(c: Quantizer, mut t: QuantScratch, lambda: f32, q: Steps, cat: u64, at: u64, first: u64, inc: u64) -> Picked {
+    c.pick_flagged(mut t, lambda, q, cat, at, 16, CELL_INDEX_4, CELLS_4, first, inc)
 }
 
 @inline(always) @overflow(wrap)

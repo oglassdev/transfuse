@@ -15,7 +15,7 @@ priv fn follow(o: transfuse.encode.LookaheadOptions, count: u64) -> (u64, u64) n
     let changed = 0u64
     let marked = 0u64
     for p in transfuse.encode.plan_all(o, pictures) {
-        let h = order.header(sps, p, 1)
+        let h = order.header(sps, p)
         let target = dpb.begin(sps, h, mut actions)
         for a in actions { if a is .Output { slot } { shown.push(held[slot.to_u64()]) } }
         actions.clear()

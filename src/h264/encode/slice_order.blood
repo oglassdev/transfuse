@@ -17,9 +17,9 @@ priv struct Marked { frame: u64, frame_num: u32 }
 
 fn SliceOrder.new(max_refs: u32) -> SliceOrder { SliceOrder { max_refs: std.num.max(max_refs, 1).to_u64(), marked: [], frame_num: 0, idr_id: 1 } }
 
-/// The header of the only slice of the next picture in coding order. `weighted_pps` is the id of a
-/// picture parameter set for P slices with weights, and 0 that of all others.
-fn SliceOrder.header(mut s: SliceOrder, sps: transfuse.h264.Sps, p: transfuse.encode.Plan, weighted_pps: u32) -> transfuse.h264.SliceHeader {
+/// The header of the only slice of the next picture in coding order. Picture parameter set 1 is for P slices with
+/// weights, and 0 for all others.
+fn SliceOrder.header(mut s: SliceOrder, sps: transfuse.h264.Sps, p: transfuse.encode.Plan) -> transfuse.h264.SliceHeader {
     if p.idr {
         s.marked.clear()
         s.frame_num = 0
@@ -38,7 +38,7 @@ fn SliceOrder.header(mut s: SliceOrder, sps: transfuse.h264.Sps, p: transfuse.en
     }
     transfuse.h264.SliceHeader {
         nal_ref_idc: if p.idr { 3 } else if !p.reference { 0 } else if p.kind is .Between { 1 } else { 2 },
-        idr: p.idr, first_mb: 0, kind: match p.kind { .Intra => .I, .Forward => .P, .Between => .B }, pps_id: if p.weights is .Some(_) { weighted_pps } else { 0 },
+        idr: p.idr, first_mb: 0, kind: match p.kind { .Intra => .I, .Forward => .P, .Between => .B }, pps_id: if p.weights is .Some(_) { 1 } else { 0 },
         frame_num: frame_num & ((1u32 << sps.frame_num_bits) - 1), structure: .Frame, mbaff: false, idr_pic_id: if p.idr { s.idr_id } else { 0 },
         poc_lsb: (2 * p.order).to_u32() & ((1u32 << sps.poc_lsb_bits) - 1), delta_poc_bottom: 0, delta_poc: [0, 0], redundant_pic_cnt: 0,
         direct_spatial: true, num_ref: [p.refs[0].len().to_u32(), p.refs[1].len().to_u32()], ref_changes: move changes,

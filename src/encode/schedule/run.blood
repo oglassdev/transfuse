@@ -119,3 +119,16 @@ pub fn unlock_each<T: std.Storable + std.Portable>(move locks: Vec<std.sync.Mute
     for l in move locks { out.push(std.sync.Mutex.into_inner(move l)) }
     out
 }
+
+/// The same for the rows of several pictures.
+pub fn lock_rows<T: std.Storable + std.Portable>(move pictures: Vec<Vec<T>>) -> Vec<Vec<std.sync.Mutex<T>>> {
+    let out: Vec<Vec<std.sync.Mutex<T>>> = Vec.new_linear()
+    for rows in move pictures { out.push_linear(lock_each<T>(move rows)) }
+    out
+}
+
+pub fn unlock_rows<T: std.Storable + std.Portable>(move pictures: Vec<Vec<std.sync.Mutex<T>>>) -> Vec<Vec<T>> {
+    let out: Vec<Vec<T>> = []
+    for rows in move pictures { out.push(unlock_each<T>(move rows)) }
+    out
+}

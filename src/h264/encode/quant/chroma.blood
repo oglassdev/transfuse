@@ -56,7 +56,7 @@ priv fn Quantizer.chroma_in(c: Quantizer, mut t: QuantScratch, source: [i16], s:
 @inline(always) @overflow(wrap)
 priv fn Quantizer.pick_chroma_ac(c: Quantizer, mut t: QuantScratch, source: [i16], s: [i16], p: u64, tall: bool, plain: bool, mut sum: Picked) -> [u64; 8] {
     let q = c.steps4(p + 1)
-    let rule = c.rule_of(1)
+    let lambda = c.chroma_lambda
     let absent = c.absent()
     let left = c.left.near_flags(p + 1, absent, false)
     let top = c.top.near_flags(p + 1, absent, false)
@@ -70,7 +70,7 @@ priv fn Quantizer.pick_chroma_ac(c: Quantizer, mut t: QuantScratch, source: [i16
         t.x[at] = 0.0
         let a = if (n & 1) != 0 { flags[n - 1] } else { left[n >> 1].to_u64() }
         let b = if n > 1 { flags[n - 2] } else { top[n].to_u64() }
-        let k = c.pick4(mut t, rule, q, 4, at, 1, a + 2 * b)
+        let k = c.pick4(mut t, lambda, q, 4, at, 1, a + 2 * b)
         flags[n] = one_if(k.map != 0).to_u64()
         maps[n] = k.map
         sum.add(k)
@@ -84,15 +84,15 @@ priv fn Quantizer.pick_chroma_ac(c: Quantizer, mut t: QuantScratch, source: [i16
 @inline(always) @overflow(wrap)
 priv fn Quantizer.pick_chroma_dc(c: Quantizer, mut t: QuantScratch, p: u64, tall: bool, plain: bool) -> Picked {
     let at = DC_AT + 16 * p
-    let rule = c.rule_of(1)
+    let lambda = c.chroma_lambda
     let list = (if c.inter { 4u64 } else { 1 }) + p
     let inc = dc_flag_inc(c.left, c.top, p + 1, c.absent()).to_u64()
     if tall {
         let q = if plain { c.quants.whole() } else { c.quants.for_dc422(list, c.qp[p + 1]) }
-        c.pick_flagged(mut t, rule, q, 3, at, 8, DC_INDEX_422, DC_CELLS_422, 0, inc)
+        c.pick_flagged(mut t, lambda, q, 3, at, 8, DC_INDEX_422, DC_CELLS_422, 0, inc)
     } else {
         let q = if plain { c.quants.whole() } else { c.quants.for_dc(list, c.qp[p + 1]) }
-        c.pick_flagged(mut t, rule, q, 3, at, 8, CELL_INDEX_DC4, CELL_INDEX_DC4, 0, inc)
+        c.pick_flagged(mut t, lambda, q, 3, at, 8, CELL_INDEX_DC4, CELL_INDEX_DC4, 0, inc)
     }
 }
 

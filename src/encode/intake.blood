@@ -1,0 +1,81 @@
+namespace transfuse.encode
+
+/// How far plans can be ahead of what is written.
+@derive(Copy, Eq)
+pub enum Pace {
+    /// Plans don't depend on the sizes of earlier pictures, so more threads can have more pictures.
+    Free,
+    /// They do, so there is always the same number of pictures, or the stream would depend on the number of threads.
+    Steered,
+    /// A picture may also have to be coded again to fit the buffer, so nothing can refer to it before it is written.
+    Limited,
+}
+
+/// Source pictures until they are coded. At `Pace.Free` the lookahead plans them in another thread, while earlier ones are coded.
+pub struct Intake {
+    pub lookahead: Lookahead
+    pub pace: Pace
+    /// By display number.
+    priv sources: Vec<Waiting>
+    priv pushed: u64
+    /// How many the lookahead has.
+    priv seen: u64
+}
+
+pub struct Waiting { frame: u64, picture: transfuse.media.Picture }
+
+/// How many pictures the lookahead takes at once at `Pace.Free`.
+pub const AT_ONCE: u64 = 8
+
+/// How many pictures may be on their way at `Pace.Free`: one, or with several threads `AHEAD_LEAST` and one more for each, up
+/// to `AHEAD`.
+pub fn most_ahead(threads: u64) -> u64 { if threads < 2 { 1 } else { std.num.min(AHEAD_LEAST + threads, AHEAD) } }
+priv const AHEAD_LEAST: u64 = 8
+pub const AHEAD: u64 = 24
+
+pub fn Intake.new(o: EncodeOptions, planning: LookaheadOptions) -> Intake {
+    let pace: Pace = if o.kept_limit() is .Some(_) { .Limited } else if o.rate is .Bitrate { .. } { .Steered } else { .Free }
+    Intake { lookahead: Lookahead.new(planning), pace, sources: [], pushed: 0, seen: 0 }
+}
+
+/// Takes the next picture in display order. Returns whether it is time to ask for plans.
+pub fn Intake.push(mut i: Intake, move p: transfuse.media.Picture) -> bool needs { std.tasks.Tasks } {
+    i.sources.push(Waiting { frame: i.pushed, picture: move p })
+    i.pushed += 1
+    if i.pace is .Free { return i.pushed - i.seen >= (if std.tasks.Tasks.width() < 2 { 1 } else { AT_ONCE }) }
+    i.lookahead.push(i.sources[i.sources.len() - 1].picture)
+    true
+}
+
+/// Hands out a planned picture.
+pub fn Intake.take(mut i: Intake, frame: u64) -> Option<transfuse.media.Picture> {
+    let at = i.sources.find_index { s => s.frame == frame } ?? return .None
+    let Waiting { picture, .. } = i.sources.try_remove(at) ?? return .None
+    .Some(move picture)
+}
+
+/// Hands out the lookahead for `plan_ahead` in another thread.
+pub fn Intake.lend(mut i: Intake) -> std.sync.Mutex<Lookahead> {
+    let none = Lookahead.new(LookaheadOptions { mbs_wide: 0, mbs_high: 0, frame_rate: 1.0, rate: .Lossless })
+    std.sync.Mutex.new(std.mem.replace(mut i.lookahead, move none))
+}
+
+/// The pictures that the lookahead doesn't have yet.
+pub fn Intake.fresh(i: Intake) -> [Waiting] { i.sources[i.sources.len() - (i.pushed - i.seen)..] }
+
+/// Takes the lookahead back once it has all `fresh` pictures.
+pub fn Intake.take_back(mut i: Intake, move la: std.sync.Mutex<Lookahead>) {
+    i.lookahead = std.sync.Mutex.into_inner(move la)
+    i.seen = i.pushed
+}
+
+/// The plans that some more pictures allow, or all that are left if they are the `last`.
+pub fn plan_ahead(la: std.sync.Mutex<Lookahead>, fresh: [Waiting], last: bool) -> Vec<Plan> needs { std.tasks.Tasks } { la.with { mut l => l.plan_with(fresh, last) } }
+
+priv fn Lookahead.plan_with(mut la: Lookahead, fresh: [Waiting], last: bool) -> Vec<Plan> needs { std.tasks.Tasks } {
+    let plans: Vec<Plan> = []
+    for w in fresh { la.push(w.picture) }
+    if last { la.finish() }
+    while la.next() is .Some(plan) { plans.push(move plan) }
+    plans
+}

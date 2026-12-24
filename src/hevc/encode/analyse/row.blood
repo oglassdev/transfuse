@@ -15,6 +15,8 @@ fn RowWork.new() -> RowWork { RowWork { job: RowJob.new(), bench: [], above: NO_
 /// Buffers that no row is using.
 struct SpareRows { benches: Vec<Vec<Workbench>>, jobs: Vec<RowJob> }
 
+fn SpareRows.new() -> SpareRows { SpareRows { benches: [], jobs: [] } }
+
 /// Chooses modes for block `x` of row `y`, codes and reconstructs it. The blocks of a row come one after another, each once
 /// the row above has done the one above to the right.
 fn RowWork.code_block(mut r: RowWork, c: PictureContext, x: u64, y: u64, edges: [std.sync.Mutex<RowEdge>], spare: std.sync.Mutex<SpareRows>) {

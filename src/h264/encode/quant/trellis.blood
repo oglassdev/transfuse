@@ -4,7 +4,7 @@ namespace transfuse.h264.encode
 // states. Candidates are both neighbours of the exact value, and 0 instead of a 1 or 2.
 
 @inline(always) @overflow(wrap)
-priv fn LevelCosts.level_bits(c: LevelCosts, m: i32, state: u64) -> f32 {
+fn LevelCosts.level_bits(c: LevelCosts, m: i32, state: u64) -> f32 {
     if m < 15 { c.level[(8 * m.to_u64() + state) & 127] } else { c.level[(120 + state) & 127] + escape(m) }
 }
 
