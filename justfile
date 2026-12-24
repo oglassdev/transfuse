@@ -68,15 +68,7 @@ corpus:
 # Download the start of the uncompressed clips that bench-encode uses into corpus/xiph/
 clips:
     #!/usr/bin/env bash
-    set -euo pipefail
-    mkdir -p "{{shared}}/corpus/xiph" && cd "{{shared}}/corpus/xiph"
-    while read -r name width height frames; do
-        size=$((frames * (6 + width * height * 3 / 2)))
-        # The first line's length varies.
-        curl -fsS -r 0-$((size + 199)) -o part "https://media.xiph.org/video/derf/y4m/$name.y4m"
-        head -c $(($(head -n 1 part | wc -c) + size)) part > "$name.y4m"
-        rm part
-    done <<'END'
+    tools/xiph-clips "{{shared}}/corpus/xiph" <<'END'
     foreman_cif 352 288 60
     bus_cif 352 288 60
     news_cif 352 288 60
@@ -85,6 +77,29 @@ clips:
     park_joy_420_720p50 1280 720 40
     vidyo1_720p_60fps 1280 720 40
     END
+
+# Download the 10-second clips behind the README's numbers into corpus/bench/ (8 GB)
+bench-clips:
+    #!/usr/bin/env bash
+    tools/xiph-clips "{{shared}}/corpus/bench" <<'END'
+    blue_sky_1080p25 1920 1080 250
+    pedestrian_area_1080p25 1920 1080 250
+    riverbed_1080p25 1920 1080 250
+    rush_hour_1080p25 1920 1080 250
+    station2_1080p25 1920 1080 250
+    sunflower_1080p25 1920 1080 250
+    tractor_1080p25 1920 1080 250
+    ducks_take_off_420_720p50 1280 720 500
+    old_town_cross_420_720p50 1280 720 500
+    vidyo3_720p_60fps 1280 720 600
+    vidyo4_720p_60fps 1280 720 600
+    END
+
+# Compare size and speed with x264 and x265 at equal quality, on the clips of `just bench-clips`,
+# e.g. `just bench-long --threads 8`. Takes hours at one thread. Run `just build` first.
+[positional-arguments]
+@bench-long *args:
+    python3 tools/bench_encoders.py "{{shared}}"/corpus/bench/*.y4m "$@"
 
 # Run before publishing
 ready: check lint test

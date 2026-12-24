@@ -6,7 +6,7 @@ pub enum RateMode {
     Constant { qp: i32 },
     /// Decoders show exactly the source, however many bits that takes.
     Lossless,
-    /// Constant quality on libx264's scale.
+    /// Constant quality, 0 (best) to 51.
     Crf { crf: f64 },
     /// Average over the whole stream.
     Bitrate { bits_per_second: f64 },

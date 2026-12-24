@@ -18,7 +18,7 @@ pub struct EncodeRequest {
     rate: Option<str>,
     @cli.Command(default: "420", value_name: "NAME", help: "Sample format of raw video: 420, 422, 444 or mono, or with 10 bits 420p10, 422p10, 444p10 or mono10. Samples of 10 bits take two bytes, the lower one first")
     samples: str,
-    @cli.Command(value_name: "CRF", help: "Constant quality, 0 (best) to 51, on libx264's scale (default: 23)")
+    @cli.Command(value_name: "CRF", help: "Constant quality, 0 (best) to 51. The same number gives smaller files of lower quality than in libx264 (default: 23)")
     crf: Option<f64>,
     @cli.Command(short: "b", value_name: "KBIT/S", help: "Average bitrate, instead of constant quality")
     bitrate: Option<u64>,
